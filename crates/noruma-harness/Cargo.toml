@@ -1,0 +1,21 @@
+[package]
+name = "noruma-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Core agent execution loop and event streaming harness for noruma"
+
+[dependencies]
+futures.workspace = true
+getrandom.workspace = true
+noruma-llm.workspace = true
+noruma-permission.workspace = true
+noruma-tool.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "noruma-permission"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Tool permission evaluation pipeline for noruma"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

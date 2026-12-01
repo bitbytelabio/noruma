@@ -1,0 +1,26 @@
+[package]
+name = "noruma-noa-adapter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Adapter wiring the NOA context-compression engine into noruma sessions"
+
+[dependencies]
+chrono.workspace = true
+futures.workspace = true
+noruma-agentcore.workspace = true
+noruma-compaction.workspace = true
+noruma-harness.workspace = true
+noruma-llm.workspace = true
+noruma-noa.workspace = true
+noruma-permission.workspace = true
+noruma-tool.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

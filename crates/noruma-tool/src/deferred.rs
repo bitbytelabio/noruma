@@ -1,0 +1,296 @@
+//! Deferred tools stay callable while their schemas are withheld from the model's tool list.
+//! Discovery happens via `SearchExtraTools` and invocation via `ExecuteExtraTool`, gated by an
+//! [`UnlockSet`].
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Arc, RwLock, Weak};
+
+use noruma_llm::types::{RawJson, empty_raw_json};
+use noruma_permission::pipeline as permission;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
+use super::input::decode_lenient;
+use super::registry::Registry;
+use super::schema::{Value, any_strings, map, prop, s, validate_input};
+use super::tool::{Spec, Tool, ToolResult, build, constant, errorf, run_fn, text};
+
+pub const SEARCH_EXTRA_TOOLS_NAME: &str = "SearchExtraTools";
+pub const EXECUTE_EXTRA_TOOL_NAME: &str = "ExecuteExtraTool";
+
+/// Deferred-tool names currently unlocked for `ExecuteExtraTool`.
+#[derive(Debug, Default)]
+pub struct UnlockSet {
+    names: RwLock<BTreeSet<String>>,
+}
+
+impl UnlockSet {
+    pub fn new<S: AsRef<str>>(initial: &[S]) -> Arc<UnlockSet> {
+        Arc::new(UnlockSet {
+            names: RwLock::new(initial.iter().map(|n| n.as_ref().to_owned()).collect()),
+        })
+    }
+
+    pub fn add<S: AsRef<str>>(&self, names: &[S]) {
+        let mut g = self
+            .names
+            .write()
+            .expect("no code panics while holding the unlock lock");
+        g.extend(names.iter().map(|n| n.as_ref().to_owned()));
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.names
+            .read()
+            .expect("no code panics while holding the unlock lock")
+            .contains(name)
+    }
+
+    pub fn list(&self) -> Vec<String> {
+        let names = self
+            .names
+            .read()
+            .expect("no code panics while holding the unlock lock");
+        names.iter().cloned().collect()
+    }
+}
+
+/// Renders the `<available-deferred-tools>` system prompt block.
+pub fn render_deferred_tools_block<S: AsRef<str>>(names: &[S]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    let mut sorted: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    sorted.sort_unstable();
+    let mut b = String::from("<available-deferred-tools>\n");
+    for n in sorted {
+        b.push_str(n);
+        b.push('\n');
+    }
+    b.push_str("</available-deferred-tools>\n");
+    b.push_str("IMPORTANT: The tools listed above are deferred — they are NOT in your tool list. ");
+    b.push_str(&format!(
+        "To use one you MUST first discover it via {SEARCH_EXTRA_TOOLS_NAME} (returns its schema), then invoke it via {EXECUTE_EXTRA_TOOL_NAME}.\n"
+    ));
+    b.push_str(&format!(
+        "Tool priority: use core tools for core tasks (e.g. bash/curl for HTTP); only use {EXECUTE_EXTRA_TOOL_NAME} for a deferred tool when the task truly needs it."
+    ));
+    b
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct QueryIn {
+    query: String,
+}
+
+/// Always-loaded discovery tool over deferred tools in `reg`.
+pub fn new_search_extra_tools(reg: Weak<Registry>, deferred: &[String]) -> Tool {
+    let deferred_set: HashSet<String> = deferred.iter().cloned().collect();
+    let mut ordered: Vec<String> = deferred.to_vec();
+    ordered.sort_unstable();
+    let deferred_set = Arc::new(deferred_set);
+    let ordered = Arc::new(ordered);
+    build(Spec {
+        name: SEARCH_EXTRA_TOOLS_NAME.into(),
+        description: format!(
+            "Discover deferred tools (not in your tool list) and get their schemas, then invoke via {EXECUTE_EXTRA_TOOL_NAME}. Query forms: \"select:Name\" exact, \"select:A,B\" multiple, or free keywords to match name/description."
+        ),
+        prompt: String::new(),
+        schema: Some(map([
+            ("type", s("object")),
+            (
+                "properties",
+                Value::Object(map([(
+                    "query",
+                    prop(
+                        "string",
+                        "\"select:<name>\" exact (comma-separated for multiple), or keywords.",
+                    ),
+                )])),
+            ),
+            ("required", any_strings(&["query"])),
+        ])),
+        read_only: constant(true),
+        concurrent: None,
+        permissions: Some(Arc::new(|_, _, _| permission::allowed())),
+        run: run_fn(move |_, input, _| {
+            let (reg, set, ordered) = (live(&reg), Arc::clone(&deferred_set), Arc::clone(&ordered));
+            Box::pin(async move { Ok(search(&reg, &set, &ordered, input)) })
+        }),
+        raw_input: false,
+    })
+}
+
+fn live(reg: &Weak<Registry>) -> Arc<Registry> {
+    reg.upgrade()
+        .expect("the registry of a deferred-access tool outlives its calls")
+}
+
+fn search(
+    reg: &Registry,
+    deferred: &HashSet<String>,
+    ordered: &[String],
+    input: &RawValue,
+) -> ToolResult {
+    let args: QueryIn = decode_lenient(input);
+    let q = args.query.trim();
+    if q.is_empty() {
+        return errorf("Error: query is required");
+    }
+    let mut acc = Acc {
+        reg,
+        deferred,
+        seen: HashSet::new(),
+        matches: Vec::new(),
+    };
+    if let Some(sel) = q.strip_prefix("select:") {
+        for part in sel.split(',') {
+            acc.add_by_query(part, ordered);
+        }
+    } else {
+        let lower_q = q.to_lowercase();
+        let tokens: Vec<&str> = lower_q.split_whitespace().collect();
+        for name in ordered {
+            let Some(t) = reg.get(name) else {
+                continue;
+            };
+            let haystack = format!("{} {}", t.name(), t.description())
+                .to_lowercase()
+                .replace("__", " ");
+            if tokens.iter().all(|tok| haystack.contains(tok)) {
+                acc.add_by_full_name(name);
+            }
+        }
+    }
+    let matches = acc.matches;
+    if matches.is_empty() {
+        return text(format!("No matching deferred tools for query: {q}"));
+    }
+    let mut b = format!(
+        "Found {} deferred tool(s). Invoke with {EXECUTE_EXTRA_TOOL_NAME}({{\"tool_name\":\"<name>\",\"params\":{{...}}}}):\n",
+        matches.len()
+    );
+    for t in &matches {
+        let schema = serde_json::to_string(&t.input_schema()).unwrap_or_default();
+        b.push_str(&format!(
+            "\n## {}\n{}\nparams schema: {schema}\n",
+            t.name(),
+            t.description(),
+        ));
+    }
+    text(b)
+}
+
+struct Acc<'a> {
+    reg: &'a Registry,
+    deferred: &'a HashSet<String>,
+    seen: HashSet<String>,
+    matches: Vec<Tool>,
+}
+
+impl Acc<'_> {
+    fn add_by_full_name(&mut self, name: &str) {
+        if self.seen.contains(name) || !self.deferred.contains(name) {
+            return;
+        }
+        if let Some(t) = self.reg.get(name) {
+            self.seen.insert(name.to_owned());
+            self.matches.push(t);
+        }
+    }
+
+    fn add_by_query(&mut self, token: &str, ordered: &[String]) {
+        let token = token.trim();
+        if token.is_empty() {
+            return;
+        }
+        self.add_by_full_name(token);
+        if self.seen.contains(token) {
+            return;
+        }
+        let lower = token.to_lowercase();
+        let suffix = format!("__{lower}");
+        for name in ordered {
+            let lname = name.to_lowercase();
+            if lname == lower || lname.ends_with(&suffix) || lname.contains(&lower) {
+                self.add_by_full_name(name);
+            }
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ExecuteIn {
+    tool_name: String,
+    params: Option<RawJson>,
+}
+
+/// Always-loaded invoker of deferred tools.
+pub fn new_execute_extra_tool(reg: Weak<Registry>, unlock: Option<Arc<UnlockSet>>) -> Tool {
+    build(Spec {
+        name: EXECUTE_EXTRA_TOOL_NAME.into(),
+        description: format!(
+            "Invoke a deferred tool discovered via {SEARCH_EXTRA_TOOLS_NAME}. tool_name is the deferred tool's exact name; params must match its schema."
+        ),
+        prompt: String::new(),
+        schema: Some(map([
+            ("type", s("object")),
+            (
+                "properties",
+                Value::Object(map([
+                    (
+                        "tool_name",
+                        prop(
+                            "string",
+                            &format!(
+                                "Exact name of the deferred tool (from {SEARCH_EXTRA_TOOLS_NAME} / <available-deferred-tools>)."
+                            ),
+                        ),
+                    ),
+                    ("params", prop("object", "Parameters for the tool, matching its schema.")),
+                ])),
+            ),
+            ("required", any_strings(&["tool_name"])),
+        ])),
+        read_only: None,
+        concurrent: None,
+        permissions: Some(Arc::new(|_, _, _| permission::allowed())),
+        run: run_fn(move |ctx, input, tc| {
+            let (reg, unlock) = (live(&reg), unlock.clone());
+            Box::pin(async move {
+                let args: ExecuteIn = match serde_json::from_str(input.get()) {
+                    Ok(a) => a,
+                    Err(e) => return Ok(errorf(format!("Error: {e}"))),
+                };
+                if args.tool_name.is_empty() {
+                    return Ok(errorf("Error: tool_name is required"));
+                }
+                let Some(t) = reg.get(&args.tool_name) else {
+                    return Ok(errorf(format!("Error: unknown tool {}", args.tool_name)));
+                };
+                if let Some(u) = &unlock
+                    && !u.has(&args.tool_name)
+                {
+                    return Ok(errorf(format!(
+                        "Error: tool {} is not unlocked in this session — load the skill that provides it first.",
+                        args.tool_name
+                    )));
+                }
+                let params = args
+                    .params
+                    .filter(|p| !p.get().trim().is_empty())
+                    .unwrap_or_else(empty_raw_json);
+                if let Err(e) = validate_input(t.input_schema(), params.get()) {
+                    return Ok(errorf(format!(
+                        "Error: invalid params for {}: {e}",
+                        args.tool_name
+                    )));
+                }
+                t.call(ctx, &params, tc).await
+            })
+        }),
+        raw_input: false,
+    })
+}

@@ -1,0 +1,586 @@
+//! Opt-in interactive PTY shell tools: shell_open, shell_send, shell_read, shell_close, shell_list.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use noruma_llm::context::Ctx;
+use noruma_permission::pipeline as permission;
+use regex::bytes::Regex;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use serde_json::value::RawValue;
+
+use super::input::decode_lenient;
+use super::schema::{Schema, any_strings, map, prop, s};
+use super::shell_session::{
+    SESS_DEF_GRACE_MS, SESS_DEF_QUIET_MS, SESS_DEF_READ_BYTE, SESS_DEF_READ_LINE, SESS_WAIT_CAP_MS,
+    fmt_exit, hex_to_bytes, interactive_shell_disabled_with, key_to_bytes,
+};
+use super::sys::{OsSys, Sys};
+use super::task::Manager;
+use super::tool::{
+    RunFn, Spec, Tool, ToolContext, ToolResult, build, constant, errorf, run_fn, text,
+};
+
+/// Returns the five interactive-shell tools.
+pub fn shell_session_tools() -> Vec<Tool> {
+    shell_session_tools_with(Arc::new(OsSys))
+}
+
+/// [`shell_session_tools`] reading `AGENT_CORE_DISABLE_INTERACTIVE_SHELL` from `sys`.
+pub fn shell_session_tools_with(sys: Arc<dyn Sys>) -> Vec<Tool> {
+    vec![
+        new_shell_open_with(Arc::clone(&sys)),
+        new_shell_send_with(Arc::clone(&sys)),
+        new_shell_read_with(Arc::clone(&sys)),
+        new_shell_close_with(Arc::clone(&sys)),
+        new_shell_list_with(sys),
+    ]
+}
+
+fn sess_tool(name: &str, desc: &str, schema: Schema, read_only: bool, run: RunFn) -> Tool {
+    build(Spec {
+        name: name.into(),
+        description: desc.into(),
+        prompt: String::new(),
+        schema: Some(schema),
+        read_only: constant(read_only),
+        concurrent: constant(false),
+        permissions: Some(Arc::new(|_, _, _| permission::allowed())),
+        run,
+        raw_input: false,
+    })
+}
+
+fn obj(props: Schema, required: &[&str]) -> Schema {
+    let mut m = map([("type", s("object")), ("properties", Value::Object(props))]);
+    if !required.is_empty() {
+        m.insert("required".into(), any_strings(required));
+    }
+    m
+}
+
+fn str_prop(d: &str) -> Value {
+    prop("string", d)
+}
+
+fn bool_prop(d: &str) -> Value {
+    prop("boolean", d)
+}
+
+fn int_prop(d: &str) -> Value {
+    prop("integer", d)
+}
+
+fn arr_str(d: &str) -> Value {
+    Value::Object(map([
+        ("type", s("array")),
+        ("items", Value::Object(map([("type", s("string"))]))),
+        ("description", s(d)),
+    ]))
+}
+
+fn json_result(v: &Value) -> ToolResult {
+    match serde_json::to_string(v) {
+        Ok(s) => text(s),
+        Err(e) => errorf(format!("marshal: {e}")),
+    }
+}
+
+fn sess_manager<'a>(
+    sys: &dyn Sys,
+    tc: Option<&'a ToolContext>,
+) -> Result<&'a Arc<Manager>, ToolResult> {
+    if interactive_shell_disabled_with(sys) {
+        return Err(errorf(
+            "interactive shell is globally disabled (AGENT_CORE_DISABLE_INTERACTIVE_SHELL)",
+        ));
+    }
+    tc.and_then(|tc| tc.tasks.as_ref()).ok_or_else(|| {
+        errorf("interactive shell requires the background task manager (not enabled)")
+    })
+}
+
+fn ms(v: i64, def: i64) -> Duration {
+    let v = if v <= 0 { def } else { v };
+    Duration::from_millis(u64::try_from(v).unwrap_or(0))
+}
+
+const OPEN_DESC: &str = "Open a persistent PTY interactive session to run [interactive programs / programs that need a real TTY] (msfconsole / interactive ssh / mysql, python and other REPLs / password prompts / nc sessions); returns session_id. **Use Bash for one-shot, non-interactive commands.** mode: interactive = block until the first prompt / silence, then return the startup output; hands-free (default) = return immediately, then poll with shell_read; dispatch = return immediately, send a notification on completion; monitor = return immediately, watch for the watch keywords in the background and send a notification on a hit (the session does not end; it lives only within this run). Set prompt_regex (e.g. 'msf6? >\\s*$') to detect completion precisely. Always shell_close when done.";
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct OpenIn {
+    command: String,
+    mode: String,
+    prompt_regex: String,
+    watch: Vec<String>,
+    rows: i64,
+    cols: i64,
+    quiet_ms: i64,
+    startup_grace_ms: i64,
+}
+
+pub fn new_shell_open() -> Tool {
+    new_shell_open_with(Arc::new(OsSys))
+}
+
+pub fn new_shell_open_with(sys: Arc<dyn Sys>) -> Tool {
+    let schema = obj(
+        map([
+            (
+                "command",
+                str_prop(
+                    "interactive program to run, e.g. 'msfconsole -q' / 'ssh user@host' / 'python3'",
+                ),
+            ),
+            ("mode", str_prop("interactive | hands-free (default) | dispatch | monitor")),
+            (
+                "watch",
+                arr_str(
+                    "required in monitor mode: array of keywords/regexes to watch; a hit on any of them in the output sends a notification (each is reported only once)",
+                ),
+            ),
+            (
+                "prompt_regex",
+                str_prop(
+                    "optional: prompt regex that marks a command as complete (matched against the end of the output)",
+                ),
+            ),
+            ("rows", int_prop("optional: PTY rows (default 24)")),
+            ("cols", int_prop("optional: PTY columns (default 80)")),
+            (
+                "quiet_ms",
+                int_prop("optional: milliseconds of silence that count as complete (default 8000)"),
+            ),
+            (
+                "startup_grace_ms",
+                int_prop(
+                    "optional: startup grace in milliseconds, during which silence detection does not trigger (default 15000)",
+                ),
+            ),
+        ]),
+        &["command"],
+    );
+    sess_tool(
+        "shell_open",
+        OPEN_DESC,
+        schema,
+        false,
+        run_fn(move |ctx, input, tc| {
+            let sys = Arc::clone(&sys);
+            Box::pin(async move { Ok(shell_open(sys.as_ref(), ctx, input, tc).await) })
+        }),
+    )
+}
+
+async fn shell_open(
+    sys: &dyn Sys,
+    ctx: &Ctx,
+    input: &RawValue,
+    tc: Option<&ToolContext>,
+) -> ToolResult {
+    let m = match sess_manager(sys, tc) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let a: OpenIn = decode_lenient(input);
+    if a.command.is_empty() {
+        return errorf("command is required");
+    }
+    let mode = if a.mode.is_empty() {
+        "hands-free".to_owned()
+    } else {
+        a.mode.clone()
+    };
+    if !matches!(mode.as_str(), "hands-free" | "interactive" | "dispatch" | "monitor") {
+        return errorf("mode must be interactive | hands-free | dispatch | monitor");
+    }
+    let mut watch = Vec::new();
+    if mode == "monitor" {
+        if a.watch.is_empty() {
+            return errorf("monitor mode requires watch (the keywords/regexes to watch)");
+        }
+        for w in &a.watch {
+            match Regex::new(w) {
+                Ok(re) => watch.push(re),
+                Err(e) => return errorf(format!("invalid watch regex {w}: {e}")),
+            }
+        }
+    }
+    let mut pr = None;
+    if !a.prompt_regex.is_empty() {
+        match Regex::new(&a.prompt_regex) {
+            Ok(re) => pr = Some(re),
+            Err(e) => return errorf(format!("invalid prompt_regex: {e}")),
+        }
+    }
+    let (work_dir, env) =
+        tc.map_or(("", &[][..]), |tc| (tc.working_dir.as_str(), tc.env.as_slice()));
+    let sess = match m.open_session(&a.command, work_dir, env, a.rows, a.cols, &mode, pr.clone()) {
+        Ok(s) => s,
+        Err(e) => return errorf(format!("failed to open session: {e}")),
+    };
+    let (quiet, grace) = (
+        ms(a.quiet_ms, SESS_DEF_QUIET_MS),
+        ms(a.startup_grace_ms, SESS_DEF_GRACE_MS),
+    );
+    match mode.as_str() {
+        "interactive" => {
+            let by = sess
+                .wait_complete(ctx, quiet, grace, ms(0, SESS_WAIT_CAP_MS), pr.as_ref(), b"")
+                .await;
+            let (out, cur, _) = sess.read_since(0, 0, SESS_DEF_READ_BYTE * 4, false);
+            json_result(&json!({
+                "session_id": sess.id,
+                "state": "running",
+                "done_by": by,
+                "output": String::from_utf8_lossy(&out),
+                "cursor": cur,
+                "running": sess.running(),
+            }))
+        }
+        "dispatch" => {
+            let (m2, s2) = (Arc::clone(m), Arc::clone(&sess));
+            tokio::spawn(async move {
+                m2.dispatch_waiter(s2, quiet, grace, ms(0, SESS_WAIT_CAP_MS))
+                    .await
+            });
+            json_result(&json!({
+                "session_id": sess.id,
+                "state": "running",
+                "dispatched": true,
+            }))
+        }
+        "monitor" => {
+            let n = i64::try_from(watch.len()).unwrap_or(i64::MAX);
+            let (m2, s2) = (Arc::clone(m), Arc::clone(&sess));
+            tokio::spawn(async move { m2.monitor_waiter(s2, watch).await });
+            json_result(&json!({
+                "session_id": sess.id,
+                "state": "running",
+                "monitoring": n,
+            }))
+        }
+        _ => json_result(&json!({
+            "session_id": sess.id,
+            "state": "running",
+        })),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SendIn {
+    session_id: String,
+    text: String,
+    paste: String,
+    prompt_regex: String,
+    submit: bool,
+    keys: Vec<String>,
+    hex: Vec<String>,
+    wait: Option<bool>,
+    quiet_ms: i64,
+    timeout_ms: i64,
+}
+
+pub fn new_shell_send() -> Tool {
+    new_shell_send_with(Arc::new(OsSys))
+}
+
+pub fn new_shell_send_with(sys: Arc<dyn Sys>) -> Tool {
+    let schema = obj(
+        map([
+            ("session_id", str_prop("session id (returned by shell_open)")),
+            ("text", str_prop("text to type (no automatic Enter)")),
+            ("submit", bool_prop("whether to append Enter after the text to execute it")),
+            ("keys", arr_str("named keys: ctrl+c/ctrl+d/tab/enter/esc/up/down/left/right/...")),
+            ("hex", arr_str("raw bytes in hex, e.g. ['0x1b','0x5b','0x41']")),
+            (
+                "paste",
+                str_prop(
+                    "multi-line paste (bracketed paste, does not trigger line-by-line execution)",
+                ),
+            ),
+            (
+                "wait",
+                bool_prop(
+                    "whether to wait synchronously for the command to complete (default true)",
+                ),
+            ),
+            (
+                "prompt_regex",
+                str_prop("optional: overrides the session's default completion prompt"),
+            ),
+            ("quiet_ms", int_prop("optional: silence threshold in milliseconds (default 8000)")),
+            (
+                "timeout_ms",
+                int_prop("optional: hard timeout for wait in milliseconds (default 120000)"),
+            ),
+        ]),
+        &["session_id"],
+    );
+    sess_tool(
+        "shell_send",
+        "Send input to an interactive session: text/submit/keys/hex/paste can be combined and are sent in the order they appear (see each field for its meaning). wait=true (default) waits for the command to complete and returns the incremental output.",
+        schema,
+        false,
+        run_fn(move |ctx, input, tc| {
+            let sys = Arc::clone(&sys);
+            Box::pin(async move { Ok(shell_send(sys.as_ref(), ctx, input, tc).await) })
+        }),
+    )
+}
+
+async fn shell_send(
+    sys: &dyn Sys,
+    ctx: &Ctx,
+    input: &RawValue,
+    tc: Option<&ToolContext>,
+) -> ToolResult {
+    let m = match sess_manager(sys, tc) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let a: SendIn = decode_lenient(input);
+    let Some(sess) = m.session(&a.session_id) else {
+        return errorf(format!("session not found: {}", a.session_id));
+    };
+    if !sess.running() {
+        return errorf(format!(
+            "session has ended (exit {}); use shell_read to read the tail of the output, or shell_close",
+            fmt_exit(sess.exit())
+        ));
+    }
+    let before = sess.total();
+    let mut payload: Vec<u8> = Vec::new();
+    payload.extend_from_slice(a.text.as_bytes());
+    if a.submit {
+        payload.push(b'\r');
+    }
+    for k in &a.keys {
+        match key_to_bytes(k) {
+            Some(b) => payload.extend_from_slice(b),
+            None => return errorf(format!("unknown key: {k}")),
+        }
+    }
+    payload.extend_from_slice(&hex_to_bytes(&a.hex));
+    if !a.paste.is_empty() {
+        payload.extend_from_slice(b"\x1b[200~");
+        payload.extend_from_slice(a.paste.as_bytes());
+        payload.extend_from_slice(b"\x1b[201~");
+    }
+    if payload.is_empty() {
+        return errorf("nothing to send (give at least one of text/submit/keys/hex/paste)");
+    }
+    if let Err(e) = sess.write_input(&payload) {
+        return errorf(format!("write failed: {e}"));
+    }
+    let sent = i64::try_from(payload.len()).unwrap_or(i64::MAX);
+    if !a.wait.unwrap_or(true) {
+        return json_result(&json!({
+            "session_id": sess.id,
+            "sent": sent,
+            "running": sess.running(),
+        }));
+    }
+    let override_pr = if a.prompt_regex.is_empty() {
+        None
+    } else {
+        Regex::new(&a.prompt_regex).ok()
+    };
+    let pr = override_pr.as_ref().or(sess.prompt.as_ref());
+    let by = sess
+        .wait_complete(
+            ctx,
+            ms(a.quiet_ms, SESS_DEF_QUIET_MS),
+            Duration::ZERO,
+            ms(a.timeout_ms, SESS_WAIT_CAP_MS),
+            pr,
+            b"",
+        )
+        .await;
+    let (out, cur, omitted) = sess.read_since(before, 0, SESS_DEF_READ_BYTE, false);
+    json_result(&json!({
+        "session_id": sess.id,
+        "output": String::from_utf8_lossy(&out),
+        "done_by": by,
+        "cursor": cur,
+        "running": sess.running(),
+        "omitted": omitted,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ReadIn {
+    session_id: String,
+    view: String,
+    since_cursor: Option<i64>,
+    max_lines: i64,
+    max_bytes: i64,
+    drain: bool,
+}
+
+pub fn new_shell_read() -> Tool {
+    new_shell_read_with(Arc::new(OsSys))
+}
+
+pub fn new_shell_read_with(sys: Arc<dyn Sys>) -> Tool {
+    let schema = obj(
+        map([
+            ("session_id", str_prop("session id")),
+            ("view", str_prop("stream (default) | screen")),
+            (
+                "since_cursor",
+                int_prop(
+                    "stream: read after this cursor; if omitted, continue from the session's internal cursor",
+                ),
+            ),
+            ("max_lines", int_prop("stream: maximum lines to return (default 200)")),
+            ("max_bytes", int_prop("stream: maximum bytes to return (default 8192)")),
+            (
+                "drain",
+                bool_prop(
+                    "stream: true = return the whole raw stream since the last read (ignores the limits)",
+                ),
+            ),
+        ]),
+        &["session_id"],
+    );
+    sess_tool(
+        "shell_read",
+        "Read an interactive session's output (sends no input). view=stream (default): the incremental raw stream (preferred for streaming output; continues from the last read, drain returns everything); view=screen: a full-screen vt snapshot (suited to full-screen programs such as vim/htop).",
+        schema,
+        true,
+        run_fn(move |_, input, tc| {
+            let sys = Arc::clone(&sys);
+            Box::pin(async move { Ok(shell_read(sys.as_ref(), input, tc)) })
+        }),
+    )
+}
+
+fn shell_read(sys: &dyn Sys, input: &RawValue, tc: Option<&ToolContext>) -> ToolResult {
+    let m = match sess_manager(sys, tc) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let a: ReadIn = decode_lenient(input);
+    let Some(sess) = m.session(&a.session_id) else {
+        return errorf(format!("session not found: {}", a.session_id));
+    };
+    if a.view == "screen" {
+        let sc = sess.screen();
+        return json_result(&json!({
+            "view": "screen",
+            "screen": String::from_utf8_lossy(&sc.grid),
+            "rows": sc.rows,
+            "cols": sc.cols,
+            "cursor": { "row": sc.cur_y, "col": sc.cur_x },
+            "running": sess.running(),
+        }));
+    }
+    let from = a.since_cursor.unwrap_or_else(|| sess.read_cursor());
+    let max_lines = if a.max_lines == 0 {
+        SESS_DEF_READ_LINE
+    } else {
+        a.max_lines
+    };
+    let max_bytes = if a.max_bytes == 0 {
+        SESS_DEF_READ_BYTE
+    } else {
+        a.max_bytes
+    };
+    let (out, cur, omitted) = sess.read_since(from, max_lines, max_bytes, a.drain);
+    sess.set_read_cursor(cur);
+    let mut res = Map::new();
+    res.insert("view".into(), Value::String("stream".into()));
+    res.insert("output".into(), Value::String(String::from_utf8_lossy(&out).into_owned()));
+    res.insert("cursor".into(), Value::from(cur));
+    res.insert("running".into(), Value::Bool(sess.running()));
+    res.insert("omitted".into(), Value::Bool(omitted));
+    if let Some(ec) = sess.exit() {
+        res.insert("exit_code".into(), Value::from(ec));
+    }
+    json_result(&Value::Object(res))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SessionIn {
+    session_id: String,
+}
+
+pub fn new_shell_close() -> Tool {
+    new_shell_close_with(Arc::new(OsSys))
+}
+
+pub fn new_shell_close_with(sys: Arc<dyn Sys>) -> Tool {
+    sess_tool(
+        "shell_close",
+        "Close an interactive session (kills the process and releases the PTY).",
+        obj(map([("session_id", str_prop("session id"))]), &["session_id"]),
+        false,
+        run_fn(move |_, input, tc| {
+            let sys = Arc::clone(&sys);
+            Box::pin(async move { Ok(shell_close(sys.as_ref(), input, tc)) })
+        }),
+    )
+}
+
+fn shell_close(sys: &dyn Sys, input: &RawValue, tc: Option<&ToolContext>) -> ToolResult {
+    let m = match sess_manager(sys, tc) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    let a: SessionIn = decode_lenient(input);
+    let Some(sess) = m.session(&a.session_id) else {
+        return errorf(format!("session not found: {}", a.session_id));
+    };
+    let ec = sess.exit();
+    sess.kill();
+    m.remove_session(&a.session_id);
+    json_result(&json!({
+        "closed": a.session_id,
+        "exit_code": ec,
+    }))
+}
+
+pub fn new_shell_list() -> Tool {
+    new_shell_list_with(Arc::new(OsSys))
+}
+
+pub fn new_shell_list_with(sys: Arc<dyn Sys>) -> Tool {
+    sess_tool(
+        "shell_list",
+        "List all current interactive sessions and their status.",
+        obj(map([]), &[]),
+        true,
+        run_fn(move |_, _, tc| {
+            let sys = Arc::clone(&sys);
+            Box::pin(async move { Ok(shell_list(sys.as_ref(), tc)) })
+        }),
+    )
+}
+
+fn shell_list(sys: &dyn Sys, tc: Option<&ToolContext>) -> ToolResult {
+    let m = match sess_manager(sys, tc) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    m.reap_sessions();
+    let out: Vec<Value> = m
+        .sessions()
+        .iter()
+        .map(|sess| {
+            json!({
+                "session_id": sess.id,
+                "command": sess.command,
+                "state": sess.state(),
+                "mode": sess.mode,
+                "idle_ms": sess.idle_ms(),
+            })
+        })
+        .collect();
+    json_result(&json!({ "sessions": out }))
+}

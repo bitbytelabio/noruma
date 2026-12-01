@@ -1,0 +1,666 @@
+//! WebFetch tool: fetches an HTTP(S) URL via reqwest, parses HTML into compact Markdown, and
+//! optionally appends a RECON section when `extract=true`.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use http::StatusCode;
+use noruma_llm::context::{Ctx, Error};
+use noruma_permission::pipeline as permission;
+use regex::Regex;
+use reqwest::Method;
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use url::Url;
+
+use super::helpers::truncate;
+use super::html::{self, Document, NodeId, NodeType};
+use super::http::{CheckRedirect, FetchClient, Transport, redirect_policy};
+use super::input::{decode, decode_lenient};
+use super::schema::{Value, any_strings, map, prop, s};
+use super::sys;
+use super::tool::{Spec, Tool, ToolResult, build, errorf, run_fn, text};
+
+/// Network configuration for the WebFetch tool.
+#[derive(Clone, Default)]
+pub struct WebFetchConfig {
+    /// Explicit HTTP(S) proxy URL; empty uses system/env proxy.
+    pub proxy: String,
+    /// PEM CA certificate file trusted in addition to system roots; ignored with `insecure_tls`.
+    pub ca_cert: String,
+    /// Skip TLS certificate verification.
+    pub insecure_tls: bool,
+    /// Redirect policy callback, applied to both primary and direct retry clients.
+    pub check_redirect: Option<CheckRedirect>,
+    /// Custom DNS resolver, applied to both primary and direct retry clients.
+    pub resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
+    /// Disable direct (no-proxy) retry after a proxy-caused failure.
+    pub disable_direct_retry: bool,
+}
+
+pub(crate) const MAX_FETCH_BYTES: usize = 2 << 20;
+
+/// Builds the WebFetch tool.
+pub fn new_web_fetch(cfg: WebFetchConfig) -> Tool {
+    new_web_fetch_with(cfg, None)
+}
+
+/// Builds the WebFetch tool with an optional custom [`Transport`] test seam.
+pub fn new_web_fetch_with(cfg: WebFetchConfig, transport: Option<Transport>) -> Tool {
+    let client = new_fetch_client(&cfg, transport.as_ref(), false);
+    let direct = new_direct_client(&cfg, transport.as_ref());
+    build(Spec {
+        name: "WebFetch".into(),
+        description: "Fetches an HTTP(S) HTML page, documentation page, or API response and returns it as Markdown. Do not use this tool for static assets, including JavaScript, CSS, source maps, images, fonts, audio, or video—even if their URLs are found in a fetched page or explicitly requested. Fetch the owning page instead. Set `extract=true` to list comments, scripts, stylesheets, endpoints, forms, links, and meta tags. Listed asset URLs are for inspection only and must not be fetched. Large responses may be truncated. This makes an external network request.".into(),
+        prompt: String::new(),
+        schema: Some(map([
+            ("type", s("object")),
+            (
+                "properties",
+                Value::Object(map([
+                    (
+                        "url",
+                        prop("string", "The absolute http(s) URL to fetch. JS/CSS/static-asset suffix URLs are not allowed."),
+                    ),
+                    (
+                        "extract",
+                        prop(
+                            "boolean",
+                            "When true, append a RECON section preserving HTML comments, <script src>, inline-script endpoints, forms/inputs (including hidden), links and meta tags. Default false.",
+                        ),
+                    ),
+                ])),
+            ),
+            ("required", any_strings(&["url"])),
+        ])),
+        read_only: None,
+        concurrent: None,
+        permissions: Some(Arc::new(|_, input: &RawValue, _| {
+            let r#in: UrlIn = decode_lenient(input);
+            permission::ask_user(&format!("fetch external URL: {}", r#in.url))
+        })),
+        run: run_fn(move |ctx, input, _| {
+            let (client, direct) = (client.clone(), direct.clone());
+            Box::pin(async move { web_fetch(&client, direct.as_ref(), ctx, input).await })
+        }),
+        raw_input: false,
+    })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct UrlIn {
+    url: String,
+}
+
+pub(crate) fn new_fetch_client(
+    cfg: &WebFetchConfig,
+    transport: Option<&Transport>,
+    force_no_proxy: bool,
+) -> FetchClient {
+    if let Some(t) = transport {
+        return FetchClient::from_transport(Arc::clone(t));
+    }
+    let mut builder = reqwest::Client::builder()
+        .redirect(redirect_policy(cfg.check_redirect.clone()))
+        .connect_timeout(Duration::from_secs(30));
+
+    if force_no_proxy {
+        builder = builder.no_proxy();
+    } else if !cfg.proxy.is_empty() {
+        builder = builder.no_proxy();
+        if let Ok(p) = reqwest::Proxy::all(&cfg.proxy) {
+            builder = builder.proxy(p);
+        }
+    }
+
+    if cfg.insecure_tls {
+        builder = builder.danger_accept_invalid_certs(true);
+    } else if !cfg.ca_cert.is_empty()
+        && let Ok(pem) = sys::read_file(Path::new(&cfg.ca_cert))
+        && let Ok(cert) = reqwest::Certificate::from_pem(&pem)
+    {
+        builder = builder.add_root_certificate(cert);
+    }
+
+    if let Some(resolver) = &cfg.resolver {
+        builder = builder.dns_resolver(Arc::clone(resolver));
+    }
+
+    let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+    FetchClient::new(client)
+}
+
+fn new_direct_client(cfg: &WebFetchConfig, transport: Option<&Transport>) -> Option<FetchClient> {
+    if cfg.proxy.is_empty() || cfg.disable_direct_retry {
+        return None;
+    }
+    let direct = WebFetchConfig {
+        insecure_tls: cfg.insecure_tls,
+        check_redirect: cfg.check_redirect.clone(),
+        resolver: cfg.resolver.clone(),
+        ..WebFetchConfig::default()
+    };
+    Some(new_fetch_client(&direct, transport, true))
+}
+
+/// Returns true if `err` looks like a proxy-caused failure worth retrying directly.
+pub fn proxy_likely_err(err: &str) -> bool {
+    let s = err.to_lowercase();
+    if ["no such host", "context canceled", "context deadline", "timeout"]
+        .iter()
+        .any(|n| s.contains(n))
+    {
+        return false;
+    }
+    [
+        "eof",
+        "connection reset",
+        "connection refused",
+        "proxyconnect",
+        "broken pipe",
+        "forcibly closed",
+        "malformed",
+        "http2",
+        "http/2",
+        "tls:",
+        "protocol error",
+    ]
+    .iter()
+    .any(|p| s.contains(p))
+}
+
+const STATIC_ASSET_EXTS: [&str; 25] = [
+    ".js", ".mjs", ".cjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
+    ".avif", ".ico", ".bmp", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".wasm", ".mp4", ".webm",
+    ".mp3", ".wav", ".ogg",
+];
+
+/// Returns the static-asset extension (with dot) if the URL's last path segment is one.
+pub fn static_asset_ext(raw_url: &str) -> String {
+    let path = match Url::parse(raw_url) {
+        Ok(u) => u.path().to_owned(),
+        Err(_) => raw_url.to_owned(),
+    };
+    let seg = path.rsplit('/').next().unwrap_or(&path);
+    let Some(dot) = seg.rfind('.') else {
+        return String::new();
+    };
+    let ext = seg[dot..].to_lowercase();
+    if STATIC_ASSET_EXTS.contains(&ext.as_str()) {
+        return ext;
+    }
+    String::new()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct FetchIn {
+    url: String,
+    extract: bool,
+}
+
+async fn web_fetch(
+    client: &FetchClient,
+    direct: Option<&FetchClient>,
+    ctx: &Ctx,
+    input: &RawValue,
+) -> Result<ToolResult, Error> {
+    let r#in: FetchIn = decode(input)?;
+    if !r#in.url.starts_with("http://") && !r#in.url.starts_with("https://") {
+        return Ok(errorf("Error: url must start with http:// or https://"));
+    }
+    let ext = static_asset_ext(&r#in.url);
+    if !ext.is_empty() {
+        return Ok(errorf(format!(
+            "Error: WebFetch does not fetch static assets ({ext} file). It reads HTML pages, documentation, and API responses — not linked resources like scripts, styles, images, or fonts. Fetch the page that references this asset instead."
+        )));
+    }
+    let (cctx, _cancel) = ctx.with_timeout(Duration::from_secs(30));
+    let new_req = || -> Result<reqwest::Request, String> {
+        let u = Url::parse(&r#in.url).map_err(|e| e.to_string())?;
+        let mut req = reqwest::Request::new(Method::GET, u);
+        req.headers_mut().insert(
+            reqwest::header::USER_AGENT,
+            reqwest::header::HeaderValue::from_static("noruma/0.1"),
+        );
+        Ok(req)
+    };
+    let req = match new_req() {
+        Ok(r) => r,
+        Err(e) => return Ok(errorf(format!("Error: {e}"))),
+    };
+    let mut resp = client.execute(&cctx, req).await;
+    if let (Err(e), Some(direct)) = (&resp, direct)
+        && proxy_likely_err(e)
+        && let Ok(r2) = new_req()
+    {
+        resp = direct.execute(&cctx, r2).await;
+    }
+    let mut resp = match resp {
+        Ok(r) => r,
+        Err(e) => return Ok(errorf(format!("Error fetching URL: {e}"))),
+    };
+    let (body, _) = resp.read_limited(MAX_FETCH_BYTES).await;
+    let code = resp.status_code;
+    let reason = StatusCode::from_u16(code)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+        .unwrap_or("");
+    let mut header = format!("[{code} {reason}] {}\n", r#in.url);
+    if let Some(sv) = resp.header.get("server").and_then(|v| v.to_str().ok())
+        && !sv.is_empty()
+    {
+        header.push_str(&format!("Server: {sv}\n"));
+    }
+    if let Some(xp) = resp.header.get("x-powered-by").and_then(|v| v.to_str().ok())
+        && !xp.is_empty()
+    {
+        header.push_str(&format!("X-Powered-By: {xp}\n"));
+    }
+    let ct = resp
+        .header
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let out = if ct.to_lowercase().contains("html") {
+        match html::parse(&body) {
+            Err(_) => String::from_utf8_lossy(&body).into_owned(),
+            Ok(doc) => {
+                let mut out = html_to_markdown(&doc);
+                if r#in.extract {
+                    let recon = extract_recon(&doc);
+                    if !recon.is_empty() {
+                        out.push_str("\n\n");
+                        out.push_str(&recon);
+                    }
+                }
+                out
+            }
+        }
+    } else {
+        String::from_utf8_lossy(&body).into_owned()
+    };
+    header.push_str(out.trim());
+    Ok(text(truncate(&header, 50000)))
+}
+
+static RE_WS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[ \t]+").expect("fixed pattern compiles"));
+static RE_LINE_TRIM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r" *\n *").expect("fixed pattern compiles"));
+static RE_BLANK_LINES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\n{2,}").expect("fixed pattern compiles"));
+static RE_ENDPOINT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"["'`](https?://[^"'`\s]+|/[A-Za-z0-9._~$&'()*+,;=:@%/?#\[\]-]{2,})["'`]"#)
+        .expect("fixed pattern compiles")
+});
+
+fn skip_markdown(tag: &[u8]) -> bool {
+    matches!(tag, b"script" | b"style" | b"noscript" | b"svg" | b"template")
+}
+
+pub(crate) fn html_to_markdown(doc: &Document) -> String {
+    let mut b = String::new();
+    render_node(&mut b, doc, doc.root());
+    let s = RE_WS.replace_all(&b, " ");
+    let s = RE_LINE_TRIM.replace_all(&s, "\n");
+    let s = RE_BLANK_LINES.replace_all(&s, "\n");
+    s.trim().to_owned()
+}
+
+fn render_node(b: &mut String, doc: &Document, id: NodeId) {
+    let n = doc.node(id);
+    match n.node_type {
+        NodeType::Text => {
+            for ch in String::from_utf8_lossy(&n.data).chars() {
+                b.push(if ch == '\n' { ' ' } else { ch });
+            }
+            return;
+        }
+        NodeType::Element => {
+            if skip_markdown(&n.data) {
+                return;
+            }
+        }
+        NodeType::Document => {}
+        _ => return,
+    }
+    let tag: &[u8] = if n.node_type == NodeType::Element {
+        &n.data
+    } else {
+        b""
+    };
+    match tag {
+        b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" => {
+            b.push_str("\n\n");
+            for _ in 0..usize::from(tag[1] - b'0') {
+                b.push('#');
+            }
+            b.push(' ');
+            render_children(b, doc, id);
+            b.push_str("\n\n");
+        }
+        b"title" => {
+            b.push_str("\n\n# ");
+            render_children(b, doc, id);
+            b.push_str("\n\n");
+        }
+        b"p" | b"div" | b"section" | b"article" | b"header" | b"footer" | b"main" | b"ul"
+        | b"ol" | b"table" | b"tr" | b"blockquote" => {
+            b.push_str("\n\n");
+            render_children(b, doc, id);
+            b.push_str("\n\n");
+        }
+        b"br" => b.push('\n'),
+        b"hr" => b.push_str("\n\n---\n\n"),
+        b"li" => {
+            b.push_str("\n- ");
+            render_children(b, doc, id);
+        }
+        b"a" => {
+            let mut inner = String::new();
+            render_children(&mut inner, doc, id);
+            let text = inner.trim();
+            let href = String::from_utf8_lossy(attr(doc, id, b"href"));
+            if !href.is_empty() && !text.is_empty() {
+                b.push('[');
+                b.push_str(text);
+                b.push_str("](");
+                b.push_str(&href);
+                b.push(')');
+            } else {
+                b.push_str(text);
+            }
+        }
+        b"img" => {
+            let src = String::from_utf8_lossy(attr(doc, id, b"src"));
+            if !src.is_empty() {
+                b.push_str("![");
+                b.push_str(&String::from_utf8_lossy(attr(doc, id, b"alt")));
+                b.push_str("](");
+                b.push_str(&src);
+                b.push(')');
+            }
+        }
+        b"strong" | b"b" => {
+            b.push_str("**");
+            render_children(b, doc, id);
+            b.push_str("**");
+        }
+        b"em" | b"i" => {
+            b.push('*');
+            render_children(b, doc, id);
+            b.push('*');
+        }
+        b"code" => {
+            b.push('`');
+            render_children(b, doc, id);
+            b.push('`');
+        }
+        b"pre" => {
+            let mut inner = Vec::new();
+            text_only(&mut inner, doc, id);
+            b.push_str("\n\n```\n");
+            b.push_str(String::from_utf8_lossy(&inner).trim());
+            b.push_str("\n```\n\n");
+        }
+        _ => render_children(b, doc, id),
+    }
+}
+
+fn children(doc: &Document, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    std::iter::successors(doc.node(id).first_child, move |&c| doc.node(c).next_sibling)
+}
+
+fn render_children(b: &mut String, doc: &Document, id: NodeId) {
+    for c in children(doc, id) {
+        render_node(b, doc, c);
+    }
+}
+
+pub(crate) fn extract_recon(doc: &Document) -> String {
+    let mut r = Recon::default();
+    r.walk(doc, doc.root());
+    let mut b = String::from("=== RECON ===");
+    recon_section(&mut b, "COMMENTS", &r.comments);
+    recon_section(&mut b, "SCRIPTS (src)", &dedup(r.script_srcs));
+    recon_section(&mut b, "INLINE ENDPOINTS", &dedup(r.inline_endpoints));
+    recon_section(&mut b, "FORMS", &r.forms);
+    recon_section(&mut b, "META", &r.metas);
+    recon_section(&mut b, "LINKS", &cap_slice(r.links, 100));
+    if b.len() == "=== RECON ===".len() {
+        return String::new();
+    }
+    b
+}
+
+#[derive(Default)]
+struct Recon {
+    comments: Vec<String>,
+    script_srcs: Vec<String>,
+    inline_endpoints: Vec<String>,
+    forms: Vec<String>,
+    metas: Vec<String>,
+    links: Vec<String>,
+    seen_link: HashSet<String>,
+}
+
+impl Recon {
+    fn walk(&mut self, doc: &Document, id: NodeId) {
+        let n = doc.node(id);
+        match n.node_type {
+            NodeType::Comment => {
+                let c = one_line(&String::from_utf8_lossy(&n.data), 300);
+                if !c.is_empty() {
+                    self.comments.push(c);
+                }
+            }
+            NodeType::Element => match n.data.as_slice() {
+                b"script" => {
+                    let src = attr(doc, id, b"src");
+                    if src.is_empty() {
+                        let mut body = Vec::new();
+                        text_only(&mut body, doc, id);
+                        let body_s = String::from_utf8_lossy(&body);
+                        for cap in RE_ENDPOINT.captures_iter(&body_s).take(40) {
+                            if let Some(m) = cap.get(1) {
+                                self.inline_endpoints.push(m.as_str().to_owned());
+                            }
+                        }
+                    } else {
+                        self.script_srcs
+                            .push(String::from_utf8_lossy(src).into_owned());
+                    }
+                }
+                b"form" => self.forms.push(describe_form(doc, id)),
+                b"meta" => {
+                    let mut name = attr(doc, id, b"name");
+                    if name.is_empty() {
+                        name = attr(doc, id, b"property");
+                    }
+                    let content = attr(doc, id, b"content");
+                    if !name.is_empty() && !content.is_empty() {
+                        let m = format!(
+                            "{}={}",
+                            String::from_utf8_lossy(name),
+                            one_line(&String::from_utf8_lossy(content), 120)
+                        );
+                        self.metas.push(m);
+                    }
+                }
+                b"a" | b"link" => {
+                    let h = String::from_utf8_lossy(attr(doc, id, b"href")).into_owned();
+                    if !h.is_empty() && self.seen_link.insert(h.clone()) {
+                        self.links.push(h);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        for c in children(doc, id) {
+            self.walk(doc, c);
+        }
+    }
+}
+
+fn describe_form(doc: &Document, form: NodeId) -> String {
+    let mut method = String::from_utf8_lossy(attr(doc, form, b"method")).to_uppercase();
+    if method.is_empty() {
+        method = "GET".to_owned();
+    }
+    let mut inputs: Vec<String> = Vec::new();
+    fn walk(doc: &Document, id: NodeId, inputs: &mut Vec<String>) {
+        let n = doc.node(id);
+        if n.node_type == NodeType::Element
+            && matches!(n.data.as_slice(), b"input" | b"textarea" | b"select")
+        {
+            let mut typ = attr(doc, id, b"type");
+            if typ.is_empty() {
+                typ = &n.data;
+            }
+            let mut desc = format!(
+                "{}({}",
+                String::from_utf8_lossy(attr(doc, id, b"name")),
+                String::from_utf8_lossy(typ)
+            );
+            if typ == b"hidden" {
+                let v = attr(doc, id, b"value");
+                if !v.is_empty() {
+                    desc.push('=');
+                    desc.push_str(&one_line(&String::from_utf8_lossy(v), 60));
+                }
+            }
+            desc.push(')');
+            inputs.push(desc);
+        }
+        for c in children(doc, id) {
+            walk(doc, c, inputs);
+        }
+    }
+    walk(doc, form, &mut inputs);
+    format!(
+        "{method} {} → {}",
+        String::from_utf8_lossy(attr(doc, form, b"action")),
+        inputs.join(" ")
+    )
+}
+
+pub(crate) fn attr<'d>(doc: &'d Document, id: NodeId, key: &[u8]) -> &'d [u8] {
+    doc.node(id)
+        .attr
+        .iter()
+        .find(|a| a.key == key)
+        .map_or(&[][..], |a| &a.val)
+}
+
+pub(crate) fn text_only(b: &mut Vec<u8>, doc: &Document, id: NodeId) {
+    let n = doc.node(id);
+    if n.node_type == NodeType::Text {
+        b.extend_from_slice(&n.data);
+        return;
+    }
+    for c in children(doc, id) {
+        text_only(b, doc, c);
+    }
+}
+
+fn one_line(s: &str, max: usize) -> String {
+    let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() > max {
+        let cut = collapsed
+            .char_indices()
+            .take_while(|(i, c)| *i + c.len_utf8() <= max)
+            .last()
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let mut out = collapsed[..cut].to_owned();
+        out.push('…');
+        return out;
+    }
+    collapsed
+}
+
+fn recon_section(b: &mut String, title: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    b.push_str(&format!("\n\n## {title}\n"));
+    for it in items {
+        b.push_str("- ");
+        b.push_str(it);
+        b.push('\n');
+    }
+}
+
+fn dedup(items: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .collect()
+}
+
+fn cap_slice(mut items: Vec<String>, n: usize) -> Vec<String> {
+    if items.len() <= n {
+        return items;
+    }
+    let more = items.len() - n;
+    items.truncate(n);
+    items.push(format!("… ({more} more)"));
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_errors() {
+        for s in [
+            r#"Get "https://x/": EOF"#,
+            "proxyconnect tcp: dial tcp 127.0.0.1:8788: connect: connection refused",
+            "read tcp: connection reset by peer",
+            "http2: server sent GOAWAY",
+            "remote error: tls: handshake failure",
+            "malformed HTTP response",
+        ] {
+            assert!(proxy_likely_err(s), "{s}");
+        }
+        for s in [
+            "dial tcp: lookup nope.invalid: no such host",
+            "context deadline exceeded",
+            "context canceled",
+            "net/http: request canceled (Client.Timeout exceeded while awaiting headers)",
+        ] {
+            assert!(!proxy_likely_err(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn static_assets() {
+        assert_eq!(static_asset_ext("http://x/app.js"), ".js");
+        assert_eq!(static_asset_ext("http://x/bundle.min.JS?v=3"), ".js");
+        assert_eq!(static_asset_ext("http://x/docs/guide"), "");
+        assert_eq!(static_asset_ext("http://x/a.ogg#f"), ".ogg");
+    }
+
+    #[test]
+    fn markdown_and_recon() {
+        let doc = html::parse(b"<html><head><meta name=\"generator\" content=\"WP 6.0\"></head><body><!-- TODO /admin.php --><h1>Login</h1><p>Hello &amp; bye</p><form method=\"post\" action=\"/login\"><input type=\"hidden\" name=\"csrf\" value=\"abc\"></form><script>fetch(\"/api/v1/users\")</script><a href=\"/admin\">admin</a></body></html>").expect("parses");
+        let md = html_to_markdown(&doc);
+        assert_eq!(md, "# Login\nHello & bye\n[admin](/admin)");
+        let recon = extract_recon(&doc);
+        for want in [
+            "TODO /admin.php",
+            "/api/v1/users",
+            "csrf(hidden=abc)",
+            "generator=WP 6.0",
+            "POST /login",
+        ] {
+            assert!(recon.contains(want), "{want} in {recon}");
+        }
+    }
+}
