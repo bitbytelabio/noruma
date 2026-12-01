@@ -1,0 +1,555 @@
+//! OpenAI Codex (ChatGPT OAuth) Responses API provider adapter.
+
+use std::sync::Arc;
+
+use base64::Engine as _;
+use bytes::Bytes;
+use futures::StreamExt as _;
+use futures::future::BoxFuture;
+use http::HeaderMap;
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, USER_AGENT};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::accumulate::Accumulator;
+use super::context::{BoxStream, Ctx, Error};
+use super::credentials::ResolvedKey;
+use super::provider::{Completion, Core, Provider};
+use super::responses_common::{
+    InputItem, OrTool, ResponsesStreamState, encode_responses_tool_choice, to_responses_input,
+};
+use super::retry::{BuiltRequest, do_stream};
+use super::sse::SseScanner;
+use super::types::{CompletionRequest, FORMAT_OPENAI_CODEX, StreamEvent};
+
+/// Default ChatGPT backend-api base URL for Codex.
+pub const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
+/// Originator header sent to the Codex backend.
+pub const CODEX_ORIGINATOR: &str = "codex_cli_rs";
+/// Pinned Codex client version header.
+pub const CODEX_CLIENT_VERSION: &str = "0.172.0";
+
+const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
+const CODEX_CALL_ID_MAX_LEN: usize = 64;
+
+pub(crate) struct OpenAiCodexProvider(Arc<Core>);
+
+impl OpenAiCodexProvider {
+    pub(crate) fn new(core: Core) -> OpenAiCodexProvider {
+        OpenAiCodexProvider(Arc::new(core))
+    }
+}
+
+fn decode_jwt_payload(token: &str) -> Option<Value> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(payload_b64))
+        .ok()?;
+    serde_json::from_slice::<Value>(&decoded).ok()
+}
+
+/// Extracts `https://api.openai.com/auth.chatgpt_account_id` from a JWT access token.
+pub fn codex_account_id_from_jwt(token: &str) -> Option<String> {
+    let payload = decode_jwt_payload(token)?;
+    payload
+        .get(JWT_AUTH_CLAIM)
+        .and_then(|a| a.get("chatgpt_account_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn codex_residency_from_jwt(token: &str) -> Option<String> {
+    let payload = decode_jwt_payload(token)?;
+    let auth = payload.get(JWT_AUTH_CLAIM)?;
+    auth.get("chatgpt_compute_residency")
+        .or_else(|| auth.get("chatgpt_data_residency"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_codex_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    if trimmed.ends_with("/codex/responses") {
+        trimmed.to_owned()
+    } else if trimmed.ends_with("/codex") {
+        format!("{trimmed}/responses")
+    } else {
+        format!("{trimmed}/codex/responses")
+    }
+}
+
+#[derive(Serialize)]
+struct CodexReasoning<'a> {
+    effort: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct CodexReq<'a> {
+    model: &'a str,
+    stream: bool,
+    store: bool,
+    instructions: String,
+    input: Vec<InputItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<OrTool<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<CodexReasoning<'a>>,
+    include: &'static [&'static str],
+    #[serde(skip_serializing_if = "str::is_empty")]
+    prompt_cache_key: &'a str,
+}
+
+fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes, Error> {
+    let effort = if req.reasoning_effort.is_empty() {
+        core.cfg.reasoning_effort.as_str()
+    } else {
+        req.reasoning_effort.as_str()
+    };
+
+    let non_empty_sys: Vec<&str> = req
+        .system
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let instructions = non_empty_sys
+        .first()
+        .copied()
+        .unwrap_or("You are a helpful coding assistant.")
+        .to_owned();
+
+    let mut input = Vec::new();
+    for dev in non_empty_sys.iter().skip(1) {
+        input.push(InputItem {
+            r#type: "message",
+            role: "developer".into(),
+            content: Some(json!([{ "type": "input_text", "text": *dev }])),
+            ..Default::default()
+        });
+    }
+    input.extend(to_responses_input(
+        &req.messages,
+        Some(CODEX_CALL_ID_MAX_LEN),
+        true,
+    ));
+
+    let tools: Vec<OrTool<'_>> = req
+        .tools
+        .iter()
+        .map(|t| OrTool {
+            r#type: "function",
+            name: &t.name,
+            description: &t.description,
+            parameters: &t.input_schema,
+        })
+        .collect();
+    let tool_choice = (!tools.is_empty())
+        .then_some(req.tool_choice.as_ref())
+        .flatten()
+        .map(encode_responses_tool_choice);
+
+    let body = CodexReq {
+        model: &core.cfg.model,
+        stream: true,
+        store: false,
+        instructions,
+        input,
+        tools,
+        tool_choice,
+        reasoning: (req.thinking != "disabled" && !effort.is_empty()).then_some(CodexReasoning {
+            effort,
+            summary: (effort != "none").then_some("auto"),
+        }),
+        include: &["reasoning.encrypted_content"],
+        prompt_cache_key: &req.session_id,
+    };
+    serde_json::to_vec(&body)
+        .map(Bytes::from)
+        .map_err(|e| Box::new(e) as Error)
+}
+
+fn insert_hdr(h: &mut HeaderMap, name: HeaderName, val: &str) {
+    if let Ok(v) = HeaderValue::from_str(val) {
+        h.insert(name, v);
+    }
+}
+
+fn build_headers(core: &Core, req: &CompletionRequest, key: &ResolvedKey) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for (k, v) in &req.extra_headers {
+        let lower = k.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "authorization"
+                | "x-api-key"
+                | "content-type"
+                | "accept"
+                | "chatgpt-account-id"
+                | "originator"
+                | "version"
+                | "user-agent"
+                | "session_id"
+                | "session-id"
+                | "conversation_id"
+                | "x-client-request-id"
+                | "x-codex-routing-hint"
+                | "x-openai-internal-codex-residency"
+        ) {
+            continue;
+        }
+        h.insert(k.clone(), v.clone());
+    }
+
+    h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    h.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+    insert_hdr(&mut h, AUTHORIZATION, &format!("Bearer {}", key.token));
+
+    let account_id = key
+        .account_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| codex_account_id_from_jwt(&key.token));
+    if let Some(acct) = account_id {
+        insert_hdr(&mut h, HeaderName::from_static("chatgpt-account-id"), &acct);
+    }
+    if let Some(residency) = codex_residency_from_jwt(&key.token) {
+        insert_hdr(
+            &mut h,
+            HeaderName::from_static("x-openai-internal-codex-residency"),
+            &residency,
+        );
+    }
+    h.insert(
+        HeaderName::from_static("originator"),
+        HeaderValue::from_static(CODEX_ORIGINATOR),
+    );
+    h.insert(
+        HeaderName::from_static("version"),
+        HeaderValue::from_static(CODEX_CLIENT_VERSION),
+    );
+    insert_hdr(
+        &mut h,
+        USER_AGENT,
+        &format!("noruma/{}", env!("CARGO_PKG_VERSION")),
+    );
+    if !req.session_id.is_empty() {
+        insert_hdr(
+            &mut h,
+            HeaderName::from_static("session_id"),
+            &req.session_id,
+        );
+        insert_hdr(
+            &mut h,
+            HeaderName::from_static("conversation_id"),
+            &req.session_id,
+        );
+        insert_hdr(
+            &mut h,
+            HeaderName::from_static("x-client-request-id"),
+            &req.session_id,
+        );
+    }
+    insert_hdr(
+        &mut h,
+        HeaderName::from_static("x-codex-routing-hint"),
+        &format!("model={}", core.cfg.model),
+    );
+    h
+}
+
+impl Provider for OpenAiCodexProvider {
+    fn stream(&self, ctx: &Ctx, req: CompletionRequest) -> BoxStream<StreamEvent> {
+        let (core, ctx) = (Arc::clone(&self.0), ctx.clone());
+        Box::pin(async_stream::stream! {
+            let body = match build_body(&core, &req) {
+                Ok(b) => b,
+                Err(e) => { yield Err(e); return; }
+            };
+            let url = resolve_codex_url(&core.cfg.base_url);
+            let build = |key: &ResolvedKey| Ok(BuiltRequest {
+                url: url.clone(),
+                headers: build_headers(&core, &req, key),
+                body: body.clone(),
+                sent_cc_version: None,
+            });
+            let (resp, _) = match do_stream(
+                &ctx,
+                &core,
+                FORMAT_OPENAI_CODEX,
+                &req.session_id,
+                build,
+                "openai-codex",
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => { yield Err(e); return; }
+            };
+            let mut scan = SseScanner::new(resp.body);
+            let mut state = ResponsesStreamState::default();
+            loop {
+                let frame = match scan.next().await {
+                    Ok(Some(f)) => f,
+                    Ok(None) => return,
+                    Err(e) => { yield Err(e); return; }
+                };
+                if frame.data.is_empty() || frame.data.trim() == "[DONE]" {
+                    continue;
+                }
+                match state.parse_frame(&frame.event, &frame.data, "openai-codex") {
+                    Err(e) => { yield Err(e); return; }
+                    Ok(events) => {
+                        for ev in events {
+                            yield Ok(ev);
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    fn complete<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        req: CompletionRequest,
+    ) -> BoxFuture<'a, Result<Completion, Error>> {
+        Box::pin(async move {
+            let mut s = self.stream(ctx, req);
+            let mut acc = Accumulator::new();
+            while let Some(item) = s.next().await {
+                let ev = item?;
+                acc.add(&ev);
+            }
+            Ok(Completion {
+                message: acc.message(),
+                stop_reason: acc.stop_reason,
+                usage: acc.usage,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::context::{HttpClient, Request, Response, RoundTripper};
+    use crate::provider::{Config, new_provider};
+    use crate::types::{ToolChoice, ToolSchema, user_text};
+
+    struct CaptureTransport {
+        seen: Arc<Mutex<Vec<Request>>>,
+        body: Vec<u8>,
+    }
+
+    impl RoundTripper for CaptureTransport {
+        fn round_trip<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            req: Request,
+        ) -> BoxFuture<'a, Result<Response, Error>> {
+            self.seen.lock().unwrap().push(req);
+            let body = self.body.clone();
+            let stream = futures::stream::once(async move { Ok(Bytes::from(body)) }).boxed();
+            Box::pin(async move {
+                Ok(Response {
+                    status: 200,
+                    header: HeaderMap::new(),
+                    body: stream,
+                })
+            })
+        }
+    }
+
+    fn fake_jwt(account_id: &str) -> String {
+        let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
+            r#"{{"https://api.openai.com/auth":{{"chatgpt_account_id":"{account_id}"}}}}"#
+        ));
+        format!("{hdr}.{payload}.sig")
+    }
+
+    #[tokio::test]
+    async fn codex_body_headers_and_tool_stop_reason() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sse = concat!(
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"Read\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n",
+        );
+        let transport = Arc::new(CaptureTransport {
+            seen: Arc::clone(&seen),
+            body: sse.as_bytes().to_vec(),
+        });
+        let p = new_provider(Config {
+            format: FORMAT_OPENAI_CODEX.into(),
+            api_key: fake_jwt("acct_xyz"),
+            model: "gpt-5.1-codex".into(),
+            http_client: Some(HttpClient::new(transport)),
+            ..Config::default()
+        })
+        .unwrap();
+
+        let mut extra = HeaderMap::new();
+        extra.insert(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("leaked"),
+        );
+
+        let comp = p
+            .complete(
+                &Ctx::background(),
+                CompletionRequest {
+                    system: vec!["Primary instructions".into(), "Developer note".into()],
+                    messages: vec![user_text("hello")],
+                    tools: vec![ToolSchema {
+                        name: "Read".into(),
+                        description: "read file".into(),
+                        ..Default::default()
+                    }],
+                    tool_choice: Some(ToolChoice::Auto),
+                    max_tokens: 1024,
+                    temperature: Some(0.7),
+                    top_p: Some(0.9),
+                    top_k: Some(40),
+                    reasoning_effort: "medium".into(),
+                    session_id: "sid-1".into(),
+                    extra_headers: extra,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(comp.stop_reason, "tool_use");
+        let uses = comp.message.tool_uses().unwrap();
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].name, "Read");
+
+        let sent = seen.lock().unwrap();
+        let req = &sent[0];
+        assert_eq!(
+            req.url.as_str(),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert!(req.header.get("x-api-key").is_none());
+        assert_eq!(
+            req.header
+                .get("chatgpt-account-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("acct_xyz")
+        );
+        assert_eq!(
+            req.header.get("originator").and_then(|v| v.to_str().ok()),
+            Some(CODEX_ORIGINATOR)
+        );
+        assert_eq!(
+            req.header.get("version").and_then(|v| v.to_str().ok()),
+            Some(CODEX_CLIENT_VERSION)
+        );
+        assert_eq!(
+            req.header.get("session_id").and_then(|v| v.to_str().ok()),
+            Some("sid-1")
+        );
+        assert_eq!(
+            req.header
+                .get("conversation_id")
+                .and_then(|v| v.to_str().ok()),
+            Some("sid-1")
+        );
+        assert_eq!(
+            req.header
+                .get("x-client-request-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("sid-1")
+        );
+        assert_eq!(
+            req.header
+                .get("x-codex-routing-hint")
+                .and_then(|v| v.to_str().ok()),
+            Some("model=gpt-5.1-codex")
+        );
+
+        let body: Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["store"], Value::Bool(false));
+        assert_eq!(body["stream"], Value::Bool(true));
+        assert_eq!(
+            body["instructions"],
+            Value::String("Primary instructions".into())
+        );
+        assert_eq!(body["prompt_cache_key"], Value::String("sid-1".into()));
+        assert_eq!(body["reasoning"]["effort"], Value::String("medium".into()));
+        assert_eq!(body["reasoning"]["summary"], Value::String("auto".into()));
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("max_output_tokens").is_none());
+        assert!(body.get("top_p").is_none());
+        assert!(body.get("top_k").is_none());
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[0]["type"], Value::String("message".into()));
+        assert_eq!(input[0]["role"], Value::String("developer".into()));
+        assert_eq!(
+            input[0]["content"][0]["type"],
+            Value::String("input_text".into())
+        );
+        assert_eq!(
+            input[0]["content"][0]["text"],
+            Value::String("Developer note".into())
+        );
+        assert_eq!(input[1]["type"], Value::String("message".into()));
+        assert_eq!(input[1]["role"], Value::String("user".into()));
+        assert_eq!(
+            input[1]["content"][0]["text"],
+            Value::String("hello".into())
+        );
+    }
+
+    #[test]
+    fn resolve_codex_url_does_not_double_path() {
+        assert_eq!(
+            resolve_codex_url("https://chatgpt.com/backend-api"),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(
+            resolve_codex_url("https://chatgpt.com/backend-api/codex"),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(
+            resolve_codex_url("https://chatgpt.com/backend-api/codex/responses"),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+    }
+
+    #[test]
+    fn jwt_requires_three_segments() {
+        let two_seg = format!(
+            "{}.{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("{}"),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"bad"}}"#)
+        );
+        assert_eq!(codex_account_id_from_jwt(&two_seg), None);
+        assert_eq!(
+            codex_account_id_from_jwt(&fake_jwt("acct_ok")).as_deref(),
+            Some("acct_ok")
+        );
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "noruma-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Persistent file-backed long-term memory store and tools for noruma"
+
+[dependencies]
+chrono.workspace = true
+futures.workspace = true
+noruma-llm.workspace = true
+noruma-permission.workspace = true
+noruma-tool.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "noruma-skill"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Skill discovery, frontmatter parsing, registry, and Skill tool for noruma"
+
+[dependencies]
+futures.workspace = true
+noruma-llm.workspace = true
+noruma-permission.workspace = true
+noruma-tool.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+
+[lints]
+workspace = true

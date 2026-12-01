@@ -1,0 +1,22 @@
+noruma
+Copyright 2026 B/TBYTELAB
+
+This product includes software derived from third-party open-source projects:
+
+1. Norma
+   Source: https://github.com/Autumn-27/norma
+   License: Apache License, Version 2.0
+   Copyright 2026 Autumn-27
+
+   The agent harness SDK crates in this repository are an idiomatic pure-Rust
+   port derived from Norma.
+
+2. oh-my-pi (omp)
+   Source: https://github.com/can1357/oh-my-pi (commit 796a9031ac6b2ee87acc3fb35872fa5790b0e3c8)
+   License: MIT License
+   Copyright (c) 2025 Mario Zechner
+   Copyright (c) 2025-2026 Can Bölük
+   Copyright (c) 2026 Stencil Labs, Inc.
+
+   The multi-account OAuth pool and HTTP gateway (`noruma-auth`,
+   `noruma-auth-gateway`) are ported from oh-my-pi.

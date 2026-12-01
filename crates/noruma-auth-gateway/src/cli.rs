@@ -1,0 +1,536 @@
+//! Command-line interface for `noruma-auth-gateway`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use noruma_auth::Pool;
+use noruma_auth::oauth::LoginMode;
+use noruma_auth::store::{PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX, now_ms};
+use noruma_auth::usage::LimitUnit;
+use noruma_llm::noruma_home;
+use serde_json::json;
+
+use crate::clients::ClientTable;
+use crate::models::ModelCatalog;
+use crate::server::{GatewayState, build_router};
+use crate::token;
+
+/// Multi-account OAuth HTTP gateway for Claude Code Max and OpenAI Codex.
+#[derive(Debug, Parser)]
+#[command(name = "noruma-auth-gateway", version, about)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Start the HTTP auth gateway server.
+    Serve(ServeArgs),
+    /// Interactive OAuth login for a provider.
+    Login(LoginArgs),
+    /// Remove a stored account by identity key or numeric id.
+    Logout(LogoutArgs),
+    /// List stored accounts (tokens redacted).
+    Accounts(AccountsArgs),
+    /// Show usage quotas across stored accounts.
+    Usage(UsageArgs),
+    /// Probe credential health (and optional 16-token ping with --strict).
+    Check(CheckArgs),
+    /// Print or regenerate the unscoped gateway bearer token.
+    Token(TokenArgs),
+    /// Show gateway home, token state, and account summary.
+    Status(StatusArgs),
+    /// Manage scoped client tokens.
+    Clients(ClientsArgs),
+    /// Import OAuth credentials from an omp SQLite database.
+    ImportOmp(ImportOmpArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// Address and port to bind.
+    #[arg(long, default_value = "127.0.0.1:4000")]
+    pub bind: String,
+    /// Disable bearer authentication (cannot be combined with --clients).
+    #[arg(long, conflicts_with = "clients")]
+    pub no_auth: bool,
+    /// Path to a scoped clients JSON file (reloaded every 10s).
+    #[arg(long)]
+    pub clients: Option<PathBuf>,
+    /// Trust X-Forwarded-For / X-Real-IP headers for peer logging.
+    #[arg(long)]
+    pub trust_proxy_headers: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ProviderArg {
+    Anthropic,
+    #[value(name = "openai-codex")]
+    OpenaiCodex,
+}
+
+impl ProviderArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            ProviderArg::Anthropic => PROVIDER_ANTHROPIC,
+            ProviderArg::OpenaiCodex => PROVIDER_OPENAI_CODEX,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct LoginArgs {
+    /// Provider to log into.
+    pub provider: ProviderArg,
+    /// Use headless device-code login (OpenAI Codex only).
+    #[arg(long)]
+    pub device: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LogoutArgs {
+    /// Provider name (`anthropic` or `openai-codex`).
+    pub provider: ProviderArg,
+    /// Identity key (e.g. `email:you@example.com|org:...`), email, or numeric row id.
+    pub target: String,
+}
+
+#[derive(Debug, Args)]
+pub struct AccountsArgs {
+    /// Filter by provider.
+    #[arg(long)]
+    pub provider: Option<ProviderArg>,
+    /// Output JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UsageArgs {
+    /// Filter by provider.
+    #[arg(long)]
+    pub provider: Option<ProviderArg>,
+    /// Output JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+    /// Force live usage refresh instead of honoring the 5-minute cache.
+    #[arg(long)]
+    pub refresh: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CheckArgs {
+    /// Also send a 16-token completion ping per credential.
+    #[arg(long)]
+    pub strict: bool,
+    /// Output JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TokenArgs {
+    /// Atomically generate and replace the gateway bearer token.
+    #[arg(long)]
+    pub regenerate: bool,
+    /// Output JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct StatusArgs {
+    /// Output JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ClientsArgs {
+    #[command(subcommand)]
+    pub command: ClientsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClientsCommand {
+    /// Print the lowercase SHA-256 hex digest of a client bearer token.
+    Hash { token: String },
+}
+
+#[derive(Debug, Args)]
+pub struct ImportOmpArgs {
+    /// Explicit path to omp's SQLite database (defaults to ~/.omp/agent/agent.db or models.db).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+}
+
+/// Executes a parsed [`Cli`] command.
+pub async fn run(cli: Cli) -> ExitCode {
+    match run_inner(cli).await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
+    match cli.command {
+        Command::Clients(args) => {
+            match args.command {
+                ClientsCommand::Hash { token } => {
+                    println!("{}", token::sha256_hex(&token));
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Token(args) => {
+            let home = noruma_home();
+            let tok = token::load_or_create(&home, args.regenerate)?;
+            if args.json {
+                let out = json!({
+                    "token": tok,
+                    "path": token::token_path(&home),
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            } else {
+                println!("{tok}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Login(args) => {
+            if args.device && matches!(args.provider, ProviderArg::Anthropic) {
+                return Err("--device is only supported for openai-codex".to_owned());
+            }
+            let pool = Pool::open(&noruma_home())?;
+            let mode = if args.device {
+                LoginMode::Device
+            } else {
+                LoginMode::Browser
+            };
+            let account = pool.login(args.provider.as_str(), mode).await?;
+            println!(
+                "Logged in: provider={} id={} identity={}",
+                account.provider, account.id, account.identity_key
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Logout(args) => {
+            let pool = Pool::open(&noruma_home())?;
+            let removed = pool.remove(Some(args.provider.as_str()), &args.target)?;
+            if removed {
+                println!(
+                    "Removed {} credential {}",
+                    args.provider.as_str(),
+                    args.target
+                );
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Err(format!(
+                    "no {} credential matching {:?}",
+                    args.provider.as_str(),
+                    args.target
+                ))
+            }
+        }
+        Command::Accounts(args) => {
+            let pool = Pool::open(&noruma_home())?;
+            let accounts = pool.accounts(args.provider.map(ProviderArg::as_str))?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&accounts).unwrap_or_default()
+                );
+            } else if accounts.is_empty() {
+                println!("No accounts stored.");
+            } else {
+                println!(
+                    "{:<4} {:<14} {:<38} {:<12} STATUS",
+                    "ID", "PROVIDER", "IDENTITY", "ORG/PLAN"
+                );
+                for a in accounts {
+                    let status = match a.disabled_cause {
+                        Some(ref cause) => format!("disabled ({cause})"),
+                        None => "active".to_owned(),
+                    };
+                    println!(
+                        "{:<4} {:<14} {:<38} {:<12} {}",
+                        a.id,
+                        a.provider,
+                        a.identity_key,
+                        a.org_name.as_deref().unwrap_or("-"),
+                        status
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Usage(args) => {
+            let pool = Pool::open(&noruma_home())?;
+            let rows = pool
+                .usage(args.provider.map(ProviderArg::as_str), args.refresh)
+                .await?;
+            if args.json {
+                let payload: Vec<_> = rows
+                    .into_iter()
+                    .map(|(account, report)| {
+                        json!({
+                            "account": account,
+                            "report": report,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_default()
+                );
+            } else if rows.is_empty() {
+                println!("No active accounts.");
+            } else {
+                let now = now_ms();
+                println!(
+                    "{:<34} {:<24} {:>11}  RESETS IN",
+                    "ACCOUNT", "LIMIT", "USED"
+                );
+                for (account, report) in rows {
+                    let acct_label = account.email.as_deref().unwrap_or(&account.identity_key);
+                    let Some(rep) = report else {
+                        println!("{acct_label:<34} {:<24} {:>11}  -", "(unavailable)", "-");
+                        continue;
+                    };
+                    if rep.limits.is_empty() {
+                        println!("{acct_label:<34} {:<24} {:>11}  -", "(no limits)", "-");
+                        continue;
+                    }
+                    for limit in rep.limits {
+                        let used = match (limit.unit, limit.used_fraction) {
+                            (LimitUnit::Percent, Some(f)) => format!("{:.0}%", f * 100.0),
+                            (LimitUnit::Usd, Some(f)) => format!("{:.0}% (usd)", f * 100.0),
+                            (LimitUnit::Credits, Some(f)) => format!("{:.0}% (cr)", f * 100.0),
+                            (_, None) => "-".to_owned(),
+                        };
+                        let resets = format_resets_in(limit.resets_at_ms, now);
+                        println!("{acct_label:<34} {:<24} {used:>11}  {resets}", limit.id);
+                    }
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Check(args) => {
+            let pool = Pool::open(&noruma_home())?;
+            let rows = pool.check(args.strict).await?;
+            let any_failed = rows.iter().any(|r| !r.ok);
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rows).unwrap_or_default()
+                );
+            } else if rows.is_empty() {
+                println!("No accounts stored.");
+            } else {
+                println!(
+                    "{:<4} {:<14} {:<36} {:<6} DETAIL",
+                    "ID", "PROVIDER", "IDENTITY", "OK"
+                );
+                for r in &rows {
+                    println!(
+                        "{:<4} {:<14} {:<36} {:<6} {}",
+                        r.id,
+                        r.provider,
+                        r.identity_key,
+                        if r.ok { "ok" } else { "FAIL" },
+                        r.detail
+                    );
+                }
+            }
+            if any_failed {
+                Ok(ExitCode::FAILURE)
+            } else {
+                Ok(ExitCode::SUCCESS)
+            }
+        }
+        Command::Status(args) => {
+            let home = noruma_home();
+            let pool = Pool::open(&home)?;
+            let catalog = ModelCatalog::load(&home);
+            let accounts = pool.accounts(None)?;
+            let active = accounts
+                .iter()
+                .filter(|a| a.disabled_cause.is_none())
+                .count();
+            let disabled = accounts.len() - active;
+            let token_exists = token::token_path(&home).exists();
+            if args.json {
+                let out = json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "home": home,
+                    "dbPath": pool.db_path(),
+                    "tokenPresent": token_exists,
+                    "accounts": {
+                        "total": accounts.len(),
+                        "active": active,
+                        "disabled": disabled,
+                    },
+                    "configuredModels": catalog.all().len(),
+                });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            } else {
+                println!("noruma-auth-gateway {}", env!("CARGO_PKG_VERSION"));
+                println!("  home:      {}", home.display());
+                println!("  db:        {}", pool.db_path().display());
+                println!(
+                    "  token:     {}",
+                    if token_exists {
+                        "present"
+                    } else {
+                        "not generated yet"
+                    }
+                );
+                println!("  accounts:  {} active, {} disabled", active, disabled);
+                println!("  models:    {} configured", catalog.all().len());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::ImportOmp(args) => {
+            let pool = Pool::open(&noruma_home())?;
+            let (path, count) = import_omp_with_fallback(&pool, args.db.as_deref())?;
+            println!("Imported {count} credential(s) from {}", path.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Serve(args) => serve(args).await,
+    }
+}
+
+fn import_omp_with_fallback(
+    pool: &Pool,
+    explicit: Option<&Path>,
+) -> Result<(PathBuf, usize), String> {
+    if let Some(p) = explicit {
+        let count = pool.import_omp(p)?;
+        return Ok((p.to_path_buf(), count));
+    }
+    let home = dirs::home_dir()
+        .ok_or_else(|| "cannot locate home directory; pass --db <PATH>".to_owned())?;
+    let candidates = [
+        home.join(".omp").join("agent").join("agent.db"),
+        home.join(".omp").join("agent").join("models.db"),
+    ];
+    let mut last_err = String::new();
+    for path in candidates {
+        if !path.exists() {
+            continue;
+        }
+        match pool.import_omp(&path) {
+            Ok(count) => return Ok((path, count)),
+            Err(err) => last_err = err,
+        }
+    }
+    if last_err.is_empty() {
+        Err(
+            "could not find ~/.omp/agent/agent.db or ~/.omp/agent/models.db; pass --db <PATH>"
+                .to_owned(),
+        )
+    } else {
+        Err(format!(
+            "{last_err} (pass --db <PATH> to specify another database)"
+        ))
+    }
+}
+
+async fn serve(args: ServeArgs) -> Result<ExitCode, String> {
+    let home = noruma_home();
+    let pool = Pool::open(&home)?;
+    let catalog = ModelCatalog::load(&home);
+
+    let gateway_token = if args.no_auth {
+        None
+    } else {
+        Some(token::load_or_create(&home, false)?)
+    };
+
+    let (clients, _reloader) = if let Some(ref clients_path) = args.clients {
+        let master_slice: Vec<String> = gateway_token.iter().cloned().collect();
+        let table = Arc::new(ClientTable::new(pool.clone(), &master_slice));
+        let initial_text = match fs::read_to_string(clients_path) {
+            Ok(text) => {
+                match table.reload_text(&text) {
+                    Ok(n) => {
+                        tracing::info!(path = %clients_path.display(), clients = n, "loaded clients.json")
+                    }
+                    Err(err) => {
+                        tracing::warn!(path = %clients_path.display(), %err, "initial clients.json invalid; refusing all client tokens until fixed")
+                    }
+                }
+                Some(text)
+            }
+            Err(err) => {
+                tracing::warn!(path = %clients_path.display(), %err, "could not read clients.json; refusing all client tokens until available");
+                None
+            }
+        };
+        let handle = table.spawn_reloader(clients_path.clone(), initial_text);
+        (Some(table), Some(handle))
+    } else {
+        (None, None)
+    };
+
+    let state = Arc::new(GatewayState {
+        pool,
+        catalog,
+        gateway_token,
+        clients,
+        no_auth: args.no_auth,
+        trust_proxy_headers: args.trust_proxy_headers,
+        version: env!("CARGO_PKG_VERSION"),
+    });
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(&args.bind)
+        .await
+        .map_err(|e| format!("bind {}: {e}", args.bind))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr: {e}"))?;
+
+    tracing::info!(addr = %local_addr, no_auth = args.no_auth, "noruma-auth-gateway listening");
+    eprintln!("noruma-auth-gateway listening on http://{local_addr}");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .map_err(|e| format!("server error: {e}"))?;
+
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("received Ctrl-C; shutting down");
+}
+
+fn format_resets_in(resets_at_ms: Option<i64>, now_ms: i64) -> String {
+    let Some(at) = resets_at_ms else {
+        return "-".to_owned();
+    };
+    let rem_secs = (at - now_ms) / 1000;
+    if rem_secs <= 0 {
+        return "now".to_owned();
+    }
+    let days = rem_secs / 86_400;
+    let hours = (rem_secs % 86_400) / 3600;
+    let mins = (rem_secs % 3600) / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{rem_secs}s")
+    }
+}

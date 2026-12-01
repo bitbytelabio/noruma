@@ -1,0 +1,33 @@
+[package]
+name = "noruma"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "General-purpose Agent Harness SDK and multi-account OAuth gateway in pure Rust"
+
+[features]
+default = ["auth", "noa-adapter"]
+auth = ["dep:noruma-auth"]
+noa-adapter = ["dep:noruma-noa-adapter"]
+
+[dependencies]
+noruma-agentcore.workspace = true
+noruma-auth = { workspace = true, optional = true }
+noruma-compaction.workspace = true
+noruma-harness.workspace = true
+noruma-hook.workspace = true
+noruma-llm.workspace = true
+noruma-mcp.workspace = true
+noruma-memory.workspace = true
+noruma-noa.workspace = true
+noruma-noa-adapter = { workspace = true, optional = true }
+noruma-permission.workspace = true
+noruma-plan.workspace = true
+noruma-skill.workspace = true
+noruma-tool.workspace = true
+noruma-transcript.workspace = true
+
+[lints]
+workspace = true

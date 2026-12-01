@@ -1,0 +1,31 @@
+[package]
+name = "noruma-agentcore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "High-level agent session SDK entry point for noruma"
+
+[dependencies]
+chrono.workspace = true
+futures.workspace = true
+noruma-compaction.workspace = true
+noruma-harness.workspace = true
+noruma-llm.workspace = true
+noruma-memory.workspace = true
+noruma-permission.workspace = true
+noruma-plan.workspace = true
+noruma-skill.workspace = true
+noruma-tool.workspace = true
+noruma-transcript.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+noruma-hook.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,18 @@
+{
+  "five_hour": { "utilization": 17, "resets_at": "2026-12-03T10:00:00Z" },
+  "seven_day": { "utilization": 75, "resets_at": "2026-12-06T00:00:00Z" },
+  "limits": [
+    {
+      "kind": "weekly_scoped",
+      "percent": 100,
+      "resets_at": "2026-12-06T00:00:00Z",
+      "is_active": true,
+      "scope": { "model": { "display_name": "Fable" } }
+    }
+  ],
+  "spend": {
+    "enabled": true,
+    "used": { "amount_minor": 750, "exponent": 2, "currency": "USD" },
+    "limit": { "amount_minor": 1000, "exponent": 2, "currency": "USD" }
+  }
+}

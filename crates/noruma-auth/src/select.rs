@@ -1,0 +1,377 @@
+//! Candidate resolution: warm pins, parallel usage fetches, healing, ranking, and retries.
+
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use futures::future::join_all;
+
+use crate::Pool;
+use crate::blocks::{self, SCOPE_AUTH};
+use crate::rank::{self, Candidate};
+use crate::store::{Account, PROVIDER_ANTHROPIC, StoredCredential, now_ms};
+use crate::usage::{UsageReport, cache};
+
+/// How long an all-blocked pool waits for the earliest deadline.
+const BLOCK_WAIT_MS: i64 = 5_000;
+/// Total timeout budget for parallel usage fetches across candidates.
+const USAGE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Anthropic prompt-cache warm pin window (1 hour).
+const ANTHROPIC_WARM_PIN_MS: i64 = 60 * 60_000;
+/// Default fallback block when an exhausted usage report omits `resets_at_ms`.
+const EXHAUSTED_FALLBACK_BLOCK_MS: i64 = 60_000;
+
+/// Deterministic 64-bit FxHash for session-based candidate ordering.
+fn fxhash_str(s: &str) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut hash: u64 = 0;
+    for &b in s.as_bytes() {
+        hash = (hash.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+    }
+    hash
+}
+
+impl Pool {
+    /// Resolves a credential for `provider`, pinning the session to it.
+    pub async fn resolve(
+        &self,
+        provider: &str,
+        model: &str,
+        session_id: &str,
+        force_refresh: bool,
+    ) -> Option<noruma_llm::ResolvedKey> {
+        self.resolve_inner(
+            provider,
+            model,
+            session_id,
+            force_refresh,
+            &HashSet::new(),
+            true,
+        )
+        .await
+    }
+
+    pub(crate) async fn resolve_inner(
+        &self,
+        provider: &str,
+        model: &str,
+        session_id: &str,
+        force_refresh: bool,
+        exclude: &HashSet<String>,
+        can_wait: bool,
+    ) -> Option<noruma_llm::ResolvedKey> {
+        let inner = &self.0;
+        let store = &inner.store;
+        if store.poll_external_changes() {
+            inner.affinity.clear_memory();
+        }
+        let now = now_ms();
+
+        let mut rows = store.list(provider).ok()?;
+        rows.retain(|r| r.disabled_cause.is_none() && !exclude.contains(&r.cred.access));
+        if let Some(keys) = inner.affinity.allowed(provider, session_id) {
+            rows.retain(|r| {
+                let eff = Account::from(r).identity_key;
+                keys.contains(&eff)
+            });
+        }
+        if rows.is_empty() {
+            return None;
+        }
+
+        let read_scopes = blocks::request_scopes(provider, model);
+        let write_scope = blocks::rate_limit_write_scope(provider, model);
+
+        // Warm-pin fast path: keep sticky session on its pinned account without re-ranking
+        // when the pin is unblocked, not allowance-spent, and (for Anthropic) used within 1h.
+        let pin_info = inner.affinity.pinned_info(store, provider, session_id, now);
+        if let Some(pin) = pin_info
+            && let Some(pinned_row) = rows.iter().find(|r| r.id == pin.credential_id)
+        {
+            let blocked = inner
+                .blocks
+                .blocked_until(store, provider, pinned_row.id, &read_scopes)
+                .is_some_and(|u| u > now);
+            let cached = cache::report(store, provider, pinned_row.id, now);
+            let spent = cached
+                .as_ref()
+                .is_some_and(|u| rank::is_allowance_spent(provider, model, u, now));
+            let warm = provider != PROVIDER_ANTHROPIC
+                || (pin.last_used_ms > 0 && now - pin.last_used_ms <= ANTHROPIC_WARM_PIN_MS);
+            if !blocked
+                && !spent
+                && warm
+                && let Some(key) = self.try_account(provider, pinned_row, force_refresh).await
+            {
+                inner
+                    .affinity
+                    .set_pin(store, provider, session_id, pinned_row.id, now);
+                return Some(key);
+            }
+        }
+
+        // Order candidates deterministically by fxhash(session_id) % n, else round-robin.
+        let len = rows.len();
+        if len > 1 {
+            let offset = if !session_id.is_empty() {
+                (fxhash_str(session_id) as usize) % len
+            } else {
+                (inner.rotate_index.fetch_add(1, Ordering::Relaxed) as usize) % len
+            };
+            rows.rotate_left(offset);
+        }
+
+        let mut candidates: Vec<Candidate> = rows
+            .iter()
+            .enumerate()
+            .map(|(pos, row)| Candidate {
+                account: Account::from(row),
+                usage: cache::report(store, provider, row.id, now),
+                order_pos: pos as i64,
+                blocked_until: inner
+                    .blocks
+                    .blocked_until(store, provider, row.id, &read_scopes),
+                blocked_scope: None,
+            })
+            .collect();
+
+        // Only fetch usage & rank when there is more than one candidate.
+        if candidates.len() > 1 {
+            self.refresh_candidates_parallel(provider, &mut candidates, now)
+                .await;
+
+            // Heal any stale blocks proven healthy by fresh usage reports, then mark exhausted
+            // candidates blocked until their latest exhausted reset (or now + 60s).
+            for candidate in &mut candidates {
+                if let Some(ref report) = candidate.usage {
+                    inner
+                        .blocks
+                        .heal(store, provider, candidate.account.id, report, now);
+                    if let Some(reset_opt) =
+                        rank::scoped_exhausted_reset_ms(provider, model, report, now)
+                    {
+                        let until = reset_opt
+                            .filter(|&r| r > now)
+                            .unwrap_or(now + EXHAUSTED_FALLBACK_BLOCK_MS);
+                        inner.blocks.mark(
+                            store,
+                            candidate.account.id,
+                            provider,
+                            &write_scope,
+                            until,
+                        );
+                    }
+                }
+                candidate.blocked_until =
+                    inner
+                        .blocks
+                        .blocked_until(store, provider, candidate.account.id, &read_scopes);
+            }
+
+            candidates = rank::rank(provider, model, candidates, now);
+        }
+
+        // Ranked order puts unblocked candidates first; try each in turn.
+        let mut earliest: Option<i64> = None;
+        for candidate in &candidates {
+            if let Some(until) = candidate.blocked_until
+                && until > now
+            {
+                earliest = Some(earliest.map_or(until, |current: i64| current.min(until)));
+                continue;
+            }
+            if let Some(row) = rows.iter().find(|r| r.id == candidate.account.id)
+                && let Some(key) = self.try_account(provider, row, force_refresh).await
+            {
+                inner
+                    .affinity
+                    .set_pin(store, provider, session_id, row.id, now);
+                return Some(key);
+            }
+        }
+
+        // Everyone is blocked: wait out the earliest deadline if ≤ 5s and retry ONCE.
+        if !can_wait {
+            return None;
+        }
+        let wait = earliest?.saturating_sub(now);
+        if wait > BLOCK_WAIT_MS {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(u64::try_from(wait).unwrap_or(0) + 50)).await;
+        Box::pin(self.resolve_inner(provider, model, session_id, force_refresh, exclude, false))
+            .await
+    }
+
+    /// Fetches missing/expired usage reports across all candidates in parallel (15s budget).
+    async fn refresh_candidates_parallel(
+        &self,
+        provider: &str,
+        candidates: &mut [Candidate],
+        now: i64,
+    ) {
+        let store = &self.0.store;
+        let ids_to_fetch: Vec<(usize, i64)> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, c)| {
+                let id = c.account.id;
+                let has_fresh = cache::fresh_report(store, provider, id, now).is_some();
+                if has_fresh || cache::failed_recently(store, provider, id, now) {
+                    None
+                } else {
+                    Some((idx, id))
+                }
+            })
+            .collect();
+
+        if ids_to_fetch.is_empty() {
+            return;
+        }
+
+        let futs = ids_to_fetch
+            .iter()
+            .map(|&(_, id)| self.fetch_usage(provider, id));
+        let results = tokio::time::timeout(USAGE_TIMEOUT, join_all(futs)).await;
+
+        if let Ok(reports) = results {
+            for ((idx, id), fetched) in ids_to_fetch.into_iter().zip(reports) {
+                candidates[idx].usage =
+                    fetched.or_else(|| cache::last_good_report(store, provider, id, now));
+            }
+        }
+    }
+
+    /// Fetches and caches a live usage report for one credential, refreshing expired tokens first.
+    pub(crate) async fn fetch_usage(
+        &self,
+        provider: &str,
+        credential_id: i64,
+    ) -> Option<UsageReport> {
+        self.fetch_usage_detailed(provider, credential_id)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Fetches a live usage report, returning `Err(reason)` on auth rejection (401/403) and
+    /// `Ok(None)` on transient/soft failures.
+    pub(crate) async fn fetch_usage_detailed(
+        &self,
+        provider: &str,
+        credential_id: i64,
+    ) -> Result<Option<UsageReport>, String> {
+        let inner = &self.0;
+        let row = inner
+            .store
+            .get(credential_id)?
+            .ok_or_else(|| format!("credential {credential_id} missing"))?;
+        if row.disabled_cause.is_some() {
+            return Err(row.disabled_cause.unwrap_or_else(|| "disabled".to_owned()));
+        }
+
+        // Refresh expired tokens before probing `/usage` so healthy expired accounts don't 401.
+        let fresh_row = inner
+            .refresher
+            .ensure_fresh(
+                &inner.store,
+                &inner.blocks,
+                &inner.http,
+                &inner.opts.anthropic_api_base,
+                &inner.opts.anthropic_oauth_base,
+                &inner.opts.codex_auth_base,
+                &row,
+                false,
+            )
+            .await?;
+
+        let now = now_ms();
+        let fetched = tokio::time::timeout(USAGE_TIMEOUT, async {
+            if provider == PROVIDER_ANTHROPIC {
+                crate::usage::claude::fetch(
+                    &inner.http,
+                    &inner.opts.anthropic_api_base,
+                    &fresh_row.cred,
+                )
+                .await
+            } else {
+                crate::usage::codex::fetch(
+                    &inner.http,
+                    &inner.opts.codex_backend_base,
+                    &fresh_row.cred,
+                )
+                .await
+            }
+        })
+        .await;
+
+        match fetched {
+            Ok(Ok(Some(report))) => {
+                cache::put(
+                    &inner.store,
+                    provider,
+                    credential_id,
+                    &report,
+                    report.fetched_at_ms,
+                );
+                Ok(Some(report))
+            }
+            Ok(Ok(None)) => {
+                cache::mark_failed(&inner.store, provider, credential_id, now);
+                Ok(None)
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(provider, credential_id, %err, "usage fetch rejected");
+                cache::purge(&inner.store, provider, credential_id);
+                inner.blocks.mark(
+                    &inner.store,
+                    credential_id,
+                    provider,
+                    SCOPE_AUTH,
+                    now + 60_000,
+                );
+                Err(err)
+            }
+            Err(_) => {
+                cache::mark_failed(&inner.store, provider, credential_id, now);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Ensures a credential is fresh and turns it into a resolved key.
+    async fn try_account(
+        &self,
+        provider: &str,
+        row: &StoredCredential,
+        force_refresh: bool,
+    ) -> Option<noruma_llm::ResolvedKey> {
+        let inner = &self.0;
+        let fresh = match inner
+            .refresher
+            .ensure_fresh(
+                &inner.store,
+                &inner.blocks,
+                &inner.http,
+                &inner.opts.anthropic_api_base,
+                &inner.opts.anthropic_oauth_base,
+                &inner.opts.codex_auth_base,
+                row,
+                force_refresh,
+            )
+            .await
+        {
+            Ok(fresh) => fresh,
+            Err(err) => {
+                tracing::debug!(provider, id = row.id, %err, "refresh failed");
+                return None;
+            }
+        };
+        Some(noruma_llm::ResolvedKey {
+            token: fresh.cred.access,
+            credential_id: Some(fresh.id),
+            account_id: fresh.cred.account_id,
+            oauth: true,
+        })
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "noruma-noa"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Model-driven context-compression engine (NOA) for noruma"
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

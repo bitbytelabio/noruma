@@ -1,0 +1,160 @@
+//! [`CredentialResolver`] implementation backed by the pool.
+
+use futures::future::BoxFuture;
+use http::HeaderMap;
+use noruma_llm::context::{Ctx, Error, HttpStatusError, find_in_chain};
+use noruma_llm::{CredentialResolver, KeyAttempt, ResolvedKey};
+
+use crate::Pool;
+use crate::store::{PROVIDER_ANTHROPIC, now_ms};
+use crate::usage::{cache, claude, codex};
+
+impl CredentialResolver for Pool {
+    fn resolve<'a>(
+        &'a self,
+        _ctx: &'a Ctx,
+        provider: &'a str,
+        model: &'a str,
+        session_id: &'a str,
+        attempt: KeyAttempt<'a>,
+    ) -> BoxFuture<'a, Result<Option<ResolvedKey>, Error>> {
+        Box::pin(async move {
+            match attempt {
+                KeyAttempt::Initial => Ok(self.resolve(provider, model, session_id, false).await),
+                KeyAttempt::AfterFailure {
+                    error,
+                    status,
+                    failed_token,
+                    credential_id,
+                    last_chance: false,
+                    ..
+                } => {
+                    let body = extract_body(error);
+                    if !should_refresh_on_failure(status, &body) {
+                        return Ok(None);
+                    }
+                    Ok(self
+                        .refresh_failed_credential(
+                            provider,
+                            session_id,
+                            failed_token,
+                            credential_id,
+                        )
+                        .await)
+                }
+                KeyAttempt::AfterFailure {
+                    error,
+                    status,
+                    headers,
+                    failed_token,
+                    last_chance: true,
+                    ..
+                } => {
+                    let body = extract_body(error);
+                    Ok(self
+                        .rotate(
+                            provider,
+                            session_id,
+                            model,
+                            failed_token,
+                            status,
+                            &body,
+                            headers,
+                        )
+                        .await)
+                }
+            }
+        })
+    }
+
+    fn observe_headers(&self, provider: &str, credential_id: Option<i64>, headers: &HeaderMap) {
+        let Some(id) = credential_id else { return };
+        let limits = if provider == PROVIDER_ANTHROPIC {
+            claude::ingest_headers(headers)
+        } else {
+            codex::ingest_headers(headers, Some(200))
+        };
+        if let Some(limits) = limits {
+            cache::ingest_headers(&self.0.store, provider, id, &limits, now_ms());
+        }
+    }
+}
+
+fn extract_body(error: &Error) -> String {
+    find_in_chain::<HttpStatusError>(error.as_ref())
+        .map(|h| h.body.clone())
+        .unwrap_or_else(|| error.to_string())
+}
+
+fn should_refresh_on_failure(status: Option<u16>, body: &str) -> bool {
+    match status {
+        Some(401) => true,
+        Some(403) => {
+            let lower = body.to_ascii_lowercase();
+            lower.contains("revoked")
+                || lower.contains("token_expired")
+                || lower.contains("invalid_token")
+        }
+        _ => false,
+    }
+}
+
+impl Pool {
+    /// Force-refreshes the failing credential; returns `None` when the token did not change.
+    async fn refresh_failed_credential(
+        &self,
+        provider: &str,
+        session_id: &str,
+        failed_token: &str,
+        credential_id: Option<i64>,
+    ) -> Option<ResolvedKey> {
+        let inner = &self.0;
+        let store = &inner.store;
+        let row = credential_id
+            .and_then(|id| store.get(id).ok().flatten())
+            .or_else(|| {
+                if !failed_token.is_empty() {
+                    store
+                        .list(provider)
+                        .ok()
+                        .and_then(|rows| rows.into_iter().find(|r| r.cred.access == failed_token))
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                inner
+                    .affinity
+                    .pinned(store, provider, session_id, now_ms())
+                    .and_then(|id| store.get(id).ok().flatten())
+            })?;
+
+        if row.disabled_cause.is_some() {
+            inner.affinity.clear_pin(store, provider, session_id);
+            return None;
+        }
+        let fresh = inner
+            .refresher
+            .ensure_fresh(
+                &inner.store,
+                &inner.blocks,
+                &inner.http,
+                &inner.opts.anthropic_api_base,
+                &inner.opts.anthropic_oauth_base,
+                &inner.opts.codex_auth_base,
+                &row,
+                true,
+            )
+            .await
+            .ok()?;
+        if fresh.cred.access == row.cred.access || fresh.cred.access == failed_token {
+            return None;
+        }
+        Some(ResolvedKey {
+            token: fresh.cred.access,
+            credential_id: Some(fresh.id),
+            account_id: fresh.cred.account_id,
+            oauth: true,
+        })
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "noruma-transcript"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "JSONL session transcript storage and writer for noruma"
+
+[dependencies]
+chrono.workspace = true
+getrandom.workspace = true
+noruma-llm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

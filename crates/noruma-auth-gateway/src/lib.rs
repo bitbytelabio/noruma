@@ -1,0 +1,15 @@
+//! Multi-account OAuth HTTP gateway translating Anthropic Messages, OpenAI Responses, and
+//! OpenAI Chat Completions onto [`noruma_auth::Pool`] and [`noruma_llm`].
+
+pub mod cli;
+pub mod clients;
+pub mod codec;
+pub mod error;
+pub mod models;
+pub mod server;
+pub mod session;
+pub mod token;
+
+pub use clients::{ClientConfig, ClientScope, ClientTable, parse_clients_json};
+pub use models::{MODELS, ModelCatalog, ModelEntry, ModelListRow};
+pub use server::{GatewayState, build_router};

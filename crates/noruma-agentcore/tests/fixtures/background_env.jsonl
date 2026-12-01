@@ -1,0 +1,18 @@
+{"env":"","tools":["TaskOutput","TaskStop","TaskList","Monitor"]}
+{"env":"1","tools":null}
+{"env":"true","tools":null}
+{"env":"TRUE","tools":null}
+{"env":" yes ","tools":null}
+{"env":"on","tools":null}
+{"env":"On\n","tools":null}
+{"env":"\tON\t","tools":null}
+{"env":"0","tools":["TaskOutput","TaskStop","TaskList","Monitor"]}
+{"env":"false","tools":["TaskOutput","TaskStop","TaskList","Monitor"]}
+{"env":"no","tools":["TaskOutput","TaskStop","TaskList","Monitor"]}
+{"env":"off","tools":["TaskOutput","TaskStop","TaskList","Monitor"]}
+{"env":"2","tools":["TaskOutput","TaskStop","TaskList","Monitor"]}
+{"env":"yes please","tools":["TaskOutput","TaskStop","TaskList","Monitor"]}
+{"env":"İ","tools":["TaskOutput","TaskStop","TaskList","Monitor"]}
+{"env":"ｙes","tools":["TaskOutput","TaskStop","TaskList","Monitor"]}
+{"env":"\ufffd","tools":["TaskOutput","TaskStop","TaskList","Monitor"]}
+{"env":"true","tools":null}

@@ -1,0 +1,68 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license-file = "LICENSE"
+repository = "https://github.com/bitbytelabio/noruma"
+
+[workspace.dependencies]
+async-stream = "0.3.6"
+axum = "0.8"
+base64 = "0.23"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+clap = { version = "4", features = ["derive"] }
+dashmap = "6"
+dirs = "6"
+futures = "0.3.34"
+getrandom = "0.4"
+http = "1"
+lru = "0.12"
+regex = "1.13"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "system-proxy", "stream", "socks", "gzip", "json", "form"] }
+rusqlite = { version = "0.35", features = ["bundled"] }
+rustix = "1.1.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+serde_norway = "0.9"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "process", "signal", "fs"] }
+tokio-util = "0.7.20"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4", "v5"] }
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+
+# internal crates
+noruma-auth = { path = "crates/noruma-auth" }
+noruma-llm = { path = "crates/noruma-llm" }
+noruma-permission = { path = "crates/noruma-permission" }
+noruma-noa = { path = "crates/noruma-noa" }
+noruma-tool = { path = "crates/noruma-tool" }
+noruma-compaction = { path = "crates/noruma-compaction" }
+noruma-transcript = { path = "crates/noruma-transcript" }
+noruma-harness = { path = "crates/noruma-harness" }
+noruma-memory = { path = "crates/noruma-memory" }
+noruma-plan = { path = "crates/noruma-plan" }
+noruma-skill = { path = "crates/noruma-skill" }
+noruma-mcp = { path = "crates/noruma-mcp" }
+noruma-hook = { path = "crates/noruma-hook" }
+noruma-agentcore = { path = "crates/noruma-agentcore" }
+noruma-noa-adapter = { path = "crates/noruma-noa-adapter" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_lifetimes = "warn"
+trivial_numeric_casts = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = true
