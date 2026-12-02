@@ -2243,6 +2243,7 @@ checksum = "0676bb32a98c1a483ce53e500a81ad9c3d5b3f7c920c28c24e9cb0980d0b5bc8"
 name = "noruma"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "noruma-agentcore",
  "noruma-auth",
  "noruma-autolearn",
@@ -2262,6 +2263,7 @@ dependencies = [
  "noruma-tool",
  "noruma-transcript",
  "noruma-ttsr",
+ "tokio",
 ]
 
 [[package]]

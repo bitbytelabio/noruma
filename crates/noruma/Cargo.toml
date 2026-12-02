@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
-description = "General-purpose Agent Harness SDK and multi-account OAuth gateway in pure Rust"
+description = "Agent core of the RedTeam Platform: pure-Rust agent harness SDK and multi-account OAuth gateway"
 
 [features]
 default = ["auth", "auth-sqlite", "auth-postgres", "nemo", "nemo-sqlite", "nemo-postgres", "noa-adapter", "transcript-sqlite", "transcript-postgres"]
@@ -40,6 +40,14 @@ noruma-subagent.workspace = true
 noruma-tool.workspace = true
 noruma-transcript.workspace = true
 noruma-ttsr.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+tokio.workspace = true
+
+[[example]]
+name = "mini_agent"
+required-features = ["auth-sqlite"]
 
 [lints]
 workspace = true

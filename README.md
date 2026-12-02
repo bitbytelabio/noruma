@@ -4,7 +4,8 @@
 
 # noruma <sub><sup>ノルマ</sup></sub>
 
-**A pure-Rust agent harness that works to a quota.**<br>
+**The agent core of the RedTeam Platform.**<br>
+Autonomous, tool-wielding agents in pure Rust: they read, write, execute, and keep going when one account hits its limit.<br>
 Agent Harness SDK + multi-account OAuth gateway for Claude Code Max and OpenAI Codex.
 
 [![CI](https://github.com/bitbytelabio/noruma/actions/workflows/ci.yml/badge.svg)](https://github.com/bitbytelabio/noruma/actions/workflows/ci.yml)
@@ -12,9 +13,18 @@ Agent Harness SDK + multi-account OAuth gateway for Claude Code Max and OpenAI C
 [![Rust 1.97+](https://img.shields.io/badge/rust-1.97%2B-orange.svg)](https://www.rust-lang.org)
 ![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)
 
-[Quick Start](#quick-start) · [Auth Gateway](#auth-gateway) · [Crates](#crates) · [Development](#development)
+[Quick Start](#quick-start) · [Usage](docs/usage.md) · [Auth Gateway](#auth-gateway) · [Crates](#crates) · [Development](#development)
 
 </div>
+
+## Why noruma
+
+noruma is the engine every agent on the **RedTeam Platform** runs on. One `Session` gives an agent a model, a toolbox (files, search, shell, MCP), a permission gate, and a hard budget, then drives the tool-use loop until the job is done or the budget says stop.
+
+- **Built for long, hostile runs**: turn, time, context, and token budgets are enforced by the harness, not hoped for in the prompt.
+- **Gated by default**: every mutating tool call passes a permission pipeline (rules, modes, hooks, human approval) before it touches the box.
+- **Never rate-limited into silence**: the OAuth pool spreads load across Claude Code Max and ChatGPT accounts and fails over on 429/401/403 mid-run.
+- **One static binary, no runtime**: pure Rust, `unsafe` forbidden, rustls, embeddable as a library or run as a gateway.
 
 ## The name
 
@@ -161,6 +171,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 ```
 
 To go through the [Auth Gateway](#auth-gateway) instead, set `base_url: "http://127.0.0.1:4000".into()` and use the gateway token as `api_key`.
+
+To use the OAuth accounts in `~/.noruma` directly (Claude and Codex), see [docs/usage.md](docs/usage.md); `cargo run -p noruma --example mini_agent` is a minimal interactive coding agent built that way.
 
 ## Auth Gateway
 
