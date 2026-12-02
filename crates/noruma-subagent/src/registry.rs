@@ -1,0 +1,411 @@
+//! [`AgentRegistry`]: every agent of a tree, its status, and the sessions kept for resuming.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use noruma_harness::Inbox;
+use noruma_llm::context::CancelFn;
+use noruma_llm::types::Usage;
+
+use super::runtime::{ChildOutcome, ChildSession};
+
+/// Lifecycle state of an agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentStatus {
+    /// A run is in progress.
+    Running,
+    /// Completed and resumable with `SendMessage`.
+    Idle,
+    /// Completed and not resumable (isolated or evicted).
+    Done,
+    Failed,
+    Cancelled,
+}
+
+impl AgentStatus {
+    /// Lowercase name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentStatus::Running => "running",
+            AgentStatus::Idle => "idle",
+            AgentStatus::Done => "done",
+            AgentStatus::Failed => "failed",
+            AgentStatus::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Snapshot of one agent.
+#[derive(Clone, Debug)]
+pub struct AgentInfo {
+    pub id: String,
+    /// Definition name.
+    pub agent: String,
+    /// Spawner: `main` or an agent id.
+    pub owner: String,
+    pub depth: usize,
+    pub status: AgentStatus,
+    pub isolated: bool,
+    pub background: bool,
+    /// Completed runs (the first one plus resumes).
+    pub runs: u32,
+    pub turns: i64,
+    pub usage: Usage,
+    /// Running log and final result (empty when it could not be written).
+    pub output_path: String,
+    pub last_error: String,
+}
+
+impl AgentInfo {
+    /// A new running agent record; the id is assigned by [`AgentRegistry::reserve`].
+    pub fn new(agent: &str, owner: &str, depth: usize) -> AgentInfo {
+        AgentInfo {
+            id: String::new(),
+            agent: agent.to_owned(),
+            owner: owner.to_owned(),
+            depth,
+            status: AgentStatus::Running,
+            isolated: false,
+            background: false,
+            runs: 0,
+            turns: 0,
+            usage: Usage::default(),
+            output_path: String::new(),
+            last_error: String::new(),
+        }
+    }
+}
+
+/// What [`AgentRegistry::begin_resume`] found.
+pub enum Resume {
+    /// An idle agent, now marked running; its session must go back through
+    /// [`AgentRegistry::finish`].
+    Session(Box<dyn ChildSession>, Arc<Inbox>, AgentInfo),
+    /// A running agent's inbox.
+    Running(Arc<Inbox>),
+}
+
+struct Entry {
+    info: AgentInfo,
+    inbox: Arc<Inbox>,
+    cancel: Option<CancelFn>,
+    session: Option<Box<dyn ChildSession>>,
+    idle_since: Option<Instant>,
+}
+
+#[derive(Default)]
+struct State {
+    entries: HashMap<String, Entry>,
+    order: Vec<String>,
+    counters: HashMap<String, u32>,
+}
+
+/// Agents of one tree, in creation order.
+pub struct AgentRegistry {
+    state: Mutex<State>,
+    max_idle: usize,
+}
+
+impl std::fmt::Debug for AgentRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRegistry")
+            .field("agents", &self.lock().order)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AgentRegistry {
+    /// An empty registry keeping at most `max_idle` resumable sessions.
+    pub fn new(max_idle: usize) -> AgentRegistry {
+        AgentRegistry {
+            state: Mutex::default(),
+            max_idle,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .expect("no code panics while holding the agent registry lock")
+    }
+
+    /// Allocates an id and inserts a running entry. `name` is used verbatim, suffixed `-2`,
+    /// `-3`, … on collision; without it the id is `{agent}-{n}` with `n` counting per agent.
+    pub fn reserve(
+        &self,
+        name: Option<&str>,
+        mut info: AgentInfo,
+        inbox: Arc<Inbox>,
+        cancel: Option<CancelFn>,
+    ) -> String {
+        let mut st = self.lock();
+        let id = match name {
+            Some(n) => {
+                let mut id = n.to_owned();
+                let mut k = 2;
+                while st.entries.contains_key(&id) {
+                    id = format!("{n}-{k}");
+                    k += 1;
+                }
+                id
+            }
+            None => loop {
+                let c = st.counters.entry(info.agent.clone()).or_insert(0);
+                *c += 1;
+                let id = format!("{}-{c}", info.agent);
+                if !st.entries.contains_key(&id) {
+                    break id;
+                }
+            },
+        };
+        info.id.clone_from(&id);
+        info.status = AgentStatus::Running;
+        st.order.push(id.clone());
+        st.entries.insert(
+            id.clone(),
+            Entry {
+                info,
+                inbox,
+                cancel,
+                session: None,
+                idle_since: None,
+            },
+        );
+        id
+    }
+
+    /// Updates a record in place.
+    pub(crate) fn update(&self, id: &str, f: impl FnOnce(&mut AgentInfo)) {
+        if let Some(e) = self.lock().entries.get_mut(id) {
+            f(&mut e.info);
+        }
+    }
+
+    /// Sets the function that cancels the agent's current run.
+    pub fn set_cancel(&self, id: &str, cancel: CancelFn) {
+        if let Some(e) = self.lock().entries.get_mut(id) {
+            e.cancel = Some(cancel);
+        }
+    }
+
+    /// Records a finished run. The session is kept only for [`AgentStatus::Idle`]; the oldest
+    /// idle agents beyond the limit are closed and marked [`AgentStatus::Done`].
+    pub fn finish(
+        &self,
+        id: &str,
+        status: AgentStatus,
+        outcome: &ChildOutcome,
+        session: Option<Box<dyn ChildSession>>,
+    ) {
+        let mut closing: Vec<Box<dyn ChildSession>> = Vec::new();
+        {
+            let mut st = self.lock();
+            let Some(e) = st.entries.get_mut(id) else {
+                closing.extend(session);
+                drop(st);
+                for mut s in closing {
+                    s.close();
+                }
+                return;
+            };
+            e.info.usage.add(outcome.usage);
+            e.info.turns = e.info.turns.wrapping_add(outcome.turns);
+            e.info.runs += 1;
+            e.info.status = status;
+            e.info.last_error = outcome.error.clone().unwrap_or_default();
+            e.cancel = None;
+            if status == AgentStatus::Idle {
+                e.session = session;
+                e.idle_since = Some(Instant::now());
+            } else {
+                closing.extend(session);
+                e.idle_since = None;
+            }
+            let mut idle: Vec<(Instant, String)> = st
+                .entries
+                .iter()
+                .filter(|(_, e)| e.info.status == AgentStatus::Idle)
+                .filter_map(|(k, e)| e.idle_since.map(|t| (t, k.clone())))
+                .collect();
+            if idle.len() > self.max_idle {
+                idle.sort();
+                let excess = idle.len() - self.max_idle;
+                for (_, k) in idle.into_iter().take(excess) {
+                    if let Some(e) = st.entries.get_mut(&k) {
+                        e.info.status = AgentStatus::Done;
+                        e.idle_since = None;
+                        closing.extend(e.session.take());
+                    }
+                }
+            }
+        }
+        for mut s in closing {
+            s.close();
+        }
+    }
+
+    /// Takes an idle agent's session for a new run, or returns a running agent's inbox.
+    pub fn begin_resume(&self, id: &str) -> Result<Resume, String> {
+        let mut st = self.lock();
+        let known = st.order.join(", ");
+        let Some(e) = st.entries.get_mut(id) else {
+            let known = if known.is_empty() {
+                "(none)".to_owned()
+            } else {
+                known
+            };
+            return Err(format!("unknown agent {id:?}; known: {known}"));
+        };
+        match e.info.status {
+            AgentStatus::Running => Ok(Resume::Running(Arc::clone(&e.inbox))),
+            AgentStatus::Idle => match e.session.take() {
+                Some(s) => {
+                    e.info.status = AgentStatus::Running;
+                    e.idle_since = None;
+                    Ok(Resume::Session(s, Arc::clone(&e.inbox), e.info.clone()))
+                }
+                None => Err(format!("agent {id:?} is done and cannot be resumed")),
+            },
+            other => Err(format!(
+                "agent {id:?} is {} and cannot be resumed",
+                other.as_str()
+            )),
+        }
+    }
+
+    /// Status of `id`.
+    pub fn status(&self, id: &str) -> Option<AgentStatus> {
+        self.lock().entries.get(id).map(|e| e.info.status)
+    }
+
+    /// Inbox of `id`.
+    pub fn inbox(&self, id: &str) -> Option<Arc<Inbox>> {
+        self.lock().entries.get(id).map(|e| Arc::clone(&e.inbox))
+    }
+
+    /// Snapshots in creation order.
+    pub fn list(&self) -> Vec<AgentInfo> {
+        let st = self.lock();
+        st.order
+            .iter()
+            .filter_map(|id| st.entries.get(id).map(|e| e.info.clone()))
+            .collect()
+    }
+
+    /// Cancels every running agent and closes every kept session.
+    pub(crate) fn shutdown(&self) {
+        let mut closing = Vec::new();
+        {
+            let mut st = self.lock();
+            for e in st.entries.values_mut() {
+                if let Some(c) = e.cancel.take() {
+                    c.cancel();
+                }
+                if let Some(s) = e.session.take() {
+                    closing.push(s);
+                    e.info.status = AgentStatus::Done;
+                }
+            }
+        }
+        for mut s in closing {
+            s.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use futures::future::BoxFuture;
+    use noruma_llm::context::Ctx;
+
+    use super::super::runtime::ToolObserver;
+    use super::*;
+
+    struct Fake(Arc<AtomicUsize>);
+
+    impl ChildSession for Fake {
+        fn run<'a>(
+            &'a mut self,
+            _: &'a Ctx,
+            _: String,
+            _: ToolObserver,
+        ) -> BoxFuture<'a, ChildOutcome> {
+            Box::pin(async { ChildOutcome::default() })
+        }
+        fn close(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn reserve(r: &AgentRegistry, name: Option<&str>, agent: &str) -> String {
+        r.reserve(name, AgentInfo::new(agent, "main", 1), Inbox::new(), None)
+    }
+
+    #[test]
+    fn ids() {
+        let r = AgentRegistry::new(16);
+        assert_eq!(reserve(&r, None, "scout"), "scout-1");
+        assert_eq!(reserve(&r, None, "scout"), "scout-2");
+        assert_eq!(reserve(&r, Some("Foo"), "scout"), "Foo");
+        assert_eq!(reserve(&r, Some("Foo"), "scout"), "Foo-2");
+        assert_eq!(reserve(&r, Some("rev-1"), "scout"), "rev-1");
+        assert_eq!(reserve(&r, None, "rev"), "rev-2");
+    }
+
+    #[test]
+    fn resume_states() {
+        let closed = Arc::new(AtomicUsize::new(0));
+        let r = AgentRegistry::new(16);
+        let a = reserve(&r, None, "scout");
+        let Ok(Resume::Running(_)) = r.begin_resume(&a) else {
+            panic!("a running agent must hand back its inbox");
+        };
+        let out = ChildOutcome::default();
+        r.finish(
+            &a,
+            AgentStatus::Idle,
+            &out,
+            Some(Box::new(Fake(Arc::clone(&closed)))),
+        );
+        let Ok(Resume::Session(s, _, info)) = r.begin_resume(&a) else {
+            panic!("an idle agent must hand back its session");
+        };
+        assert_eq!((info.runs, r.status(&a)), (1, Some(AgentStatus::Running)));
+        r.finish(&a, AgentStatus::Done, &out, Some(s));
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert!(
+            r.begin_resume(&a)
+                .err()
+                .expect("done agents are not resumable")
+                .contains("is done")
+        );
+        assert!(
+            r.begin_resume("nope")
+                .err()
+                .expect("unknown")
+                .starts_with("unknown agent \"nope\"; known: scout-1")
+        );
+    }
+
+    #[test]
+    fn evicts_oldest_idle() {
+        let closed = Arc::new(AtomicUsize::new(0));
+        let r = AgentRegistry::new(2);
+        let ids: Vec<String> = (0..3).map(|_| reserve(&r, None, "scout")).collect();
+        for id in &ids {
+            r.finish(
+                id,
+                AgentStatus::Idle,
+                &ChildOutcome::default(),
+                Some(Box::new(Fake(Arc::clone(&closed)))),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
+        assert_eq!(r.status(&ids[0]), Some(AgentStatus::Done));
+        assert_eq!(r.status(&ids[2]), Some(AgentStatus::Idle));
+    }
+}

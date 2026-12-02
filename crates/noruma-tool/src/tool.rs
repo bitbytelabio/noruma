@@ -253,15 +253,18 @@ impl CoreTool for BuiltTool {
     }
 }
 
-pub(crate) fn always() -> Option<BoolFn> {
+/// Predicate that is always true.
+pub fn always() -> Option<BoolFn> {
     Some(Arc::new(|_: &RawValue| true))
 }
 
-pub(crate) fn constant(v: bool) -> Option<BoolFn> {
+/// Predicate that always returns `v`.
+pub fn constant(v: bool) -> Option<BoolFn> {
     Some(Arc::new(move |_: &RawValue| v))
 }
 
-pub(crate) fn allow_read_only() -> Option<PermissionsFn> {
+/// Permission check that always allows the call.
+pub fn allow_read_only() -> Option<PermissionsFn> {
     Some(Arc::new(|_: &Ctx, _: &RawValue, _: &PermissionContext| {
         permission::allowed()
     }))

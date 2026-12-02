@@ -18,6 +18,7 @@ pub use noruma_noa_adapter as noa_adapter;
 pub use noruma_permission as permission;
 pub use noruma_plan as plan;
 pub use noruma_skill as skill;
+pub use noruma_subagent as subagent;
 pub use noruma_tool as tool;
 pub use noruma_transcript as transcript;
 pub use noruma_ttsr as ttsr;

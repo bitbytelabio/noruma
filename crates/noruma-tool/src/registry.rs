@@ -49,6 +49,22 @@ impl Registry {
         g.by_name.insert(name, t);
     }
 
+    /// Removes every tool whose name fails `keep`.
+    pub fn retain(&self, keep: impl Fn(&str) -> bool) {
+        let mut g = self
+            .inner
+            .write()
+            .expect("no code panics while holding the registry lock");
+        let Inner { order, by_name } = &mut *g;
+        order.retain(|n| {
+            let ok = keep(n);
+            if !ok {
+                by_name.remove(n);
+            }
+            ok
+        });
+    }
+
     /// Looks up a tool by name.
     pub fn get(&self, name: &str) -> Option<Tool> {
         self.read().by_name.get(name).cloned()
@@ -102,4 +118,18 @@ pub fn default_tools_with(sys: Arc<dyn Sys>) -> Vec<Tool> {
         bash::new_bash_with(sys),
         sleep::new_sleep(),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retain_drops_tools() {
+        let r = Registry::new(default_tools());
+        r.retain(|n| n == "Read" || n == "Bash");
+        let names: Vec<String> = r.schemas().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["Read", "Bash"]);
+        assert!(r.get("Write").is_none());
+    }
 }

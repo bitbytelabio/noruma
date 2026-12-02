@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.100"
 license-file = "LICENSE"
 repository = "https://github.com/bitbytelabio/noruma"
 
@@ -57,6 +57,7 @@ noruma-hook = { path = "crates/noruma-hook" }
 noruma-ttsr = { path = "crates/noruma-ttsr" }
 noruma-nemo = { path = "crates/noruma-nemo" }
 noruma-autolearn = { path = "crates/noruma-autolearn" }
+noruma-subagent = { path = "crates/noruma-subagent" }
 noruma-agentcore = { path = "crates/noruma-agentcore" }
 noruma-noa-adapter = { path = "crates/noruma-noa-adapter" }
 

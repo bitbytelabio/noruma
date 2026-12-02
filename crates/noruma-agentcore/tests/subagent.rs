@@ -1,0 +1,579 @@
+//! Subagents end to end: real child sessions driven by a scripted model routed by a marker in
+//! each definition's role prompt.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::StreamExt as _;
+use noruma_agentcore::coordinator::{CoordinatorConfig, run_parallel};
+use noruma_agentcore::{AgentDefinition, Options, SubagentOptions, run};
+use noruma_harness::QueryDeps;
+use noruma_harness::query::CallModelFn;
+use noruma_hook::hook::{self, HookResult, Registry};
+use noruma_llm::Provider;
+use noruma_llm::context::{BoxFuture, BoxStream, Ctx, Error};
+use noruma_llm::provider::Completion;
+use noruma_llm::types::{CompletionRequest, StreamEvent, se};
+use noruma_permission::pipeline::mode;
+use noruma_transcript::transcript::new_store;
+use tokio::sync::Barrier;
+
+fn tool_turn(id: &str, name: &str, input: &str) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent {
+            tool_id: id.into(),
+            tool_name: name.into(),
+            ..StreamEvent::of(se::TOOL_USE_START)
+        },
+        StreamEvent::text(se::TOOL_INPUT_JSON, input),
+        StreamEvent {
+            stop_reason: "tool_use".into(),
+            ..StreamEvent::of(se::MESSAGE_DELTA)
+        },
+        StreamEvent::of(se::MESSAGE_STOP),
+    ]
+}
+
+fn text_turn(t: &str) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::text(se::TEXT_DELTA, t),
+        StreamEvent {
+            stop_reason: "end_turn".into(),
+            ..StreamEvent::of(se::MESSAGE_DELTA)
+        },
+        StreamEvent::of(se::MESSAGE_STOP),
+    ]
+}
+
+/// One scripted conversation, chosen by `marker` in the request's system prompt (`""` = the
+/// main session).
+struct Route {
+    marker: &'static str,
+    turns: Vec<Vec<StreamEvent>>,
+    calls: AtomicUsize,
+    reqs: Mutex<Vec<CompletionRequest>>,
+    /// Awaited before the first answer.
+    gate: Option<Arc<Barrier>>,
+    /// Slept before every answer.
+    delay: Option<Duration>,
+}
+
+fn route(marker: &'static str, turns: Vec<Vec<StreamEvent>>) -> Route {
+    Route {
+        marker,
+        turns,
+        calls: AtomicUsize::new(0),
+        reqs: Mutex::default(),
+        gate: None,
+        delay: None,
+    }
+}
+
+impl Route {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// Text of request `i`: every block and tool-result text.
+    fn text(&self, i: usize) -> String {
+        let reqs = self.reqs.lock().expect("requests lock");
+        let req = reqs
+            .get(i)
+            .unwrap_or_else(|| panic!("route {:?} has no request {i}", self.marker));
+        let mut s = String::new();
+        for m in &req.messages {
+            for b in m.blocks() {
+                s.push_str(&b.text);
+                s.push('\n');
+                for c in &b.content {
+                    s.push_str(&c.text);
+                    s.push('\n');
+                }
+            }
+        }
+        s
+    }
+
+    fn tool_names(&self, i: usize) -> Vec<String> {
+        self.reqs.lock().expect("requests lock")[i]
+            .tools
+            .iter()
+            .map(|t| t.name.clone())
+            .collect()
+    }
+}
+
+fn routed(routes: &Arc<Vec<Route>>) -> CallModelFn {
+    let routes = Arc::clone(routes);
+    Arc::new(move |_ctx, req| {
+        let sys = req.system.join("\n");
+        let r = routes
+            .iter()
+            .find(|r| !r.marker.is_empty() && sys.contains(r.marker))
+            .or_else(|| routes.iter().find(|r| r.marker.is_empty()))
+            .expect("a route for every request");
+        let i = r.calls.fetch_add(1, Ordering::SeqCst);
+        let items: Vec<Result<StreamEvent, Error>> = r.turns[i.min(r.turns.len() - 1)]
+            .iter()
+            .cloned()
+            .map(Ok)
+            .collect();
+        r.reqs.lock().expect("requests lock").push(req);
+        let gate = if i == 0 { r.gate.clone() } else { None };
+        let delay = r.delay;
+        futures::stream::once(async move {
+            if let Some(g) = gate {
+                tokio::time::timeout(Duration::from_secs(5), g.wait())
+                    .await
+                    .expect("both children must run concurrently");
+            }
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            futures::stream::iter(items)
+        })
+        .flatten()
+        .boxed()
+    })
+}
+
+fn def(name: &str, marker: &str) -> AgentDefinition {
+    AgentDefinition {
+        name: name.into(),
+        description: format!("{name} agent"),
+        system_prompt: marker.into(),
+        ..AgentDefinition::default()
+    }
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "noruma-agentcore-sub-{tag}-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir scratch");
+    dir
+}
+
+fn opts(routes: &Arc<Vec<Route>>, agents: Vec<AgentDefinition>, tag: &str) -> Options {
+    Options {
+        tools: Some(Vec::new()),
+        disable_background_tasks: true,
+        permission_mode: mode::BYPASS.to_owned(),
+        deps: QueryDeps {
+            call_model: Some(routed(routes)),
+            ..QueryDeps::default()
+        },
+        subagents: Some(SubagentOptions {
+            agents,
+            artifacts_dir: scratch(tag),
+            ..SubagentOptions::default()
+        }),
+        ..Options::default()
+    }
+}
+
+async fn go(o: Options) -> String {
+    let (text, err) = run(&Ctx::background(), o, "go").await;
+    assert!(err.is_none(), "run failed: {err:?}");
+    text
+}
+
+#[tokio::test]
+async fn foreground_tasks_run_in_parallel() {
+    let gate = Arc::new(Barrier::new(2));
+    let routes = Arc::new(vec![
+        route(
+            "",
+            vec![
+                tool_turn(
+                    "c1",
+                    "Agent",
+                    r#"{"tasks":[{"agent":"scout","task":"look"},{"agent":"rev","task":"review"}]}"#,
+                ),
+                text_turn("done"),
+            ],
+        ),
+        Route {
+            gate: Some(Arc::clone(&gate)),
+            ..route("ROLE-SCOUT", vec![text_turn("scout found it")])
+        },
+        Route {
+            gate: Some(gate),
+            ..route("ROLE-REV", vec![text_turn("rev approves")])
+        },
+    ]);
+    let o = opts(
+        &routes,
+        vec![def("scout", "ROLE-SCOUT"), def("rev", "ROLE-REV")],
+        "parallel",
+    );
+    assert_eq!(go(o).await, "done");
+    let result = routes[0].text(1);
+    assert_eq!(result.matches("<agent id=").count(), 2, "{result}");
+    assert_eq!(
+        result.matches("status=\"completed\"").count(),
+        2,
+        "{result}"
+    );
+    assert!(
+        result.contains("<agent id=\"scout-1\" agent=\"scout\""),
+        "{result}"
+    );
+    assert!(result.contains("scout found it") && result.contains("rev approves"));
+}
+
+#[tokio::test]
+async fn child_tools_follow_allowlist_and_depth() {
+    let routes = Arc::new(vec![
+        route(
+            "",
+            vec![
+                tool_turn(
+                    "c1",
+                    "Agent",
+                    r#"{"tasks":[{"agent":"reader","task":"t"}]}"#,
+                ),
+                text_turn("done"),
+            ],
+        ),
+        route("ROLE-READER", vec![text_turn("ok")]),
+    ]);
+    let mut o = opts(
+        &routes,
+        vec![AgentDefinition {
+            tools: vec!["Read".into(), "task".into()],
+            ..def("reader", "ROLE-READER")
+        }],
+        "allowlist",
+    );
+    o.tools = None;
+    if let Some(sa) = &mut o.subagents {
+        sa.max_depth = 1;
+    }
+    go(o).await;
+    assert_eq!(routes[1].tool_names(0), ["Read", "SendMessage"]);
+    assert!(routes[0].tool_names(0).contains(&"Bash".to_owned()));
+}
+
+#[tokio::test]
+async fn background_agent_holds_the_stop() {
+    let routes = Arc::new(vec![
+        route(
+            "",
+            vec![
+                tool_turn(
+                    "c1",
+                    "Agent",
+                    r#"{"tasks":[{"agent":"scout","task":"slow work"}],"run_in_background":true}"#,
+                ),
+                text_turn("waiting"),
+                text_turn("final"),
+            ],
+        ),
+        Route {
+            delay: Some(Duration::from_millis(300)),
+            ..route("ROLE-SCOUT", vec![text_turn("bg result")])
+        },
+    ]);
+    let mut o = opts(&routes, vec![def("scout", "ROLE-SCOUT")], "background");
+    o.disable_background_tasks = false;
+    assert_eq!(go(o).await, "final");
+    assert_eq!(routes[0].calls(), 3);
+    assert!(
+        routes[0]
+            .text(1)
+            .contains("Started 1 background agent(s): scout-1 (scout)")
+    );
+    let third = routes[0].text(2);
+    assert!(
+        third.contains("<task-type>agent</task-type>") && third.contains("bg result"),
+        "{third}"
+    );
+}
+
+#[tokio::test]
+async fn send_message_resumes_idle_agent() {
+    let routes = Arc::new(vec![
+        route(
+            "",
+            vec![
+                tool_turn(
+                    "c1",
+                    "Agent",
+                    r#"{"tasks":[{"agent":"scout","task":"t","name":"Scout"}]}"#,
+                ),
+                tool_turn("c2", "SendMessage", r#"{"to":"Scout","message":"more"}"#),
+                tool_turn("c3", "SendMessage", r#"{"to":"ghost","message":"x"}"#),
+                text_turn("done"),
+            ],
+        ),
+        route("ROLE-SCOUT", vec![text_turn("first"), text_turn("second")]),
+    ]);
+    go(opts(&routes, vec![def("scout", "ROLE-SCOUT")], "resume")).await;
+    assert!(
+        routes[1]
+            .text(1)
+            .contains("<message from=\"main\">\nmore\n</message>")
+    );
+    let resumed = routes[0].text(2);
+    assert!(
+        resumed.contains("<agent id=\"Scout\"") && resumed.contains("second"),
+        "{resumed}"
+    );
+    assert!(
+        routes[0]
+            .text(3)
+            .contains("Error: unknown agent \"ghost\"; known: Scout")
+    );
+}
+
+#[tokio::test]
+async fn structured_output_and_missing_submit() {
+    let schema = r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#;
+    let routes = Arc::new(vec![
+        route(
+            "",
+            vec![
+                tool_turn(
+                    "c1",
+                    "Agent",
+                    &format!(
+                        r#"{{"tasks":[{{"agent":"a","task":"x","output_schema":{schema}}},{{"agent":"b","task":"y","output_schema":{schema}}}]}}"#
+                    ),
+                ),
+                text_turn("fin"),
+            ],
+        ),
+        route(
+            "ROLE-A",
+            vec![
+                tool_turn("s1", "SubmitResult", r#"{"data":{"ok":true}}"#),
+                text_turn("submitted"),
+            ],
+        ),
+        route("ROLE-B", vec![text_turn("no submit")]),
+    ]);
+    go(opts(
+        &routes,
+        vec![def("a", "ROLE-A"), def("b", "ROLE-B")],
+        "structured",
+    ))
+    .await;
+    assert_eq!(routes[1].calls(), 2);
+    assert_eq!(routes[2].calls(), 4, "one run plus three reminders");
+    assert!(routes[1].tool_names(0).contains(&"SubmitResult".to_owned()));
+    let result = routes[0].text(1);
+    assert!(result.contains("{\n  \"ok\": true\n}"), "{result}");
+    assert!(
+        result.contains(
+            "SYSTEM WARNING: Subagent exited without calling SubmitResult after 3 reminders.\n\nno submit"
+        ),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+async fn child_writes_a_transcript_sidechain() {
+    let dir = scratch("transcript");
+    let routes = Arc::new(vec![
+        route(
+            "",
+            vec![
+                tool_turn("c1", "Agent", r#"{"tasks":[{"agent":"scout","task":"t"}]}"#),
+                text_turn("done"),
+            ],
+        ),
+        route("ROLE-SCOUT", vec![text_turn("scout reply")]),
+    ]);
+    let mut o = opts(&routes, vec![def("scout", "ROLE-SCOUT")], "transcript-art");
+    o.transcript = Some(new_store(&dir));
+    o.session_id = "sess".into();
+    go(o).await;
+    let side = std::fs::read_to_string(dir.join("sess/subagents/agent-scout-1.jsonl"))
+        .expect("the child's sidechain exists");
+    assert!(side.contains("scout reply"));
+    let main = std::fs::read_to_string(dir.join("sess.jsonl")).expect("main transcript");
+    assert!(!main.contains("ROLE-SCOUT") && main.contains("<agent id=\\\"scout-1\\\""));
+}
+
+#[tokio::test]
+async fn plan_mode_spawns_only_read_only_agents() {
+    let routes = Arc::new(vec![
+        route(
+            "",
+            vec![
+                tool_turn(
+                    "c1",
+                    "Agent",
+                    r#"{"tasks":[{"agent":"writer","task":"t"}]}"#,
+                ),
+                tool_turn(
+                    "c2",
+                    "Agent",
+                    r#"{"tasks":[{"agent":"reader","task":"r"},{"agent":"planner","task":"p"}]}"#,
+                ),
+                text_turn("done"),
+            ],
+        ),
+        route("ROLE-WRITER", vec![text_turn("wrote")]),
+        route("ROLE-READER", vec![text_turn("read")]),
+        route(
+            "ROLE-PLANNER",
+            vec![
+                tool_turn("b1", "Bash", r#"{"command":"touch x"}"#),
+                text_turn("planned"),
+            ],
+        ),
+    ]);
+    let mut o = opts(
+        &routes,
+        vec![
+            def("writer", "ROLE-WRITER"),
+            AgentDefinition {
+                tools: vec!["Read".into(), "Grep".into()],
+                ..def("reader", "ROLE-READER")
+            },
+            AgentDefinition {
+                permission_mode: mode::PLAN.into(),
+                ..def("planner", "ROLE-PLANNER")
+            },
+        ],
+        "plan",
+    );
+    o.tools = None;
+    o.permission_mode = mode::PLAN.into();
+    go(o).await;
+    assert!(routes[0].text(1).contains("Tool call was not permitted"));
+    assert_eq!(routes[1].calls(), 0);
+    let second = routes[0].text(2);
+    assert_eq!(
+        second.matches("status=\"completed\"").count(),
+        2,
+        "{second}"
+    );
+    assert!(
+        routes[3]
+            .text(1)
+            .contains("plan mode permits read-only tools only")
+    );
+}
+
+struct Counting(AtomicUsize);
+
+impl Provider for Counting {
+    fn stream(&self, _: &Ctx, _: CompletionRequest) -> BoxStream<StreamEvent> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        futures::stream::iter(text_turn("from fast").into_iter().map(Ok)).boxed()
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _: &'a Ctx,
+        _: CompletionRequest,
+    ) -> BoxFuture<'a, Result<Completion, Error>> {
+        Box::pin(async { Err("not used".into()) })
+    }
+}
+
+#[tokio::test]
+async fn model_override_uses_the_named_provider() {
+    let routes = Arc::new(vec![
+        route(
+            "",
+            vec![
+                tool_turn(
+                    "c1",
+                    "Agent",
+                    r#"{"tasks":[{"agent":"scout","task":"t","model":"fast"}]}"#,
+                ),
+                text_turn("done"),
+            ],
+        ),
+        route("ROLE-SCOUT", vec![text_turn("default model")]),
+    ]);
+    let fast = Arc::new(Counting(AtomicUsize::new(0)));
+    let mut o = opts(&routes, vec![def("scout", "ROLE-SCOUT")], "model");
+    if let Some(sa) = &mut o.subagents {
+        sa.models = HashMap::from([("fast".to_owned(), Arc::clone(&fast) as Arc<dyn Provider>)]);
+    }
+    go(o).await;
+    assert_eq!(fast.0.load(Ordering::SeqCst), 1);
+    assert_eq!((routes[0].calls(), routes[1].calls()), (2, 0));
+    assert!(routes[0].text(1).contains("from fast"));
+}
+
+#[tokio::test]
+async fn subagent_start_hook_fires() {
+    let fired: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut reg = Registry::new();
+    let seen = Arc::clone(&fired);
+    reg.on(
+        hook::SUBAGENT_START,
+        hook::func(move |_ctx, ev| {
+            seen.lock().expect("hook lock").push(ev.agent_type.clone());
+            Box::pin(async { HookResult::default() })
+        }),
+    );
+    let routes = Arc::new(vec![
+        route(
+            "",
+            vec![
+                tool_turn("c1", "Agent", r#"{"tasks":[{"agent":"scout","task":"t"}]}"#),
+                text_turn("done"),
+            ],
+        ),
+        route("ROLE-SCOUT", vec![text_turn("ok")]),
+    ]);
+    let mut o = opts(&routes, vec![def("scout", "ROLE-SCOUT")], "hooks");
+    o.hooks = Some(Arc::new(reg));
+    go(o).await;
+    assert_eq!(*fired.lock().expect("hook lock"), ["scout"]);
+}
+
+#[tokio::test]
+async fn coordinator_runs_workers_in_order() {
+    let echo: CallModelFn = Arc::new(|_ctx, req| {
+        let last = req.messages.last().map(|m| m.text()).unwrap_or_default();
+        futures::stream::iter(text_turn(&format!("did {last}")).into_iter().map(Ok)).boxed()
+    });
+    let o = Options {
+        tools: Some(Vec::new()),
+        disable_background_tasks: true,
+        deps: QueryDeps {
+            call_model: Some(echo),
+            ..QueryDeps::default()
+        },
+        ..Options::default()
+    };
+    let cfg = CoordinatorConfig {
+        max_parallel: 2,
+        ..CoordinatorConfig::default()
+    };
+    let tasks = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+    let out = run_parallel(&Ctx::background(), &o, &cfg, tasks).await;
+    let got: Vec<(&str, &str)> = out
+        .iter()
+        .map(|r| (r.task.as_str(), r.output.as_str()))
+        .collect();
+    assert_eq!(got, [("a", "did a"), ("b", "did b"), ("c", "did c")]);
+    assert!(out.iter().all(|r| r.err.is_none()));
+
+    let mut o = Options::default();
+    cfg.apply(&mut o);
+    let sa = o.subagents.expect("apply enables subagents");
+    assert_eq!(
+        (
+            sa.agents.len(),
+            sa.agents[0].name.as_str(),
+            sa.default_agent.as_str()
+        ),
+        (1, "worker", "worker")
+    );
+    assert!(o.append_system_prompt[0].contains("Coordinator mode"));
+}

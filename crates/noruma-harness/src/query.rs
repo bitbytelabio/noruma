@@ -42,14 +42,16 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 use super::event::{
-    CONTINUE_MAX_OUTPUT_TOKENS_ESCALATE, CONTINUE_MAX_OUTPUT_TOKENS_RECOVERY, CONTINUE_NEXT_TURN,
-    CONTINUE_REACTIVE_COMPACT_RETRY, CONTINUE_STOP_HOOK_BLOCKING, CONTINUE_TASK_NOTIFICATION,
-    CONTINUE_TOKEN_BUDGET, CONTINUE_TTSR_PROSE, CONTINUE_TTSR_RETRY, ContinueReason, Event,
-    KIND_RESULT, KIND_TEXT, KIND_THINKING, KIND_TOOL_USE, KIND_TTSR, KIND_USAGE,
-    REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS, REASON_COMPLETED, REASON_MAX_TURNS,
-    REASON_MODEL_ERROR, REASON_PROMPT_TOO_LONG, REASON_STOP_HOOK_PREVENTED, REASON_TIMEOUT,
-    Terminal, TerminalReason, TtsrAction, TtsrEvent, TtsrRuleInfo,
+    CONTINUE_INBOX_MESSAGE, CONTINUE_MAX_OUTPUT_TOKENS_ESCALATE,
+    CONTINUE_MAX_OUTPUT_TOKENS_RECOVERY, CONTINUE_NEXT_TURN, CONTINUE_REACTIVE_COMPACT_RETRY,
+    CONTINUE_STOP_HOOK_BLOCKING, CONTINUE_TASK_NOTIFICATION, CONTINUE_TOKEN_BUDGET,
+    CONTINUE_TTSR_PROSE, CONTINUE_TTSR_RETRY, ContinueReason, Event, KIND_RESULT, KIND_TEXT,
+    KIND_THINKING, KIND_TOOL_USE, KIND_TTSR, KIND_USAGE, REASON_ABORTED_STREAMING,
+    REASON_ABORTED_TOOLS, REASON_COMPLETED, REASON_MAX_TURNS, REASON_MODEL_ERROR,
+    REASON_PROMPT_TOO_LONG, REASON_STOP_HOOK_PREVENTED, REASON_TIMEOUT, Terminal, TerminalReason,
+    TtsrAction, TtsrEvent, TtsrRuleInfo,
 };
+use super::inbox::Inbox;
 use super::streaming::StreamExec;
 use super::untrusted::with_untrusted_note;
 
@@ -131,6 +133,10 @@ pub struct QueryInput {
     pub escalate_max_tokens: bool,
     /// `Settlement`: the wrap-up phase run when a budget is hit.
     pub settlement: Option<Settlement>,
+    /// Messages from other agents, injected at turn boundaries.
+    pub inbox: Option<Arc<Inbox>>,
+    /// Per-request reasoning effort (`""` = provider default).
+    pub reasoning_effort: String,
 }
 
 /// `Settlement`: the wrap-up phase run when `MaxTurns` or `MaxDuration` is hit.
@@ -691,6 +697,44 @@ impl Loop {
         true
     }
 
+    /// Pushes queued inbox messages as one user message; `true` when there were any.
+    fn inject_inbox(&mut self) -> bool {
+        let Some(inbox) = &self.sh.input.inbox else {
+            return false;
+        };
+        let msgs = inbox.drain();
+        if msgs.is_empty() {
+            return false;
+        }
+        self.push(user_text(msgs.join("\n\n")), Usage::default());
+        true
+    }
+
+    /// Holds a tool-less stop while stop-holding background tasks (subagents) run: waits for a
+    /// completion notification or an inbox message and injects it. `false` when nothing holds
+    /// the stop, or when the wait ended (tool context done) with nothing to inject.
+    async fn await_background(&mut self) -> bool {
+        let sh = Arc::clone(&self.sh);
+        let Some(tasks) = &sh.input.tasks else {
+            return false;
+        };
+        if !tasks.has_running_holders() {
+            return false;
+        }
+        let ctx = sh.tool_ctx();
+        let inbox = async {
+            match &sh.input.inbox {
+                Some(i) => i.wait_nonempty().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = tasks.wait_for_activity(&ctx, None, true) => {}
+            () = inbox => {}
+        }
+        self.inject_inbox() | self.inject_task_notifications()
+    }
+
     fn record_new_boundary(&mut self) {
         let Some(rec) = &self.sh.input.recorder else {
             return;
@@ -957,7 +1001,17 @@ impl Loop {
                     }
                 }
                 self.stop_hook_active = false;
+                if self.inject_inbox() {
+                    self.notify_ttsr_turn_end();
+                    self.last_continue = CONTINUE_INBOX_MESSAGE.into();
+                    continue;
+                }
                 if self.inject_task_notifications() {
+                    self.notify_ttsr_turn_end();
+                    self.last_continue = CONTINUE_TASK_NOTIFICATION.into();
+                    continue;
+                }
+                if self.await_background().await {
                     self.notify_ttsr_turn_end();
                     self.last_continue = CONTINUE_TASK_NOTIFICATION.into();
                     continue;
@@ -979,6 +1033,7 @@ impl Loop {
             for em in turn.exec.extra_messages() {
                 self.push(em, Usage::default());
             }
+            self.inject_inbox();
             let mut deferred_prose_names = Vec::new();
             if self.ctx_err().is_none()
                 && !turn.aborted
@@ -1224,6 +1279,7 @@ impl Loop {
             tools: schemas.to_vec(),
             max_tokens: self.max_tokens(),
             temperature: i.temperature,
+            reasoning_effort: i.reasoning_effort.clone(),
             ..CompletionRequest::default()
         };
         if i.non_streaming {

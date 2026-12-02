@@ -2257,6 +2257,7 @@ dependencies = [
  "noruma-permission",
  "noruma-plan",
  "noruma-skill",
+ "noruma-subagent",
  "noruma-tool",
  "noruma-transcript",
  "noruma-ttsr",
@@ -2278,6 +2279,7 @@ dependencies = [
  "noruma-permission",
  "noruma-plan",
  "noruma-skill",
+ "noruma-subagent",
  "noruma-tool",
  "noruma-transcript",
  "noruma-ttsr",
@@ -2538,6 +2540,24 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+]
+
+[[package]]
+name = "noruma-subagent"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "futures",
+ "noruma-harness",
+ "noruma-llm",
+ "noruma-permission",
+ "noruma-tool",
+ "serde",
+ "serde_json",
+ "serde_norway",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

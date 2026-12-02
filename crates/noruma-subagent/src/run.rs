@@ -1,0 +1,563 @@
+//! Running one agent: permits, isolation, output file, child creation, structured-output
+//! reminders, classification, report rendering, and background launch.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::future::Future;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use noruma_harness::Inbox;
+use noruma_harness::event::{
+    REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS, REASON_BLOCKING_LIMIT, REASON_COMPLETED,
+    REASON_IMAGE_ERROR, REASON_MODEL_ERROR, REASON_PROMPT_TOO_LONG,
+};
+use noruma_llm::Provider;
+use noruma_llm::context::Ctx;
+use noruma_llm::types::Usage;
+use noruma_tool::schema::Schema;
+use noruma_tool::task::{ExternalSpec, KIND_AGENT, Manager};
+use noruma_tool::tool::{EmitFn, ProgressInfo};
+
+use super::definition::AgentDefinition;
+use super::isolation::{self, Worktree};
+use super::prompts::{
+    ChildPrompt, MISSING_SUBMIT_WARNING, SCHEMA_OVERRIDE_WARNING, child_system_prompt,
+    submit_reminder,
+};
+use super::registry::AgentStatus;
+use super::runtime::{AgentTree, ChildOutcome, ChildSession, ChildSpec, Subagents, ToolObserver};
+use super::submit::{SubmitSlot, Submitted};
+
+/// Reminders sent to a child that ends without calling `SubmitResult`.
+const MAX_SUBMIT_REMINDERS: u32 = 3;
+
+/// Outcome of one agent run, as reported to the spawning model.
+#[derive(Clone, Debug)]
+pub(crate) struct AgentReport {
+    pub id: String,
+    pub agent: String,
+    pub status: AgentStatus,
+    pub reason: String,
+    pub turns: i64,
+    pub usage: Usage,
+    pub output_path: String,
+    pub text: String,
+    pub isolation_note: String,
+}
+
+impl AgentReport {
+    /// `completed`, `failed` or `cancelled`.
+    pub fn status_word(&self) -> &'static str {
+        match self.status {
+            AgentStatus::Failed => "failed",
+            AgentStatus::Cancelled => "cancelled",
+            _ => "completed",
+        }
+    }
+
+    pub fn ok(&self) -> bool {
+        matches!(self.status, AgentStatus::Idle | AgentStatus::Done)
+    }
+
+    /// The `<agent …>` block, the text cut to `max_chars` characters.
+    pub fn render(&self, max_chars: usize) -> String {
+        let mut b = format!(
+            "<agent id=\"{}\" agent=\"{}\" status=\"{}\"",
+            self.id,
+            self.agent,
+            self.status_word()
+        );
+        if !self.ok() {
+            let _ = write!(b, " reason=\"{}\"", self.reason);
+        }
+        let _ = writeln!(
+            b,
+            " resumable=\"{}\" turns=\"{}\" tokens_in=\"{}\" tokens_out=\"{}\" output=\"{}\">",
+            self.status == AgentStatus::Idle,
+            self.turns,
+            self.usage.input_tokens,
+            self.usage.output_tokens,
+            self.output_path
+        );
+        b.push_str(&truncate(&self.text, max_chars, &self.output_path));
+        b.push('\n');
+        if !self.isolation_note.is_empty() {
+            b.push_str(&self.isolation_note);
+            b.push('\n');
+        }
+        b.push_str("</agent>");
+        b
+    }
+
+    /// The completion notification summary.
+    pub fn summary(&self) -> String {
+        format!(
+            "Agent {} ({}) {} after {} turns. Result:\n{}",
+            self.id,
+            self.agent,
+            self.status_word(),
+            self.turns,
+            truncate(&self.text, 2000, &self.output_path)
+        )
+    }
+}
+
+/// The first `max` characters of `s`, with a pointer to the full output when cut.
+pub(crate) fn truncate(s: &str, max: usize, path: &str) -> String {
+    match s.char_indices().nth(max) {
+        None => s.to_owned(),
+        Some((i, _)) => format!("{}\n…[truncated; full output: {path}]", &s[..i]),
+    }
+}
+
+/// A resolved new agent run.
+pub(crate) struct Launch {
+    pub id: String,
+    pub def: AgentDefinition,
+    pub task: String,
+    pub context: String,
+    pub provider: Option<Arc<dyn Provider>>,
+    pub effort: String,
+    pub permission_mode: String,
+    pub schema: Option<Schema>,
+    pub isolated: bool,
+    pub inbox: Arc<Inbox>,
+    /// The spawning call's working directory (isolation source).
+    pub working_dir: String,
+    /// Foreground progress callback.
+    pub emit: Option<EmitFn>,
+}
+
+/// The agent's output file.
+pub(crate) fn output_file(tree: &AgentTree, id: &str) -> PathBuf {
+    tree.artifacts_dir.join(format!("{id}.md"))
+}
+
+fn early(id: &str, agent: &str, status: AgentStatus, reason: &str, text: String) -> AgentReport {
+    AgentReport {
+        id: id.to_owned(),
+        agent: agent.to_owned(),
+        status,
+        reason: reason.to_owned(),
+        turns: 0,
+        usage: Usage::default(),
+        output_path: String::new(),
+        text,
+        isolation_note: String::new(),
+    }
+}
+
+/// Runs a new agent to completion and records it in the registry.
+pub(crate) async fn run_one(sa: &Subagents, tree: &AgentTree, ctx: &Ctx, l: Launch) -> AgentReport {
+    let finish_early = |r: AgentReport| {
+        let outcome = ChildOutcome {
+            reason: r.reason.clone(),
+            error: (r.status == AgentStatus::Failed).then(|| r.text.clone()),
+            ..ChildOutcome::default()
+        };
+        tree.registry.finish(&r.id, r.status, &outcome, None);
+        r
+    };
+    let name = l.def.name.clone();
+    let permit = tokio::select! {
+        p = sa.permits.acquire() => p.ok(),
+        () = ctx.done() => None,
+    };
+    if permit.is_none() || ctx.err().is_some() {
+        return finish_early(early(
+            &l.id,
+            &name,
+            AgentStatus::Cancelled,
+            "cancelled",
+            "cancelled before start".into(),
+        ));
+    }
+    let worktree = if l.isolated {
+        let iso = tree.opts.isolation.clone().unwrap_or_default();
+        let sid = if tree.root_session_id.is_empty() {
+            "noruma"
+        } else {
+            &tree.root_session_id
+        };
+        match isolation::setup(&iso, Path::new(&l.working_dir), &format!("{sid}-{}", l.id)).await {
+            Ok(wt) => Some(wt),
+            Err(e) => {
+                return finish_early(early(
+                    &l.id,
+                    &name,
+                    AgentStatus::Failed,
+                    "error",
+                    format!("isolation setup failed: {e}"),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let log = start_log(tree, &l.id, &name, &l.task);
+    let output_path = log
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    tree.registry
+        .update(&l.id, |i| i.output_path.clone_from(&output_path));
+    let slot = l.schema.clone().map(SubmitSlot::new);
+    let system_prompt = child_system_prompt(
+        tree,
+        &ChildPrompt {
+            def: &l.def,
+            context: &l.context,
+            id: &l.id,
+            owner: &sa.owner,
+            worktree: worktree.as_ref().map(|w| w.dir.as_path()),
+            schema: l.schema.as_ref(),
+        },
+    );
+    let max_turns = if l.def.max_turns > 0 {
+        l.def.max_turns
+    } else {
+        tree.opts.max_turns
+    };
+    let spec = ChildSpec {
+        agent_id: l.id.clone(),
+        definition: l.def.clone(),
+        system_prompt,
+        provider: l.provider,
+        reasoning_effort: l.effort,
+        working_dir: worktree
+            .as_ref()
+            .map(|w| w.child_cwd.to_string_lossy().into_owned()),
+        permission_mode: l.permission_mode,
+        max_turns,
+        max_duration: tree.opts.max_duration,
+        depth: sa.depth + 1,
+        inbox: l.inbox,
+        submit: slot.clone(),
+        transcript_session_id: tree.root_session_id.clone(),
+    };
+    let session = match sa.factory.create(ctx, spec).await {
+        Ok(s) => s,
+        Err(e) => {
+            if let Some(wt) = &worktree {
+                isolation::cleanup(wt).await;
+            }
+            let mut r = early(&l.id, &name, AgentStatus::Failed, "error", e);
+            r.output_path.clone_from(&output_path);
+            write_result(log.as_deref(), &r);
+            return finish_early(r);
+        }
+    };
+    drive(
+        tree,
+        ctx,
+        Drive {
+            id: l.id,
+            agent: name,
+            session,
+            input: l.task,
+            slot,
+            worktree,
+            log,
+            emit: l.emit,
+        },
+    )
+    .await
+}
+
+/// A run of an existing session.
+pub(crate) struct Drive {
+    pub id: String,
+    pub agent: String,
+    pub session: Box<dyn ChildSession>,
+    pub input: String,
+    pub slot: Option<Arc<SubmitSlot>>,
+    pub worktree: Option<Worktree>,
+    pub log: Option<PathBuf>,
+    pub emit: Option<EmitFn>,
+}
+
+/// Runs `d.input` on `d.session`, classifies the outcome, writes the output file and records
+/// the run in the registry.
+pub(crate) async fn drive(tree: &AgentTree, ctx: &Ctx, mut d: Drive) -> AgentReport {
+    let observer = observer(d.log.clone(), d.emit.clone(), &d.id);
+    let mut outcome = d.session.run(ctx, d.input, Arc::clone(&observer)).await;
+    if let Some(slot) = &d.slot {
+        let mut n = 0;
+        while n < MAX_SUBMIT_REMINDERS
+            && !slot.is_filled()
+            && outcome.reason == REASON_COMPLETED
+            && outcome.error.is_none()
+            && ctx.err().is_none()
+        {
+            n += 1;
+            let more = d
+                .session
+                .run(ctx, submit_reminder(n), Arc::clone(&observer))
+                .await;
+            outcome.usage.add(more.usage);
+            outcome.turns = outcome.turns.wrapping_add(more.turns);
+            outcome.text = more.text;
+            outcome.reason = more.reason;
+            outcome.error = more.error;
+        }
+    }
+    let submitted = d.slot.as_ref().and_then(|s| s.take());
+    let status = classify(ctx, &outcome, submitted.as_ref(), d.worktree.is_some());
+    let mut note = String::new();
+    if let Some(wt) = &d.worktree {
+        let apply = tree.opts.isolation.as_ref().is_none_or(|i| i.apply);
+        let patch = tree.artifacts_dir.join(format!("{}.patch", d.id));
+        note = isolation::finalize(wt, apply, status == AgentStatus::Done, &patch).await;
+        isolation::cleanup(wt).await;
+    }
+    let text = result_text(&outcome, status, d.slot.is_some(), submitted.as_ref());
+    let report = AgentReport {
+        id: d.id.clone(),
+        agent: d.agent,
+        status,
+        reason: if outcome.reason.is_empty() {
+            status.as_str().to_owned()
+        } else {
+            outcome.reason.clone()
+        },
+        turns: outcome.turns,
+        usage: outcome.usage,
+        output_path: d
+            .log
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        text,
+        isolation_note: note,
+    };
+    write_result(d.log.as_deref(), &report);
+    if let (Some(log), Some(Submitted::Data { data, .. })) = (&d.log, &submitted) {
+        let json = log.with_extension("json");
+        if let Err(e) = fs::write(&json, serde_json::to_vec_pretty(data).unwrap_or_default()) {
+            tracing::warn!("subagent: write {}: {e}", json.display());
+        }
+    }
+    tree.registry
+        .finish(&d.id, status, &outcome, Some(d.session));
+    report
+}
+
+fn classify(
+    ctx: &Ctx,
+    o: &ChildOutcome,
+    submitted: Option<&Submitted>,
+    isolated: bool,
+) -> AgentStatus {
+    if ctx.err().is_some()
+        || o.reason == REASON_ABORTED_STREAMING
+        || o.reason == REASON_ABORTED_TOOLS
+    {
+        return AgentStatus::Cancelled;
+    }
+    if o.error.is_some()
+        || [
+            REASON_MODEL_ERROR,
+            REASON_PROMPT_TOO_LONG,
+            REASON_BLOCKING_LIMIT,
+            REASON_IMAGE_ERROR,
+        ]
+        .contains(&o.reason.as_str())
+        || matches!(submitted, Some(Submitted::Error(_)))
+    {
+        return AgentStatus::Failed;
+    }
+    if isolated {
+        AgentStatus::Done
+    } else {
+        AgentStatus::Idle
+    }
+}
+
+fn result_text(
+    o: &ChildOutcome,
+    status: AgentStatus,
+    has_schema: bool,
+    submitted: Option<&Submitted>,
+) -> String {
+    let mut text = match submitted {
+        Some(Submitted::Data {
+            data,
+            schema_overridden,
+        }) => {
+            let pretty = serde_json::to_string_pretty(data).unwrap_or_default();
+            if *schema_overridden {
+                format!("{SCHEMA_OVERRIDE_WARNING}\n\n{pretty}")
+            } else {
+                pretty
+            }
+        }
+        Some(Submitted::Error(e)) => format!("Blocked: {e}"),
+        None if has_schema && status != AgentStatus::Cancelled => {
+            format!("{MISSING_SUBMIT_WARNING}\n\n{}", o.text)
+        }
+        None => o.text.clone(),
+    };
+    if status == AgentStatus::Cancelled {
+        let partial = text.trim();
+        text = if partial.is_empty() {
+            format!("[cancelled after {} turns]", o.turns)
+        } else {
+            format!("[cancelled after {} turns]\n{partial}", o.turns)
+        };
+    }
+    if let Some(e) = &o.error {
+        if text.trim().is_empty() {
+            text = format!("Error: {e}");
+        } else {
+            let _ = write!(text, "\n\nError: {e}");
+        }
+    }
+    if text.trim().is_empty() {
+        "(no output)".into()
+    } else {
+        text
+    }
+}
+
+/// Reports each tool a child calls to its output file and the foreground progress callback.
+fn observer(log: Option<PathBuf>, emit: Option<EmitFn>, id: &str) -> ToolObserver {
+    let id = id.to_owned();
+    Arc::new(move |tool: &str| {
+        if let Some(path) = &log {
+            let appended = fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .and_then(|mut f| writeln!(f, "- {tool}"));
+            if let Err(e) = appended {
+                tracing::warn!("subagent: append {}: {e}", path.display());
+            }
+        }
+        if let Some(emit) = &emit {
+            emit(ProgressInfo {
+                message: format!("{id}: {tool}"),
+            });
+        }
+    })
+}
+
+/// Writes the running header of `{id}.md`; `None` when it cannot be written.
+fn start_log(tree: &AgentTree, id: &str, agent: &str, task: &str) -> Option<PathBuf> {
+    let path = output_file(tree, id);
+    let written = fs::create_dir_all(&tree.artifacts_dir).and_then(|()| {
+        fs::write(
+            &path,
+            format!("# Agent {id} ({agent})\nstatus: running\n\n## Task\n{task}\n\n## Activity\n"),
+        )
+    });
+    match written {
+        Ok(()) => Some(path),
+        Err(e) => {
+            tracing::warn!("subagent: write {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+/// Appends a resumed run's message to `{id}.md` and marks it running again.
+pub(crate) fn resume_log(path: &str, message: &str) -> Option<PathBuf> {
+    if path.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(path);
+    let body = fs::read_to_string(&path).ok()?;
+    let mut body = set_status(&body, "running");
+    let _ = write!(body, "\n## Message\n{message}\n\n## Activity\n");
+    match fs::write(&path, body) {
+        Ok(()) => Some(path),
+        Err(e) => {
+            tracing::warn!("subagent: write {}: {e}", path.display());
+            None
+        }
+    }
+}
+
+fn set_status(body: &str, word: &str) -> String {
+    let mut out = String::with_capacity(body.len() + 16);
+    let mut done = false;
+    for line in body.split_inclusive('\n') {
+        if !done && line.starts_with("status: ") {
+            let _ = writeln!(out, "status: {word}");
+            done = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn write_result(log: Option<&Path>, r: &AgentReport) {
+    let Some(path) = log else {
+        return;
+    };
+    let body = fs::read_to_string(path).unwrap_or_default();
+    let mut body = set_status(&body, r.status_word());
+    let _ = write!(body, "\n## Result\n{}\n", r.text);
+    if !r.isolation_note.is_empty() {
+        let _ = writeln!(body, "\n{}", r.isolation_note);
+    }
+    if let Err(e) = fs::write(path, body) {
+        tracing::warn!("subagent: write {}: {e}", path.display());
+    }
+}
+
+/// Registers `id` as a background task and runs `work` on a detached task; the agent's
+/// completion becomes a `<task-notification>`.
+pub(crate) fn spawn_background<F, Fut>(
+    tasks: &Manager,
+    tree: &AgentTree,
+    id: &str,
+    command: String,
+    description: String,
+    work: F,
+) -> Result<(), String>
+where
+    F: FnOnce(Ctx) -> Fut,
+    Fut: Future<Output = AgentReport> + Send + 'static,
+{
+    let (cctx, cancel) = tasks.root_ctx().with_cancel();
+    let ext = tasks.register_external(ExternalSpec {
+        id: id.to_owned(),
+        kind: KIND_AGENT.into(),
+        command,
+        description,
+        output_path: output_file(tree, id).to_string_lossy().into_owned(),
+        cancel: Some(cancel.clone()),
+        hold_stop: true,
+    })?;
+    tree.registry.set_cancel(id, cancel);
+    let fut = work(cctx);
+    tokio::spawn(async move {
+        let report = fut.await;
+        ext.finish(report.ok(), &report.summary());
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_on_char_boundary() {
+        assert_eq!(truncate("héllo", 10, "/p"), "héllo");
+        assert_eq!(
+            truncate("héllo", 2, "/p"),
+            "hé\n…[truncated; full output: /p]"
+        );
+    }
+
+    #[test]
+    fn replaces_status_line() {
+        assert_eq!(
+            set_status("# A\nstatus: running\n\nstatus: x\n", "failed"),
+            "# A\nstatus: failed\n\nstatus: x\n"
+        );
+    }
+}

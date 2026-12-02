@@ -1,0 +1,27 @@
+[package]
+name = "noruma-subagent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Subagents, agent definitions, and multi-agent tools for noruma"
+
+[dependencies]
+dirs.workspace = true
+futures.workspace = true
+noruma-harness.workspace = true
+noruma-llm.workspace = true
+noruma-permission.workspace = true
+noruma-tool.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,329 @@
+//! [`AgentDefinition`]: a named subagent role, parsed from a Markdown file with YAML frontmatter.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+/// Which agents a definition may spawn through the `Agent` tool.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Spawns {
+    /// No `Agent` tool.
+    #[default]
+    None,
+    /// Any agent.
+    All,
+    /// Only these agent names.
+    Only(Vec<String>),
+}
+
+impl Spawns {
+    /// Whether `agent` may be spawned.
+    pub fn allows(&self, agent: &str) -> bool {
+        match self {
+            Spawns::None => false,
+            Spawns::All => true,
+            Spawns::Only(names) => names.iter().any(|n| n.eq_ignore_ascii_case(agent)),
+        }
+    }
+}
+
+/// A subagent role.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentDefinition {
+    /// Lowercase id, `[a-z0-9][a-z0-9_-]*`.
+    pub name: String,
+    /// When to use this agent; shown to the spawning model.
+    pub description: String,
+    /// Role instructions (the file body).
+    pub system_prompt: String,
+    /// Tool allowlist; empty means every tool of the spawning session.
+    pub tools: Vec<String>,
+    /// Agents this one may spawn.
+    pub spawns: Spawns,
+    /// Priority list of `SubagentOptions.models` keys; the first available one is used.
+    pub model: Vec<String>,
+    /// Default effort: `""`, `lo`, `med` or `hi`.
+    pub effort: String,
+    /// Tool-turn budget (0 = inherit).
+    pub max_turns: i64,
+    /// Permission mode for the child (empty = the subagent policy).
+    pub permission_mode: String,
+    /// JSON Schema the agent must return through `SubmitResult`.
+    pub output: Option<Map<String, Value>>,
+    /// Always run in the foreground, even when the call asks for background.
+    pub blocking: bool,
+    /// File the definition came from (empty for host definitions).
+    pub source: PathBuf,
+}
+
+/// Tools that never modify the workspace (normalized names).
+const READ_ONLY_TOOLS: [&str; 16] = [
+    "read",
+    "ls",
+    "glob",
+    "grep",
+    "webfetch",
+    "websearch",
+    "todowrite",
+    "skill",
+    "recallmemory",
+    "readrule",
+    "searchextratools",
+    "wait",
+    "sendmessage",
+    "submitresult",
+    "tasklist",
+    "taskoutput",
+];
+
+impl AgentDefinition {
+    /// Whether the agent cannot modify the workspace: plan mode, or an allowlist of read-only
+    /// tools only.
+    pub fn is_read_only(&self) -> bool {
+        self.permission_mode == "plan"
+            || (!self.tools.is_empty()
+                && self
+                    .tools
+                    .iter()
+                    .all(|t| READ_ONLY_TOOLS.contains(&normalize_tool_name(t).as_str())))
+    }
+
+    /// Checks the naming and description rules of [`parse_agent`], lowercasing the name.
+    pub(crate) fn validate(&mut self) -> Result<(), String> {
+        self.name = self.name.trim().to_lowercase();
+        if !valid_name(&self.name) {
+            return Err(format!(
+                "agent name {:?} must match [a-z0-9][a-z0-9_-]*",
+                self.name
+            ));
+        }
+        if self.name == "main" || self.name == "all" {
+            return Err(format!("agent name {:?} is reserved", self.name));
+        }
+        if self.description.trim().is_empty() {
+            return Err(format!("agent {:?} has no description", self.name));
+        }
+        Ok(())
+    }
+}
+
+fn valid_name(n: &str) -> bool {
+    let mut cs = n.chars();
+    cs.next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+/// Canonical tool name for matching allowlists across harness spellings: lowercase without `_`
+/// or `-`, with omp/Claude Code aliases mapped to noruma names (`find` → `glob`, `task` →
+/// `agent`, `todo` → `todowrite`, `yield` → `submitresult`, `fetch` → `webfetch`).
+pub fn normalize_tool_name(name: &str) -> String {
+    let n: String = name
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect();
+    match n.as_str() {
+        "find" => "glob".into(),
+        "task" => "agent".into(),
+        "todo" => "todowrite".into(),
+        "yield" => "submitresult".into(),
+        "fetch" => "webfetch".into(),
+        _ => n,
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Frontmatter {
+    name: String,
+    description: String,
+    tools: StringOrList,
+    spawns: StringOrList,
+    model: StringOrList,
+    effort: String,
+    #[serde(alias = "thinking-level", alias = "thinkingLevel")]
+    thinking: String,
+    #[serde(alias = "maxTurns", alias = "max-turns")]
+    max_turns: i64,
+    #[serde(alias = "permissionMode", alias = "permission-mode")]
+    permission_mode: String,
+    output: Option<Value>,
+    blocking: bool,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(untagged)]
+enum StringOrList {
+    #[default]
+    None,
+    One(String),
+    Many(Vec<String>),
+}
+
+impl StringOrList {
+    /// `None` when absent; a string is split on commas.
+    fn into_option(self) -> Option<Vec<String>> {
+        let items: Vec<String> = match self {
+            StringOrList::None => return None,
+            StringOrList::One(s) => s.split(',').map(str::to_owned).collect(),
+            StringOrList::Many(v) => v,
+        };
+        Some(
+            items
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        )
+    }
+}
+
+fn effort_from_thinking(t: &str) -> &'static str {
+    match t.trim().to_lowercase().as_str() {
+        "low" | "minimal" => "lo",
+        "medium" => "med",
+        "high" | "xhigh" => "hi",
+        _ => "",
+    }
+}
+
+/// Parses an agent file: YAML frontmatter plus a Markdown body (the role prompt). An empty
+/// frontmatter `name` falls back to `fallback_name`. Errors are prefixed with `source`.
+pub fn parse_agent(
+    text: &str,
+    fallback_name: &str,
+    source: &Path,
+) -> Result<AgentDefinition, String> {
+    let err = |msg: String| format!("{}: {msg}", source.display());
+    let mut fm = Frontmatter::default();
+    let mut body = text;
+    if let Some(after) = text.strip_prefix("---") {
+        let rest = after.trim_start_matches(['\r', '\n']);
+        if let Some(i) = rest.find("\n---") {
+            let head = &rest[..i];
+            body = rest[i + 4..].trim_start_matches(['-', '\r', '\n']);
+            fm = serde_norway::from_str::<Frontmatter>(head)
+                .map_err(|e| err(format!("invalid frontmatter: {e}")))?;
+        }
+    }
+    let output = match fm.output {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m),
+        Some(_) => return Err(err("output must be a JSON Schema object".into())),
+    };
+    let tools = fm.tools.into_option().unwrap_or_default();
+    let spawns = match fm.spawns.into_option() {
+        Some(list) if list.iter().any(|s| s == "*") => Spawns::All,
+        Some(list) if list.is_empty() => Spawns::None,
+        Some(list) => Spawns::Only(list.into_iter().map(|s| s.to_lowercase()).collect()),
+        None if tools.iter().any(|t| normalize_tool_name(t) == "agent") => Spawns::All,
+        None => Spawns::None,
+    };
+    let effort = match fm.effort.trim() {
+        "" => effort_from_thinking(&fm.thinking).to_owned(),
+        e => e.to_lowercase(),
+    };
+    let name = if fm.name.trim().is_empty() {
+        fallback_name.to_owned()
+    } else {
+        fm.name
+    };
+    let mut def = AgentDefinition {
+        name,
+        description: fm.description.trim().to_owned(),
+        system_prompt: body.trim().to_owned(),
+        tools,
+        spawns,
+        model: fm.model.into_option().unwrap_or_default(),
+        effort,
+        max_turns: fm.max_turns,
+        permission_mode: fm.permission_mode.trim().to_owned(),
+        output,
+        blocking: fm.blocking,
+        source: source.to_path_buf(),
+    };
+    def.validate().map_err(err)?;
+    Ok(def)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<AgentDefinition, String> {
+        parse_agent(text, "fallback", Path::new("/a/x.md"))
+    }
+
+    #[test]
+    fn parses_tools_csv_and_list() {
+        let d = parse("---\ndescription: d\ntools: Read, Grep\n---\nbody\n").expect("valid");
+        assert_eq!(
+            (d.name.as_str(), d.tools.clone(), d.system_prompt.as_str()),
+            (
+                "fallback",
+                vec!["Read".to_owned(), "Grep".to_owned()],
+                "body"
+            )
+        );
+        assert_eq!(d.spawns, Spawns::None);
+        assert!(d.is_read_only());
+        let d = parse("---\nname: Scout\ndescription: d\ntools:\n  - read\n  - bash\n---\n")
+            .expect("valid");
+        assert_eq!((d.name.as_str(), d.tools.len()), ("scout", 2));
+        assert!(!d.is_read_only());
+    }
+
+    #[test]
+    fn infers_spawns_and_effort() {
+        let d = parse("---\ndescription: d\ntools: [read, task]\nthinking: high\n---\n")
+            .expect("valid");
+        assert_eq!((d.spawns, d.effort.as_str()), (Spawns::All, "hi"));
+        let d = parse("---\ndescription: d\nspawns: scout, Rev\neffort: lo\nthinking: high\n---\n")
+            .expect("valid");
+        assert_eq!(
+            (d.spawns, d.effort.as_str()),
+            (Spawns::Only(vec!["scout".into(), "rev".into()]), "lo")
+        );
+    }
+
+    #[test]
+    fn parses_output_and_limits() {
+        let d = parse(
+            "---\ndescription: d\nmaxTurns: 5\npermission-mode: plan\nblocking: true\noutput:\n  type: object\n  required: [ok]\n---\n",
+        )
+        .expect("valid");
+        assert_eq!(
+            (d.max_turns, d.permission_mode.as_str(), d.blocking),
+            (5, "plan", true)
+        );
+        let out = d.output.expect("output schema");
+        assert_eq!(out.get("type"), Some(&Value::String("object".into())));
+        assert!(parse("---\ndescription: d\noutput: 3\n---\n").is_err());
+    }
+
+    #[test]
+    fn rejects_invalid() {
+        assert!(
+            parse("---\nname: x\n---\nbody")
+                .expect_err("no description")
+                .starts_with("/a/x.md: ")
+        );
+        assert!(
+            parse("---\nname: main\ndescription: d\n---\n")
+                .expect_err("reserved")
+                .contains("reserved")
+        );
+        assert!(parse("---\nname: \"bad name\"\ndescription: d\n---\n").is_err());
+        assert!(parse("---\ndescription: [\n---\n").is_err());
+    }
+
+    #[test]
+    fn normalizes_tool_names() {
+        assert_eq!(normalize_tool_name("web_search"), "websearch");
+        assert_eq!(normalize_tool_name("find"), "glob");
+        assert_eq!(normalize_tool_name("task"), "agent");
+        assert_eq!(normalize_tool_name("Todo-Write"), "todowrite");
+    }
+}

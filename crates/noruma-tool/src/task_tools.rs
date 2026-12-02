@@ -1,4 +1,4 @@
-//! Background task tools: Monitor, TaskList, TaskOutput, TaskStop.
+//! Background task tools: Monitor, TaskList, TaskOutput, TaskStop, Wait.
 
 use std::time::Duration;
 
@@ -11,7 +11,8 @@ use super::helpers::capture;
 use super::input::{decode, decode_lenient};
 use super::schema::{Value, any_strings, map, prop, s};
 use super::task::{
-    KIND_MONITOR, SpawnSpec, TASK_COMPLETED, TASK_FAILED, short, task_status_terminal,
+    KIND_MONITOR, Notification, SpawnSpec, TASK_COMPLETED, TASK_FAILED, TASK_RUNNING, WaitOutcome,
+    short, task_status_terminal,
 };
 use super::tool::{
     Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, errorf, run_fn, text,
@@ -191,6 +192,79 @@ async fn run_task_output(
     Ok(text(capture(tc, &header)))
 }
 
+/// Blocks until a backgrounded task finishes and returns the queued completion notifications.
+pub fn new_wait() -> Tool {
+    build(Spec {
+        name: "Wait".into(),
+        description: "Blocks until a background task or agent finishes, then returns its completion notifications.".into(),
+        prompt: String::new(),
+        schema: Some(map([
+            ("type", s("object")),
+            (
+                "properties",
+                Value::Object(map([(
+                    "timeout_seconds",
+                    prop("integer", "Seconds to wait (1-900, default 120)."),
+                )])),
+            ),
+        ])),
+        read_only: always(),
+        concurrent: always(),
+        permissions: allow_read_only(),
+        run: run_fn(|ctx, input, tc| Box::pin(run_wait(ctx, input, tc))),
+        raw_input: false,
+    })
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WaitIn {
+    timeout_seconds: i64,
+}
+
+async fn run_wait(
+    ctx: &Ctx,
+    input: &RawValue,
+    tc: Option<&ToolContext>,
+) -> Result<ToolResult, Error> {
+    let r#in: WaitIn = decode_lenient(input);
+    let Some(tasks) = tc.and_then(|tc| tc.tasks.as_ref()) else {
+        return Ok(errorf(NOT_ENABLED));
+    };
+    let secs = if r#in.timeout_seconds == 0 {
+        120
+    } else {
+        r#in.timeout_seconds.clamp(1, 900)
+    };
+    let timeout = Duration::from_secs(secs.unsigned_abs());
+    Ok(
+        match tasks.wait_for_activity(ctx, Some(timeout), false).await {
+            WaitOutcome::Notified => text(
+                tasks
+                    .drain_notifications()
+                    .iter()
+                    .map(Notification::render)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            WaitOutcome::Idle => text("Nothing to wait for: no background task is running."),
+            WaitOutcome::TimedOut => {
+                let ids: Vec<String> = tasks
+                    .list()
+                    .into_iter()
+                    .filter(|t| t.backgrounded && t.status == TASK_RUNNING)
+                    .map(|t| t.id)
+                    .collect();
+                text(format!(
+                    "No background task finished within {secs}s. Still running: {}.",
+                    ids.join(", ")
+                ))
+            }
+            WaitOutcome::Cancelled => errorf("Error: wait cancelled"),
+        },
+    )
+}
+
 /// Kills a running background task, or all of them.
 pub fn new_task_stop() -> Tool {
     build(Spec {
@@ -234,4 +308,50 @@ fn run_task_stop(input: &RawValue, tc: Option<&ToolContext>) -> ToolResult {
         return text(format!("Stopped task {}.", r#in.task_id));
     }
     errorf(format!("Error: unknown task {:?}", r#in.task_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_without_tasks_or_work() {
+        let input = RawValue::from_string("{}".into()).expect("valid JSON");
+        let r = run_wait(&Ctx::background(), &input, None)
+            .await
+            .expect("ok");
+        assert!(r.is_error);
+        assert_eq!(r.flatten(), NOT_ENABLED);
+        let dir = std::env::temp_dir().join(format!("noruma-wait-{}", std::process::id()));
+        let m = std::sync::Arc::new(
+            crate::task::Manager::new_with(std::sync::Arc::new(TmpDirSys(dir)), "w")
+                .expect("manager"),
+        );
+        let tc = ToolContext {
+            tasks: Some(std::sync::Arc::clone(&m)),
+            ..ToolContext::default()
+        };
+        let r = run_wait(&Ctx::background(), &input, Some(&tc))
+            .await
+            .expect("ok");
+        assert_eq!(
+            r.flatten(),
+            "Nothing to wait for: no background task is running."
+        );
+        m.cleanup();
+    }
+
+    struct TmpDirSys(std::path::PathBuf);
+
+    impl crate::sys::Sys for TmpDirSys {
+        fn getenv(&self, key: &str) -> Option<String> {
+            (key == "TMPDIR").then(|| self.0.to_string_lossy().into_owned())
+        }
+        fn getwd(&self) -> std::io::Result<std::path::PathBuf> {
+            std::env::current_dir()
+        }
+        fn environ(&self) -> Vec<(String, String)> {
+            Vec::new()
+        }
+    }
 }

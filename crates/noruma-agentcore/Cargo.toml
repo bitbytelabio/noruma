@@ -18,6 +18,7 @@ noruma-memory.workspace = true
 noruma-permission.workspace = true
 noruma-plan.workspace = true
 noruma-skill.workspace = true
+noruma-subagent.workspace = true
 noruma-tool.workspace = true
 noruma-transcript.workspace = true
 noruma-ttsr.workspace = true

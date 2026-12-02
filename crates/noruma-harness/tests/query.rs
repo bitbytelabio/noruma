@@ -431,3 +431,137 @@ async fn tools_without_the_optional_interface_are_validated() {
         Some(&Value::String("object".into()))
     );
 }
+
+type Requests = Arc<Mutex<Vec<noruma_llm::types::CompletionRequest>>>;
+
+/// Like [`scripted`], recording each request.
+fn recording(turns: Vec<Vec<StreamEvent>>, reqs: Requests) -> CallModelFn {
+    Arc::new(move |_ctx, req| {
+        let mut g = reqs.lock().expect("requests lock");
+        let i = g.len().min(turns.len() - 1);
+        g.push(req);
+        let items: Vec<Result<StreamEvent, Error>> = turns[i].iter().cloned().map(Ok).collect();
+        futures::stream::iter(items).boxed()
+    })
+}
+
+fn deps_with(model: CallModelFn) -> QueryDeps {
+    QueryDeps {
+        call_model: Some(model),
+        ..QueryDeps::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbox_message_reaches_next_request() {
+    let inbox = noruma_harness::Inbox::new();
+    let tool_inbox = Arc::clone(&inbox);
+    let poke = tool::build(Spec {
+        name: "Poke".into(),
+        description: String::new(),
+        prompt: String::new(),
+        schema: object_schema(),
+        read_only: None,
+        concurrent: None,
+        permissions: allow_all(),
+        run: run_fn(move |_, _, _| {
+            tool_inbox.push("<message from=\"scout-1\">hello main</message>".into());
+            Box::pin(async { Ok(text("ok")) })
+        }),
+        raw_input: false,
+    });
+    let reqs = Requests::default();
+    let model = recording(
+        vec![
+            vec![
+                tool_start("c1", "Poke"),
+                ev(se::TOOL_INPUT_JSON, "{}"),
+                stop("tool_use", 0),
+            ],
+            vec![ev(se::TEXT_DELTA, "done"), stop("end_turn", 0)],
+        ],
+        Arc::clone(&reqs),
+    );
+    let input = QueryInput {
+        messages: vec![user_text("go")],
+        tools: Some(Arc::new(Registry::new([poke]))),
+        inbox: Some(inbox),
+        ..QueryInput::default()
+    };
+    let evs = drain(input, deps_with(model)).await;
+    assert_eq!(terminal(&evs).reason.as_ref(), REASON_COMPLETED);
+    let reqs = reqs.lock().expect("requests lock");
+    assert_eq!(reqs.len(), 2);
+    let last = reqs[1].messages.last().expect("a message");
+    assert_eq!(
+        last.text(),
+        "<message from=\"scout-1\">hello main</message>"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn held_background_task_delays_stop() {
+    let mgr = Arc::new(
+        noruma_tool::task::Manager::new(&format!("harness-hold-{}", std::process::id()))
+            .expect("task manager"),
+    );
+    let ext = mgr
+        .register_external(noruma_tool::task::ExternalSpec {
+            id: "scout-1".into(),
+            output_path: "/tmp/scout-1.md".into(),
+            hold_stop: true,
+            ..noruma_tool::task::ExternalSpec::default()
+        })
+        .expect("register");
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ext.finish(true, "Agent scout-1 done");
+    });
+    let reqs = Requests::default();
+    let model = recording(
+        vec![
+            vec![ev(se::TEXT_DELTA, "waiting"), stop("end_turn", 0)],
+            vec![ev(se::TEXT_DELTA, "final"), stop("end_turn", 0)],
+        ],
+        Arc::clone(&reqs),
+    );
+    let input = QueryInput {
+        messages: vec![user_text("go")],
+        tools: Some(Arc::new(Registry::default())),
+        tasks: Some(Arc::clone(&mgr)),
+        ..QueryInput::default()
+    };
+    let evs = drain(input, deps_with(model)).await;
+    let t = terminal(&evs);
+    assert_eq!(
+        (t.reason.as_ref(), t.text.as_str()),
+        (REASON_COMPLETED, "final")
+    );
+    let reqs = reqs.lock().expect("requests lock");
+    assert_eq!(reqs.len(), 2, "the tool-less first turn must be held");
+    let last = reqs[1].messages.last().expect("a message").text();
+    assert!(
+        last.contains("<task-notification>") && last.contains("<task-type>agent</task-type>"),
+        "second request must carry the agent notification, got {last}"
+    );
+    mgr.cleanup();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reasoning_effort_reaches_request() {
+    let reqs = Requests::default();
+    let model = recording(
+        vec![vec![ev(se::TEXT_DELTA, "ok"), stop("end_turn", 0)]],
+        Arc::clone(&reqs),
+    );
+    let input = QueryInput {
+        messages: vec![user_text("go")],
+        reasoning_effort: "high".into(),
+        ..QueryInput::default()
+    };
+    drain(input, deps_with(model)).await;
+    assert_eq!(
+        reqs.lock().expect("requests lock")[0].reasoning_effort,
+        "high"
+    );
+}

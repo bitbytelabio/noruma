@@ -99,6 +99,7 @@ pub const CONTINUE_MAX_OUTPUT_TOKENS_RECOVERY: &str = "max_output_tokens_recover
 pub const CONTINUE_STOP_HOOK_BLOCKING: &str = "stop_hook_blocking";
 pub const CONTINUE_TOKEN_BUDGET: &str = "token_budget_continuation";
 pub const CONTINUE_TASK_NOTIFICATION: &str = "task_notification";
+pub const CONTINUE_INBOX_MESSAGE: &str = "inbox_message";
 pub const CONTINUE_TTSR_RETRY: &str = "ttsr_retry";
 pub const CONTINUE_TTSR_PROSE: &str = "ttsr_prose_notice";
 

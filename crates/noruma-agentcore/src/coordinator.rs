@@ -1,0 +1,151 @@
+//! Coordinator mode (port of Norma's `coordinator`): a top-level agent that decomposes work and
+//! delegates each unit to `worker` subagents. [`CoordinatorConfig::apply`] is the LLM-driven
+//! path (the model spawns workers through the `Agent` tool); [`run_parallel`] is the
+//! programmatic one.
+
+use std::sync::Arc;
+
+use futures::future::join_all;
+use noruma_llm::context::{Ctx, Error};
+use noruma_permission::pipeline::mode;
+use noruma_subagent::{AgentDefinition, Spawns, SubagentOptions};
+use noruma_tool::registry::default_tools;
+use tokio::sync::Semaphore;
+
+use super::agentcore::{Options, run};
+
+/// Name of the worker agent definition.
+pub const WORKER_AGENT: &str = "worker";
+
+/// Default system prompt of worker subagents.
+pub const DEFAULT_WORKER_PROMPT: &str = "You are a worker agent spawned by a coordinator. Complete the task described in the prompt thoroughly and report back a concise summary of what you did and found.
+
+Guidelines:
+- Complete the task fully — don't leave it half-done, but don't gold-plate either.
+- Use tools proactively: read files, search code, run commands, edit files.
+- Be thorough in research: check multiple locations and naming conventions.
+- For implementation: make targeted changes and run tests to verify.
+- Report back with actionable findings — the coordinator will synthesize your results.
+- If you hit errors, investigate and try to fix them before reporting failure.";
+
+/// Coordinator mode configuration.
+#[derive(Clone, Debug, Default)]
+pub struct CoordinatorConfig {
+    /// Worker system prompt segments (empty = [`DEFAULT_WORKER_PROMPT`]).
+    pub worker_prompt: Vec<String>,
+    /// Worker tool allowlist (empty = every tool of the coordinator session).
+    pub worker_tools: Vec<String>,
+    /// Workers' permission mode (empty = the subagent policy, `bypassPermissions`).
+    pub permission_mode: String,
+    /// Per-worker tool-turn cap (0 = inherit).
+    pub max_turns: i64,
+    /// Concurrent workers in [`run_parallel`] (0 = 4).
+    pub max_parallel: usize,
+}
+
+impl CoordinatorConfig {
+    fn worker_prompt(&self) -> Vec<String> {
+        if self.worker_prompt.is_empty() {
+            vec![DEFAULT_WORKER_PROMPT.to_owned()]
+        } else {
+            self.worker_prompt.clone()
+        }
+    }
+
+    /// The `worker` agent definition.
+    pub fn worker_definition(&self) -> AgentDefinition {
+        AgentDefinition {
+            name: WORKER_AGENT.into(),
+            description: "Executes a research, implementation, or verification task autonomously and reports back.".into(),
+            system_prompt: self.worker_prompt().join("\n\n"),
+            tools: self.worker_tools.clone(),
+            spawns: Spawns::None,
+            permission_mode: self.permission_mode.clone(),
+            max_turns: self.max_turns,
+            ..AgentDefinition::default()
+        }
+    }
+
+    /// Coordinator guidance for the system prompt; `tool_names` are the workers' tools.
+    pub fn system_segment(&self, tool_names: &[String]) -> String {
+        format!(
+            "# Coordinator mode\nYou orchestrate work by delegating to worker subagents — you do NOT implement directly. Break the request into independent units and spawn a worker for each via the Agent tool (agent \"worker\" in each tasks[] item), then synthesize their reports into a final answer. Prefer parallel, independent units. Workers have these tools: {}.",
+            tool_names.join(", ")
+        )
+    }
+
+    /// Turns `opts` into a coordinator session: adds the `worker` definition as the default
+    /// agent and appends the coordinator guidance to the system prompt.
+    pub fn apply(&self, opts: &mut Options) {
+        let names: Vec<String> = if self.worker_tools.is_empty() {
+            opts.tools
+                .clone()
+                .unwrap_or_else(default_tools)
+                .iter()
+                .map(|t| t.name().to_owned())
+                .collect()
+        } else {
+            self.worker_tools.clone()
+        };
+        let sa = opts.subagents.get_or_insert_with(SubagentOptions::default);
+        sa.agents
+            .retain(|d| !d.name.eq_ignore_ascii_case(WORKER_AGENT));
+        sa.agents.push(self.worker_definition());
+        sa.default_agent = WORKER_AGENT.into();
+        opts.append_system_prompt.push(self.system_segment(&names));
+    }
+
+    fn max_parallel(&self) -> usize {
+        if self.max_parallel == 0 {
+            4
+        } else {
+            self.max_parallel
+        }
+    }
+}
+
+/// Outcome of one programmatic worker run.
+#[derive(Debug)]
+pub struct WorkerResult {
+    pub task: String,
+    pub output: String,
+    pub err: Option<Error>,
+}
+
+/// Runs each task in its own worker session, at most `cfg.max_parallel` at a time, and returns
+/// the results in task order.
+pub async fn run_parallel(
+    ctx: &Ctx,
+    opts: &Options,
+    cfg: &CoordinatorConfig,
+    tasks: Vec<String>,
+) -> Vec<WorkerResult> {
+    let permits = Arc::new(Semaphore::new(cfg.max_parallel()));
+    let mut base = opts.clone();
+    base.system_prompt = cfg.worker_prompt();
+    base.append_system_prompt = Vec::new();
+    base.permission_mode = if cfg.permission_mode.is_empty() {
+        mode::BYPASS.into()
+    } else {
+        cfg.permission_mode.clone()
+    };
+    if cfg.max_turns > 0 {
+        base.max_turns = cfg.max_turns;
+    }
+    if !cfg.worker_tools.is_empty() {
+        base.tool_allowlist = Some(cfg.worker_tools.clone());
+    }
+    base.subagents = None;
+    base.plan = None;
+    base.ask_user = None;
+    base.session_id = String::new();
+    let runs = tasks.into_iter().map(|task| {
+        let (o, permits) = (base.clone(), Arc::clone(&permits));
+        async move {
+            let _permit = permits.acquire().await;
+            let (output, err) = run(ctx, o, task.as_str()).await;
+            WorkerResult { task, output, err }
+        }
+    });
+    join_all(runs).await
+}

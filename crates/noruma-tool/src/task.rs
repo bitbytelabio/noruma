@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use noruma_llm::context::{CancelFn, Ctx};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use super::helpers::{DEFAULT_MAX_OUTPUT, cut_head};
 use super::process::{self, ProcessCommand, split_kv};
@@ -36,6 +36,7 @@ pub fn task_status_terminal(s: &str) -> bool {
 
 pub const KIND_BASH: &str = "bash";
 pub const KIND_MONITOR: &str = "monitor";
+pub const KIND_AGENT: &str = "agent";
 
 const MAX_TASK_OUTPUT_BYTES: u64 = 50 << 20;
 const STALE_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -120,6 +121,102 @@ impl Task {
     }
 }
 
+/// Outcome of [`Manager::wait_for_activity`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitOutcome {
+    /// A completion notification is pending.
+    Notified,
+    /// No relevant task is running.
+    Idle,
+    /// The timeout elapsed first.
+    TimedOut,
+    /// The context was cancelled first.
+    Cancelled,
+}
+
+/// Specification for [`Manager::register_external`].
+#[derive(Clone, Default)]
+pub struct ExternalSpec {
+    pub id: String,
+    /// Empty defaults to [`KIND_AGENT`].
+    pub kind: String,
+    pub command: String,
+    pub description: String,
+    pub output_path: String,
+    /// Called when the task is killed.
+    pub cancel: Option<CancelFn>,
+    /// Hold the query loop's stop transition while the task runs.
+    pub hold_stop: bool,
+}
+
+impl fmt::Debug for ExternalSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalSpec")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("command", &self.command)
+            .field("output_path", &self.output_path)
+            .field("hold_stop", &self.hold_stop)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Handle to a task registered with [`Manager::register_external`].
+pub struct ExternalTask {
+    id: String,
+    inner: Arc<Inner>,
+    data: TaskRef,
+    done: watch::Sender<bool>,
+}
+
+impl fmt::Debug for ExternalTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalTask")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ExternalTask {
+    /// The task id.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Records the outcome (unless already killed) and queues a completion notification.
+    pub fn finish(&self, ok: bool, summary: &str) {
+        {
+            let mut st = lock(&self.inner.mu);
+            let mut d = lock(&self.data);
+            if d.status == TASK_RUNNING {
+                if ok {
+                    d.status = TASK_COMPLETED.to_owned();
+                    d.exit_code = 0;
+                } else {
+                    d.status = TASK_FAILED.to_owned();
+                    d.exit_code = 1;
+                }
+            }
+            d.end_time = Some(SystemTime::now());
+            self.done.send_replace(true);
+            if d.backgrounded
+                && !d.notified
+                && (d.status == TASK_COMPLETED || d.status == TASK_FAILED)
+            {
+                d.notified = true;
+                st.pending.push(Notification {
+                    task_id: d.id.clone(),
+                    kind: d.kind.clone(),
+                    status: d.status.clone(),
+                    output_path: d.output_path.clone(),
+                    summary: summary.to_owned(),
+                });
+            }
+        }
+        self.inner.changed.notify_waiters();
+    }
+}
+
 struct TaskData {
     id: String,
     kind: String,
@@ -134,6 +231,10 @@ struct TaskData {
     notified: bool,
     oversize: bool,
     pid: u32,
+    /// Cancels an external task (`pid == 0`).
+    cancel: Option<CancelFn>,
+    /// While running, the query loop holds its stop transition for this task.
+    hold_stop: bool,
 }
 
 impl TaskData {
@@ -170,6 +271,8 @@ pub(crate) struct Inner {
     pub(crate) root: Ctx,
     root_cancel: CancelFn,
     pub(crate) sessions: Sessions,
+    /// Signalled whenever a task changes state or a notification is queued.
+    changed: Notify,
 }
 
 /// Background task and interactive PTY session manager for one session.
@@ -223,6 +326,7 @@ impl Manager {
                 root,
                 root_cancel,
                 sessions: Sessions::default(),
+                changed: Notify::new(),
             }),
         })
     }
@@ -281,6 +385,8 @@ impl Manager {
             notified: false,
             oversize: false,
             pid: child.id(),
+            cancel: None,
+            hold_stop: false,
         }));
         {
             let mut st = lock(&self.inner.mu);
@@ -312,6 +418,120 @@ impl Manager {
         {
             d.notified = true;
             st.pending.push(notif_for(&d));
+            drop(d);
+            drop(st);
+            self.inner.changed.notify_waiters();
+        }
+    }
+
+    /// Registers a task whose work runs outside this manager (e.g. a subagent). The task starts
+    /// running and backgrounded; [`ExternalTask::finish`] records its outcome. Re-registering a
+    /// terminal id replaces its record in place.
+    pub fn register_external(&self, spec: ExternalSpec) -> Result<ExternalTask, String> {
+        if self.inner.root.err().is_some() {
+            return Err("task manager is closed".into());
+        }
+        let kind = if spec.kind.is_empty() {
+            KIND_AGENT.to_owned()
+        } else {
+            spec.kind
+        };
+        let (done_tx, done_rx) = watch::channel(false);
+        let data = Arc::new(Mutex::new(TaskData {
+            id: spec.id.clone(),
+            kind,
+            command: spec.command,
+            description: spec.description,
+            status: TASK_RUNNING.to_owned(),
+            exit_code: 0,
+            start_time: Some(SystemTime::now()),
+            end_time: None,
+            output_path: spec.output_path,
+            backgrounded: true,
+            notified: false,
+            oversize: false,
+            pid: 0,
+            cancel: spec.cancel,
+            hold_stop: spec.hold_stop,
+        }));
+        {
+            let mut st = lock(&self.inner.mu);
+            match st.tasks.get(&spec.id) {
+                Some((t, _)) if lock(t).status == TASK_RUNNING => {
+                    return Err(format!("task {:?} is still running", spec.id));
+                }
+                Some(_) => {}
+                None => st.order.push(spec.id.clone()),
+            }
+            st.tasks
+                .insert(spec.id.clone(), (Arc::clone(&data), done_rx));
+        }
+        self.inner.changed.notify_waiters();
+        Ok(ExternalTask {
+            id: spec.id,
+            inner: Arc::clone(&self.inner),
+            data,
+            done: done_tx,
+        })
+    }
+
+    /// The manager's root context; cancelled by [`Manager::cleanup`].
+    pub fn root_ctx(&self) -> Ctx {
+        self.inner.root.clone()
+    }
+
+    /// Whether any running task holds the query loop's stop transition.
+    pub fn has_running_holders(&self) -> bool {
+        let st = lock(&self.inner.mu);
+        st.tasks.values().any(|(t, _)| {
+            let d = lock(t);
+            d.hold_stop && d.status == TASK_RUNNING
+        })
+    }
+
+    /// Waits until a notification is pending, nothing relevant is running, `timeout` elapses, or
+    /// `ctx` is done. With `holders_only`, only running stop-holding tasks count as activity;
+    /// otherwise any running backgrounded task does.
+    pub async fn wait_for_activity(
+        &self,
+        ctx: &Ctx,
+        timeout: Option<Duration>,
+        holders_only: bool,
+    ) -> WaitOutcome {
+        let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
+        loop {
+            let notified = self.inner.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let st = lock(&self.inner.mu);
+                if !st.pending.is_empty() {
+                    return WaitOutcome::Notified;
+                }
+                let active = st.tasks.values().any(|(t, _)| {
+                    let d = lock(t);
+                    d.status == TASK_RUNNING
+                        && if holders_only {
+                            d.hold_stop
+                        } else {
+                            d.backgrounded
+                        }
+                });
+                if !active {
+                    return WaitOutcome::Idle;
+                }
+            }
+            let sleep = async {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = notified => {}
+                () = sleep => return WaitOutcome::TimedOut,
+                () = ctx.done() => return WaitOutcome::Cancelled,
+            }
         }
     }
 
@@ -498,6 +718,9 @@ fn watch_task(inner: &Arc<Inner>, t: &TaskRef, mut child: Child, done: &watch::S
         d.notified = true;
         st.pending.push(notif_for(&d));
     }
+    drop(d);
+    drop(st);
+    inner.changed.notify_waiters();
 }
 
 fn watch_size(inner: &Arc<Inner>, t: &TaskRef, stop: &mpsc::Receiver<()>) {
@@ -521,7 +744,7 @@ fn watch_size(inner: &Arc<Inner>, t: &TaskRef, stop: &mpsc::Receiver<()>) {
 }
 
 fn terminate(inner: &Inner, t: &TaskRef, status: &str, oversize: bool) {
-    let pid = {
+    let (pid, cancel) = {
         let _st = lock(&inner.mu);
         let mut d = lock(t);
         if d.status != TASK_RUNNING {
@@ -529,9 +752,16 @@ fn terminate(inner: &Inner, t: &TaskRef, status: &str, oversize: bool) {
         }
         d.status = status.to_owned();
         d.oversize = oversize;
-        d.pid
+        (d.pid, d.cancel.clone())
     };
-    process::tree_kill(pid);
+    inner.changed.notify_waiters();
+    if pid == 0 {
+        if let Some(c) = cancel {
+            c.cancel();
+        }
+    } else {
+        process::tree_kill(pid);
+    }
 }
 
 fn notif_for(t: &TaskData) -> Notification {
@@ -759,10 +989,130 @@ mod tests {
             notified: false,
             oversize: false,
             pid: 0,
+            cancel: None,
+            hold_stop: false,
         };
         assert_eq!(
             notif_for(&t).summary,
             "Task \"make\" failed (exit 2). Use TaskOutput or Read to read the output file."
         );
+    }
+
+    struct TmpSys(PathBuf);
+
+    impl Sys for TmpSys {
+        fn getenv(&self, key: &str) -> Option<String> {
+            (key == "TMPDIR").then(|| self.0.to_string_lossy().into_owned())
+        }
+        fn getwd(&self) -> std::io::Result<PathBuf> {
+            std::env::current_dir()
+        }
+        fn environ(&self) -> Vec<(String, String)> {
+            Vec::new()
+        }
+    }
+
+    fn manager(tag: &str) -> Manager {
+        let dir = std::env::temp_dir().join(format!(
+            "noruma-task-{tag}-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+        ));
+        Manager::new_with(Arc::new(TmpSys(dir)), "s").unwrap()
+    }
+
+    fn ext(id: &str, cancel: Option<CancelFn>, hold: bool) -> ExternalSpec {
+        ExternalSpec {
+            id: id.into(),
+            command: "agent x".into(),
+            output_path: "/o.md".into(),
+            cancel,
+            hold_stop: hold,
+            ..ExternalSpec::default()
+        }
+    }
+
+    #[test]
+    fn external_finish_queues_one_notification() {
+        let m = manager("finish");
+        let t = m.register_external(ext("a-1", None, true)).unwrap();
+        assert!(m.has_running_holders());
+        t.finish(true, "S");
+        t.finish(true, "again");
+        let n = m.drain_notifications();
+        assert_eq!(
+            n,
+            vec![Notification {
+                task_id: "a-1".into(),
+                kind: KIND_AGENT.into(),
+                status: TASK_COMPLETED.into(),
+                output_path: "/o.md".into(),
+                summary: "S".into(),
+            }]
+        );
+        assert!(!m.has_running_holders());
+        m.cleanup();
+    }
+
+    #[test]
+    fn external_kill_cancels_without_notification() {
+        let m = manager("kill");
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        let t = m
+            .register_external(ext("a-1", Some(cancel), false))
+            .unwrap();
+        assert!(m.kill("a-1"));
+        assert!(ctx.err().is_some());
+        assert_eq!(m.get("a-1").unwrap().status, TASK_KILLED);
+        t.finish(false, "late");
+        assert!(m.drain_notifications().is_empty());
+        m.cleanup();
+    }
+
+    #[test]
+    fn external_reregister() {
+        let m = manager("rereg");
+        let t = m.register_external(ext("a-1", None, false)).unwrap();
+        assert!(
+            m.register_external(ext("a-1", None, false))
+                .unwrap_err()
+                .contains("still running")
+        );
+        t.finish(true, "S");
+        let _t2 = m.register_external(ext("a-1", None, false)).unwrap();
+        assert_eq!(m.list().len(), 1);
+        assert_eq!(m.get("a-1").unwrap().status, TASK_RUNNING);
+        m.cleanup();
+        assert_eq!(
+            m.register_external(ext("a-2", None, false)).unwrap_err(),
+            "task manager is closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_activity_outcomes() {
+        let m = manager("wait");
+        let ctx = Ctx::background();
+        assert_eq!(
+            m.wait_for_activity(&ctx, None, true).await,
+            WaitOutcome::Idle
+        );
+        let t = m.register_external(ext("a-1", None, true)).unwrap();
+        assert_eq!(
+            m.wait_for_activity(&ctx, Some(Duration::from_millis(50)), true)
+                .await,
+            WaitOutcome::TimedOut
+        );
+        let h = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            t.finish(true, "S");
+        });
+        assert_eq!(
+            m.wait_for_activity(&ctx, Some(Duration::from_secs(5)), false)
+                .await,
+            WaitOutcome::Notified
+        );
+        h.await.unwrap();
+        m.cleanup();
     }
 }

@@ -19,4 +19,5 @@ This product includes software derived from third-party open-source projects:
    Copyright (c) 2026 Stencil Labs, Inc.
 
    The multi-account OAuth pool and HTTP gateway (`noruma-auth`,
-   `noruma-auth-gateway`) are ported from oh-my-pi.
+   `noruma-auth-gateway`) are ported from oh-my-pi. The subagent runtime
+   (`noruma-subagent`) adapts oh-my-pi's multi-agent design and prompts.

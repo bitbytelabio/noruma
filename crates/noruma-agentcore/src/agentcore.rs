@@ -3,6 +3,7 @@
 //! [`Session::prompt`] streams the agent loop; [`run`] is the one-shot form. The SDK injects no
 //! system prompt of its own: the host controls it through [`Options::system_prompt`].
 
+use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,7 @@ use noruma_autolearn::{
 };
 use noruma_compaction::compaction::{Compactor as Compaction, Config, PreCompactionContextFn};
 use noruma_compaction::summarizer::provider_summarizer;
+use noruma_harness::Inbox;
 use noruma_harness::event::{
     Event, KIND_RESULT, KIND_TOOL_RESULT, REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS,
 };
@@ -34,13 +36,19 @@ use noruma_permission::pipeline::{CanUseTool, mode};
 use noruma_plan::{Approver, Controller, tools as plan_tools};
 use noruma_skill::discovery::{SkillDiscoveryOptions, discover as discover_skills};
 use noruma_skill::skill::Registry as Skills;
+use noruma_subagent::{
+    AgentTree, Spawns, SubagentOptions, Subagents, new_agent_tool, new_send_message_tool,
+    normalize_tool_name,
+};
 use noruma_tool::ask::{AskUserFunc, new_ask_user_question};
 use noruma_tool::deferred::{UnlockSet, new_execute_extra_tool, new_search_extra_tools};
 use noruma_tool::http::CheckRedirect;
 use noruma_tool::registry::{Registry, default_tools};
 use noruma_tool::sys::{OsSys, Sys};
 use noruma_tool::task::{Manager, background_tasks_disabled_with};
-use noruma_tool::task_tools::{new_monitor, new_task_list, new_task_output, new_task_stop};
+use noruma_tool::task_tools::{
+    new_monitor, new_task_list, new_task_output, new_task_stop, new_wait,
+};
 use noruma_tool::todo::TodoStore;
 use noruma_tool::tool::Tool;
 use noruma_tool::webfetch::{WebFetchConfig, new_web_fetch};
@@ -55,6 +63,8 @@ use noruma_ttsr::{
 };
 use tokio::task::JoinHandle;
 use tracing::warn as log_warn;
+
+use super::subagent::{ChildLink, SessionFactory};
 
 /// `Options.OnWarn`: receives configuration warnings during [`Session::new`].
 pub type OnWarn = Arc<dyn Fn(&str) + Send + Sync>;
@@ -194,6 +204,13 @@ pub struct Options {
     pub non_streaming: bool,
     /// `Deps`: overrides the loop's side-effect boundaries.
     pub deps: QueryDeps,
+    /// Enables subagents: the `Agent`, `SendMessage` and (with background tasks) `Wait` tools.
+    pub subagents: Option<SubagentOptions>,
+    /// Per-request reasoning effort (`""` = the provider's configured effort).
+    pub reasoning_effort: String,
+    /// Keeps only the tools whose normalized name (see [`normalize_tool_name`]) is listed. The
+    /// subagent tools (`Agent`, `SendMessage`, `Wait`, `SubmitResult`) are added after it.
+    pub tool_allowlist: Option<Vec<String>>,
 }
 
 /// `PlanOptions`: plan mode.
@@ -300,6 +317,12 @@ pub struct Session {
     always_apply_rules: Vec<Rule>,
     rulebook_rules: Vec<Rule>,
     active_rules: Option<Arc<ActiveRules>>,
+    /// Set on a child session.
+    link: Option<ChildLink>,
+    /// The agent tree, owned by the root session only.
+    agent_tree: Option<Arc<AgentTree>>,
+    /// Messages from other agents.
+    inbox: Option<Arc<Inbox>>,
 }
 
 /// The stream [`Session::prompt`] returns: Go's `iter.Seq2[harness.Event, error]`.
@@ -313,7 +336,12 @@ impl Session {
 
     /// [`Session::new`] with the process environment (`AGENT_CORE_DISABLE_BACKGROUND_TASKS`)
     /// read from `sys`.
-    pub fn new_with(mut opts: Options, sys: &dyn Sys) -> Session {
+    pub fn new_with(opts: Options, sys: &dyn Sys) -> Session {
+        Session::build(opts, sys, None)
+    }
+
+    /// Builds a root session (`link` = `None`) or a subagent child.
+    pub(crate) fn build(mut opts: Options, sys: &dyn Sys, link: Option<ChildLink>) -> Session {
         let mut tools = opts.tools.clone().unwrap_or_else(default_tools);
         if opts.permission_mode.is_empty() {
             opts.permission_mode = mode::DEFAULT.to_owned();
@@ -608,10 +636,85 @@ impl Session {
             registry.add(new_execute_extra_tool(weak, Some(Arc::clone(&set))));
             unlock = Some(set);
         }
+        if let Some(list) = &opts.tool_allowlist {
+            let keep: HashSet<String> = list.iter().map(|n| normalize_tool_name(n)).collect();
+            registry.retain(|n| keep.contains(&normalize_tool_name(n)));
+        }
+        let mut agent_tree = None;
+        let mut inbox = link.as_ref().map(|l| Arc::clone(&l.inbox));
+        if let Some(sa_opts) = &opts.subagents {
+            let tree = match &link {
+                Some(l) => l.tree.upgrade(),
+                None => {
+                    let cwd = sa_opts
+                        .discovery
+                        .as_ref()
+                        .map(|d| d.cwd.clone())
+                        .filter(|c| !c.as_os_str().is_empty())
+                        .or_else(|| {
+                            (!opts.working_dir.is_empty()).then(|| PathBuf::from(&opts.working_dir))
+                        })
+                        .or_else(|| std::env::current_dir().ok())
+                        .unwrap_or_default();
+                    let (tree, warnings) = AgentTree::new(sa_opts.clone(), &cwd, &session_id);
+                    for w in &warnings {
+                        warn(&opts, w);
+                    }
+                    inbox = Some(tree.root_inbox());
+                    agent_tree = Some(Arc::clone(&tree));
+                    Some(tree)
+                }
+            };
+            if let Some(tree) = tree {
+                if tree.definitions().is_empty() {
+                    warn(
+                        &opts,
+                        "subagents: no agent definitions found; the Agent tool is not registered",
+                    );
+                } else {
+                    let mode: ModeFn = match &plan_ctrl {
+                        Some(c) => {
+                            let c = Arc::clone(c);
+                            Arc::new(move || c.mode())
+                        }
+                        None => {
+                            let m = opts.permission_mode.clone();
+                            Arc::new(move || m.clone())
+                        }
+                    };
+                    let factory = Arc::new(SessionFactory {
+                        base: opts.clone(),
+                        skills: skills_registry.clone(),
+                        tree: Arc::downgrade(&tree),
+                        background: tasks.is_some(),
+                    });
+                    let (depth, owner, spawns) = match &link {
+                        Some(l) => (l.depth, l.agent_id.as_str(), l.spawns.clone()),
+                        None => (0, "main", Spawns::All),
+                    };
+                    let can_spawn = depth < tree.max_depth() && spawns != Spawns::None;
+                    let sa =
+                        Subagents::new(&tree, factory, depth, owner, spawns, mode, tasks.is_some());
+                    if can_spawn {
+                        registry.add(new_agent_tool(Arc::clone(&sa)));
+                    }
+                    registry.add(new_send_message_tool(sa));
+                    if tasks.is_some() {
+                        registry.add(new_wait());
+                    }
+                }
+            }
+        }
+        if let Some(slot) = link.as_ref().and_then(|l| l.submit.as_ref()) {
+            registry.add(slot.tool());
+        }
         let store = opts.transcript.clone();
-        let writer = store
-            .as_ref()
-            .map(|s| Arc::new(s.new_writer(&session_id, "")));
+        let writer = store.as_ref().map(|s| {
+            Arc::new(match &link {
+                Some(l) => s.new_writer(&l.transcript_session_id, &l.agent_id),
+                None => s.new_writer(&session_id, ""),
+            })
+        });
         Session {
             opts,
             registry,
@@ -635,6 +738,9 @@ impl Session {
             always_apply_rules,
             rulebook_rules,
             active_rules,
+            link,
+            agent_tree,
+            inbox,
         }
     }
 
@@ -643,6 +749,9 @@ impl Session {
     pub fn close(&mut self) -> Result<(), Error> {
         if let Some(ctrl) = &self.autolearn_ctrl {
             ctrl.cancel();
+        }
+        if let Some(t) = &self.agent_tree {
+            t.shutdown();
         }
         if let Some(t) = self.tasks.take() {
             t.cleanup();
@@ -731,6 +840,11 @@ impl Session {
         } else {
             Ok(())
         }
+    }
+
+    /// The subagent tree of a root session with [`Options::subagents`].
+    pub fn agent_tree(&self) -> Option<Arc<AgentTree>> {
+        self.agent_tree.clone()
     }
 
     /// Active TTSR manager, if TTSR is configured on this session.
@@ -871,6 +985,16 @@ impl Session {
                 self.messages.push(nm);
             }
         }
+        if let Some(inbox) = &self.inbox {
+            let msgs = inbox.drain();
+            if !msgs.is_empty() {
+                let im = user_text(msgs.join("\n\n"));
+                if let Some(w) = &self.writer {
+                    w.record_message(&im, Usage::default());
+                }
+                self.messages.push(im);
+            }
+        }
         if let Some(m) = skill_msg {
             if let Some(w) = &self.writer {
                 w.record_message(&m, Usage::default());
@@ -881,7 +1005,11 @@ impl Session {
         let mut ctx = ctx.clone();
         if let Some(w) = &self.writer {
             w.record_message(&user_msg, Usage::default());
-            ctx = with_session_id(&ctx, self.session_id.clone());
+            let sid = match &self.link {
+                Some(l) => l.transcript_session_id.clone(),
+                None => self.session_id.clone(),
+            };
+            ctx = with_session_id(&ctx, sid);
         }
         self.messages.push(user_msg);
         let extra = self
@@ -938,6 +1066,13 @@ impl Session {
                 let c = Arc::clone(c);
                 Arc::new(move || c.mode()) as ModeFn
             }),
+            agent_id: self
+                .link
+                .as_ref()
+                .map(|l| l.agent_id.clone())
+                .unwrap_or_default(),
+            inbox: self.inbox.clone(),
+            reasoning_effort: o.reasoning_effort.clone(),
             ..QueryInput::default()
         };
         let inner = query(&ctx, q_input, o.deps.clone());
