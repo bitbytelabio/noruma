@@ -56,7 +56,8 @@ pub struct SubagentOptions {
     /// Characters of each agent's result returned inline (0 = 20,000); the full text stays in
     /// its output file.
     pub max_result_chars: usize,
-    /// Agent output files (empty = `$TMPDIR/norma/<root session id>/agents`).
+    /// Agent output files and patches (empty = `$TMPDIR/norma/<root session id>-agents`, which
+    /// outlives the session and is swept with stale task folders after a day).
     pub artifacts_dir: PathBuf,
     /// Segments placed before every child's role prompt.
     pub child_system_prompt: Vec<String>,

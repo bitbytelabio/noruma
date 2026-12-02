@@ -3,7 +3,6 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::future::Future;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,7 +16,7 @@ use noruma_llm::Provider;
 use noruma_llm::context::Ctx;
 use noruma_llm::types::Usage;
 use noruma_tool::schema::Schema;
-use noruma_tool::task::{ExternalSpec, KIND_AGENT, Manager};
+use noruma_tool::task::{ExternalSpec, ExternalTask, KIND_AGENT, Manager};
 use noruma_tool::tool::{EmitFn, ProgressInfo};
 
 use super::definition::AgentDefinition;
@@ -128,6 +127,8 @@ pub(crate) struct Launch {
     pub working_dir: String,
     /// Foreground progress callback.
     pub emit: Option<EmitFn>,
+    /// The background task to complete (background runs only).
+    pub ext: Option<ExternalTask>,
 }
 
 /// The agent's output file.
@@ -149,15 +150,37 @@ fn early(id: &str, agent: &str, status: AgentStatus, reason: &str, text: String)
     }
 }
 
+/// Records a finished run: completes its background task first, so the agent is resumable only
+/// once its notification is queued, then updates the registry.
+fn settle(
+    tree: &AgentTree,
+    ext: Option<ExternalTask>,
+    report: &AgentReport,
+    outcome: &ChildOutcome,
+    session: Option<Box<dyn ChildSession>>,
+) {
+    if let Some(ext) = ext {
+        ext.finish(report.ok(), &report.summary());
+    }
+    tree.registry
+        .finish(&report.id, report.status, outcome, session);
+}
+
 /// Runs a new agent to completion and records it in the registry.
-pub(crate) async fn run_one(sa: &Subagents, tree: &AgentTree, ctx: &Ctx, l: Launch) -> AgentReport {
-    let finish_early = |r: AgentReport| {
+pub(crate) async fn run_one(
+    sa: &Subagents,
+    tree: &AgentTree,
+    ctx: &Ctx,
+    mut l: Launch,
+) -> AgentReport {
+    let ext = l.ext.take();
+    let finish_early = |r: AgentReport, ext: Option<ExternalTask>| {
         let outcome = ChildOutcome {
             reason: r.reason.clone(),
             error: (r.status == AgentStatus::Failed).then(|| r.text.clone()),
             ..ChildOutcome::default()
         };
-        tree.registry.finish(&r.id, r.status, &outcome, None);
+        settle(tree, ext, &r, &outcome, None);
         r
     };
     let name = l.def.name.clone();
@@ -166,31 +189,34 @@ pub(crate) async fn run_one(sa: &Subagents, tree: &AgentTree, ctx: &Ctx, l: Laun
         () = ctx.done() => None,
     };
     if permit.is_none() || ctx.err().is_some() {
-        return finish_early(early(
-            &l.id,
-            &name,
-            AgentStatus::Cancelled,
-            "cancelled",
-            "cancelled before start".into(),
-        ));
+        return finish_early(
+            early(
+                &l.id,
+                &name,
+                AgentStatus::Cancelled,
+                "cancelled",
+                "cancelled before start".into(),
+            ),
+            ext,
+        );
     }
     let worktree = if l.isolated {
         let iso = tree.opts.isolation.clone().unwrap_or_default();
-        let sid = if tree.root_session_id.is_empty() {
-            "noruma"
-        } else {
-            &tree.root_session_id
-        };
+        let sid = tree.session_id();
+        let sid = if sid.is_empty() { "noruma" } else { &sid };
         match isolation::setup(&iso, Path::new(&l.working_dir), &format!("{sid}-{}", l.id)).await {
             Ok(wt) => Some(wt),
             Err(e) => {
-                return finish_early(early(
-                    &l.id,
-                    &name,
-                    AgentStatus::Failed,
-                    "error",
-                    format!("isolation setup failed: {e}"),
-                ));
+                return finish_early(
+                    early(
+                        &l.id,
+                        &name,
+                        AgentStatus::Failed,
+                        "error",
+                        format!("isolation setup failed: {e}"),
+                    ),
+                    ext,
+                );
             }
         }
     } else {
@@ -204,6 +230,9 @@ pub(crate) async fn run_one(sa: &Subagents, tree: &AgentTree, ctx: &Ctx, l: Laun
     tree.registry
         .update(&l.id, |i| i.output_path.clone_from(&output_path));
     let slot = l.schema.clone().map(SubmitSlot::new);
+    if let Some(slot) = &slot {
+        tree.registry.set_slot(&l.id, Arc::clone(slot));
+    }
     let system_prompt = child_system_prompt(
         tree,
         &ChildPrompt {
@@ -235,7 +264,7 @@ pub(crate) async fn run_one(sa: &Subagents, tree: &AgentTree, ctx: &Ctx, l: Laun
         depth: sa.depth + 1,
         inbox: l.inbox,
         submit: slot.clone(),
-        transcript_session_id: tree.root_session_id.clone(),
+        transcript_session_id: tree.session_id(),
     };
     let session = match sa.factory.create(ctx, spec).await {
         Ok(s) => s,
@@ -246,7 +275,7 @@ pub(crate) async fn run_one(sa: &Subagents, tree: &AgentTree, ctx: &Ctx, l: Laun
             let mut r = early(&l.id, &name, AgentStatus::Failed, "error", e);
             r.output_path.clone_from(&output_path);
             write_result(log.as_deref(), &r);
-            return finish_early(r);
+            return finish_early(r, ext);
         }
     };
     drive(
@@ -261,6 +290,7 @@ pub(crate) async fn run_one(sa: &Subagents, tree: &AgentTree, ctx: &Ctx, l: Laun
             worktree,
             log,
             emit: l.emit,
+            ext,
         },
     )
     .await
@@ -276,6 +306,7 @@ pub(crate) struct Drive {
     pub worktree: Option<Worktree>,
     pub log: Option<PathBuf>,
     pub emit: Option<EmitFn>,
+    pub ext: Option<ExternalTask>,
 }
 
 /// Runs `d.input` on `d.session`, classifies the outcome, writes the output file and records
@@ -339,8 +370,7 @@ pub(crate) async fn drive(tree: &AgentTree, ctx: &Ctx, mut d: Drive) -> AgentRep
             tracing::warn!("subagent: write {}: {e}", json.display());
         }
     }
-    tree.registry
-        .finish(&d.id, status, &outcome, Some(d.session));
+    settle(tree, d.ext, &report, &outcome, Some(d.session));
     report
 }
 
@@ -507,20 +537,16 @@ fn write_result(log: Option<&Path>, r: &AgentReport) {
     }
 }
 
-/// Registers `id` as a background task and runs `work` on a detached task; the agent's
-/// completion becomes a `<task-notification>`.
-pub(crate) fn spawn_background<F, Fut>(
+/// Registers `id` as a background task whose cancel function the registry also holds. The run
+/// must get the returned context and hand the [`ExternalTask`] to [`settle`] through its
+/// `Launch` or `Drive`.
+pub(crate) fn register_background(
     tasks: &Manager,
     tree: &AgentTree,
     id: &str,
     command: String,
     description: String,
-    work: F,
-) -> Result<(), String>
-where
-    F: FnOnce(Ctx) -> Fut,
-    Fut: Future<Output = AgentReport> + Send + 'static,
-{
+) -> Result<(Ctx, ExternalTask), String> {
     let (cctx, cancel) = tasks.root_ctx().with_cancel();
     let ext = tasks.register_external(ExternalSpec {
         id: id.to_owned(),
@@ -532,12 +558,7 @@ where
         hold_stop: true,
     })?;
     tree.registry.set_cancel(id, cancel);
-    let fut = work(cctx);
-    tokio::spawn(async move {
-        let report = fut.await;
-        ext.finish(report.ok(), &report.summary());
-    });
-    Ok(())
+    Ok((cctx, ext))
 }
 
 #[cfg(test)]

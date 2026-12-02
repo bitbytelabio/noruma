@@ -1,6 +1,7 @@
 //! Child sessions for `noruma-subagent`: [`SessionFactory`] builds each child as a real
 //! [`Session`] derived from its spawning session's [`Options`].
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use futures::StreamExt as _;
@@ -10,7 +11,7 @@ use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_skill::skill::Registry as Skills;
 use noruma_subagent::{
     AgentTree, ChildFactory, ChildOutcome, ChildSession, ChildSpec, Spawns, SubmitSlot,
-    ToolObserver,
+    ToolObserver, normalize_tool_name,
 };
 use noruma_tool::sys::OsSys;
 use noruma_tool::todo::TodoStore;
@@ -95,7 +96,20 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
     o.append_system_prompt = Vec::new();
     o.dynamic_boundary = 0;
     if !def.tools.is_empty() {
-        o.tool_allowlist = Some(def.tools.clone());
+        // A definition narrows the spawning session's allowlist; it never widens it.
+        let tools = match &base.tool_allowlist {
+            Some(allowed) => {
+                let allowed: HashSet<String> =
+                    allowed.iter().map(|t| normalize_tool_name(t)).collect();
+                def.tools
+                    .iter()
+                    .filter(|t| allowed.contains(&normalize_tool_name(t)))
+                    .cloned()
+                    .collect()
+            }
+            None => def.tools.clone(),
+        };
+        o.tool_allowlist = Some(tools);
     }
     o.permission_mode.clone_from(&spec.permission_mode);
     o.plan = None;

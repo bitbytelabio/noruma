@@ -12,8 +12,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::registry::{AgentStatus, Resume};
-use super::run::{Drive, drive, resume_log, spawn_background};
-use super::runtime::{AgentTree, ChildOutcome, RUNTIME_CLOSED, Subagents};
+use super::run::{Drive, drive, register_background, resume_log};
+use super::runtime::{AgentTree, RUNTIME_CLOSED, Subagents};
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -106,7 +106,7 @@ async fn run_send(
             "Error: run_in_background requires background tasks (disabled for this session)",
         ));
     }
-    let (session, info) = match tree.registry.begin_resume(to) {
+    let (session, info, slot) = match tree.registry.begin_resume(to) {
         Err(msg) => return Ok(errorf(format!("Error: {msg}"))),
         Ok(Resume::Running(inbox)) => {
             inbox.push(wrapped);
@@ -114,54 +114,66 @@ async fn run_send(
                 "Delivered to {to} (running); it sees the message at its next turn boundary."
             )));
         }
-        Ok(Resume::Session(session, _, info)) => (session, info),
-    };
-    let log = resume_log(&info.output_path, &wrapped);
-    let d = Drive {
-        id: info.id.clone(),
-        agent: info.agent.clone(),
-        session,
-        input: wrapped,
-        slot: None,
-        worktree: None,
-        log,
-        emit: None,
+        Ok(Resume::Session {
+            session,
+            info,
+            slot,
+            ..
+        }) => (session, info, slot),
     };
     if r#in.run_in_background
         && let Some(tasks) = &tasks
     {
-        let tree2 = Arc::clone(&tree);
-        let res = spawn_background(
+        let registered = register_background(
             tasks,
             &tree,
             &info.id,
             format!("agent {}: resume", info.agent),
             "SendMessage resume".into(),
-            move |cctx| async move { drive(&tree2, &cctx, d).await },
         );
-        return Ok(match res {
-            Ok(()) => text(format!(
-                "Resumed {} in background; it reports with a <task-notification>.",
-                info.id
-            )),
+        let (cctx, ext) = match registered {
+            Ok(r) => r,
             Err(e) => {
-                let msg = format!("could not resume in background: {e}");
-                let outcome = ChildOutcome {
-                    error: Some(msg.clone()),
-                    ..ChildOutcome::default()
-                };
-                tree.registry
-                    .finish(&info.id, AgentStatus::Failed, &outcome, None);
-                errorf(format!("Error: {msg}"))
+                tree.registry.restore(&info.id, session);
+                return Ok(errorf(format!(
+                    "Error: could not resume {} in background: {e}",
+                    info.id
+                )));
             }
+        };
+        let d = Drive {
+            id: info.id.clone(),
+            agent: info.agent.clone(),
+            session,
+            log: resume_log(&info.output_path, &wrapped),
+            input: wrapped,
+            slot,
+            worktree: None,
+            emit: None,
+            ext: Some(ext),
+        };
+        let tree2 = Arc::clone(&tree);
+        tokio::spawn(async move {
+            drive(&tree2, &cctx, d).await;
         });
+        return Ok(text(format!(
+            "Resumed {} in background; it reports with a <task-notification>.",
+            info.id
+        )));
     }
+    let d = Drive {
+        id: info.id.clone(),
+        agent: info.agent.clone(),
+        session,
+        log: resume_log(&info.output_path, &wrapped),
+        input: wrapped,
+        slot,
+        worktree: None,
+        emit: tc.and_then(|tc| tc.emit.clone()),
+        ext: None,
+    };
     let (fctx, cancel) = ctx.with_cancel();
     tree.registry.set_cancel(&info.id, cancel);
-    let d = Drive {
-        emit: tc.and_then(|tc| tc.emit.clone()),
-        ..d
-    };
     let permit = tokio::select! {
         p = sa.permits.acquire() => p.ok(),
         () = ctx.done() => None,

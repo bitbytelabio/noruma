@@ -119,7 +119,10 @@ async fn seed(wt: &Worktree) -> Result<(), String> {
         None,
     )
     .await?;
-    let paths = untracked.split(|b| *b == 0).filter(|r| !r.is_empty());
+    // A trailing `/` marks an untracked nested repository, which the baseline cannot hold.
+    let paths = untracked
+        .split(|b| *b == 0)
+        .filter(|r| !r.is_empty() && !r.ends_with(b"/"));
     for rel in paths {
         let rel = PathBuf::from(String::from_utf8_lossy(rel).into_owned());
         copy_entry(&wt.repo_root.join(&rel), &wt.dir.join(&rel))?;
@@ -158,7 +161,10 @@ fn copy_entry(src: &Path, dst: &Path) -> Result<(), String> {
         return std::os::unix::fs::symlink(target, dst)
             .map_err(|e| format!("symlink {}: {e}", dst.display()));
     }
-    let _ = meta;
+    if meta.is_dir() {
+        tracing::warn!("isolation: skipping untracked directory {}", src.display());
+        return Ok(());
+    }
     fs::copy(src, dst)
         .map(|_| ())
         .map_err(|e| format!("copy {}: {e}", src.display()))
@@ -314,6 +320,10 @@ mod tests {
         let root = repo();
         fs::write(root.join("src/a.txt"), "one\ndirty\n").expect("write");
         fs::write(root.join("src/new.txt"), "untracked\n").expect("write");
+        let nested = root.join("vendor/dep");
+        fs::create_dir_all(&nested).expect("mkdir");
+        sh(&nested, &["init", "-q"]);
+        fs::write(nested.join("lib.txt"), "dep\n").expect("write");
         let opts = IsolationOptions {
             worktree_dir: root.parent().expect("parent").join("wt"),
             apply: true,

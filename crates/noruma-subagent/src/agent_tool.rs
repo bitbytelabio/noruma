@@ -20,7 +20,7 @@ use serde_json::value::RawValue;
 use super::definition::AgentDefinition;
 use super::prompts::{AGENT_DESCRIPTION, agent_prompt, model_names};
 use super::registry::{AgentInfo, AgentStatus};
-use super::run::{AgentReport, Launch, run_one, spawn_background};
+use super::run::{AgentReport, Launch, register_background, run_one};
 use super::runtime::{AgentTree, ChildOutcome, RUNTIME_CLOSED, Subagents};
 
 #[derive(Deserialize, Default)]
@@ -419,6 +419,7 @@ async fn run_agent(
             inbox,
             working_dir: working_dir.clone(),
             emit: None,
+            ext: None,
             def: item.def,
         };
         if item.background {
@@ -428,17 +429,18 @@ async fn run_agent(
             let agent = launch.def.name.clone();
             let command = format!("agent {agent}: {}", head(&launch.task, 80));
             let description = first_line(&launch.task).to_owned();
-            let (sa2, tree2) = (Arc::clone(&sa), Arc::clone(&tree));
-            let res = spawn_background(
-                tasks,
-                &tree,
-                &id,
-                command,
-                description,
-                move |cctx| async move { run_one(&sa2, &tree2, &cctx, launch).await },
-            );
-            match res {
-                Ok(()) => started.push(format!("{id} ({agent})")),
+            match register_background(tasks, &tree, &id, command, description) {
+                Ok((cctx, ext)) => {
+                    let launch = Launch {
+                        ext: Some(ext),
+                        ..launch
+                    };
+                    let (sa, tree) = (Arc::clone(&sa), Arc::clone(&tree));
+                    tokio::spawn(async move {
+                        run_one(&sa, &tree, &cctx, launch).await;
+                    });
+                    started.push(format!("{id} ({agent})"));
+                }
                 Err(e) => {
                     let r = AgentReport {
                         id: id.clone(),

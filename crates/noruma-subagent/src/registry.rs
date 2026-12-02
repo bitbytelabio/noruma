@@ -9,6 +9,7 @@ use noruma_llm::context::CancelFn;
 use noruma_llm::types::Usage;
 
 use super::runtime::{ChildOutcome, ChildSession};
+use super::submit::SubmitSlot;
 
 /// Lifecycle state of an agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +82,13 @@ impl AgentInfo {
 pub enum Resume {
     /// An idle agent, now marked running; its session must go back through
     /// [`AgentRegistry::finish`].
-    Session(Box<dyn ChildSession>, Arc<Inbox>, AgentInfo),
+    Session {
+        session: Box<dyn ChildSession>,
+        inbox: Arc<Inbox>,
+        info: AgentInfo,
+        /// The structured-output slot of an agent spawned with an output schema.
+        slot: Option<Arc<SubmitSlot>>,
+    },
     /// A running agent's inbox.
     Running(Arc<Inbox>),
 }
@@ -91,6 +98,7 @@ struct Entry {
     inbox: Arc<Inbox>,
     cancel: Option<CancelFn>,
     session: Option<Box<dyn ChildSession>>,
+    slot: Option<Arc<SubmitSlot>>,
     idle_since: Option<Instant>,
 }
 
@@ -169,6 +177,7 @@ impl AgentRegistry {
                 inbox,
                 cancel,
                 session: None,
+                slot: None,
                 idle_since: None,
             },
         );
@@ -179,6 +188,22 @@ impl AgentRegistry {
     pub(crate) fn update(&self, id: &str, f: impl FnOnce(&mut AgentInfo)) {
         if let Some(e) = self.lock().entries.get_mut(id) {
             f(&mut e.info);
+        }
+    }
+
+    /// Records the agent's structured-output slot so resumed runs read it too.
+    pub(crate) fn set_slot(&self, id: &str, slot: Arc<SubmitSlot>) {
+        if let Some(e) = self.lock().entries.get_mut(id) {
+            e.slot = Some(slot);
+        }
+    }
+
+    /// Hands back a session taken by [`AgentRegistry::begin_resume`] whose run never started.
+    pub(crate) fn restore(&self, id: &str, session: Box<dyn ChildSession>) {
+        if let Some(e) = self.lock().entries.get_mut(id) {
+            e.info.status = AgentStatus::Idle;
+            e.session = Some(session);
+            e.idle_since = Some(Instant::now());
         }
     }
 
@@ -263,7 +288,12 @@ impl AgentRegistry {
                 Some(s) => {
                     e.info.status = AgentStatus::Running;
                     e.idle_since = None;
-                    Ok(Resume::Session(s, Arc::clone(&e.inbox), e.info.clone()))
+                    Ok(Resume::Session {
+                        session: s,
+                        inbox: Arc::clone(&e.inbox),
+                        info: e.info.clone(),
+                        slot: e.slot.clone(),
+                    })
                 }
                 None => Err(format!("agent {id:?} is done and cannot be resumed")),
             },
@@ -370,7 +400,10 @@ mod tests {
             &out,
             Some(Box::new(Fake(Arc::clone(&closed)))),
         );
-        let Ok(Resume::Session(s, _, info)) = r.begin_resume(&a) else {
+        let Ok(Resume::Session {
+            session: s, info, ..
+        }) = r.begin_resume(&a)
+        else {
             panic!("an idle agent must hand back its session");
         };
         assert_eq!((info.runs, r.status(&a)), (1, Some(AgentStatus::Running)));

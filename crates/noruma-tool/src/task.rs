@@ -177,6 +177,23 @@ impl fmt::Debug for ExternalTask {
     }
 }
 
+impl Drop for ExternalTask {
+    /// A handle dropped while still running (its work panicked or was abandoned) fails the task,
+    /// so nothing waits on it forever.
+    fn drop(&mut self) {
+        let running = {
+            let _st = lock(&self.inner.mu);
+            lock(&self.data).status == TASK_RUNNING
+        };
+        if running {
+            self.finish(
+                false,
+                &format!("Task {} ended without reporting a result.", self.id),
+            );
+        }
+    }
+}
+
 impl ExternalTask {
     /// The task id.
     pub fn id(&self) -> &str {
@@ -335,8 +352,14 @@ impl Manager {
     pub fn spawn(&self, spec: &SpawnSpec) -> Result<Task, String> {
         let id = {
             let mut st = lock(&self.inner.mu);
-            st.seq = st.seq.wrapping_add(1);
-            format!("task_{}", st.seq)
+            // External tasks pick their own ids; never reuse one of them.
+            loop {
+                st.seq = st.seq.wrapping_add(1);
+                let id = format!("task_{}", st.seq);
+                if !st.tasks.contains_key(&id) {
+                    break id;
+                }
+            }
         };
         let out_path = self.inner.dir.join(format!("{id}.output"));
         let f = fs::OpenOptions::new()
@@ -1002,13 +1025,17 @@ mod tests {
 
     impl Sys for TmpSys {
         fn getenv(&self, key: &str) -> Option<String> {
-            (key == "TMPDIR").then(|| self.0.to_string_lossy().into_owned())
+            if key == "TMPDIR" {
+                Some(self.0.to_string_lossy().into_owned())
+            } else {
+                OsSys.getenv(key)
+            }
         }
         fn getwd(&self) -> std::io::Result<PathBuf> {
             std::env::current_dir()
         }
         fn environ(&self) -> Vec<(String, String)> {
-            Vec::new()
+            OsSys.environ()
         }
     }
 
@@ -1066,6 +1093,36 @@ mod tests {
         assert_eq!(m.get("a-1").unwrap().status, TASK_KILLED);
         t.finish(false, "late");
         assert!(m.drain_notifications().is_empty());
+        m.cleanup();
+    }
+
+    #[test]
+    fn dropped_external_task_fails() {
+        let m = manager("drop");
+        drop(m.register_external(ext("a-1", None, true)).unwrap());
+        assert!(!m.has_running_holders());
+        let n = m.drain_notifications();
+        assert_eq!(
+            (n.len(), n[0].status.as_str()),
+            (1, TASK_FAILED),
+            "a dropped running handle must fail the task once"
+        );
+        let id = m
+            .spawn(&SpawnSpec {
+                command: "true".into(),
+                ..SpawnSpec::default()
+            })
+            .unwrap()
+            .id;
+        let _named = m.register_external(ext("task_2", None, false)).unwrap();
+        let next = m
+            .spawn(&SpawnSpec {
+                command: "true".into(),
+                ..SpawnSpec::default()
+            })
+            .unwrap()
+            .id;
+        assert_eq!((id.as_str(), next.as_str()), ("task_1", "task_3"));
         m.cleanup();
     }
 

@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -107,7 +107,7 @@ pub struct AgentTree {
     default_agent: Option<String>,
     pub(crate) registry: AgentRegistry,
     pub(crate) artifacts_dir: PathBuf,
-    pub(crate) root_session_id: String,
+    root_session_id: Mutex<String>,
     root_inbox: Arc<Inbox>,
 }
 
@@ -182,7 +182,10 @@ impl AgentTree {
             } else {
                 root_session_id
             };
-            std::env::temp_dir().join("norma").join(sid).join("agents")
+            // Beside the session's task folder, which closing the session deletes.
+            std::env::temp_dir()
+                .join("norma")
+                .join(format!("{sid}-agents"))
         } else {
             opts.artifacts_dir.clone()
         };
@@ -193,10 +196,26 @@ impl AgentTree {
             default_agent,
             registry,
             artifacts_dir,
-            root_session_id: root_session_id.to_owned(),
+            root_session_id: Mutex::new(root_session_id.to_owned()),
             root_inbox: Inbox::new(),
         });
         (tree, warnings)
+    }
+
+    /// Transcript session id of the root session.
+    pub fn session_id(&self) -> String {
+        self.root_session_id
+            .lock()
+            .expect("no code panics while holding the session id")
+            .clone()
+    }
+
+    /// Follows the root session to another transcript (e.g. after a resume).
+    pub fn set_session_id(&self, session_id: &str) {
+        *self
+            .root_session_id
+            .lock()
+            .expect("no code panics while holding the session id") = session_id.to_owned();
     }
 
     /// The runtime configuration.

@@ -577,3 +577,63 @@ async fn coordinator_runs_workers_in_order() {
     );
     assert!(o.append_system_prompt[0].contains("Coordinator mode"));
 }
+
+#[tokio::test]
+async fn definition_tools_cannot_widen_the_host_allowlist() {
+    let routes = Arc::new(vec![
+        route(
+            "",
+            vec![
+                tool_turn("c1", "Agent", r#"{"tasks":[{"agent":"x","task":"t"}]}"#),
+                text_turn("done"),
+            ],
+        ),
+        route("ROLE-X", vec![text_turn("ok")]),
+    ]);
+    let mut o = opts(
+        &routes,
+        vec![AgentDefinition {
+            tools: vec!["Read".into(), "Bash".into()],
+            ..def("x", "ROLE-X")
+        }],
+        "narrow",
+    );
+    o.tools = None;
+    o.tool_allowlist = Some(vec!["read".into(), "grep".into()]);
+    go(o).await;
+    assert_eq!(
+        routes[0].tool_names(0),
+        ["Read", "Grep", "Agent", "SendMessage"]
+    );
+    assert_eq!(routes[1].tool_names(0), ["Read", "SendMessage"]);
+}
+
+#[tokio::test]
+async fn resumed_agent_keeps_its_output_schema() {
+    let routes = Arc::new(vec![
+        route(
+            "",
+            vec![
+                tool_turn(
+                    "c1",
+                    "Agent",
+                    r#"{"tasks":[{"agent":"a","task":"x","output_schema":{"type":"object","required":["n"]}}]}"#,
+                ),
+                tool_turn("c2", "SendMessage", r#"{"to":"a-1","message":"again"}"#),
+                text_turn("done"),
+            ],
+        ),
+        route(
+            "ROLE-A",
+            vec![
+                tool_turn("s1", "SubmitResult", r#"{"data":{"n":1}}"#),
+                text_turn("sent"),
+                tool_turn("s2", "SubmitResult", r#"{"data":{"n":2}}"#),
+                text_turn("sent again"),
+            ],
+        ),
+    ]);
+    go(opts(&routes, vec![def("a", "ROLE-A")], "resume-schema")).await;
+    let resumed = routes[0].text(2);
+    assert!(resumed.contains("\"n\": 2"), "{resumed}");
+}

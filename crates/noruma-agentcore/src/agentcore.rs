@@ -870,6 +870,9 @@ impl Session {
         self.messages = clean_resumed(msgs);
         self.usage = usage;
         self.session_id = session_id.to_owned();
+        if let Some(t) = &self.agent_tree {
+            t.set_session_id(session_id);
+        }
         self.writer = Some(Arc::new(store.resume_writer(session_id, &last_uuid(&recs))));
         if let Some(mgr) = &self.ttsr_manager {
             mgr.reset_session();

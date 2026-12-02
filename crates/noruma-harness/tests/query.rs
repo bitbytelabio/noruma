@@ -565,3 +565,35 @@ async fn reasoning_effort_reaches_request() {
         "high"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn held_stop_ends_with_timeout_at_the_deadline() {
+    let mgr = Arc::new(
+        noruma_tool::task::Manager::new(&format!("harness-deadline-{}", std::process::id()))
+            .expect("task manager"),
+    );
+    let _never = mgr
+        .register_external(noruma_tool::task::ExternalSpec {
+            id: "stuck-1".into(),
+            hold_stop: true,
+            ..noruma_tool::task::ExternalSpec::default()
+        })
+        .expect("register");
+    let reqs = Requests::default();
+    let model = recording(
+        vec![vec![ev(se::TEXT_DELTA, "waiting"), stop("end_turn", 0)]],
+        Arc::clone(&reqs),
+    );
+    let input = QueryInput {
+        messages: vec![user_text("go")],
+        tools: Some(Arc::new(Registry::default())),
+        tasks: Some(Arc::clone(&mgr)),
+        max_duration: Some(Duration::from_millis(200)),
+        ..QueryInput::default()
+    };
+    let evs = tokio::time::timeout(Duration::from_secs(5), drain(input, deps_with(model)))
+        .await
+        .expect("the deadline must end the held stop");
+    assert_eq!(terminal(&evs).reason.as_ref(), "timeout");
+    mgr.cleanup();
+}

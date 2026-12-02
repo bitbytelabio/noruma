@@ -35,7 +35,7 @@ use noruma_llm::types::{
 use noruma_permission::pipeline::CanUseTool;
 use noruma_tool::registry::Registry;
 use noruma_tool::sys::{OsSys, Sys};
-use noruma_tool::task::Manager;
+use noruma_tool::task::{Manager, WaitOutcome};
 use noruma_tool::todo::{TodoStore, render_todo_reminder};
 use serde_json::value::RawValue;
 use tokio::sync::Semaphore;
@@ -613,6 +613,16 @@ struct Turn {
     ttsr_tool_reminders: Vec<TtsrRuleInfo>,
 }
 
+/// What holding a tool-less stop for background tasks produced.
+enum Held {
+    /// Nothing holds the stop (or the holders ended without a notification).
+    Free,
+    /// A notification or inbox message was injected; run another turn.
+    Injected,
+    /// The tool context ended (abort or wall-clock budget) while waiting.
+    Interrupted,
+}
+
 /// `loop`.
 struct Loop {
     ctx: Ctx,
@@ -711,15 +721,14 @@ impl Loop {
     }
 
     /// Holds a tool-less stop while stop-holding background tasks (subagents) run: waits for a
-    /// completion notification or an inbox message and injects it. `false` when nothing holds
-    /// the stop, or when the wait ended (tool context done) with nothing to inject.
-    async fn await_background(&mut self) -> bool {
+    /// completion notification or an inbox message and injects it.
+    async fn await_background(&mut self) -> Held {
         let sh = Arc::clone(&self.sh);
         let Some(tasks) = &sh.input.tasks else {
-            return false;
+            return Held::Free;
         };
         if !tasks.has_running_holders() {
-            return false;
+            return Held::Free;
         }
         let ctx = sh.tool_ctx();
         let inbox = async {
@@ -728,11 +737,17 @@ impl Loop {
                 None => std::future::pending().await,
             }
         };
-        tokio::select! {
-            _ = tasks.wait_for_activity(&ctx, None, true) => {}
-            () = inbox => {}
+        let outcome = tokio::select! {
+            o = tasks.wait_for_activity(&ctx, None, true) => o,
+            () = inbox => WaitOutcome::Notified,
+        };
+        if self.inject_inbox() | self.inject_task_notifications() {
+            Held::Injected
+        } else if outcome == WaitOutcome::Cancelled {
+            Held::Interrupted
+        } else {
+            Held::Free
         }
-        self.inject_inbox() | self.inject_task_notifications()
     }
 
     fn record_new_boundary(&mut self) {
@@ -1011,10 +1026,28 @@ impl Loop {
                     self.last_continue = CONTINUE_TASK_NOTIFICATION.into();
                     continue;
                 }
-                if self.await_background().await {
-                    self.notify_ttsr_turn_end();
-                    self.last_continue = CONTINUE_TASK_NOTIFICATION.into();
-                    continue;
+                match self.await_background().await {
+                    Held::Free => {}
+                    Held::Injected => {
+                        self.notify_ttsr_turn_end();
+                        self.last_continue = CONTINUE_TASK_NOTIFICATION.into();
+                        continue;
+                    }
+                    // The wait was cut by an abort or the wall-clock budget.
+                    Held::Interrupted => {
+                        self.notify_ttsr_turn_end();
+                        if let Some(err) = self.ctx_err() {
+                            return self
+                                .finish(REASON_ABORTED_STREAMING.into(), Some(err), asst.text())
+                                .await;
+                        }
+                        if self.begin_settlement(REASON_TIMEOUT, &mut schemas) {
+                            sh.set_tool_ctx(self.ctx.clone());
+                            self.last_continue = CONTINUE_NEXT_TURN.into();
+                            continue;
+                        }
+                        return self.finish(REASON_TIMEOUT.into(), None, asst.text()).await;
+                    }
                 }
                 if i.token_budget > 0 && self.check_budget_continue() {
                     self.notify_ttsr_turn_end();
