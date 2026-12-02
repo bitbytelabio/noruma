@@ -264,7 +264,9 @@ mod tests {
 
     #[test]
     fn controller_is_shared_across_threads() {
-        let c = Arc::new(Controller::new("", ""));
+        // Start in plan: an exit that runs before any enter is a no-op, so a
+        // `default` start would be observable and the assertion racy.
+        let c = Arc::new(Controller::new(mode::PLAN, ""));
         let (enter, exit) = (enter_tool(&c), exit_tool(&c, None));
         thread::scope(|s| {
             for i in 0..8 {
