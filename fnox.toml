@@ -1,0 +1,10 @@
+[providers.bitwarden]
+type = "bitwarden"
+backend = "rbw"
+folder = "OMP/fnox"
+auth_command = "rbw unlock"
+
+[secrets]
+DEEPSEEK_API_KEY = { provider = "bitwarden", value = "DEEPSEEK_API_KEY" }
+EXA_API_KEY = { provider = "bitwarden", value = "EXA_API_KEY" }
+TAVILY_API_KEY = { provider = "bitwarden", value = "TAVILY_API_KEY" }

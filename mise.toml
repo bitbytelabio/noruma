@@ -1,0 +1,6 @@
+[tools]
+fnox = "latest"
+
+[tasks.test-search-live]
+description = "Live web_search smoke test (1 query x 1 result per backend; keys from fnox via rbw)"
+run = "fnox exec -- cargo test -p noruma-tool --test websearch_live -- --ignored --nocapture --test-threads=1"
