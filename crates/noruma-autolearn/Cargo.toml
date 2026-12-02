@@ -1,0 +1,25 @@
+[package]
+name = "noruma-autolearn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Autolearn controller, prompt-cache-preserving background capture, managed-skills store, and learn/manage_skill tools for noruma"
+
+[dependencies]
+futures.workspace = true
+noruma-harness.workspace = true
+noruma-llm.workspace = true
+noruma-memory.workspace = true
+noruma-permission.workspace = true
+noruma-skill.workspace = true
+noruma-tool.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

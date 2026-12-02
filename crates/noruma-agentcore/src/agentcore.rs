@@ -5,15 +5,21 @@
 
 use std::error::Error as StdError;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local};
 use futures::StreamExt as _;
 use futures::lock::Mutex as AsyncMutex;
-use noruma_compaction::compaction::{Compactor as Compaction, Config};
+use noruma_autolearn::{
+    AutoLearnController, CaptureSnapshot, LiveAutoLearnSettings, ManagedSkillStore,
+    RefreshSkillsFn, TurnEndSignal, learn_tool, manage_skill_tool, render_autolearn_guidance,
+};
+use noruma_compaction::compaction::{Compactor as Compaction, Config, PreCompactionContextFn};
 use noruma_compaction::summarizer::provider_summarizer;
-use noruma_harness::event::{Event, KIND_RESULT};
+use noruma_harness::event::{
+    Event, KIND_RESULT, KIND_TOOL_RESULT, REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS,
+};
 use noruma_harness::query::{
     Compactor, HookRunner, ModeFn, QueryDeps, QueryInput, Recorder, Settlement, TtsrRunner, query,
 };
@@ -23,11 +29,10 @@ use noruma_llm::provider::{Completion, Provider};
 use noruma_llm::types::{
     BLOCK_THINKING, CompletionRequest, Message, ROLE_ASSISTANT, StreamEvent, Usage, user_text,
 };
-use noruma_memory::Store as MemoryStore;
-use noruma_memory::relevant::render_for_injection;
-use noruma_memory::tools::tools as memory_tools;
+use noruma_memory::{LocalBackend, LocalBackendOptions, MemoryBackend, Store as MemoryStore};
 use noruma_permission::pipeline::{CanUseTool, mode};
 use noruma_plan::{Approver, Controller, tools as plan_tools};
+use noruma_skill::discovery::{SkillDiscoveryOptions, discover as discover_skills};
 use noruma_skill::skill::Registry as Skills;
 use noruma_tool::ask::{AskUserFunc, new_ask_user_question};
 use noruma_tool::deferred::{UnlockSet, new_execute_extra_tool, new_search_extra_tools};
@@ -48,11 +53,15 @@ use noruma_ttsr::{
     ActiveRules, BucketOptions, DiscoveryOptions, Rule, Settings as TtsrSettings, TtsrManager,
     bucket_rules, discover as discover_rules, render_always_apply, render_rulebook,
 };
+use tokio::task::JoinHandle;
+use tracing::warn as log_warn;
 
 /// `Options.OnWarn`: receives configuration warnings during [`Session::new`].
 pub type OnWarn = Arc<dyn Fn(&str) + Send + Sync>;
 /// `Options.SystemReminderFunc`: extra `<system-reminder>` content, read before each prompt.
 pub type ReminderFn = Arc<dyn Fn() -> String + Send + Sync>;
+/// Host callback reporting whether goal mode is currently active (used by `AutoLearnController`).
+pub type GoalModeFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// `Options`: configures a [`Session`] (FR-07). Go's zero value is [`Options::default`].
 #[derive(Clone, Default)]
@@ -93,10 +102,16 @@ pub struct Options {
     pub on_warn: Option<OnWarn>,
     /// `Plan`: enables plan mode.
     pub plan: Option<PlanOptions>,
-    /// `Memory`: enables long-term memory.
+    /// `Memory`: enables long-term memory (`LocalBackend` or `NemoBackend`).
     pub memory: Option<MemoryOptions>,
-    /// `Skills`: adds the Skill tool.
+    /// `Skills`: adds the Skill tool (pre-populated registry).
     pub skills: Option<Arc<Skills>>,
+    /// `SkillsDiscovery`: runs 3-pass skill discovery (including dead-last `managed-skills`) when
+    /// `skills` is `None`.
+    pub skills_discovery: Option<SkillDiscoveryOptions>,
+    /// `AutoLearn`: enables managed skills (`manage_skill`), `learn`, and post-turn background
+    /// knowledge capture with prompt-cache reuse.
+    pub autolearn: Option<AutoLearnOptions>,
     /// `Ttsr`: enables Time-Traveling Stream Rules and 3-bucket rule routing.
     pub ttsr: Option<TtsrOptions>,
     /// `EnableWebFetch`.
@@ -192,17 +207,36 @@ pub struct PlanOptions {
     pub target_mode: String,
 }
 
-/// `MemoryOptions`: long-term memory.
+/// `MemoryOptions`: long-term memory (`LocalBackend` via `store`, or any [`MemoryBackend`] such
+/// as `noruma_nemo::NemoBackend` via `backend`).
 #[derive(Clone, Default)]
 pub struct MemoryOptions {
-    /// `Store`: `None` disables the tools, injection and index.
+    /// `Backend`: explicit [`MemoryBackend`] (e.g. `NemoBackend` or custom host backend); wins
+    /// over `store` when set.
+    pub backend: Option<Arc<dyn MemoryBackend>>,
+    /// `Store`: file-backed local memory store (wrapped in [`LocalBackend`] when `backend` is
+    /// `None`).
     pub store: Option<Arc<MemoryStore>>,
-    /// `AutoInject`: appends the memories relevant to each prompt.
+    /// `AutoInject`: appends the memories relevant to each prompt (`LocalBackend`).
     pub auto_inject: bool,
-    /// `MaxInject`: 0 or less is 3.
+    /// `MaxInject`: 0 or less is 3 (`LocalBackend`).
     pub max_inject: i64,
-    /// `IncludeIndexInPrompt`.
+    /// `IncludeIndexInPrompt` (`LocalBackend`).
     pub include_index_in_prompt: bool,
+}
+
+/// `AutoLearnOptions`: configures automatic post-turn knowledge capture and managed skills.
+#[derive(Clone, Default)]
+pub struct AutoLearnOptions {
+    /// Live-mutable settings (`enabled`, `auto_continue`, `min_tool_calls`, `managed_skills_dir`).
+    pub settings: LiveAutoLearnSettings,
+    /// Subagent nesting depth (`0` = top-level session). Subagents (`task_depth > 0`) do NOT
+    /// auto-receive `manage_skill` / `learn` unless explicitly listed in `requested_tools`.
+    pub task_depth: usize,
+    /// Explicit tool allowlist for subagent sessions overriding `task_depth > 0` suppression.
+    pub requested_tools: Option<Vec<String>>,
+    /// Optional host callback returning `true` while a goal loop is active.
+    pub goal_mode_fn: Option<GoalModeFn>,
 }
 
 /// `TtsrOptions`: configures Time-Traveling Stream Rules and OMP-style 3-bucket rule routing.
@@ -255,6 +289,13 @@ pub struct Session {
     writer: Option<Arc<Writer>>,
     pub(crate) tasks: Option<Arc<Manager>>,
     unlock: Option<Arc<UnlockSet>>,
+    memory_backend: Option<Arc<dyn MemoryBackend>>,
+    skills_registry: Option<Arc<Skills>>,
+    refresh_skills_fn: Option<RefreshSkillsFn>,
+    autolearn_ctrl: Option<Arc<AutoLearnController>>,
+    autolearn_guidance: Option<String>,
+    goal_mode_fn: Option<GoalModeFn>,
+    pending_bg_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
     ttsr_manager: Option<Arc<TtsrManager>>,
     always_apply_rules: Vec<Rule>,
     rulebook_rules: Vec<Rule>,
@@ -277,6 +318,29 @@ impl Session {
         if opts.permission_mode.is_empty() {
             opts.permission_mode = mode::DEFAULT.to_owned();
         }
+        // Resolve active memory backend (explicit MemoryBackend wins over legacy file-backed Store).
+        let memory_backend: Option<Arc<dyn MemoryBackend>> = opts.memory.as_ref().and_then(|m| {
+            if let Some(b) = &m.backend {
+                Some(Arc::clone(b))
+            } else {
+                m.store.as_ref().map(|s| {
+                    let max_inject = if m.max_inject <= 0 {
+                        3
+                    } else {
+                        usize::try_from(m.max_inject).unwrap_or(3)
+                    };
+                    Arc::new(LocalBackend::new(
+                        Arc::clone(s),
+                        LocalBackendOptions {
+                            auto_inject: m.auto_inject,
+                            max_inject,
+                            include_index_in_prompt: m.include_index_in_prompt,
+                            ..LocalBackendOptions::default()
+                        },
+                    )) as Arc<dyn MemoryBackend>
+                })
+            }
+        });
         // Exactly one context manager: a host Compactor wins over the built-in Compaction.
         let compactor = match (&opts.compactor, opts.compaction) {
             (Some(c), cfg) => {
@@ -295,10 +359,18 @@ impl Session {
                     .clone()
                     .unwrap_or_else(|| Arc::new(NilProvider));
                 let sum = provider_summarizer(p, opts.max_tokens, opts.non_streaming);
-                Some(
-                    Arc::new(BuiltinCompactor::new(Compaction::new(cfg, Some(sum))))
-                        as Arc<dyn Compactor>,
-                )
+                let mut c = Compaction::new(cfg, Some(sum));
+                if let Some(mb) = &memory_backend {
+                    let mb = Arc::clone(mb);
+                    let hook: PreCompactionContextFn = Arc::new(move |ctx, msgs| {
+                        let mb = Arc::clone(&mb);
+                        Box::pin(async move {
+                            mb.pre_compaction_context(ctx, msgs).await.ok().flatten()
+                        })
+                    });
+                    c = c.with_pre_compaction_context(hook);
+                }
+                Some(Arc::new(BuiltinCompactor::new(c)) as Arc<dyn Compactor>)
             }
             (None, None) => None,
         };
@@ -312,10 +384,38 @@ impl Session {
             tools.extend(plan_tools(&c, p.approver.clone()));
             c
         });
-        if let Some(store) = opts.memory.as_ref().and_then(|m| m.store.as_ref()) {
-            tools.extend(memory_tools(store));
+        if let Some(mb) = &memory_backend {
+            tools.extend(mb.tools());
         }
-        if let Some(skills) = &opts.skills {
+        // Resolve skills: explicit registry OR 3-pass discovery (which includes dead-last managed-skills).
+        let resolved_skill_disc: Option<SkillDiscoveryOptions> =
+            opts.skills_discovery.clone().map(|mut d| {
+                if d.cwd.as_os_str().is_empty() && !opts.working_dir.is_empty() {
+                    d.cwd = PathBuf::from(&opts.working_dir);
+                }
+                if d.managed_dir.is_none()
+                    && let Some(al) = &opts.autolearn
+                {
+                    let dir = al.settings.snapshot().resolved_managed_dir();
+                    d.managed_dir = Some(dir);
+                }
+                d
+            });
+        let skills_registry: Option<Arc<Skills>> = if let Some(skills) = &opts.skills {
+            Some(Arc::clone(skills))
+        } else if let Some(disc_opts) = &resolved_skill_disc {
+            let res = discover_skills(disc_opts);
+            for w in &res.warnings {
+                warn(&opts, w);
+            }
+            let reg = Arc::new(Skills::new(res.skills));
+            let disc_clone = disc_opts.clone();
+            reg.set_rediscover(Some(Arc::new(move || discover_skills(&disc_clone).skills)));
+            Some(reg)
+        } else {
+            None
+        };
+        if let Some(skills) = &skills_registry {
             tools.push(skills.tool());
         }
         let mut ttsr_manager = None;
@@ -424,6 +524,65 @@ impl Session {
             ]);
         }
         let registry = Arc::new(Registry::new(tools));
+        // Build hot refresh_skills closure holding a Weak<Registry> so no Arc cycle is formed.
+        let refresh_skills_fn: Option<RefreshSkillsFn> =
+            if let (Some(skills), Some(disc_opts)) = (&skills_registry, &resolved_skill_disc) {
+                let weak_reg = Arc::downgrade(&registry);
+                let skills = Arc::clone(skills);
+                let disc_opts = disc_opts.clone();
+                Some(Arc::new(move || {
+                    let res = discover_skills(&disc_opts);
+                    skills.replace_all(res.skills);
+                    if let Some(reg) = weak_reg.upgrade() {
+                        reg.add(skills.tool());
+                    }
+                    Ok(())
+                }))
+            } else {
+                None
+            };
+
+        let mut autolearn_ctrl = None;
+        let mut autolearn_guidance = None;
+        let mut goal_mode_fn = None;
+        if let Some(al) = &opts.autolearn {
+            let snap = al.settings.snapshot();
+            let managed_dir = snap.resolved_managed_dir();
+            let managed_store = Arc::new(ManagedSkillStore::new(&managed_dir));
+            let is_top_level = al.task_depth == 0;
+            let requested = |name: &str| {
+                al.requested_tools
+                    .as_ref()
+                    .is_some_and(|list| list.iter().any(|t| t == name))
+            };
+            let allow_manage_skill = snap.enabled && (is_top_level || requested("manage_skill"));
+            let allow_learn =
+                snap.enabled && memory_backend.is_some() && (is_top_level || requested("learn"));
+
+            if allow_manage_skill {
+                registry.add(manage_skill_tool(
+                    Arc::clone(&managed_store),
+                    skills_registry.clone(),
+                    refresh_skills_fn.clone(),
+                ));
+                autolearn_guidance = Some(render_autolearn_guidance(&managed_dir));
+            }
+            if allow_learn && let Some(mb) = &memory_backend {
+                let cwd_opt = (!opts.working_dir.is_empty()).then(|| opts.working_dir.clone());
+                registry.add(learn_tool(
+                    Arc::clone(mb),
+                    managed_store,
+                    skills_registry.clone(),
+                    Some(session_id.clone()),
+                    cwd_opt,
+                ));
+            }
+            if is_top_level {
+                // Controller is installed unconditionally for top-level sessions and honors live settings.
+                autolearn_ctrl = Some(AutoLearnController::new(al.settings.clone()));
+            }
+            goal_mode_fn = al.goal_mode_fn.clone();
+        }
         let mut unlock = None;
         if !opts.deferred_tools.is_empty() {
             let set = opts
@@ -453,6 +612,13 @@ impl Session {
             writer,
             tasks,
             unlock,
+            memory_backend,
+            skills_registry,
+            refresh_skills_fn,
+            autolearn_ctrl,
+            autolearn_guidance,
+            goal_mode_fn,
+            pending_bg_tasks: Arc::new(Mutex::new(Vec::new())),
             ttsr_manager,
             always_apply_rules,
             rulebook_rules,
@@ -460,12 +626,39 @@ impl Session {
         }
     }
 
-    /// `Close`: kills background tasks and removes their folder. Safe to call repeatedly.
+    /// `Close`: kills background tasks, cancels in-flight autolearn captures, and removes the
+    /// task folder. Safe to call repeatedly.
     pub fn close(&mut self) -> Result<(), Error> {
+        if let Some(ctrl) = &self.autolearn_ctrl {
+            ctrl.cancel();
+        }
         if let Some(t) = self.tasks.take() {
             t.cleanup();
         }
         Ok(())
+    }
+
+    /// Drains all in-flight background memory retentions, extractions, and autolearn captures.
+    pub async fn flush_background(&self) {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut g = self.pending_bg_tasks.lock().expect("pending_bg_tasks lock");
+            std::mem::take(&mut *g)
+        };
+        for h in handles {
+            let _ = h.await;
+        }
+        if let Some(ctrl) = &self.autolearn_ctrl {
+            ctrl.flush().await;
+        }
+        if let Some(mb) = &self.memory_backend {
+            let _ = mb.flush().await;
+        }
+    }
+
+    /// Async shutdown helper: flushes pending background work and then calls [`Session::close`].
+    pub async fn close_async(&mut self) -> Result<(), Error> {
+        self.flush_background().await;
+        self.close()
     }
 
     /// `Messages`: the conversation history.
@@ -486,6 +679,12 @@ impl Session {
         if let Some(mgr) = &self.ttsr_manager {
             mgr.reset_session();
         }
+        if let Some(mb) = &self.memory_backend {
+            mb.reset_session();
+        }
+        if let Some(ctrl) = &self.autolearn_ctrl {
+            ctrl.reset_turn();
+        }
     }
 
     /// `SessionID`.
@@ -496,6 +695,30 @@ impl Session {
     /// `UnlockSet`: the deferred-tool gate (`None` without deferred tools).
     pub fn unlock_set(&self) -> Option<Arc<UnlockSet>> {
         self.unlock.clone()
+    }
+
+    /// Active memory backend (`LocalBackend`, `NemoBackend`, or custom host backend).
+    pub fn memory_backend(&self) -> Option<Arc<dyn MemoryBackend>> {
+        self.memory_backend.clone()
+    }
+
+    /// Active autolearn controller, if installed on this top-level session.
+    pub fn autolearn(&self) -> Option<Arc<AutoLearnController>> {
+        self.autolearn_ctrl.clone()
+    }
+
+    /// Active skill registry, if configured or discovered.
+    pub fn skills(&self) -> Option<Arc<Skills>> {
+        self.skills_registry.clone()
+    }
+
+    /// Hot-refreshes discovered skills and updates the registered `Skill` tool schema in place.
+    pub fn refresh_skills(&self) -> Result<(), String> {
+        if let Some(f) = &self.refresh_skills_fn {
+            f()
+        } else {
+            Ok(())
+        }
     }
 
     /// Active TTSR manager, if TTSR is configured on this session.
@@ -533,11 +756,13 @@ impl Session {
     fn system(&self) -> Vec<String> {
         let mut out = self.opts.system_prompt.clone();
         out.extend(self.opts.append_system_prompt.iter().cloned());
-        if let Some(m) = &self.opts.memory
-            && m.include_index_in_prompt
-            && let Some(store) = &m.store
+        if let Some(mb) = &self.memory_backend
+            && let Some(inst) = mb.developer_instructions()
         {
-            out.push(store.system_segment());
+            out.push(inst);
+        }
+        if let Some(guidance) = &self.autolearn_guidance {
+            out.push(guidance.clone());
         }
         if self
             .opts
@@ -559,19 +784,21 @@ impl Session {
     /// and returns the loop's event stream.
     pub async fn prompt<'s>(&'s mut self, ctx: &Ctx, input: impl Into<String>) -> PromptStream<'s> {
         let mut input: String = input.into();
-        if let Some(m) = &self.opts.memory
-            && m.auto_inject
-            && let Some(store) = &m.store
-        {
-            let max = if m.max_inject <= 0 {
-                3
-            } else {
-                usize::try_from(m.max_inject).unwrap_or(3)
-            };
-            let mems = store.relevant(&input, max);
-            if !mems.is_empty() {
-                input.push_str("\n\n");
-                input.push_str(&render_for_injection(&mems, Utc::now()));
+        let is_first_turn = self.messages.is_empty();
+        let prev_msg_len = self.messages.len();
+        if let Some(mb) = &self.memory_backend {
+            match mb
+                .before_agent_start(ctx, &self.messages, &input, is_first_turn)
+                .await
+            {
+                Ok(Some(extra_mem)) if !extra_mem.is_empty() => {
+                    input.push_str("\n\n");
+                    input.push_str(&extra_mem);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log_warn!("memory backend before_agent_start failed: {e}");
+                }
             }
         }
         if let Some(hf) = self.opts.hooks.as_ref().and_then(|h| h.as_hook_firer()) {
@@ -608,13 +835,21 @@ impl Session {
             .as_ref()
             .map(|f| f())
             .unwrap_or_default();
+        let system_snapshot = self.system();
+        let reminder_snapshot = build_system_reminder(&extra);
+
+        if let Some(ctrl) = &self.autolearn_ctrl {
+            let in_goal = self.goal_mode_fn.as_ref().is_some_and(|f| f());
+            ctrl.on_turn_start(in_goal);
+        }
+
         let o = &self.opts;
-        let input = QueryInput {
+        let q_input = QueryInput {
             provider: o.provider.clone(),
-            system: self.system(),
+            system: system_snapshot.clone(),
             dynamic_boundary: o.dynamic_boundary,
             messages: self.messages.clone(),
-            system_reminder: build_system_reminder(&extra),
+            system_reminder: reminder_snapshot.clone(),
             tools: Some(Arc::clone(&self.registry)),
             deferred_tools: o.deferred_tools.clone(),
             max_tokens: o.max_tokens,
@@ -650,16 +885,82 @@ impl Session {
             }),
             ..QueryInput::default()
         };
-        let inner = query(&ctx, input, o.deps.clone());
+        let inner = query(&ctx, q_input, o.deps.clone());
+
+        let bg_memory = self.memory_backend.clone();
+        let bg_tasks = Arc::clone(&self.pending_bg_tasks);
+        let bg_autolearn = self.autolearn_ctrl.clone();
+        let bg_plan = self.plan_ctrl.clone();
+        let bg_goal = self.goal_mode_fn.clone();
+        let bg_registry = Arc::clone(&self.registry);
+        let bg_provider = o.provider.clone();
+        let bg_dynamic_boundary = o.dynamic_boundary;
+        let bg_deferred = o.deferred_tools.clone();
+        let bg_max_tokens = o.max_tokens;
+        let bg_temperature = o.temperature;
+        let bg_working_dir = o.working_dir.clone();
+        let bg_non_streaming = o.non_streaming;
+        let bg_deps = o.deps.clone();
+        let bg_ctx = ctx.clone();
+
         let (messages, usage) = (&mut self.messages, &mut self.usage);
         inner
             .map(move |item| {
-                if let Ok(ev) = &item
-                    && ev.kind == KIND_RESULT
-                    && let Some(t) = &ev.terminal
-                {
-                    *messages = t.messages.clone();
-                    *usage = t.usage;
+                if let Ok(ev) = &item {
+                    if ev.kind == KIND_TOOL_RESULT
+                        && let Some(ctrl) = &bg_autolearn
+                    {
+                        ctrl.on_tool_result();
+                    }
+                    if ev.kind == KIND_RESULT
+                        && let Some(t) = &ev.terminal
+                    {
+                        *messages = t.messages.clone();
+                        *usage = t.usage;
+
+                        let is_aborted = t.reason == REASON_ABORTED_STREAMING
+                            || t.reason == REASON_ABORTED_TOOLS;
+
+                        if !is_aborted
+                            && let Some(mb) = &bg_memory
+                            && t.messages.len() > prev_msg_len
+                            && tokio::runtime::Handle::try_current().is_ok()
+                        {
+                            let delta = t.messages[prev_msg_len..].to_vec();
+                            let mb = Arc::clone(mb);
+                            let r_ctx = bg_ctx.clone();
+                            let h = tokio::spawn(async move {
+                                if let Err(e) = mb.on_turn_complete(&r_ctx, delta).await {
+                                    log_warn!("memory backend on_turn_complete failed: {e}");
+                                }
+                            });
+                            let mut guard = bg_tasks.lock().expect("pending_bg_tasks lock");
+                            guard.retain(|jh| !jh.is_finished());
+                            guard.push(h);
+                        }
+
+                        if let Some(ctrl) = &bg_autolearn {
+                            let signal = TurnEndSignal {
+                                terminal_reason: t.reason.to_string(),
+                                in_plan_mode: bg_plan.as_ref().is_some_and(|p| p.in_plan()),
+                                in_goal_mode: bg_goal.as_ref().is_some_and(|g| g()),
+                            };
+                            ctrl.on_turn_end(&signal, || CaptureSnapshot {
+                                provider: bg_provider.clone(),
+                                system: system_snapshot.clone(),
+                                dynamic_boundary: bg_dynamic_boundary,
+                                system_reminder: reminder_snapshot.clone(),
+                                messages: t.messages.clone(),
+                                primary_registry: Arc::clone(&bg_registry),
+                                deferred_tools: bg_deferred.clone(),
+                                max_tokens: bg_max_tokens,
+                                temperature: bg_temperature,
+                                working_dir: bg_working_dir.clone(),
+                                non_streaming: bg_non_streaming,
+                                deps: bg_deps.clone(),
+                            });
+                        }
+                    }
                 }
                 item
             })

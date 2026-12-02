@@ -3,4 +3,4 @@
 pub mod compaction;
 pub mod summarizer;
 
-pub use compaction::{Compactor, Config, Summarizer};
+pub use compaction::{Compactor, Config, PreCompactionContextFn, Summarizer};

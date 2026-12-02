@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Skill discovery, frontmatter parsing, registry, and Skill tool for noruma"
 
 [dependencies]
+dirs.workspace = true
 futures.workspace = true
 noruma-llm.workspace = true
 noruma-permission.workspace = true

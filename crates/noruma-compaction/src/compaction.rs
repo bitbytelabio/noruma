@@ -32,6 +32,10 @@ pub type Summarizer = Arc<
     dyn for<'a> Fn(&'a Ctx, &'a [Message]) -> BoxFuture<'a, Result<String, Error>> + Send + Sync,
 >;
 
+/// Supplies optional long-term memory context to preserve across a compaction boundary.
+pub type PreCompactionContextFn =
+    Arc<dyn for<'a> Fn(&'a Ctx, &'a [Message]) -> BoxFuture<'a, Option<String>> + Send + Sync>;
+
 /// Wraps a closure as a [`Summarizer`].
 pub fn new_summarizer<F>(f: F) -> Summarizer
 where
@@ -107,6 +111,7 @@ const MAX_RULE_REINJECT_TOTAL_TOKENS: i64 = 10_000;
 pub struct Compactor {
     cfg: Config,
     summarize: Option<Summarizer>,
+    pre_compaction_context: Option<PreCompactionContextFn>,
     failures: i64,
     tripped: bool,
 }
@@ -118,9 +123,16 @@ impl Compactor {
         Compactor {
             cfg,
             summarize,
+            pre_compaction_context: None,
             failures: 0,
             tripped: false,
         }
+    }
+
+    /// Attaches an optional pre-compaction memory context provider (e.g. `noruma-nemo`).
+    pub fn with_pre_compaction_context(mut self, f: PreCompactionContextFn) -> Self {
+        self.pre_compaction_context = Some(f);
+        self
     }
 
     /// `reservedForSummary`: min(max output, 20000); 0 reserves the full 20000.
@@ -265,6 +277,22 @@ impl Compactor {
         // the latest invocation of each behind the new boundary, verbatim.
         let reinjected = reinject_skills(msgs, tail_start);
         let reinjected_rules = reinject_ttsr_rules(msgs, tail_start);
+        let pre_mem = if let Some(provider) = &self.pre_compaction_context {
+            provider(ctx, &msgs[start..tail_start])
+                .await
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    Message::new(
+                        ROLE_USER,
+                        vec![text_block(format!(
+                            "<pre-compaction-memories>\n{s}\n</pre-compaction-memories>"
+                        ))],
+                    )
+                })
+        } else {
+            None
+        };
         let boundary = boundary::boundary_message(&BoundaryMeta {
             trigger: trigger.to_owned(),
             pre_tokens: pre_tok,
@@ -280,6 +308,7 @@ impl Compactor {
             tail_start..tail_start,
             [boundary, summary_msg]
                 .into_iter()
+                .chain(pre_mem)
                 .chain(reinjected)
                 .chain(reinjected_rules),
         );
@@ -586,6 +615,7 @@ mod tests {
         Compactor {
             cfg: cfg(cw, mo, 0),
             summarize: None,
+            pre_compaction_context: None,
             failures: 0,
             tripped: false,
         }
@@ -1192,5 +1222,23 @@ mod tests {
             "chronological: {names:?}"
         );
         assert!(!names.contains(&"ruleA".to_owned()));
+    }
+
+    #[test]
+    fn auto_compact_injects_pre_compaction_memory_context() {
+        let (sum, _) = rec("compact summary");
+        let mut c = Compactor::new(small_window(), Some(sum)).with_pre_compaction_context(
+            Arc::new(|_ctx, _msgs| Box::pin(async { Some("- remember: use WAL mode".to_owned()) })),
+        );
+        let mut msgs: Vec<Message> = (0..6).map(|_| big_msg(ROLE_USER, 4000)).collect();
+        assert!(auto(&mut c, &mut msgs, 5000, "auto"));
+        let api = boundary::messages_for_api(&msgs);
+        assert!(
+            api.iter().any(|m| {
+                let t = text_of(m);
+                t.contains("<pre-compaction-memories>") && t.contains("use WAL mode")
+            }),
+            "expected pre-compaction memory context in post-boundary API view"
+        );
     }
 }

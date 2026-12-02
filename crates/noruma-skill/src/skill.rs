@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use noruma_llm::context::{Ctx, errorf};
 use noruma_llm::skillmsg::skill_invocation_message;
@@ -14,6 +15,14 @@ use noruma_tool::sys;
 use noruma_tool::tool::{Spec, Tool, ToolResult, build, errorf as tool_errorf, run_fn};
 use serde::Deserialize;
 use serde_json::value::RawValue;
+
+use crate::discovery::{SkillProviderKind, SkillSourceMeta};
+
+/// Minimum interval between automatic live skill rediscoveries on unknown skill lookup.
+const REDISCOVER_THROTTLE: Duration = Duration::from_secs(2);
+
+/// Callback run to rediscover skills on demand (e.g. when a newly learned skill is invoked).
+pub type RediscoverFn = Arc<dyn Fn() -> Vec<Skill> + Send + Sync>;
 
 /// One invokable skill package.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -26,6 +35,15 @@ pub struct Skill {
     pub instructions: String,
     pub mcps: Option<Vec<String>>,
     pub dir: PathBuf,
+    /// Provenance metadata populated by [`crate::discovery::discover`].
+    pub source: SkillSourceMeta,
+}
+
+impl Skill {
+    /// Returns `true` when this skill originated from the isolated `managed-skills` directory.
+    pub fn is_managed(&self) -> bool {
+        self.source.provider == SkillProviderKind::Managed
+    }
 }
 
 /// Callback run when a skill is invoked; non-empty return value is appended to the tool result.
@@ -36,6 +54,8 @@ struct Inner {
     order: Vec<String>,
     by_name: HashMap<String, Skill>,
     on_invoke: Option<OnInvoke>,
+    rediscover: Option<RediscoverFn>,
+    last_rediscover: Option<Instant>,
 }
 
 /// Thread-safe name-indexed set of skills.
@@ -96,6 +116,56 @@ impl Registry {
 
     pub fn on_invoke(&self) -> Option<OnInvoke> {
         self.lock().on_invoke.clone()
+    }
+
+    /// Replaces the entire skill set atomically (used by hot `refresh_skills`).
+    pub fn replace_all(&self, skills: impl IntoIterator<Item = Skill>) {
+        let mut g = self.lock();
+        g.order.clear();
+        g.by_name.clear();
+        for s in skills {
+            if !g.by_name.contains_key(&s.name) {
+                g.order.push(s.name.clone());
+            }
+            g.by_name.insert(s.name.clone(), s);
+        }
+    }
+
+    /// Returns `true` if an active **non-managed** (authored) skill currently owns `name`.
+    pub fn has_authored(&self, name: &str) -> bool {
+        let target = name.trim().to_ascii_lowercase();
+        self.lock()
+            .by_name
+            .values()
+            .any(|s| !s.is_managed() && s.name.to_ascii_lowercase() == target)
+    }
+
+    /// Installs an optional live rediscovery hook triggered (at most once every 2s) when
+    /// invoking an unknown skill name.
+    pub fn set_rediscover(&self, f: Option<RediscoverFn>) {
+        let mut g = self.lock();
+        g.rediscover = f;
+        g.last_rediscover = None;
+    }
+
+    fn maybe_rediscover(&self) -> bool {
+        let hook = {
+            let mut g = self.lock();
+            let Some(f) = g.rediscover.clone() else {
+                return false;
+            };
+            let now = Instant::now();
+            if g.last_rediscover
+                .is_some_and(|prev| now.duration_since(prev) < REDISCOVER_THROTTLE)
+            {
+                return false;
+            }
+            g.last_rediscover = Some(now);
+            f
+        };
+        let refreshed = hook();
+        self.replace_all(refreshed);
+        true
     }
 
     fn names(&self) -> Vec<String> {
@@ -175,7 +245,17 @@ impl Registry {
 
     fn invoke(&self, input: &RawValue) -> Result<ToolResult, noruma_llm::context::Error> {
         let inp: InvokeIn = serde_json::from_str(input.get()).map_err(|e| errorf(e.to_string()))?;
-        let Some(s) = self.get(&inp.name) else {
+        let lookup = inp
+            .name
+            .trim()
+            .strip_prefix("skill://")
+            .unwrap_or(inp.name.trim());
+        let skill = match self.get(lookup) {
+            Some(s) => Some(s),
+            None if self.maybe_rediscover() => self.get(lookup),
+            None => None,
+        };
+        let Some(s) = skill else {
             return Ok(tool_errorf(format!(
                 "Error: unknown skill {:?}. Available: {}",
                 inp.name,
@@ -436,5 +516,63 @@ mod tests {
         let sk = parse("---\n: : : not valid\n\t- bad indent\n---\nStill loads.");
         assert_eq!(sk.instructions, "Still loads.");
         assert_eq!(parse("---\nname: d\n---\nbody").mcps, None);
+    }
+
+    #[test]
+    fn has_authored_and_throttled_rediscover() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reg = Registry::new([
+            Skill {
+                name: "authored".into(),
+                description: "a".into(),
+                instructions: "run authored".into(),
+                source: SkillSourceMeta {
+                    provider: SkillProviderKind::Native,
+                    scope: "project".into(),
+                    path: PathBuf::from("/tmp/authored/SKILL.md"),
+                },
+                ..Skill::default()
+            },
+            Skill {
+                name: "auto-one".into(),
+                description: "m".into(),
+                instructions: "run managed".into(),
+                source: SkillSourceMeta {
+                    provider: SkillProviderKind::Managed,
+                    scope: "managed".into(),
+                    path: PathBuf::from("/tmp/managed/auto-one/SKILL.md"),
+                },
+                ..Skill::default()
+            },
+        ]);
+        assert!(reg.has_authored("authored"));
+        assert!(!reg.has_authored("auto-one"));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        reg.set_rediscover(Some(Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            vec![Skill {
+                name: "newly-minted".into(),
+                description: "fresh".into(),
+                instructions: "do fresh steps".into(),
+                source: SkillSourceMeta {
+                    provider: SkillProviderKind::Managed,
+                    scope: "managed".into(),
+                    path: PathBuf::from("/tmp/managed/newly-minted/SKILL.md"),
+                },
+                ..Skill::default()
+            }]
+        })));
+        let t = reg.tool();
+        let res = call(&t, r#"{"name":"skill://newly-minted"}"#);
+        assert!(!res.is_error, "{}", res.flatten());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second unknown lookup immediately after is throttled (within 2s).
+        let res2 = call(&t, r#"{"name":"still-missing"}"#);
+        assert!(res2.is_error);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -10,6 +10,8 @@ use chrono::{DateTime, Utc};
 use noruma_tool::sys;
 use regex::Regex;
 
+use crate::learned::LEARNED_FILE;
+
 /// Memory classification string.
 pub type Type = String;
 
@@ -78,7 +80,7 @@ impl Store {
 
         let mut out = Vec::new();
         for (name, is_dir) in entries {
-            if is_dir || name == INDEX_FILE || !name.ends_with(".md") {
+            if is_dir || name == INDEX_FILE || name == LEARNED_FILE || !name.ends_with(".md") {
                 continue;
             }
             if let Ok(m) = self.read_file(&self.dir.join(&name)) {

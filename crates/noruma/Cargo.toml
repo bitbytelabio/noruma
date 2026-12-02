@@ -8,21 +8,27 @@ repository.workspace = true
 description = "General-purpose Agent Harness SDK and multi-account OAuth gateway in pure Rust"
 
 [features]
-default = ["auth", "auth-sqlite", "auth-postgres", "noa-adapter"]
+default = ["auth", "auth-sqlite", "auth-postgres", "nemo", "nemo-sqlite", "nemo-postgres", "noa-adapter"]
 auth = ["dep:noruma-auth"]
 auth-sqlite = ["auth", "noruma-auth?/sqlite"]
 auth-postgres = ["auth", "noruma-auth?/postgres"]
+nemo = ["dep:noruma-nemo"]
+nemo-sqlite = ["nemo", "noruma-nemo?/sqlite"]
+nemo-postgres = ["nemo", "noruma-nemo?/postgres"]
+nemo-local-embeddings = ["nemo", "noruma-nemo?/local-embeddings"]
 noa-adapter = ["dep:noruma-noa-adapter"]
 
 [dependencies]
 noruma-agentcore.workspace = true
 noruma-auth = { workspace = true, default-features = false, optional = true }
+noruma-autolearn.workspace = true
 noruma-compaction.workspace = true
 noruma-harness.workspace = true
 noruma-hook.workspace = true
 noruma-llm.workspace = true
 noruma-mcp.workspace = true
 noruma-memory.workspace = true
+noruma-nemo = { workspace = true, default-features = false, optional = true }
 noruma-noa.workspace = true
 noruma-noa-adapter = { workspace = true, optional = true }
 noruma-permission.workspace = true
