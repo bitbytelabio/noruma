@@ -12,7 +12,41 @@ pub const KIND_TOOL_USE: &str = "tool_use";
 pub const KIND_TOOL_RESULT: &str = "tool_result";
 pub const KIND_PROGRESS: &str = "progress";
 pub const KIND_USAGE: &str = "usage";
+pub const KIND_TTSR: &str = "ttsr";
 pub const KIND_RESULT: &str = "result";
+
+/// Action taken by TTSR when one or more rules matched.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TtsrAction {
+    /// Stream was aborted mid-turn and will retry with injected rule guidance.
+    #[default]
+    Interrupt,
+    /// Non-interrupting prose/thinking match; reminder queued after turn completion.
+    DeferProse,
+    /// Non-interrupting tool match; reminder appended after tool results settle.
+    ToolReminder,
+}
+
+/// Metadata about one triggered TTSR rule surfaced in [`TtsrEvent`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TtsrRuleInfo {
+    pub name: String,
+    pub path: String,
+    pub content: String,
+    pub source: String,
+    pub tool_name: String,
+    pub excerpt: String,
+    pub is_builtin: bool,
+}
+
+/// Payload carried by a [`KIND_TTSR`] event.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TtsrEvent {
+    pub action: TtsrAction,
+    pub rules: Vec<TtsrRuleInfo>,
+    /// True when partial assistant output was discarded (rewound) before retry.
+    pub discarded: bool,
+}
 
 /// One item of the agent loop's output stream.
 #[derive(Debug, Default)]
@@ -23,6 +57,7 @@ pub struct Event {
     pub tool_result: Option<ContentBlock>,
     pub terminal: Option<Box<Terminal>>,
     pub usage: Option<Usage>,
+    pub ttsr: Option<TtsrEvent>,
 }
 
 impl Event {
@@ -62,6 +97,8 @@ pub const CONTINUE_MAX_OUTPUT_TOKENS_RECOVERY: &str = "max_output_tokens_recover
 pub const CONTINUE_STOP_HOOK_BLOCKING: &str = "stop_hook_blocking";
 pub const CONTINUE_TOKEN_BUDGET: &str = "token_budget_continuation";
 pub const CONTINUE_TASK_NOTIFICATION: &str = "task_notification";
+pub const CONTINUE_TTSR_RETRY: &str = "ttsr_retry";
+pub const CONTINUE_TTSR_PROSE: &str = "ttsr_prose_notice";
 
 /// Final state of a run, carried by the [`KIND_RESULT`] event.
 #[derive(Debug, Default)]

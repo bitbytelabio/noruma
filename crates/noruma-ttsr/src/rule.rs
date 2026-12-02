@@ -1,0 +1,156 @@
+//! Canonical rule types, provider precedence, and runtime TTSR settings.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+/// What to do with partial assistant output when a TTSR rule interrupts mid-stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContextMode {
+    /// Drop the partial assistant output before injecting `<system-interrupt>` and retrying.
+    #[default]
+    Discard,
+    /// Keep the partial assistant output in history before appending `<system-interrupt>`.
+    Keep,
+}
+
+/// When a matching TTSR rule interrupts mid-stream versus injecting a post-completion reminder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InterruptMode {
+    /// Never interrupt mid-stream; deliver reminders after block/tool completion.
+    Never,
+    /// Interrupt only on assistant prose (`text`) and `thinking` streams.
+    ProseOnly,
+    /// Interrupt only on tool-call argument streams.
+    ToolOnly,
+    /// Interrupt on both prose/thinking and tool-call streams.
+    #[default]
+    Always,
+}
+
+/// How often a triggered TTSR rule may fire again within a session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepeatMode {
+    /// Trigger at most once per session.
+    #[default]
+    Once,
+    /// Eligible again after `repeat_gap` completed turns.
+    AfterGap,
+    /// Per-rule frontmatter override only: eligible on every subsequent turn (exempt on its own
+    /// retry/follow-up turn).
+    Always,
+}
+
+/// Discovery provider precedence (higher numeric value wins on `rule.name` collision).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuleProviderKind {
+    BuiltinDefaults = 1,
+    Github = 30,
+    Cline = 40,
+    Windsurf = 50,
+    Cursor = 51,
+    Agents = 70,
+    #[default]
+    Native = 100,
+}
+
+/// Provenance metadata recorded for each discovered or explicitly constructed rule.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceMeta {
+    pub provider: RuleProviderKind,
+    /// `"project"`, `"user"`, `"builtin"`, or `"explicit"`.
+    pub scope: String,
+    pub path: PathBuf,
+}
+
+/// Canonical rule capability mirroring OMP's `Rule` interface.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rule {
+    pub name: String,
+    pub path: PathBuf,
+    pub content: String,
+    /// Explicit frontmatter `enabled` flag (`Some(false)` excluded before name-based dedup).
+    pub enabled: Option<bool>,
+    pub globs: Option<Vec<String>>,
+    pub always_apply: Option<bool>,
+    pub description: Option<String>,
+    pub condition: Option<Vec<String>>,
+    /// Parsed for compatibility; not executed by the pure-Rust regex engine in v1.
+    pub ast_condition: Option<Vec<String>>,
+    /// Parsed for compatibility; not executed by the pure-Rust regex engine in v1.
+    pub question: Option<String>,
+    pub scope: Option<Vec<String>>,
+    pub agents: Option<Vec<String>>,
+    pub interrupt_mode: Option<InterruptMode>,
+    pub repeat_mode: Option<RepeatMode>,
+    pub source: SourceMeta,
+}
+
+impl Rule {
+    /// Convenience constructor for programmatic TTSR rules.
+    pub fn ttsr(
+        name: impl Into<String>,
+        condition: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Rule {
+        Rule {
+            name: name.into(),
+            condition: Some(vec![condition.into()]),
+            content: content.into(),
+            source: SourceMeta {
+                provider: RuleProviderKind::Native,
+                scope: "explicit".into(),
+                path: PathBuf::new(),
+            },
+            ..Rule::default()
+        }
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        self.source.provider == RuleProviderKind::BuiltinDefaults
+    }
+}
+
+/// Runtime settings controlling TTSR evaluation and rule bucketing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub enabled: bool,
+    pub context_mode: ContextMode,
+    pub interrupt_mode: InterruptMode,
+    pub repeat_mode: RepeatMode,
+    pub repeat_gap: u64,
+    pub builtin_rules: bool,
+    pub disabled_rules: Vec<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            enabled: true,
+            context_mode: ContextMode::Discard,
+            interrupt_mode: InterruptMode::Always,
+            repeat_mode: RepeatMode::Once,
+            repeat_gap: 10,
+            builtin_rules: true,
+            disabled_rules: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// Clamps global settings to valid invariants (`RepeatMode::Always` is rule-level only).
+    pub fn normalized(mut self) -> Settings {
+        if self.repeat_mode == RepeatMode::Always {
+            self.repeat_mode = RepeatMode::Once;
+        }
+        if self.repeat_gap == 0 {
+            self.repeat_gap = 1;
+        }
+        self
+    }
+}

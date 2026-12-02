@@ -44,10 +44,11 @@ use tokio::time::Instant;
 use super::event::{
     CONTINUE_MAX_OUTPUT_TOKENS_ESCALATE, CONTINUE_MAX_OUTPUT_TOKENS_RECOVERY, CONTINUE_NEXT_TURN,
     CONTINUE_REACTIVE_COMPACT_RETRY, CONTINUE_STOP_HOOK_BLOCKING, CONTINUE_TASK_NOTIFICATION,
-    CONTINUE_TOKEN_BUDGET, ContinueReason, Event, KIND_RESULT, KIND_TEXT, KIND_THINKING,
-    KIND_TOOL_USE, KIND_USAGE, REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS, REASON_COMPLETED,
-    REASON_MAX_TURNS, REASON_MODEL_ERROR, REASON_PROMPT_TOO_LONG, REASON_STOP_HOOK_PREVENTED,
-    REASON_TIMEOUT, Terminal, TerminalReason,
+    CONTINUE_TOKEN_BUDGET, CONTINUE_TTSR_PROSE, CONTINUE_TTSR_RETRY, ContinueReason, Event,
+    KIND_RESULT, KIND_TEXT, KIND_THINKING, KIND_TOOL_USE, KIND_TTSR, KIND_USAGE,
+    REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS, REASON_COMPLETED, REASON_MAX_TURNS,
+    REASON_MODEL_ERROR, REASON_PROMPT_TOO_LONG, REASON_STOP_HOOK_PREVENTED, REASON_TIMEOUT,
+    Terminal, TerminalReason, TtsrAction, TtsrEvent, TtsrRuleInfo,
 };
 use super::streaming::StreamExec;
 use super::untrusted::with_untrusted_note;
@@ -118,6 +119,8 @@ pub struct QueryInput {
     pub can_use_tool: Option<CanUseTool>,
     /// `Hooks`.
     pub hooks: Option<Arc<dyn HookRunner>>,
+    /// `Ttsr`: Time-Traveling Stream Rules evaluator.
+    pub ttsr: Option<Arc<dyn TtsrRunner>>,
     /// `Compactor`.
     pub compactor: Option<Arc<dyn Compactor>>,
     /// `Recorder`.
@@ -187,6 +190,76 @@ pub trait Recorder: Send + Sync {
     fn record_message(&self, m: &Message, usage: Usage);
     /// `RecordBoundary`: a boundary compaction inserted (observability only).
     fn record_boundary(&self, meta: &BoundaryMeta);
+    /// Records injected TTSR rule names so suppression survives compaction and resume.
+    fn record_ttsr_injection(&self, _rule_names: &[String]) {}
+}
+
+/// Stream source evaluated by [`TtsrRunner`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TtsrSource {
+    #[default]
+    Text,
+    Thinking,
+    Tool,
+}
+
+/// Context passed into [`TtsrRunner::check_delta`] and [`TtsrRunner::check_final`].
+#[derive(Clone, Debug, Default)]
+pub struct TtsrCheckContext<'a> {
+    pub source: TtsrSource,
+    /// Stable stream key within an attempt (`"text"`, `"thinking"`, or tool call id).
+    pub stream_key: &'a str,
+    /// Tool name when `source == TtsrSource::Tool`.
+    pub tool_name: &'a str,
+    /// True when the block/stream finished (`*_end` or finalized non-streaming block).
+    pub is_final: bool,
+    /// True during end-of-message sweep for deferred non-interrupting rules.
+    pub deferred_only: bool,
+}
+
+/// Decision produced by [`TtsrRunner`] when one or more rules match.
+#[derive(Clone, Debug, Default)]
+pub struct TtsrMatchOutcome {
+    /// True when at least one matched rule requires immediate mid-stream abort + retry.
+    pub interrupt: bool,
+    /// True for `discard` context mode, false for `keep`.
+    pub discard_context: bool,
+    /// Matched rule metadata (deduplicated).
+    pub rules: Vec<TtsrRuleInfo>,
+    /// Pre-rendered `<system-interrupt>` or `<system-reminder>` text for immediate use.
+    pub rendered: String,
+    /// Matched rule names to persist and mark injected.
+    pub rule_names: Vec<String>,
+}
+
+/// Runtime Time-Traveling Stream Rules evaluator (implemented by `noruma-ttsr::TtsrManager`).
+pub trait TtsrRunner: Send + Sync {
+    /// Fast gate: false when disabled or no rules are registered.
+    fn is_active(&self) -> bool;
+
+    /// Resets per-attempt stream buffers at the start of every model request attempt.
+    fn reset_attempt(&self);
+
+    /// Evaluates an incremental stream delta (`text`, `thinking`, or tool-input JSON chunk).
+    fn check_delta(&self, delta: &str, ctx: &TtsrCheckContext<'_>) -> Option<TtsrMatchOutcome>;
+
+    /// Evaluates a finalized block (full `text`, full `thinking`, or finalized tool-input JSON).
+    fn check_final(&self, content: &str, ctx: &TtsrCheckContext<'_>) -> Option<TtsrMatchOutcome>;
+
+    /// Marks `rule_names` as injected in memory for repeat/cooldown tracking.
+    fn mark_injected(&self, rule_names: &[String], is_interrupt_retry: bool);
+
+    /// Advances the completed-turn counter (`repeat_gap` / `always` cooldowns).
+    fn on_turn_end(&self);
+
+    /// Restores previously injected rule names (called on `Session::resume`).
+    fn restore_injected(&self, rule_names: &[String]);
+
+    /// Clears session-local injection history and turn counter (called on `Session::reset`).
+    fn reset_session(&self);
+
+    /// Renders a combined `<system-interrupt>` / `<system-reminder>` prompt body.
+    fn render_message(&self, action: TtsrAction, rules: &[TtsrRuleInfo]) -> String;
 }
 
 /// Outcome of a `PreToolUse` hook.
@@ -372,6 +445,7 @@ pub fn query(ctx: &Ctx, mut input: QueryInput, mut deps: QueryDeps) -> BoxStream
         max_output_tokens_recovery_count: 0,
         has_attempted_reactive_compact: false,
         stop_hook_active: false,
+        ttsr_retries_this_turn: 0,
         budget: BudgetTracker::default(),
         last_continue: ContinueReason::default(),
     };
@@ -510,6 +584,8 @@ const ESCALATED_MAX_TOKENS: i64 = 64000;
 const MAX_OUTPUT_TOKENS_RECOVERY_LIMIT: i64 = 3;
 /// `maxLoopIterations`: a backstop against a pathological recovery/continuation loop.
 const MAX_LOOP_ITERATIONS: i64 = 10000;
+/// Maximum consecutive TTSR mid-stream interrupt retries allowed for a single turn.
+const MAX_TTSR_RETRIES_PER_TURN: i64 = 8;
 /// `defaultTodoTurnsSinceWrite` / `defaultTodoTurnsBetween`.
 const DEFAULT_TODO_TURNS: i64 = 10;
 
@@ -520,6 +596,9 @@ struct Turn {
     stop_reason: String,
     err: Option<Error>,
     aborted: bool,
+    ttsr_interrupt: Option<TtsrMatchOutcome>,
+    ttsr_prose_rules: Vec<TtsrRuleInfo>,
+    ttsr_tool_reminders: Vec<TtsrRuleInfo>,
 }
 
 /// `loop`.
@@ -544,6 +623,7 @@ struct Loop {
     max_output_tokens_recovery_count: i64,
     has_attempted_reactive_compact: bool,
     stop_hook_active: bool,
+    ttsr_retries_this_turn: i64,
     budget: BudgetTracker,
     last_continue: ContinueReason,
 }
@@ -572,6 +652,24 @@ impl Loop {
     fn push(&mut self, m: Message, u: Usage) {
         self.record(&m, u);
         self.messages.push(m);
+    }
+
+    fn active_ttsr(&self) -> Option<&Arc<dyn TtsrRunner>> {
+        self.sh.input.ttsr.as_ref().filter(|t| t.is_active())
+    }
+
+    fn record_ttsr_injection(&self, names: &[String]) {
+        if !names.is_empty()
+            && let Some(r) = &self.sh.input.recorder
+        {
+            r.record_ttsr_injection(names);
+        }
+    }
+
+    fn notify_ttsr_turn_end(&self) {
+        if let Some(t) = &self.sh.input.ttsr {
+            t.on_turn_end();
+        }
     }
 
     fn inject_task_notifications(&mut self) -> bool {
@@ -689,6 +787,53 @@ impl Loop {
 
             let usage_before = self.usage;
             let turn = self.stream_and_execute(&schemas).await;
+            if let Some(outcome) = turn.ttsr_interrupt {
+                if let Some(cerr) = self.ctx_err() {
+                    return self
+                        .finish(REASON_ABORTED_STREAMING.into(), Some(cerr), String::new())
+                        .await;
+                }
+                let turn_usage = usage_delta(usage_before, self.usage);
+                self.emit(Event {
+                    ttsr: Some(TtsrEvent {
+                        action: TtsrAction::Interrupt,
+                        rules: outcome.rules,
+                        discarded: outcome.discard_context,
+                    }),
+                    ..Event::of(KIND_TTSR)
+                })
+                .await;
+                if !outcome.discard_context {
+                    let emitted = turn.exec.emitted_tool_ids();
+                    let kept: Vec<ContentBlock> = turn
+                        .asst
+                        .blocks()
+                        .iter()
+                        .filter(|b| b.r#type != BLOCK_TOOL_USE || emitted.contains(&b.id))
+                        .cloned()
+                        .collect();
+                    if !kept.is_empty() {
+                        self.push(Message::new(ROLE_ASSISTANT, kept), turn_usage);
+                        if turn.exec.has_tools() {
+                            const SIBLING_MSG: &str = "TTSR interrupt on another tool call";
+                            turn.exec.drain_synthetic_with(&self.co, SIBLING_MSG).await;
+                            let results =
+                                Message::new(ROLE_USER, turn.exec.results_with(SIBLING_MSG));
+                            self.push(results, Usage::default());
+                        }
+                    }
+                }
+                if !outcome.rendered.is_empty() {
+                    self.push(user_text(outcome.rendered), Usage::default());
+                }
+                if let Some(ttsr) = &i.ttsr {
+                    ttsr.mark_injected(&outcome.rule_names, true);
+                }
+                self.record_ttsr_injection(&outcome.rule_names);
+                self.ttsr_retries_this_turn += 1;
+                self.last_continue = CONTINUE_TTSR_RETRY.into();
+                continue;
+            }
             if let Some(err) = turn.err {
                 if let Some(cerr) = self.ctx_err() {
                     return self
@@ -717,6 +862,7 @@ impl Loop {
                     .await;
             }
             self.has_attempted_reactive_compact = false;
+            self.ttsr_retries_this_turn = 0;
             let asst = turn.asst;
             let turn_usage = usage_delta(usage_before, self.usage);
             // The size the model just reported, preferred by the compactor's next gate check.
@@ -746,14 +892,39 @@ impl Loop {
             if tool_uses == 0 {
                 // A natural stop during wrap-up ends with the budget's reason.
                 if self.settling {
+                    self.notify_ttsr_turn_end();
                     let reason = self.settle_reason.clone();
                     return self.finish(reason, None, asst.text()).await;
+                }
+                if !turn.ttsr_prose_rules.is_empty()
+                    && let Some(ttsr) = &i.ttsr
+                {
+                    let (rules, names) = dedup_rules(turn.ttsr_prose_rules);
+                    let rendered = ttsr.render_message(TtsrAction::DeferProse, &rules);
+                    self.notify_ttsr_turn_end();
+                    ttsr.mark_injected(&names, false);
+                    if !rendered.is_empty() {
+                        self.push(user_text(rendered), Usage::default());
+                    }
+                    self.record_ttsr_injection(&names);
+                    self.emit(Event {
+                        ttsr: Some(TtsrEvent {
+                            action: TtsrAction::DeferProse,
+                            rules,
+                            discarded: false,
+                        }),
+                        ..Event::of(KIND_TTSR)
+                    })
+                    .await;
+                    self.last_continue = CONTINUE_TTSR_PROSE.into();
+                    continue;
                 }
                 if let Some(hooks) = &i.hooks
                     && !self.stop_hook_active
                 {
                     let out = hooks.stop(&self.ctx, &self.messages).await;
                     if out.prevent {
+                        self.notify_ttsr_turn_end();
                         return self
                             .finish(REASON_STOP_HOOK_PREVENTED.into(), None, out.message)
                             .await;
@@ -769,13 +940,16 @@ impl Loop {
                 }
                 self.stop_hook_active = false;
                 if self.inject_task_notifications() {
+                    self.notify_ttsr_turn_end();
                     self.last_continue = CONTINUE_TASK_NOTIFICATION.into();
                     continue;
                 }
                 if i.token_budget > 0 && self.check_budget_continue() {
+                    self.notify_ttsr_turn_end();
                     self.last_continue = CONTINUE_TOKEN_BUDGET.into();
                     continue;
                 }
+                self.notify_ttsr_turn_end();
                 return self
                     .finish(REASON_COMPLETED.into(), None, asst.text())
                     .await;
@@ -787,6 +961,38 @@ impl Loop {
             for em in turn.exec.extra_messages() {
                 self.push(em, Usage::default());
             }
+            let mut deferred_prose_names = Vec::new();
+            if self.ctx_err().is_none()
+                && !turn.aborted
+                && let Some(ttsr) = &i.ttsr
+            {
+                if !turn.ttsr_tool_reminders.is_empty() {
+                    let (rules, names) = dedup_rules(turn.ttsr_tool_reminders);
+                    let rendered = ttsr.render_message(TtsrAction::ToolReminder, &rules);
+                    if !rendered.is_empty() {
+                        self.push(user_text(rendered), Usage::default());
+                    }
+                    self.record_ttsr_injection(&names);
+                }
+                if !turn.ttsr_prose_rules.is_empty() {
+                    let (rules, names) = dedup_rules(turn.ttsr_prose_rules);
+                    let rendered = ttsr.render_message(TtsrAction::DeferProse, &rules);
+                    if !rendered.is_empty() {
+                        self.push(user_text(rendered), Usage::default());
+                    }
+                    self.record_ttsr_injection(&names);
+                    self.emit(Event {
+                        ttsr: Some(TtsrEvent {
+                            action: TtsrAction::DeferProse,
+                            rules,
+                            discarded: false,
+                        }),
+                        ..Event::of(KIND_TTSR)
+                    })
+                    .await;
+                    deferred_prose_names = names;
+                }
+            }
             self.inject_task_notifications();
             if let Some(err) = self.ctx_err() {
                 return self
@@ -795,17 +1001,27 @@ impl Loop {
             }
             if turn.aborted {
                 if self.settling {
+                    self.notify_ttsr_turn_end();
                     let reason = self.settle_reason.clone();
                     return self.finish(reason, None, String::new()).await;
                 }
                 if self.begin_settlement(REASON_TIMEOUT, &mut schemas) {
+                    self.notify_ttsr_turn_end();
                     sh.set_tool_ctx(self.ctx.clone());
                     self.last_continue = CONTINUE_NEXT_TURN.into();
                     continue;
                 }
+                self.notify_ttsr_turn_end();
                 return self
                     .finish(REASON_TIMEOUT.into(), None, String::new())
                     .await;
+            }
+
+            self.notify_ttsr_turn_end();
+            if !deferred_prose_names.is_empty()
+                && let Some(ttsr) = &i.ttsr
+            {
+                ttsr.mark_injected(&deferred_prose_names, false);
             }
 
             // next_turn: only tool turns advance turnCount.
@@ -989,16 +1205,28 @@ impl Loop {
         if i.non_streaming {
             return self.complete_and_execute(req).await;
         }
-        let exec = StreamExec::new(Arc::clone(&self.sh));
+        let ttsr_active = self.active_ttsr().is_some();
+        let can_interrupt = ttsr_active && self.ttsr_retries_this_turn < MAX_TTSR_RETRIES_PER_TURN;
+        if let Some(ttsr) = self.active_ttsr() {
+            ttsr.reset_attempt();
+        }
+        let (attempt_ctx, cancel_attempt) = self.ctx.with_cancel();
+        let (attempt_tool_ctx, cancel_attempt_tools) = self.sh.tool_ctx().with_cancel();
+        let exec = StreamExec::new(Arc::clone(&self.sh), attempt_tool_ctx, can_interrupt);
         let mut acc = Accumulator::new();
         let mut cur = ToolBlock::default();
+        let mut open_text = String::new();
+        let mut open_thinking = String::new();
+        let mut prose_rules = Vec::new();
+        let mut tool_reminders = Vec::new();
+        let mut ttsr_interrupt: Option<TtsrMatchOutcome> = None;
         let call = match &self.deps.call_model {
             Some(f) => Arc::clone(f),
             // Neither a provider nor CallModel is a host bug Go crashes on (a nil func call).
             // INFALLIBLE: the shim always installs its model.
             None => panic!("harness: no QueryDeps.call_model and no QueryInput.provider"),
         };
-        let mut stream = call(&self.ctx, req);
+        let mut stream = call(&attempt_ctx, req);
         let mut err = None;
         while let Some(item) = stream.next().await {
             let ev = match item {
@@ -1013,19 +1241,120 @@ impl Loop {
             if ev.r#type == se::TOOL_INPUT_JSON || ev.r#type == se::TOOL_USE_SIGNATURE {
                 if cur.building && ev.r#type == se::TOOL_INPUT_JSON {
                     cur.input.push_str(&ev.text);
+                    if can_interrupt
+                        && !ev.text.is_empty()
+                        && let Some(ttsr) = self.active_ttsr()
+                        && let Some(out) = ttsr.check_delta(
+                            &ev.text,
+                            &TtsrCheckContext {
+                                source: TtsrSource::Tool,
+                                stream_key: &cur.id,
+                                tool_name: &cur.name,
+                                is_final: false,
+                                deferred_only: false,
+                            },
+                        )
+                        && out.interrupt
+                    {
+                        ttsr_interrupt = Some(out);
+                        break;
+                    }
                 }
                 acc.add(&ev);
                 continue;
             }
-            self.finalize_tool(&mut cur, &exec).await;
+            if let Some(out) = self
+                .finalize_tool(&mut cur, &exec, can_interrupt, &mut tool_reminders)
+                .await
+            {
+                ttsr_interrupt = Some(out);
+                break;
+            }
             match ev.r#type.as_ref() {
                 se::TEXT_DELTA if !ev.text.is_empty() => {
+                    if let Some(out) = self.flush_prose_ttsr(
+                        &mut open_thinking,
+                        TtsrSource::Thinking,
+                        "thinking",
+                        can_interrupt,
+                        &mut prose_rules,
+                    ) {
+                        ttsr_interrupt = Some(out);
+                        break;
+                    }
+                    open_text.push_str(&ev.text);
+                    if can_interrupt
+                        && let Some(ttsr) = self.active_ttsr()
+                        && let Some(out) = ttsr.check_delta(
+                            &ev.text,
+                            &TtsrCheckContext {
+                                source: TtsrSource::Text,
+                                stream_key: "text",
+                                tool_name: "",
+                                is_final: false,
+                                deferred_only: false,
+                            },
+                        )
+                        && out.interrupt
+                    {
+                        ttsr_interrupt = Some(out);
+                        break;
+                    }
                     self.emit(Event::text(KIND_TEXT, ev.text.clone())).await;
                 }
                 se::THINKING_DELTA if !ev.text.is_empty() => {
+                    if let Some(out) = self.flush_prose_ttsr(
+                        &mut open_text,
+                        TtsrSource::Text,
+                        "text",
+                        can_interrupt,
+                        &mut prose_rules,
+                    ) {
+                        ttsr_interrupt = Some(out);
+                        break;
+                    }
+                    open_thinking.push_str(&ev.text);
+                    if can_interrupt
+                        && let Some(ttsr) = self.active_ttsr()
+                        && let Some(out) = ttsr.check_delta(
+                            &ev.text,
+                            &TtsrCheckContext {
+                                source: TtsrSource::Thinking,
+                                stream_key: "thinking",
+                                tool_name: "",
+                                is_final: false,
+                                deferred_only: false,
+                            },
+                        )
+                        && out.interrupt
+                    {
+                        ttsr_interrupt = Some(out);
+                        break;
+                    }
                     self.emit(Event::text(KIND_THINKING, ev.text.clone())).await;
                 }
                 se::TOOL_USE_START => {
+                    if let Some(out) = self
+                        .flush_prose_ttsr(
+                            &mut open_text,
+                            TtsrSource::Text,
+                            "text",
+                            can_interrupt,
+                            &mut prose_rules,
+                        )
+                        .or_else(|| {
+                            self.flush_prose_ttsr(
+                                &mut open_thinking,
+                                TtsrSource::Thinking,
+                                "thinking",
+                                can_interrupt,
+                                &mut prose_rules,
+                            )
+                        })
+                    {
+                        ttsr_interrupt = Some(out);
+                        break;
+                    }
                     cur.id.clone_from(&ev.tool_id);
                     cur.name.clone_from(&ev.tool_name);
                     cur.building = true;
@@ -1034,20 +1363,79 @@ impl Loop {
             }
             acc.add(&ev);
         }
+        if ttsr_interrupt.is_some() {
+            cancel_attempt.cancel();
+            cancel_attempt_tools.cancel();
+            drop(stream);
+            self.usage.add(acc.usage);
+            return Turn {
+                asst: acc.message(),
+                exec,
+                stop_reason: acc.stop_reason.clone(),
+                err: None,
+                aborted: false,
+                ttsr_interrupt,
+                ttsr_prose_rules: Vec::new(),
+                ttsr_tool_reminders: Vec::new(),
+            };
+        }
         drop(stream);
-        self.finalize_tool(&mut cur, &exec).await;
+        if err.is_some() {
+            let _ = self
+                .finalize_tool(&mut cur, &exec, false, &mut tool_reminders)
+                .await;
+            self.usage.add(acc.usage);
+            return Turn {
+                asst: acc.message(),
+                exec,
+                stop_reason: acc.stop_reason.clone(),
+                err,
+                aborted: false,
+                ttsr_interrupt: None,
+                ttsr_prose_rules: Vec::new(),
+                ttsr_tool_reminders: Vec::new(),
+            };
+        }
+        if let Some(out) = self
+            .finalize_tool(&mut cur, &exec, can_interrupt, &mut tool_reminders)
+            .await
+            .or_else(|| {
+                self.flush_prose_ttsr(
+                    &mut open_text,
+                    TtsrSource::Text,
+                    "text",
+                    can_interrupt,
+                    &mut prose_rules,
+                )
+            })
+            .or_else(|| {
+                self.flush_prose_ttsr(
+                    &mut open_thinking,
+                    TtsrSource::Thinking,
+                    "thinking",
+                    can_interrupt,
+                    &mut prose_rules,
+                )
+            })
+        {
+            cancel_attempt.cancel();
+            cancel_attempt_tools.cancel();
+            self.usage.add(acc.usage);
+            return Turn {
+                asst: acc.message(),
+                exec,
+                stop_reason: acc.stop_reason.clone(),
+                err: None,
+                aborted: false,
+                ttsr_interrupt: Some(out),
+                ttsr_prose_rules: Vec::new(),
+                ttsr_tool_reminders: Vec::new(),
+            };
+        }
         self.usage.add(acc.usage);
         let asst = acc.message();
         let stop_reason = acc.stop_reason.clone();
-        if err.is_some() {
-            return Turn {
-                asst,
-                exec,
-                stop_reason,
-                err,
-                aborted: false,
-            };
-        }
+        exec.release_mutating();
         // Drain the tools to completion (or synthesize on an interrupt).
         let aborted = exec.finish(&self.co).await;
         Turn {
@@ -1056,13 +1444,53 @@ impl Loop {
             stop_reason,
             err: None,
             aborted,
+            ttsr_interrupt: None,
+            ttsr_prose_rules: prose_rules,
+            ttsr_tool_reminders: tool_reminders,
         }
     }
 
-    /// `finalizeTool`: dispatches the tool_use block being built, if any.
-    async fn finalize_tool(&self, cur: &mut ToolBlock, exec: &StreamExec) {
+    fn flush_prose_ttsr(
+        &self,
+        buf: &mut String,
+        source: TtsrSource,
+        stream_key: &str,
+        can_interrupt: bool,
+        prose_rules: &mut Vec<TtsrRuleInfo>,
+    ) -> Option<TtsrMatchOutcome> {
+        if buf.is_empty() {
+            return None;
+        }
+        let content = mem::take(buf);
+        let ttsr = self.active_ttsr()?;
+        let out = ttsr.check_final(
+            &content,
+            &TtsrCheckContext {
+                source,
+                stream_key,
+                tool_name: "",
+                is_final: true,
+                deferred_only: false,
+            },
+        )?;
+        if out.interrupt && can_interrupt {
+            return Some(out);
+        }
+        prose_rules.extend(out.rules);
+        None
+    }
+
+    /// `finalizeTool`: evaluates finalized tool arguments against TTSR, then dispatches the
+    /// tool_use block if not interrupted.
+    async fn finalize_tool(
+        &self,
+        cur: &mut ToolBlock,
+        exec: &StreamExec,
+        can_interrupt: bool,
+        tool_reminders: &mut Vec<TtsrRuleInfo>,
+    ) -> Option<TtsrMatchOutcome> {
         if !cur.building {
-            return;
+            return None;
         }
         cur.building = false;
         let input = mem::take(&mut cur.input);
@@ -1078,6 +1506,34 @@ impl Loop {
             input: Some(raw),
             ..ContentBlock::default()
         };
+        if let Some(ttsr) = self.active_ttsr() {
+            let raw_str = block.input.as_deref().map_or("{}", RawValue::get);
+            if let Some(out) = ttsr.check_final(
+                raw_str,
+                &TtsrCheckContext {
+                    source: TtsrSource::Tool,
+                    stream_key: &block.id,
+                    tool_name: &block.name,
+                    is_final: true,
+                    deferred_only: false,
+                },
+            ) {
+                if out.interrupt && can_interrupt {
+                    return Some(out);
+                }
+                ttsr.mark_injected(&out.rule_names, false);
+                self.emit(Event {
+                    ttsr: Some(TtsrEvent {
+                        action: TtsrAction::ToolReminder,
+                        rules: out.rules.clone(),
+                        discarded: false,
+                    }),
+                    ..Event::of(KIND_TTSR)
+                })
+                .await;
+                tool_reminders.extend(out.rules);
+            }
+        }
         self.emit(Event {
             tool_use: Some(block.clone()),
             ..Event::of(KIND_TOOL_USE)
@@ -1085,12 +1541,19 @@ impl Loop {
         .await;
         exec.add(block);
         exec.drain(&self.co).await;
+        None
     }
 
     /// `completeAndExecute`: the non-streaming counterpart: one call, then the assembled message
     /// replayed as events (thinking, text, each tool_use) and the same executor.
     async fn complete_and_execute(&mut self, req: CompletionRequest) -> Turn {
-        let exec = StreamExec::new(Arc::clone(&self.sh));
+        let ttsr_active = self.active_ttsr().is_some();
+        let can_interrupt = ttsr_active && self.ttsr_retries_this_turn < MAX_TTSR_RETRIES_PER_TURN;
+        if let Some(ttsr) = self.active_ttsr() {
+            ttsr.reset_attempt();
+        }
+        let (attempt_tool_ctx, cancel_attempt_tools) = self.sh.tool_ctx().with_cancel();
+        let exec = StreamExec::new(Arc::clone(&self.sh), attempt_tool_ctx, can_interrupt);
         let call = match &self.deps.call_model_sync {
             Some(f) => Arc::clone(f),
             // Neither a provider nor CallModelSync is a host bug Go crashes on (a nil func call).
@@ -1106,20 +1569,121 @@ impl Loop {
                     stop_reason: String::new(),
                     err: Some(e),
                     aborted: false,
+                    ttsr_interrupt: None,
+                    ttsr_prose_rules: Vec::new(),
+                    ttsr_tool_reminders: Vec::new(),
                 };
             }
         };
         self.usage.add(c.usage);
+        let mut prose_rules = Vec::new();
+        let mut tool_reminders = Vec::new();
+        let mut kept_blocks = Vec::new();
         for b in c.message.blocks() {
             match b.r#type.as_str() {
                 BLOCK_THINKING if !b.thinking.is_empty() => {
+                    if let Some(ttsr) = self.active_ttsr()
+                        && let Some(out) = ttsr.check_final(
+                            &b.thinking,
+                            &TtsrCheckContext {
+                                source: TtsrSource::Thinking,
+                                stream_key: "thinking",
+                                tool_name: "",
+                                is_final: true,
+                                deferred_only: false,
+                            },
+                        )
+                    {
+                        if out.interrupt && can_interrupt {
+                            cancel_attempt_tools.cancel();
+                            return Turn {
+                                asst: Message::new(ROLE_ASSISTANT, kept_blocks),
+                                exec,
+                                stop_reason: c.stop_reason,
+                                err: None,
+                                aborted: false,
+                                ttsr_interrupt: Some(out),
+                                ttsr_prose_rules: Vec::new(),
+                                ttsr_tool_reminders: Vec::new(),
+                            };
+                        }
+                        prose_rules.extend(out.rules);
+                    }
+                    kept_blocks.push(b.clone());
                     self.emit(Event::text(KIND_THINKING, b.thinking.clone()))
                         .await;
                 }
                 BLOCK_TEXT if !b.text.is_empty() => {
+                    if let Some(ttsr) = self.active_ttsr()
+                        && let Some(out) = ttsr.check_final(
+                            &b.text,
+                            &TtsrCheckContext {
+                                source: TtsrSource::Text,
+                                stream_key: "text",
+                                tool_name: "",
+                                is_final: true,
+                                deferred_only: false,
+                            },
+                        )
+                    {
+                        if out.interrupt && can_interrupt {
+                            cancel_attempt_tools.cancel();
+                            return Turn {
+                                asst: Message::new(ROLE_ASSISTANT, kept_blocks),
+                                exec,
+                                stop_reason: c.stop_reason,
+                                err: None,
+                                aborted: false,
+                                ttsr_interrupt: Some(out),
+                                ttsr_prose_rules: Vec::new(),
+                                ttsr_tool_reminders: Vec::new(),
+                            };
+                        }
+                        prose_rules.extend(out.rules);
+                    }
+                    kept_blocks.push(b.clone());
                     self.emit(Event::text(KIND_TEXT, b.text.clone())).await;
                 }
                 BLOCK_TOOL_USE => {
+                    if let Some(ttsr) = self.active_ttsr() {
+                        let raw_str = b.input.as_deref().map_or("{}", RawValue::get);
+                        if let Some(out) = ttsr.check_final(
+                            raw_str,
+                            &TtsrCheckContext {
+                                source: TtsrSource::Tool,
+                                stream_key: &b.id,
+                                tool_name: &b.name,
+                                is_final: true,
+                                deferred_only: false,
+                            },
+                        ) {
+                            if out.interrupt && can_interrupt {
+                                cancel_attempt_tools.cancel();
+                                return Turn {
+                                    asst: Message::new(ROLE_ASSISTANT, kept_blocks),
+                                    exec,
+                                    stop_reason: c.stop_reason,
+                                    err: None,
+                                    aborted: false,
+                                    ttsr_interrupt: Some(out),
+                                    ttsr_prose_rules: Vec::new(),
+                                    ttsr_tool_reminders: Vec::new(),
+                                };
+                            }
+                            ttsr.mark_injected(&out.rule_names, false);
+                            self.emit(Event {
+                                ttsr: Some(TtsrEvent {
+                                    action: TtsrAction::ToolReminder,
+                                    rules: out.rules.clone(),
+                                    discarded: false,
+                                }),
+                                ..Event::of(KIND_TTSR)
+                            })
+                            .await;
+                            tool_reminders.extend(out.rules);
+                        }
+                    }
+                    kept_blocks.push(b.clone());
                     self.emit(Event {
                         tool_use: Some(b.clone()),
                         ..Event::of(KIND_TOOL_USE)
@@ -1128,9 +1692,10 @@ impl Loop {
                     exec.add(b.clone());
                     exec.drain(&self.co).await;
                 }
-                _ => {}
+                _ => kept_blocks.push(b.clone()),
             }
         }
+        exec.release_mutating();
         let aborted = exec.finish(&self.co).await;
         Turn {
             asst: c.message,
@@ -1138,8 +1703,24 @@ impl Loop {
             stop_reason: c.stop_reason,
             err: None,
             aborted,
+            ttsr_interrupt: None,
+            ttsr_prose_rules: prose_rules,
+            ttsr_tool_reminders: tool_reminders,
         }
     }
+}
+
+fn dedup_rules(rules: Vec<TtsrRuleInfo>) -> (Vec<TtsrRuleInfo>, Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(rules.len());
+    let mut names = Vec::with_capacity(rules.len());
+    for r in rules {
+        if seen.insert(r.name.clone()) {
+            names.push(r.name.clone());
+            out.push(r);
+        }
+    }
+    (out, names)
 }
 
 /// The tool_use block being assembled from stream events.

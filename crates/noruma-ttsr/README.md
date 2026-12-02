@@ -1,0 +1,10 @@
+# noruma-ttsr
+
+Pure-Rust **Time-Traveling Stream Rules (TTSR)** engine and **3-bucket rule pipeline** (`TTSR` / `alwaysApply` / `rulebook`) for `noruma`, modeled after `oh-my-pi` (`omp`).
+
+## Capabilities
+
+- **YAML frontmatter rule parsing** (`condition`, legacy `ttsr_trigger`/`ttsrTrigger`, `scope`, `globs`, `alwaysApply`, `agents`, `interruptMode`, `repeatMode`, `enabled`, `applyTo`).
+- **Multi-source discovery** with deterministic name-based precedence: `.noruma/rules`, `.omp/rules`, `.agent(s)/rules`, `.cursor/rules`, `.windsurf/rules`, `.clinerules`, `.github/instructions`, and sticky `RULES.md` files.
+- **3-bucket routing & `rule://` resolution**: `bucket_rules` routes rules into TTSR, `alwaysApply`, and `rulebook`, builds `ActiveRules`, and exposes a read-only `ReadRule` tool.
+- **Linear-time streaming & finalized matching**: pure-Rust `regex` engine with partial-JSON tool argument extraction, per-file edit isolation (`Write`, `Edit`, `MultiEdit`, `Bash`), `discard`/`keep` context modes, `always`/`prose-only`/`tool-only`/`never` interrupt modes, and `once`/`after-gap`/`always` repeat policies.

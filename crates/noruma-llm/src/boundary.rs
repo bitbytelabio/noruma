@@ -25,6 +25,9 @@ pub struct BoundaryMeta {
     /// Skills re-injected after this boundary.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub active_skills: Vec<String>,
+    /// TTSR rules re-injected after this boundary.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub active_rules: Vec<String>,
 }
 
 fn is_zero(n: &i64) -> bool {

@@ -1,0 +1,27 @@
+[package]
+name = "noruma-ttsr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Time-Traveling Stream Rules (TTSR) and 3-bucket rule pipeline for noruma"
+
+[dependencies]
+dirs.workspace = true
+noruma-harness.workspace = true
+noruma-llm.workspace = true
+noruma-permission.workspace = true
+noruma-tool.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_norway.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

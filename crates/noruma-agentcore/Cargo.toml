@@ -19,6 +19,7 @@ noruma-plan.workspace = true
 noruma-skill.workspace = true
 noruma-tool.workspace = true
 noruma-transcript.workspace = true
+noruma-ttsr.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

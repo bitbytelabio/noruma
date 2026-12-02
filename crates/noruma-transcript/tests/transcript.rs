@@ -263,3 +263,29 @@ fn concurrent_writer_keeps_a_linear_chain() {
     let ids: HashSet<&str> = recs.iter().map(|r| r.uuid.as_str()).collect();
     assert_eq!(ids.len(), recs.len());
 }
+
+#[test]
+fn ttsr_injection_records_survive_boundary_and_skip_messages() {
+    let t = temp_store();
+    let s = &t.store;
+    let w = s.new_writer("sess", "");
+    w.record_message(&user_text("before"), Usage::default());
+    w.record_ttsr_injection(&["no-leak".into(), "typed-retries".into()]);
+    w.record_boundary(&BoundaryMeta {
+        trigger: "auto".into(),
+        pre_tokens: 999,
+        active_rules: vec!["no-leak".into()],
+        ..BoundaryMeta::default()
+    });
+    w.record_ttsr_injection(&["typed-retries".into(), "no-unwrap".into()]);
+    w.record_message(&user_text("after"), Usage::default());
+
+    let recs = s.load(&s.main_path("sess")).expect("load");
+    assert_eq!(recs.len(), 5);
+    let (msgs, _) = messages(&recs);
+    let texts: Vec<String> = msgs.iter().map(Message::text).collect();
+    assert_eq!(texts, vec!["before", "after"]);
+
+    let injected = noruma_transcript::injected_ttsr_rules(&recs);
+    assert_eq!(injected, vec!["no-leak", "typed-retries", "no-unwrap"]);
+}

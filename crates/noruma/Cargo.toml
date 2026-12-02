@@ -30,6 +30,7 @@ noruma-plan.workspace = true
 noruma-skill.workspace = true
 noruma-tool.workspace = true
 noruma-transcript.workspace = true
+noruma-ttsr.workspace = true
 
 [lints]
 workspace = true

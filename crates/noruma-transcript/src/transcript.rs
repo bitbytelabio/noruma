@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 pub const TYPE_MESSAGE: &str = "message";
 /// Record type for a compaction boundary (observability only, skipped by [`messages`]).
 pub const TYPE_BOUNDARY: &str = "boundary";
+/// Record type for a TTSR rule injection audit record (skipped by [`messages`], restored on resume).
+pub const TYPE_TTSR_INJECTION: &str = "ttsr_injection";
 
 const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -56,6 +58,9 @@ pub struct Record {
     /// Boundary metadata when `type` is `"boundary"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub boundary: Option<BoundaryMeta>,
+    /// Injected TTSR rule names when `type` is `"ttsr_injection"`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub injected_rules: Vec<String>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -233,6 +238,24 @@ pub fn last_uuid(recs: &[Record]) -> String {
     recs.last().map(|r| r.uuid.clone()).unwrap_or_default()
 }
 
+/// Returns all unique TTSR rule names recorded across `recs` (in first-seen order), scanning the
+/// entire transcript across compaction boundaries.
+pub fn injected_ttsr_rules(recs: &[Record]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for r in recs {
+        if r.r#type != TYPE_TTSR_INJECTION {
+            continue;
+        }
+        for name in &r.injected_rules {
+            if !name.is_empty() && seen.insert(name.as_str()) {
+                out.push(name.clone());
+            }
+        }
+    }
+    out
+}
+
 /// First append error observed by a [`Writer`].
 pub type SharedError = Arc<dyn StdError + Send + Sync + 'static>;
 
@@ -305,6 +328,18 @@ impl Writer {
         self.write(Record {
             r#type: TYPE_BOUNDARY.into(),
             boundary: Some(meta.clone()),
+            ..Record::default()
+        });
+    }
+
+    /// Persists a TTSR rule-injection audit record.
+    pub fn record_ttsr_injection(&self, rule_names: &[String]) {
+        if rule_names.is_empty() {
+            return;
+        }
+        self.write(Record {
+            r#type: TYPE_TTSR_INJECTION.into(),
+            injected_rules: rule_names.to_vec(),
             ..Record::default()
         });
     }

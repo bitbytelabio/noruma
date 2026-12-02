@@ -1,7 +1,10 @@
 //! Streaming tool executor with FIFO exclusivity for non-concurrency-safe tools.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use noruma_llm::context::Ctx;
 use noruma_llm::types::{ContentBlock, Message, empty_raw_json, tool_result_text};
 use noruma_tool::tool::{EmitFn, ProgressInfo};
 use tokio::sync::Notify;
@@ -33,6 +36,8 @@ pub(crate) struct StreamExec {
 
 struct Inner {
     sh: Arc<Shared>,
+    tool_ctx: Ctx,
+    mutating_released: AtomicBool,
     tools: Mutex<Vec<Tracked>>,
     notify: Notify,
 }
@@ -50,10 +55,12 @@ fn result_event(r: &ContentBlock) -> Event {
 }
 
 impl StreamExec {
-    pub(crate) fn new(sh: Arc<Shared>) -> StreamExec {
+    pub(crate) fn new(sh: Arc<Shared>, tool_ctx: Ctx, defer_mutating: bool) -> StreamExec {
         StreamExec {
             inner: Arc::new(Inner {
                 sh,
+                tool_ctx,
+                mutating_released: AtomicBool::new(!defer_mutating),
                 tools: Mutex::new(Vec::new()),
                 notify: Notify::new(),
             }),
@@ -75,6 +82,25 @@ impl StreamExec {
             prog: Vec::new(),
         });
         Inner::process_queue(&self.inner);
+    }
+
+    /// Releases deferred non-concurrency-safe (mutating) tools once the model stream finishes
+    /// cleanly without a TTSR mid-stream interrupt.
+    pub(crate) fn release_mutating(&self) {
+        if !self.inner.mutating_released.swap(true, Ordering::AcqRel) {
+            Inner::process_queue(&self.inner);
+        }
+    }
+
+    pub(crate) fn has_tools(&self) -> bool {
+        !lock(&self.inner.tools).is_empty()
+    }
+
+    pub(crate) fn emitted_tool_ids(&self) -> HashSet<String> {
+        lock(&self.inner.tools)
+            .iter()
+            .map(|t| t.block.id.clone())
+            .collect()
     }
 
     pub(crate) async fn drain(&self, co: &Co) {
@@ -114,9 +140,9 @@ impl StreamExec {
     pub(crate) async fn finish(&self, co: &Co) -> bool {
         loop {
             self.drain(co).await;
-            let tool_ctx = self.inner.sh.tool_ctx();
-            if tool_ctx.err().is_some() {
-                self.drain_synthetic(co, "tool execution interrupted").await;
+            if self.inner.tool_ctx.err().is_some() {
+                self.drain_synthetic_with(co, "tool execution interrupted")
+                    .await;
                 return true;
             }
             if !self.pending() {
@@ -125,12 +151,12 @@ impl StreamExec {
             }
             tokio::select! {
                 () = self.inner.notify.notified() => {}
-                () = tool_ctx.done() => {}
+                () = self.inner.tool_ctx.done() => {}
             }
         }
     }
 
-    async fn drain_synthetic(&self, co: &Co, msg: &str) {
+    pub(crate) async fn drain_synthetic_with(&self, co: &Co, msg: &str) {
         let evs = {
             let mut ts = lock(&self.inner.tools);
             let mut evs = Vec::new();
@@ -153,12 +179,16 @@ impl StreamExec {
     }
 
     pub(crate) fn results(&self) -> Vec<ContentBlock> {
+        self.results_with("tool execution interrupted")
+    }
+
+    pub(crate) fn results_with(&self, interrupted_msg: &str) -> Vec<ContentBlock> {
         lock(&self.inner.tools)
             .iter()
             .map(|t| match t.status {
                 Status::Completed | Status::Yielded => t.result.clone(),
                 Status::Queued | Status::Executing => {
-                    tool_result_text(t.block.id.clone(), "tool execution interrupted", true)
+                    tool_result_text(t.block.id.clone(), interrupted_msg, true)
                 }
             })
             .collect()
@@ -188,6 +218,7 @@ impl Drop for CrashOnPanic {
 
 impl Inner {
     fn process_queue(this: &Arc<Inner>) {
+        let mutating_released = this.mutating_released.load(Ordering::Acquire);
         let start = {
             let mut ts = lock(&this.tools);
             let mut start = Vec::new();
@@ -196,6 +227,9 @@ impl Inner {
                     continue;
                 }
                 let safe = ts[i].safe;
+                if !safe && !mutating_released {
+                    break;
+                }
                 let can_start = !ts
                     .iter()
                     .any(|t| t.status == Status::Executing && (!safe || !t.safe));
@@ -223,7 +257,7 @@ impl Inner {
             lock(&me.tools)[i].prog.push(p.message);
             me.notify.notify_one();
         });
-        let (result, extra) = exec_one(&self.sh, &block, Some(emit)).await;
+        let (result, extra) = exec_one(&self.sh, &self.tool_ctx, &block, Some(emit)).await;
         {
             let mut ts = lock(&self.tools);
             ts[i].result = result;

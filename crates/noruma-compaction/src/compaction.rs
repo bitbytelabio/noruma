@@ -20,6 +20,7 @@ use futures::future::BoxFuture;
 use noruma_llm::boundary::{self, BoundaryMeta};
 use noruma_llm::context::{Ctx, Error};
 use noruma_llm::skillmsg;
+use noruma_llm::ttsrmsg;
 use noruma_llm::types::{
     BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT, BLOCK_TOOL_USE, ContentBlock, Message,
     ROLE_USER, text_block,
@@ -96,6 +97,10 @@ const COMPACT_CONTINUATION_PREAMBLE: &str = "This session is being continued fro
 const MAX_SKILL_REINJECT_TOKENS: i64 = 5000;
 /// `maxSkillReinjectTotalTokens`: all re-injected skills together.
 const MAX_SKILL_REINJECT_TOTAL_TOKENS: i64 = 25_000;
+/// Per re-injected TTSR rule token budget.
+const MAX_RULE_REINJECT_TOKENS: i64 = 2_000;
+/// Total token budget for all re-injected TTSR rules together.
+const MAX_RULE_REINJECT_TOTAL_TOKENS: i64 = 10_000;
 
 /// Applies the strategy (`compaction.Compactor`). Like Go's, it is not safe for concurrent use:
 /// the breaker state changes under `&mut self`.
@@ -256,14 +261,16 @@ impl Compactor {
         };
         self.failures = 0;
 
-        // Skill instructions are lossy in the prose summary: re-inject the latest invocation
-        // of each skill that fell behind the new boundary, verbatim.
+        // Skill instructions and triggered TTSR rules are lossy in the prose summary: re-inject
+        // the latest invocation of each behind the new boundary, verbatim.
         let reinjected = reinject_skills(msgs, tail_start);
+        let reinjected_rules = reinject_ttsr_rules(msgs, tail_start);
         let boundary = boundary::boundary_message(&BoundaryMeta {
             trigger: trigger.to_owned(),
             pre_tokens: pre_tok,
             messages_summarized: i64::try_from(tail_start - start).unwrap_or(i64::MAX),
             active_skills: skill_names(&reinjected),
+            active_rules: rule_names(&reinjected_rules),
         });
         let mut text = String::with_capacity(COMPACT_CONTINUATION_PREAMBLE.len() + summary.len());
         text.push_str(COMPACT_CONTINUATION_PREAMBLE);
@@ -271,7 +278,10 @@ impl Compactor {
         let summary_msg = Message::new(ROLE_USER, vec![text_block(text)]);
         msgs.splice(
             tail_start..tail_start,
-            [boundary, summary_msg].into_iter().chain(reinjected),
+            [boundary, summary_msg]
+                .into_iter()
+                .chain(reinjected)
+                .chain(reinjected_rules),
         );
         true
     }
@@ -396,6 +406,41 @@ fn reinject_skills(msgs: &[Message], tail_start: usize) -> Vec<Message> {
     }
     kept.sort_unstable_by_key(|&(idx, _)| idx);
     kept.into_iter().map(|(_, m)| m).collect()
+}
+
+fn rule_names(msgs: &[Message]) -> Vec<String> {
+    msgs.iter().flat_map(ttsrmsg::ttsr_rule_names).collect()
+}
+
+/// Re-injects the latest triggered block of each TTSR rule behind the boundary
+/// (`msgs[..tail_start]`), truncated to the per-rule budget, newest first under the total
+/// budget, back in chronological order. Rules still present in the preserved tail are skipped.
+fn reinject_ttsr_rules(msgs: &[Message], tail_start: usize) -> Vec<Message> {
+    let mut latest: HashMap<String, (usize, usize, String)> = HashMap::new();
+    for (i, m) in msgs.iter().enumerate() {
+        for (j, (name, block)) in ttsrmsg::ttsr_rule_entries(m).into_iter().enumerate() {
+            latest.insert(name, (i, j, block));
+        }
+    }
+    let mut cands: Vec<(usize, usize, String)> = latest
+        .into_values()
+        .filter(|(idx, _, _)| *idx < tail_start)
+        .collect();
+    cands.sort_unstable_by_key(|&(idx, j, _)| Reverse((idx, j)));
+    let mut kept = Vec::with_capacity(cands.len());
+    let mut total = 0;
+    for (idx, j, block) in cands {
+        let clipped = ttsrmsg::truncate_ttsr_block(&block, MAX_RULE_REINJECT_TOKENS * 4);
+        let m = Message::new(ROLE_USER, vec![text_block(clipped)]);
+        let t = estimate_tokens(slice::from_ref(&m));
+        if total + t > MAX_RULE_REINJECT_TOTAL_TOKENS {
+            continue;
+        }
+        total += t;
+        kept.push((idx, j, m));
+    }
+    kept.sort_unstable_by_key(|&(idx, j, _)| (idx, j));
+    kept.into_iter().map(|(_, _, m)| m).collect()
 }
 
 /// Ports of Norma's `compaction_test.go`, `autocompact_test.go`, `micro_test.go`,
@@ -1037,5 +1082,115 @@ mod tests {
             prev = got;
             assert!(c.count(&msgs, 0) < c.auto_threshold());
         }
+    }
+
+    #[test]
+    fn auto_compact_reinjects_ttsr_rules_across_cycles_and_skips_tail() {
+        use noruma_llm::ttsrmsg::{
+            TtsrBlockSpec, ttsr_interrupt_message, ttsr_rule_names, ttsr_tool_reminder_message,
+        };
+
+        let (s, _) = rec("DIGEST");
+        let mut c = Compactor::new(small_window(), Some(s));
+        let mut msgs = vec![
+            ttsr_interrupt_message(&[
+                TtsrBlockSpec {
+                    name: "no-leak",
+                    path: ".omp/rules/no-leak.md",
+                    content: "OLD BODY",
+                    source: "tool",
+                    tool_name: "Edit",
+                    excerpt: "Box::leak",
+                    is_builtin: false,
+                },
+                TtsrBlockSpec {
+                    name: "typed-retries",
+                    path: ".omp/rules/typed-retries.md",
+                    content: "Avoid as any.",
+                    source: "tool",
+                    tool_name: "Edit",
+                    excerpt: "as any",
+                    is_builtin: false,
+                },
+            ]),
+            ttsr_tool_reminder_message(&[TtsrBlockSpec {
+                name: "no-leak",
+                path: ".omp/rules/no-leak.md",
+                content: "NEW BODY",
+                ..Default::default()
+            }]),
+        ];
+        msgs.extend((0..6).map(|_| big_msg(ROLE_USER, 4000)));
+        // Put a third rule in the preserved tail (`keep_recent = 2`): must not be duplicated.
+        msgs.push(ttsr_tool_reminder_message(&[TtsrBlockSpec {
+            name: "tail-rule",
+            content: "Stay in tail.",
+            ..Default::default()
+        }]));
+        msgs.push(big_msg(ROLE_USER, 100));
+
+        assert!(auto(&mut c, &mut msgs, 1234, "auto"));
+        let idx = usize::try_from(last_boundary_index(&msgs)).unwrap();
+        let (meta, ok) = parse_boundary_meta(&msgs[idx]);
+        assert!(ok);
+        assert_eq!(meta.active_rules, vec!["typed-retries", "no-leak"]);
+
+        let api = boundary::messages_for_api(&msgs);
+        let reinjected_names: Vec<String> = api.iter().flat_map(ttsr_rule_names).collect();
+        assert_eq!(
+            reinjected_names,
+            vec!["typed-retries", "no-leak", "tail-rule"]
+        );
+        let no_leak_msg = api
+            .iter()
+            .find(|m| ttsr_rule_names(m) == vec!["no-leak"])
+            .unwrap();
+        assert!(text_of(no_leak_msg).contains("NEW BODY"));
+        assert!(!text_of(no_leak_msg).contains("OLD BODY"));
+
+        // Second compaction cycle must still preserve the rules.
+        msgs.extend((0..6).map(|_| big_msg(ROLE_USER, 4000)));
+        assert!(auto(&mut c, &mut msgs, 2345, "auto"));
+        let api2 = boundary::messages_for_api(&msgs);
+        let names2: Vec<String> = api2.iter().flat_map(ttsr_rule_names).collect();
+        assert_eq!(names2, vec!["typed-retries", "no-leak", "tail-rule"]);
+    }
+
+    #[test]
+    fn reinject_ttsr_rules_respects_per_rule_and_total_budgets() {
+        use noruma_llm::ttsrmsg::{TtsrBlockSpec, ttsr_interrupt_message, ttsr_rule_names};
+
+        let huge = "z".repeat(usize::try_from(MAX_RULE_REINJECT_TOKENS * 12).unwrap());
+        let msgs = vec![
+            ttsr_interrupt_message(&[TtsrBlockSpec {
+                name: "big-rule",
+                content: &huge,
+                ..Default::default()
+            }]),
+            user_text("tail"),
+        ];
+        let got = reinject_ttsr_rules(&msgs, 1);
+        assert_eq!(got.len(), 1);
+        assert!(estimate_tokens(&got) <= MAX_RULE_REINJECT_TOKENS + 50);
+        assert!(text_of(&got[0]).contains("truncated"));
+
+        let mut many: Vec<Message> = ('A'..='H')
+            .map(|ch| {
+                ttsr_interrupt_message(&[TtsrBlockSpec {
+                    name: &format!("rule{ch}"),
+                    content: &"x".repeat(9000),
+                    ..Default::default()
+                }])
+            })
+            .collect();
+        many.push(user_text("tail"));
+        let kept = reinject_ttsr_rules(&many, 8);
+        assert!(kept.len() >= 2 && kept.len() < 8, "kept {}", kept.len());
+        let names: Vec<String> = kept.iter().flat_map(ttsr_rule_names).collect();
+        assert!(
+            names.windows(2).all(|w| w[0] < w[1]),
+            "chronological: {names:?}"
+        );
+        assert!(!names.contains(&"ruleA".to_owned()));
     }
 }

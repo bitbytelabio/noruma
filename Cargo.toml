@@ -54,6 +54,7 @@ noruma-plan = { path = "crates/noruma-plan" }
 noruma-skill = { path = "crates/noruma-skill" }
 noruma-mcp = { path = "crates/noruma-mcp" }
 noruma-hook = { path = "crates/noruma-hook" }
+noruma-ttsr = { path = "crates/noruma-ttsr" }
 noruma-agentcore = { path = "crates/noruma-agentcore" }
 noruma-noa-adapter = { path = "crates/noruma-noa-adapter" }
 

@@ -4,6 +4,7 @@
 //! system prompt of its own: the host controls it through [`Options::system_prompt`].
 
 use std::error::Error as StdError;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use noruma_compaction::compaction::{Compactor as Compaction, Config};
 use noruma_compaction::summarizer::provider_summarizer;
 use noruma_harness::event::{Event, KIND_RESULT};
 use noruma_harness::query::{
-    Compactor, HookRunner, ModeFn, QueryDeps, QueryInput, Recorder, Settlement, query,
+    Compactor, HookRunner, ModeFn, QueryDeps, QueryInput, Recorder, Settlement, TtsrRunner, query,
 };
 use noruma_llm::boundary::{BoundaryMeta, pair_tool_blocks};
 use noruma_llm::context::{BoxFuture, BoxStream, Ctx, Error, errorf};
@@ -40,8 +41,12 @@ use noruma_tool::tool::Tool;
 use noruma_tool::webfetch::{WebFetchConfig, new_web_fetch};
 use noruma_tool::websearch::{WebSearchConfig, new_web_search};
 use noruma_transcript::transcript::{
-    Store as TranscriptStore, Writer, last_uuid, messages as transcript_messages, new_session_id,
-    with_session_id,
+    Store as TranscriptStore, Writer, injected_ttsr_rules as transcript_injected_ttsr_rules,
+    last_uuid, messages as transcript_messages, new_session_id, with_session_id,
+};
+use noruma_ttsr::{
+    ActiveRules, BucketOptions, DiscoveryOptions, Rule, Settings as TtsrSettings, TtsrManager,
+    bucket_rules, discover as discover_rules, render_always_apply, render_rulebook,
 };
 
 /// `Options.OnWarn`: receives configuration warnings during [`Session::new`].
@@ -92,6 +97,8 @@ pub struct Options {
     pub memory: Option<MemoryOptions>,
     /// `Skills`: adds the Skill tool.
     pub skills: Option<Arc<Skills>>,
+    /// `Ttsr`: enables Time-Traveling Stream Rules and 3-bucket rule routing.
+    pub ttsr: Option<TtsrOptions>,
     /// `EnableWebFetch`.
     pub enable_web_fetch: bool,
     /// `WebFetchProxy`.
@@ -198,6 +205,42 @@ pub struct MemoryOptions {
     pub include_index_in_prompt: bool,
 }
 
+/// `TtsrOptions`: configures Time-Traveling Stream Rules and OMP-style 3-bucket rule routing.
+#[derive(Clone)]
+pub struct TtsrOptions {
+    /// Pre-configured manager (reused when set; otherwise built from `settings`).
+    pub manager: Option<Arc<TtsrManager>>,
+    /// Explicit rule list (skips filesystem discovery when `Some`).
+    pub rules: Option<Vec<Rule>>,
+    /// Enable automatic multi-source discovery when `rules` is `None`.
+    pub discover: bool,
+    /// Discovery configuration (`cwd` defaults to `Options::working_dir`).
+    pub discovery: DiscoveryOptions,
+    /// Runtime settings (`enabled`, `context_mode`, `interrupt_mode`, `repeat_mode`, `repeat_gap`).
+    pub settings: TtsrSettings,
+    /// Agent identity matched against `agents` frontmatter globs (default `"main"`).
+    pub agent_name: String,
+    /// Append `alwaysApply` and `rulebook` buckets into the session's system prompt (default `true`).
+    pub include_rules_in_prompt: bool,
+    /// Register the read-only `ReadRule` tool when `rulebook` rules are present (default `true`).
+    pub enable_read_rule_tool: bool,
+}
+
+impl Default for TtsrOptions {
+    fn default() -> TtsrOptions {
+        TtsrOptions {
+            manager: None,
+            rules: None,
+            discover: false,
+            discovery: DiscoveryOptions::default(),
+            settings: TtsrSettings::default(),
+            agent_name: String::new(),
+            include_rules_in_prompt: true,
+            enable_read_rule_tool: true,
+        }
+    }
+}
+
 /// `Session`: a long-lived conversation. State (messages, usage) persists across prompts;
 /// [`Session::prompt`] borrows it mutably, as Go forbids concurrent prompts.
 pub struct Session {
@@ -212,6 +255,10 @@ pub struct Session {
     writer: Option<Arc<Writer>>,
     pub(crate) tasks: Option<Arc<Manager>>,
     unlock: Option<Arc<UnlockSet>>,
+    ttsr_manager: Option<Arc<TtsrManager>>,
+    always_apply_rules: Vec<Rule>,
+    rulebook_rules: Vec<Rule>,
+    active_rules: Option<Arc<ActiveRules>>,
 }
 
 /// The stream [`Session::prompt`] returns: Go's `iter.Seq2[harness.Event, error]`.
@@ -270,6 +317,58 @@ impl Session {
         }
         if let Some(skills) = &opts.skills {
             tools.push(skills.tool());
+        }
+        let mut ttsr_manager = None;
+        let mut always_apply_rules = Vec::new();
+        let mut rulebook_rules = Vec::new();
+        let mut active_rules = None;
+        if let Some(t) = &opts.ttsr {
+            let mgr = match &t.manager {
+                Some(m) => Arc::clone(m),
+                None => Arc::new(TtsrManager::new(t.settings.clone())),
+            };
+            let discovered = if let Some(explicit) = &t.rules {
+                Some(explicit.clone())
+            } else if t.discover {
+                let mut d_opts = t.discovery.clone();
+                if d_opts.cwd.as_os_str().is_empty() && !opts.working_dir.is_empty() {
+                    d_opts.cwd = PathBuf::from(&opts.working_dir);
+                }
+                let res = discover_rules(&d_opts);
+                for w in &res.warnings {
+                    warn(&opts, w);
+                }
+                Some(res.rules)
+            } else {
+                None
+            };
+            if let Some(raw_rules) = discovered {
+                let settings = mgr.settings();
+                let buckets = bucket_rules(
+                    raw_rules,
+                    &mgr,
+                    &BucketOptions {
+                        disabled_rules: settings.disabled_rules,
+                        builtin_rules: settings.builtin_rules,
+                        agent_name: t.agent_name.clone(),
+                    },
+                );
+                for w in &buckets.warnings {
+                    warn(&opts, w);
+                }
+                always_apply_rules = buckets.always_apply;
+                rulebook_rules = buckets.rulebook;
+                if t.enable_read_rule_tool && !rulebook_rules.is_empty() {
+                    tools.push(buckets.active.read_tool());
+                }
+                active_rules = Some(Arc::new(buckets.active));
+            } else {
+                let active = ActiveRules::from_rules(mgr.rules());
+                if !active.is_empty() {
+                    active_rules = Some(Arc::new(active));
+                }
+            }
+            ttsr_manager = Some(mgr);
         }
         if opts.enable_web_fetch {
             tools.push(new_web_fetch(WebFetchConfig {
@@ -354,6 +453,10 @@ impl Session {
             writer,
             tasks,
             unlock,
+            ttsr_manager,
+            always_apply_rules,
+            rulebook_rules,
+            active_rules,
         }
     }
 
@@ -380,6 +483,9 @@ impl Session {
     pub fn reset(&mut self) {
         self.messages = Vec::new();
         self.usage = Usage::default();
+        if let Some(mgr) = &self.ttsr_manager {
+            mgr.reset_session();
+        }
     }
 
     /// `SessionID`.
@@ -392,6 +498,16 @@ impl Session {
         self.unlock.clone()
     }
 
+    /// Active TTSR manager, if TTSR is configured on this session.
+    pub fn ttsr(&self) -> Option<Arc<TtsrManager>> {
+        self.ttsr_manager.clone()
+    }
+
+    /// Active addressable rule snapshot (`rule://<name>`), if any rules are active.
+    pub fn active_rules(&self) -> Option<Arc<ActiveRules>> {
+        self.active_rules.clone()
+    }
+
     /// `Resume`: reloads a transcript, repairs it ([`clean_resumed`]) and continues it.
     pub fn resume(&mut self, session_id: &str) -> Result<(), Error> {
         let Some(store) = &self.store else {
@@ -401,10 +517,15 @@ impl Session {
             .load(&store.main_path(session_id))
             .map_err(|e| e.err)?;
         let (msgs, usage) = transcript_messages(&recs);
+        let injected = transcript_injected_ttsr_rules(&recs);
         self.messages = clean_resumed(msgs);
         self.usage = usage;
         self.session_id = session_id.to_owned();
         self.writer = Some(Arc::new(store.resume_writer(session_id, &last_uuid(&recs))));
+        if let Some(mgr) = &self.ttsr_manager {
+            mgr.reset_session();
+            mgr.restore_injected(&injected);
+        }
         Ok(())
     }
 
@@ -417,6 +538,19 @@ impl Session {
             && let Some(store) = &m.store
         {
             out.push(store.system_segment());
+        }
+        if self
+            .opts
+            .ttsr
+            .as_ref()
+            .is_some_and(|t| t.include_rules_in_prompt)
+        {
+            if !self.always_apply_rules.is_empty() {
+                out.push(render_always_apply(&self.always_apply_rules));
+            }
+            if !self.rulebook_rules.is_empty() {
+                out.push(render_rulebook(&self.rulebook_rules));
+            }
         }
         out
     }
@@ -501,6 +635,7 @@ impl Session {
             disallowed: o.disallowed_tools.clone(),
             can_use_tool: o.can_use_tool.clone(),
             hooks: o.hooks.clone(),
+            ttsr: self.ttsr_manager.clone().map(|m| m as Arc<dyn TtsrRunner>),
             compactor: self.compactor.clone(),
             token_budget: o.token_budget,
             escalate_max_tokens: o.escalate_max_tokens,
@@ -649,6 +784,10 @@ impl Recorder for TranscriptRecorder {
 
     fn record_boundary(&self, meta: &BoundaryMeta) {
         self.0.record_boundary(meta);
+    }
+
+    fn record_ttsr_injection(&self, rule_names: &[String]) {
+        self.0.record_ttsr_injection(rule_names);
     }
 }
 

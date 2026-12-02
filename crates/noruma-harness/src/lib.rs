@@ -6,8 +6,8 @@ mod streaming;
 mod tools;
 mod untrusted;
 
-pub use event::{Event, Terminal};
+pub use event::{Event, KIND_TTSR, Terminal, TtsrAction, TtsrEvent, TtsrRuleInfo};
 pub use query::{
     Compactor, HookFirer, HookRunner, PreToolUse, QueryDeps, QueryInput, Recorder, Settlement,
-    StopOutcome, SubagentStarter,
+    StopOutcome, SubagentStarter, TtsrCheckContext, TtsrMatchOutcome, TtsrRunner, TtsrSource,
 };

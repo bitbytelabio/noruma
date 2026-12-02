@@ -1,5 +1,6 @@
 //! Resolving, validating, permission-checking, running, and capping one tool call.
 
+use noruma_llm::context::Ctx;
 use noruma_llm::types::{
     BLOCK_TEXT, BLOCK_TOOL_RESULT, ContentBlock, Message, empty_raw_json, text_block,
     tool_result_text,
@@ -15,6 +16,7 @@ use super::untrusted::{boundary_cap, boundary_reserve, new_boundary_nonce, wrap_
 
 pub(crate) async fn exec_one(
     sh: &Shared,
+    tool_ctx: &Ctx,
     use_: &ContentBlock,
     emit: Option<EmitFn>,
 ) -> (ContentBlock, Vec<Message>) {
@@ -99,8 +101,7 @@ pub(crate) async fn exec_one(
             boundary_reserve(sh.sys.as_ref(), &i.tool_output_dir),
         );
     }
-    let tool_ctx = sh.tool_ctx();
-    let res = match t.call(&tool_ctx, &input, Some(&tc)).await {
+    let res = match t.call(tool_ctx, &input, Some(&tc)).await {
         Ok(res) => res,
         Err(e) => tool::errorf(format!("Error: {e}")),
     };

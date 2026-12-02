@@ -14,6 +14,7 @@ pub mod responses_common;
 pub mod retry;
 pub mod skillmsg;
 pub mod sse;
+pub mod ttsrmsg;
 pub mod types;
 
 pub use accumulate::Accumulator;

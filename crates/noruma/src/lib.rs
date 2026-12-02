@@ -17,3 +17,4 @@ pub use noruma_plan as plan;
 pub use noruma_skill as skill;
 pub use noruma_tool as tool;
 pub use noruma_transcript as transcript;
+pub use noruma_ttsr as ttsr;
