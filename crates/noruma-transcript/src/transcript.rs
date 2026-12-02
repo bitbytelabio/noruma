@@ -6,7 +6,7 @@
 
 use std::error::Error as StdError;
 use std::fs::File;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -549,6 +549,15 @@ pub(crate) fn format_ts(t: DateTime<Utc>) -> String {
 const WRITE_BUF_KEEP: usize = 64 * 1024;
 
 impl Writer {
+    /// Returns the JSONL file this writer appends to, or `None` for SQL backends.
+    pub fn path(&self) -> Option<&Path> {
+        match &self.sink {
+            Sink::Jsonl { path, .. } => Some(path),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Sink::Sql(_) => None,
+        }
+    }
+
     /// Returns the first append error, if any.
     pub fn err(&self) -> Option<SharedError> {
         lock(&self.err).clone()
@@ -738,6 +747,19 @@ pub fn session_id_from(ctx: &Ctx) -> String {
     ctx.value::<SessionIdKey>()
         .map(|k| k.0.clone())
         .unwrap_or_default()
+}
+
+#[derive(Clone, Debug)]
+struct TranscriptPathKey(PathBuf);
+
+/// Attaches the active transcript file path to `ctx`.
+pub fn with_transcript_path(ctx: &Ctx, path: impl Into<PathBuf>) -> Ctx {
+    ctx.with_value(TranscriptPathKey(path.into()))
+}
+
+/// Reads the transcript file path from `ctx`, if one is attached.
+pub fn transcript_path_from(ctx: &Ctx) -> Option<PathBuf> {
+    ctx.value::<TranscriptPathKey>().map(|k| k.0.clone())
 }
 
 #[cfg(test)]

@@ -2414,6 +2414,7 @@ dependencies = [
  "futures",
  "noruma-harness",
  "noruma-llm",
+ "noruma-transcript",
  "serde",
  "serde_json",
 ]

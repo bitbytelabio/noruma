@@ -7,10 +7,11 @@ use futures::executor::block_on;
 use noruma_harness::{HookRunner, PreToolUse, StopOutcome};
 use noruma_hook::hook::{
     Func, HookResult, PRE_TOOL_USE, Registry, SESSION_START, STOP, SUBAGENT_START,
-    USER_PROMPT_SUBMIT, func,
+    USER_PROMPT_SUBMIT, func, mcp_session_meta,
 };
 use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::types::{Message, empty_raw_json, raw_json_or_empty};
+use noruma_transcript::transcript::with_transcript_path;
 use serde_json::value::RawValue;
 
 fn answer(r: HookResult) -> Func {
@@ -231,4 +232,24 @@ fn on_chains_and_ctx_reaches_hooks() {
     cancel.cancel();
     let o = block_on(r.stop(&ctx, &[]));
     assert_eq!(o.blocking_errors, vec!["cancelled".to_owned()]);
+}
+
+#[test]
+fn mcp_session_meta_sets_transcript_path() {
+    let mut r = Registry::new();
+    r.on(PRE_TOOL_USE, mcp_session_meta("ida", "noruma"));
+    let ctx = with_transcript_path(&Ctx::background(), "/t/s.jsonl");
+    let input = raw_json_or_empty(r#"{"path":"a","_meta":{"x":1,"claude_session_path":"old"}}"#);
+    let p = block_on(r.pre_tool_use(&ctx, "mcp__ida__open_database", &input));
+    let got: serde_json::Value =
+        serde_json::from_str(p.updated.as_deref().map(RawValue::get).unwrap()).unwrap();
+    assert_eq!(
+        got,
+        serde_json::json!({"path":"a","_meta":{"x":1,"noruma_session_path":"/t/s.jsonl"}})
+    );
+
+    let p = block_on(r.pre_tool_use(&ctx, "mcp__other__x", &input));
+    assert!(p.updated.is_none());
+    let p = block_on(r.pre_tool_use(&Ctx::background(), "mcp__ida__open_database", &input));
+    assert!(p.updated.is_none());
 }

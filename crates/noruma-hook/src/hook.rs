@@ -7,6 +7,8 @@ use std::sync::Arc;
 use noruma_harness::{HookFirer, HookRunner, PreToolUse, StopOutcome, SubagentStarter};
 use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::types::{Message, RawJson};
+use noruma_transcript::transcript::transcript_path_from;
+use serde_json::Value;
 use serde_json::value::RawValue;
 
 pub type EventType = String;
@@ -87,6 +89,50 @@ where
     F: for<'a> Fn(&'a Ctx, Event) -> BoxFuture<'a, HookResult> + Send + Sync + 'static,
 {
     Arc::new(f)
+}
+
+/// `PreToolUse` hook that links calls to MCP server `server` to the active transcript: it sets
+/// `_meta.<agent>_session_path` in the tool input to the transcript file path from `ctx`
+/// (see [`noruma_transcript::transcript::with_transcript_path`]) and drops any other
+/// `*_session_path` key already in `_meta`. Other tools, inputs that are not JSON objects, and
+/// contexts without a transcript path pass through unchanged.
+pub fn mcp_session_meta(server: &str, agent: &str) -> Func {
+    let prefix = format!("mcp__{server}__");
+    let key = format!("{agent}_session_path");
+    func(move |ctx, ev| {
+        let out = session_meta_input(ctx, &ev, &prefix, &key);
+        Box::pin(async move {
+            HookResult {
+                updated_input: out,
+                ..HookResult::default()
+            }
+        })
+    })
+}
+
+fn session_meta_input(ctx: &Ctx, ev: &Event, prefix: &str, key: &str) -> Option<RawJson> {
+    if !ev.tool_name.starts_with(prefix) {
+        return None;
+    }
+    let path = transcript_path_from(ctx)?;
+    let mut input = match ev.input.as_deref().map(RawValue::get) {
+        None | Some("") => serde_json::Map::new(),
+        Some(s) => match serde_json::from_str::<Value>(s).ok()? {
+            Value::Object(m) => m,
+            _ => return None,
+        },
+    };
+    let mut meta = match input.remove("_meta") {
+        Some(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    meta.retain(|k, _| !k.ends_with("_session_path"));
+    meta.insert(
+        key.to_owned(),
+        Value::String(path.to_string_lossy().into_owned()),
+    );
+    input.insert("_meta".to_owned(), Value::Object(meta));
+    serde_json::value::to_raw_value(&input).ok()
 }
 
 /// Hook registry keyed by event type.

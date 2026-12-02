@@ -55,7 +55,7 @@ use noruma_tool::tool::Tool;
 use noruma_tool::webfetch::{WebFetchConfig, new_web_fetch};
 use noruma_tool::websearch::{WebSearchConfig, new_web_search};
 use noruma_transcript::transcript::{
-    Store as TranscriptStore, Writer, new_session_id, with_session_id,
+    Store as TranscriptStore, Writer, new_session_id, with_session_id, with_transcript_path,
 };
 use noruma_ttsr::{
     ActiveRules, BucketOptions, DiscoveryOptions, Rule, Settings as TtsrSettings, TtsrManager,
@@ -1029,6 +1029,9 @@ impl Session {
                 None => self.session_id.clone(),
             };
             ctx = with_session_id(&ctx, sid);
+            if let Some(p) = w.path() {
+                ctx = with_transcript_path(&ctx, p);
+            }
         }
         self.messages.push(user_msg);
         let extra = self
