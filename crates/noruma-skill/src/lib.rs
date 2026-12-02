@@ -7,4 +7,4 @@ pub use discovery::{
     SkillDiscoveryOptions, SkillDiscoveryResult, SkillDiscoverySources, SkillProviderKind,
     SkillSourceMeta, default_managed_skills_dir, discover,
 };
-pub use skill::{OnInvoke, RediscoverFn, Registry, Skill, load_dir, parse};
+pub use skill::{Invocation, OnInvoke, RediscoverFn, Registry, Skill, load_dir, parse};

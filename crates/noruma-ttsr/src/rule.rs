@@ -87,6 +87,9 @@ pub struct Rule {
     pub agents: Option<Vec<String>>,
     pub interrupt_mode: Option<InterruptMode>,
     pub repeat_mode: Option<RepeatMode>,
+    /// Skills (by name) loaded alongside this rule's content each time it triggers as a TTSR rule
+    /// (works for manual-only skills). Ignored for alwaysApply/rulebook rules.
+    pub skills: Option<Vec<String>>,
     pub source: SourceMeta,
 }
 

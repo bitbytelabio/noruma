@@ -337,3 +337,68 @@ async fn compaction_reinjects_triggered_ttsr_rule_inside_live_session() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+// A TTSR rule with `skills` injects a manual-only skill right after its own reminder, while the
+// skill stays out of the model-facing Skill listing.
+#[tokio::test(flavor = "multi_thread")]
+async fn ttsr_rule_loads_manual_skill() {
+    let skills = noruma_skill::Registry::new([noruma_skill::Skill {
+        name: "deploy-checklist".into(),
+        hide: true,
+        instructions: "1. run smoke tests".into(),
+        ..noruma_skill::Skill::default()
+    }]);
+    let (model, reqs) = recording_script(vec![
+        text_turn("I will deploy now."),
+        text_turn("Checklist done."),
+    ]);
+    let mut s = Session::new(Options {
+        skills: Some(Arc::new(skills)),
+        ttsr: Some(TtsrOptions {
+            rules: Some(vec![noruma_ttsr::Rule {
+                skills: Some(vec!["deploy-checklist".into()]),
+                ..noruma_ttsr::Rule::ttsr(
+                    "deploy-guard",
+                    r"\bdeploy\b",
+                    "Deploys need the checklist.",
+                )
+            }]),
+            ..TtsrOptions::default()
+        }),
+        tools: Some(Vec::new()),
+        disable_background_tasks: true,
+        permission_mode: mode::BYPASS.to_owned(),
+        deps: QueryDeps {
+            call_model: Some(model),
+            ..QueryDeps::default()
+        },
+        ..Options::default()
+    });
+
+    let (kinds, final_text) = run_prompt(&mut s, "Ship it").await;
+    assert_eq!(final_text, "Checklist done.");
+    assert!(kinds.iter().any(|k| k == KIND_TTSR), "{kinds:?}");
+
+    let sent = reqs.lock().unwrap();
+    let tools = format!("{:?}", sent[0].tools);
+    assert!(tools.contains("Skill"), "Skill tool missing: {tools}");
+    assert!(
+        !tools.contains("deploy-checklist"),
+        "hidden skill listed: {tools}"
+    );
+    assert!(!sent[0].system.join("\n").contains("deploy-checklist"));
+
+    let msgs = &sent[1].messages;
+    let rule_at = msgs
+        .iter()
+        .position(|m| m.text().contains("Deploys need the checklist."))
+        .expect("rule reminder injected");
+    let skill_at = msgs
+        .iter()
+        .position(|m| {
+            noruma_llm::skillmsg::skill_invocation_name(m).as_deref() == Some("deploy-checklist")
+        })
+        .expect("skill injected");
+    assert!(skill_at > rule_at, "skill must follow the rule reminder");
+    assert!(msgs[skill_at].text().contains("1. run smoke tests"));
+}

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use noruma_harness::{
     TtsrAction, TtsrCheckContext, TtsrMatchOutcome, TtsrRuleInfo, TtsrRunner, TtsrSource,
 };
+use noruma_llm::types::Message;
 use regex::Regex;
 use tracing::warn;
 
@@ -15,6 +16,10 @@ use crate::glob::{looks_like_file_glob, match_file_glob};
 use crate::inspector::{inspect_tool_final, inspect_tool_partial};
 use crate::rule::{ContextMode, InterruptMode, RepeatMode, Rule, Settings};
 use crate::template::{bounded_excerpt, render_rules};
+
+/// Resolves a skill name referenced by a rule's `skills` frontmatter into the guidance messages
+/// to inject; an empty vec means the skill is unknown. Called without the manager lock held.
+pub type SkillResolver = Arc<dyn Fn(&str) -> Vec<Message> + Send + Sync>;
 
 #[derive(Clone, Debug)]
 struct ToolScopeFilter {
@@ -153,6 +158,7 @@ struct State {
     buffers: HashMap<String, String>,
     /// Deduplication of `(stream_key, rule_name)` notifications within one attempt.
     notified_in_attempt: HashSet<(String, String)>,
+    skill_resolver: Option<SkillResolver>,
 }
 
 /// Thread-safe Time-Traveling Stream Rules manager implementing [`TtsrRunner`].
@@ -190,8 +196,15 @@ impl TtsrManager {
                 turn_count: 0,
                 buffers: HashMap::new(),
                 notified_in_attempt: HashSet::new(),
+                skill_resolver: None,
             })),
         }
+    }
+
+    /// Installs the resolver turning a triggered rule's `skills` into guidance messages
+    /// ([`TtsrRunner::skill_messages`]); `None` makes rules inject only their own content.
+    pub fn set_skill_resolver(&self, f: Option<SkillResolver>) {
+        self.lock().skill_resolver = f;
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -523,6 +536,31 @@ impl TtsrRunner for TtsrManager {
     fn render_message(&self, action: TtsrAction, rules: &[TtsrRuleInfo]) -> String {
         render_rules(action, rules)
     }
+
+    fn skill_messages(&self, rules: &[TtsrRuleInfo]) -> Vec<Message> {
+        // Cloned out so the resolver (which locks the skill registry) never runs under our lock.
+        let Some(resolve) = self.lock().skill_resolver.clone() else {
+            return Vec::new();
+        };
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut out = Vec::new();
+        for rule in rules {
+            for name in &rule.skills {
+                if !seen.insert(name.as_str()) {
+                    continue;
+                }
+                let msgs = resolve(name);
+                if msgs.is_empty() {
+                    warn!(
+                        "ttsr: rule {:?} references unknown skill {:?}",
+                        rule.name, name
+                    );
+                }
+                out.extend(msgs);
+            }
+        }
+        out
+    }
 }
 
 fn is_eligible(c: &CompiledRule, g: &State) -> bool {
@@ -630,6 +668,7 @@ fn to_rule_info(rule: &Rule, ctx: &TtsrCheckContext<'_>, excerpt: String) -> Tts
         tool_name: ctx.tool_name.to_owned(),
         excerpt,
         is_builtin: rule.is_builtin(),
+        skills: rule.skills.clone().unwrap_or_default(),
     }
 }
 
@@ -873,5 +912,30 @@ mod tests {
             )
             .expect("glob shorthand matches Write on .rs");
         assert_eq!(hit.rule_names, vec!["rs-files"]);
+    }
+
+    #[test]
+    fn skill_messages_resolve_once_and_skip_unknown() {
+        let mgr = TtsrManager::new(Settings::default());
+        let info = TtsrRuleInfo {
+            name: "r".into(),
+            skills: vec!["a".into(), "a".into(), "zz".into()],
+            ..TtsrRuleInfo::default()
+        };
+        assert!(mgr.skill_messages(std::slice::from_ref(&info)).is_empty());
+        mgr.set_skill_resolver(Some(Arc::new(|name: &str| {
+            if name == "a" {
+                vec![noruma_llm::types::user_text(format!("SKILL:{name}"))]
+            } else {
+                Vec::new()
+            }
+        })));
+        let msgs = mgr.skill_messages(&[info]);
+        assert_eq!(
+            msgs.len(),
+            1,
+            "duplicate skill resolved twice or unknown kept"
+        );
+        assert_eq!(msgs[0].text(), "SKILL:a");
     }
 }

@@ -182,6 +182,7 @@ async fn end_to_end_nemo_first_turn_recall_autoretain_and_prompt_cache_autolearn
             managed_dir: Some(managed.clone()),
             sources: SkillDiscoverySources::native_only(),
             custom_dirs: Vec::new(),
+            manual_skills: Vec::new(),
         }),
         autolearn: Some(AutoLearnOptions {
             settings: LiveAutoLearnSettings::new(AutoLearnSettings {

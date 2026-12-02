@@ -40,6 +40,8 @@ struct Frontmatter {
     repeat_mode: String,
     #[serde(rename = "repeat_mode")]
     repeat_mode_snake: String,
+    skills: StringOrList,
+    skill: StringOrList,
 }
 
 #[derive(Deserialize, Default)]
@@ -231,6 +233,18 @@ pub fn parse_detailed(
                     fm.repeat_mode_snake.as_str()
                 };
                 rule.repeat_mode = parse_repeat_mode(rm);
+
+                let skills = {
+                    let primary = fm.skills.into_split_vec();
+                    if primary.is_empty() {
+                        fm.skill.into_split_vec()
+                    } else {
+                        primary
+                    }
+                };
+                if !skills.is_empty() {
+                    rule.skills = Some(skills);
+                }
             }
             Err(e) => {
                 warning = Some(format!(
@@ -385,5 +399,14 @@ Preserve the retry policy's types."#;
         let p = parse_detailed(md, "broken", PathBuf::new(), SourceMeta::default());
         assert!(p.warning.is_some());
         assert_eq!(p.rule.content, "Still keeps body.");
+    }
+
+    #[test]
+    fn parses_skills_and_singular_alias() {
+        let r = parse("---\ncondition: deploy\nskills: [a, b]\n---\nX", "r");
+        assert_eq!(r.skills, Some(vec!["a".to_owned(), "b".to_owned()]));
+        let r = parse("---\ncondition: deploy\nskill: a\n---\nX", "r");
+        assert_eq!(r.skills, Some(vec!["a".to_owned()]));
+        assert_eq!(parse("---\ncondition: deploy\n---\nX", "r").skills, None);
     }
 }

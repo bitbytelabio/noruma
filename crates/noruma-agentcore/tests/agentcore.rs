@@ -629,3 +629,44 @@ async fn dropped_session_keeps_its_background_tasks() {
     assert!(gone(&pid), "kill -9 {pid} ends the test's background sleep");
     std::fs::remove_dir_all(tasks.parent().unwrap()).unwrap();
 }
+
+// A leading `/skill:<name> [args]` loads a manual-only skill the model cannot see; an unknown
+// name warns and goes through as plain text.
+#[tokio::test]
+async fn slash_skill_injects_manual_skill() {
+    let warnings: Arc<Mutex<Vec<String>>> = Arc::default();
+    let w = Arc::clone(&warnings);
+    let skills = noruma_skill::Registry::new([noruma_skill::Skill {
+        name: "deploy".into(),
+        hide: true,
+        instructions: "1. build".into(),
+        ..noruma_skill::Skill::default()
+    }]);
+    let mut s = Session::new(Options {
+        skills: Some(Arc::new(skills)),
+        on_warn: Some(Arc::new(move |m: &str| {
+            w.lock().unwrap().push(m.to_owned());
+        })),
+        ..quiet(scripted(vec![text_turn("ok"), text_turn("ok2")]))
+    });
+
+    drain(&mut s, "/skill:deploy v2").await;
+    let msgs = s.messages();
+    assert_eq!(
+        noruma_llm::skillmsg::skill_invocation_name(&msgs[0]).as_deref(),
+        Some("deploy")
+    );
+    assert!(msgs[0].text().contains("1. build"), "{}", msgs[0].text());
+    let user = msgs[1].text();
+    assert!(user.contains("deploy") && user.contains("v2"), "{user}");
+    assert!(!user.contains("/skill:"), "{user}");
+
+    s.reset();
+    drain(&mut s, "/skill:nope x").await;
+    assert_eq!(s.messages()[0].text(), "/skill:nope x");
+    let warned = warnings.lock().unwrap();
+    assert!(
+        warned.iter().any(|m| m.contains(r#"unknown skill "nope""#)),
+        "{warned:?}"
+    );
+}

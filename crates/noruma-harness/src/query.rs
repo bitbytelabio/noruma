@@ -260,6 +260,12 @@ pub trait TtsrRunner: Send + Sync {
 
     /// Renders a combined `<system-interrupt>` / `<system-reminder>` prompt body.
     fn render_message(&self, action: TtsrAction, rules: &[TtsrRuleInfo]) -> String;
+
+    /// Guidance messages for the skills `rules` load, appended right after the rendered rule
+    /// message. Default: none.
+    fn skill_messages(&self, _rules: &[TtsrRuleInfo]) -> Vec<Message> {
+        Vec::new()
+    }
 }
 
 /// Outcome of a `PreToolUse` hook.
@@ -794,6 +800,11 @@ impl Loop {
                         .await;
                 }
                 let turn_usage = usage_delta(usage_before, self.usage);
+                let skill_msgs = i
+                    .ttsr
+                    .as_ref()
+                    .map(|t| t.skill_messages(&outcome.rules))
+                    .unwrap_or_default();
                 self.emit(Event {
                     ttsr: Some(TtsrEvent {
                         action: TtsrAction::Interrupt,
@@ -825,6 +836,9 @@ impl Loop {
                 }
                 if !outcome.rendered.is_empty() {
                     self.push(user_text(outcome.rendered), Usage::default());
+                }
+                for m in skill_msgs {
+                    self.push(m, Usage::default());
                 }
                 if let Some(ttsr) = &i.ttsr {
                     ttsr.mark_injected(&outcome.rule_names, true);
@@ -901,10 +915,14 @@ impl Loop {
                 {
                     let (rules, names) = dedup_rules(turn.ttsr_prose_rules);
                     let rendered = ttsr.render_message(TtsrAction::DeferProse, &rules);
+                    let skill_msgs = ttsr.skill_messages(&rules);
                     self.notify_ttsr_turn_end();
                     ttsr.mark_injected(&names, false);
                     if !rendered.is_empty() {
                         self.push(user_text(rendered), Usage::default());
+                    }
+                    for m in skill_msgs {
+                        self.push(m, Usage::default());
                     }
                     self.record_ttsr_injection(&names);
                     self.emit(Event {
@@ -972,6 +990,9 @@ impl Loop {
                     if !rendered.is_empty() {
                         self.push(user_text(rendered), Usage::default());
                     }
+                    for m in ttsr.skill_messages(&rules) {
+                        self.push(m, Usage::default());
+                    }
                     self.record_ttsr_injection(&names);
                 }
                 if !turn.ttsr_prose_rules.is_empty() {
@@ -979,6 +1000,9 @@ impl Loop {
                     let rendered = ttsr.render_message(TtsrAction::DeferProse, &rules);
                     if !rendered.is_empty() {
                         self.push(user_text(rendered), Usage::default());
+                    }
+                    for m in ttsr.skill_messages(&rules) {
+                        self.push(m, Usage::default());
                     }
                     self.record_ttsr_injection(&names);
                     self.emit(Event {

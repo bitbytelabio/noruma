@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use noruma_llm::context::{Ctx, errorf};
 use noruma_llm::skillmsg::skill_invocation_message;
-use noruma_llm::types::text_block;
+use noruma_llm::types::{Message, text_block};
 use noruma_permission::pipeline::{self as permission, Context as PermissionContext};
 use noruma_tool::schema::{Value, any_strings, map, prop, s};
 use noruma_tool::sys;
@@ -34,6 +34,10 @@ pub struct Skill {
     pub when_to_use: String,
     pub instructions: String,
     pub mcps: Option<Vec<String>>,
+    /// Manual-only: loaded and invokable by exact name (`Skill` tool, `/skill:<name>`, TTSR rule
+    /// `skills`), but left out of the model-facing listing. Set by frontmatter `hide: true` /
+    /// `disable-model-invocation: true` or by `SkillDiscoveryOptions::manual_skills`.
+    pub hide: bool,
     pub dir: PathBuf,
     /// Provenance metadata populated by [`crate::discovery::discover`].
     pub source: SkillSourceMeta,
@@ -168,19 +172,27 @@ impl Registry {
         true
     }
 
+    /// Sorted names of the skills visible to the model (manual-only skills excluded).
     fn names(&self) -> Vec<String> {
-        let mut out = self.lock().order.clone();
+        let g = self.lock();
+        let mut out: Vec<String> = g
+            .order
+            .iter()
+            .filter(|n| g.by_name.get(*n).is_some_and(|s| !s.hide))
+            .cloned()
+            .collect();
         out.sort();
         out
     }
 
     /// Renders the available-skills block (`\n- name: description` per skill), degrading to names
-    /// only once the 8000-byte budget is exceeded.
+    /// only once the 8000-byte budget is exceeded. Manual-only (`hide`) skills are omitted.
     pub fn listing(&self) -> String {
         let mut b = String::new();
         let mut used = 0;
         let mut names_only = false;
-        for s in self.list() {
+        let visible = self.list().into_iter().filter(|s| !s.hide);
+        for s in visible {
             let desc_src = if s.description.is_empty() {
                 s.when_to_use.as_str()
             } else {
@@ -245,22 +257,41 @@ impl Registry {
 
     fn invoke(&self, input: &RawValue) -> Result<ToolResult, noruma_llm::context::Error> {
         let inp: InvokeIn = serde_json::from_str(input.get()).map_err(|e| errorf(e.to_string()))?;
-        let lookup = inp
-            .name
-            .trim()
-            .strip_prefix("skill://")
-            .unwrap_or(inp.name.trim());
-        let skill = match self.get(lookup) {
-            Some(s) => Some(s),
-            None if self.maybe_rediscover() => self.get(lookup),
-            None => None,
-        };
-        let Some(s) = skill else {
+        let Some(inv) = self.invoke_named(&inp.name, &inp.args) else {
             return Ok(tool_errorf(format!(
                 "Error: unknown skill {:?}. Available: {}",
                 inp.name,
                 self.names().join(", ")
             )));
+        };
+        let mut ack = format!(
+            "Skill {:?} loaded. Its instructions were added to the conversation as a separate guidance message — follow them.",
+            inv.name
+        );
+        if !inv.notice.is_empty() {
+            ack.push_str("\n\n");
+            ack.push_str(&inv.notice);
+        }
+        Ok(ToolResult {
+            content: vec![text_block(ack)],
+            is_error: false,
+            extra: vec![inv.message],
+        })
+    }
+
+    /// Resolves `name` (optional `skill://` prefix; hidden skills included; throttled live
+    /// rediscovery on a miss), expands `${SKILL_DIR}`, appends non-blank `args` under
+    /// "## Additional context from the caller", and fires `on_invoke`.
+    pub fn invoke_named(&self, name: &str, args: &str) -> Option<Invocation> {
+        let lookup = name.trim();
+        let lookup = lookup.strip_prefix("skill://").unwrap_or(lookup);
+        if lookup.is_empty() {
+            return None;
+        }
+        let s = match self.get(lookup) {
+            Some(s) => s,
+            None if self.maybe_rediscover() => self.get(lookup)?,
+            None => return None,
         };
         let dir_str = s.dir.to_string_lossy();
         let mut body = if dir_str.is_empty() {
@@ -268,28 +299,27 @@ impl Registry {
         } else {
             s.instructions.replace("${SKILL_DIR}", &dir_str)
         };
-        if !inp.args.trim().is_empty() {
+        if !args.trim().is_empty() {
             body.push_str("\n\n## Additional context from the caller\n\n");
-            body.push_str(&inp.args);
+            body.push_str(args);
         }
-        let invocation = skill_invocation_message(&s.name, &dir_str, &body);
-        let mut ack = format!(
-            "Skill {:?} loaded. Its instructions were added to the conversation as a separate guidance message — follow them.",
-            s.name
-        );
-        if let Some(f) = self.on_invoke() {
-            let extra = f(&s);
-            if !extra.is_empty() {
-                ack.push_str("\n\n");
-                ack.push_str(&extra);
-            }
-        }
-        Ok(ToolResult {
-            content: vec![text_block(ack)],
-            is_error: false,
-            extra: vec![invocation],
+        let message = skill_invocation_message(&s.name, &dir_str, &body);
+        let notice = self.on_invoke().map(|f| f(&s)).unwrap_or_default();
+        Some(Invocation {
+            name: s.name,
+            message,
+            notice,
         })
     }
+}
+
+/// A resolved skill invocation: the guidance message to append and the `on_invoke` notice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Invocation {
+    pub name: String,
+    pub message: Message,
+    /// `on_invoke` output; empty when none.
+    pub notice: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -312,6 +342,13 @@ struct Frontmatter {
     when_to_use_us: String,
     mcps: StringOrList,
     mcp: StringOrList,
+    hide: bool,
+    #[serde(
+        rename = "disable-model-invocation",
+        alias = "disableModelInvocation",
+        alias = "disable_model_invocation"
+    )]
+    disable_model_invocation: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -392,6 +429,7 @@ pub fn parse(s: &str) -> Skill {
                     fm.when_to_use
                 };
                 sk.mcps = fm.mcps.into_option().or_else(|| fm.mcp.into_option());
+                sk.hide = fm.hide || fm.disable_model_invocation;
             }
         }
     }
@@ -516,6 +554,53 @@ mod tests {
         let sk = parse("---\n: : : not valid\n\t- bad indent\n---\nStill loads.");
         assert_eq!(sk.instructions, "Still loads.");
         assert_eq!(parse("---\nname: d\n---\nbody").mcps, None);
+    }
+
+    #[test]
+    fn parse_hide_keys() {
+        for key in [
+            "hide",
+            "disable-model-invocation",
+            "disableModelInvocation",
+            "disable_model_invocation",
+        ] {
+            let sk = parse(&format!("---\nname: d\n{key}: true\n---\nbody"));
+            assert!(sk.hide, "{key}");
+        }
+        assert!(!parse("---\nname: d\n---\nbody").hide);
+    }
+
+    #[test]
+    fn hidden_skill_unlisted_but_invokable() {
+        let r = Registry::new([
+            Skill {
+                name: "a".into(),
+                description: "visible".into(),
+                instructions: "a steps".into(),
+                ..Skill::default()
+            },
+            Skill {
+                name: "b".into(),
+                description: "manual".into(),
+                instructions: "b steps".into(),
+                hide: true,
+                ..Skill::default()
+            },
+        ]);
+        let t = r.tool();
+        assert!(t.prompt().contains("- a"), "{}", t.prompt());
+        assert!(!t.prompt().contains("- b"), "{}", t.prompt());
+        let res = call(&t, r#"{"name":"b"}"#);
+        assert!(!res.is_error, "{}", res.flatten());
+        assert!(res.extra[0].text().contains("b steps"));
+        assert_eq!(
+            call(&t, r#"{"name":"zzz"}"#).flatten(),
+            r#"Error: unknown skill "zzz". Available: a"#
+        );
+        assert!(r.invoke_named("  ", "").is_none());
+        let inv = r.invoke_named("skill://b", "ctx").expect("hidden resolves");
+        assert_eq!(inv.name, "b");
+        assert!(inv.message.text().contains("ctx"));
     }
 
     #[test]

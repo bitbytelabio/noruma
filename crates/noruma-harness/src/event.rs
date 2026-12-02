@@ -37,6 +37,8 @@ pub struct TtsrRuleInfo {
     pub tool_name: String,
     pub excerpt: String,
     pub is_builtin: bool,
+    /// Skills the rule loads when it triggers (`skills` frontmatter).
+    pub skills: Vec<String>,
 }
 
 /// Payload carried by a [`KIND_TTSR`] event.

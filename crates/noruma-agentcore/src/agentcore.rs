@@ -427,6 +427,18 @@ impl Session {
                 Some(m) => Arc::clone(m),
                 None => Arc::new(TtsrManager::new(t.settings.clone())),
             };
+            if let Some(skills) = &skills_registry {
+                let skills = Arc::clone(skills);
+                mgr.set_skill_resolver(Some(Arc::new(move |name: &str| {
+                    skills.invoke_named(name, "").map_or_else(Vec::new, |inv| {
+                        let mut msgs = vec![inv.message];
+                        if !inv.notice.is_empty() {
+                            msgs.push(user_text(inv.notice));
+                        }
+                        msgs
+                    })
+                })));
+            }
             let discovered = if let Some(explicit) = &t.rules {
                 Some(explicit.clone())
             } else if t.discover {
@@ -780,10 +792,47 @@ impl Session {
         out
     }
 
+    /// Expands a leading `/skill:<name> [args]` token: on a known skill (manual-only included)
+    /// rewrites `input` to a short note carrying `args` and returns the skill's guidance message,
+    /// which goes right before the user message. An unknown name warns and leaves `input` as is.
+    fn expand_skill_command(&self, input: &mut String) -> Option<Message> {
+        let reg = self.skills_registry.as_ref()?;
+        let rest = input.trim_start().strip_prefix("/skill:")?;
+        let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        let args = args.trim();
+        let Some(inv) = reg.invoke_named(name, "") else {
+            warn(
+                &self.opts,
+                &format!(
+                    "skill: unknown skill {name:?} in /skill: command; sending the prompt as plain text"
+                ),
+            );
+            return None;
+        };
+        let mut text = if args.is_empty() {
+            format!(
+                "The user invoked skill \"{}\" (instructions above). Follow them.",
+                inv.name
+            )
+        } else {
+            format!(
+                "The user invoked skill \"{}\" (instructions above).\n\n{args}",
+                inv.name
+            )
+        };
+        if !inv.notice.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&inv.notice);
+        }
+        *input = text;
+        Some(inv.message)
+    }
+
     /// Appends the user message (after memory injection, hooks, and pending task notifications)
     /// and returns the loop's event stream.
     pub async fn prompt<'s>(&'s mut self, ctx: &Ctx, input: impl Into<String>) -> PromptStream<'s> {
         let mut input: String = input.into();
+        let skill_msg = self.expand_skill_command(&mut input);
         let is_first_turn = self.messages.is_empty();
         let prev_msg_len = self.messages.len();
         if let Some(mb) = &self.memory_backend {
@@ -821,6 +870,12 @@ impl Session {
                 }
                 self.messages.push(nm);
             }
+        }
+        if let Some(m) = skill_msg {
+            if let Some(w) = &self.writer {
+                w.record_message(&m, Usage::default());
+            }
+            self.messages.push(m);
         }
         let user_msg = user_text(input);
         let mut ctx = ctx.clone();

@@ -110,6 +110,11 @@ pub struct SkillDiscoveryOptions {
     pub sources: SkillDiscoverySources,
     /// Pass 2 custom skill directories (override Pass 1 default providers).
     pub custom_dirs: Vec<PathBuf>,
+    /// Glob patterns (omp `skills.manualSkills`) marking matching skills manual-only
+    /// ([`Skill::hide`]). Each pattern is tested against the raw frontmatter name and the final
+    /// (possibly `<provider>/<name>[~N]`) name; `*` does not cross `/`, a `**` segment matches
+    /// any number of segments. Only adds hiding: frontmatter-hidden skills stay hidden.
+    pub manual_skills: Vec<String>,
 }
 
 impl Default for SkillDiscoveryOptions {
@@ -122,6 +127,7 @@ impl Default for SkillDiscoveryOptions {
             managed_dir: None,
             sources: SkillDiscoverySources::all(),
             custom_dirs: Vec::new(),
+            manual_skills: Vec::new(),
         }
     }
 }
@@ -217,6 +223,13 @@ pub fn discover(opts: &SkillDiscoveryOptions) -> SkillDiscoveryResult {
     let mut resolved: Vec<Skill> = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
 
+    let is_manual = |name: &str| {
+        opts.manual_skills
+            .iter()
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .any(|p| manual_match(p, name))
+    };
     let mut insert_candidate = |mut skill: Skill, is_managed: bool| {
         if skill.name.contains('/') || skill.name.contains('\\') {
             warnings.push(format!(
@@ -225,6 +238,11 @@ pub fn discover(opts: &SkillDiscoveryOptions) -> SkillDiscoveryResult {
                 skill.source.path.display()
             ));
             return;
+        }
+        // Before the duplicate check, so an identical copy compares equal to an already
+        // glob-hidden one.
+        if !skill.hide && is_manual(&skill.name) {
+            skill.hide = true;
         }
         if let Some(&existing_idx) = by_name.get(&skill.name) {
             if same_skill_payload(&resolved[existing_idx], &skill) {
@@ -252,6 +270,9 @@ pub fn discover(opts: &SkillDiscoveryOptions) -> SkillDiscoveryResult {
                 final_name
             ));
             skill.name = final_name;
+            if !skill.hide && is_manual(&skill.name) {
+                skill.hide = true;
+            }
         }
         let idx = resolved.len();
         by_name.insert(skill.name.clone(), idx);
@@ -459,6 +480,25 @@ fn same_skill_payload(a: &Skill, b: &Skill) -> bool {
         && a.when_to_use == b.when_to_use
         && a.instructions == b.instructions
         && a.mcps == b.mcps
+        && a.hide == b.hide
+}
+
+/// Matches a `manual_skills` glob against a skill name segment by segment (`/`-separated): a
+/// `**` segment spans any number of segments, other segments use shell globbing, and a malformed
+/// segment never matches.
+fn manual_match(pattern: &str, name: &str) -> bool {
+    fn segments(p: &[&str], n: &[&str]) -> bool {
+        match p.split_first() {
+            None => n.is_empty(),
+            Some((&"**", rest)) => (0..=n.len()).any(|i| segments(rest, &n[i..])),
+            Some((seg, rest)) => n.split_first().is_some_and(|(first, tail)| {
+                noruma_tool::sys::match_pattern(seg, first).unwrap_or(false) && segments(rest, tail)
+            }),
+        }
+    }
+    let p: Vec<&str> = pattern.split('/').collect();
+    let n: Vec<&str> = name.split('/').collect();
+    segments(&p, &n)
 }
 
 fn allocate_unique_name(base: &str, existing: &HashMap<String, usize>) -> String {
@@ -532,6 +572,7 @@ mod tests {
             managed_dir: Some(managed_dir),
             sources: SkillDiscoverySources::all(),
             custom_dirs: vec![custom_dir],
+            manual_skills: Vec::new(),
         });
 
         let by_name: HashMap<&str, &Skill> =
@@ -568,9 +609,63 @@ mod tests {
             managed_dir: Some(managed_dir),
             sources: SkillDiscoverySources::native_only(),
             custom_dirs: Vec::new(),
+            manual_skills: Vec::new(),
         });
         assert!(res.skills.is_empty());
         assert!(res.warnings.iter().any(|w| w.contains("path separators")));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_skills_hide_by_raw_and_final_name() {
+        let root = mk_temp("manual");
+        let project = root.join("proj");
+        let custom_dir = root.join("custom");
+        let native = project.join(".noruma").join("skills");
+        write_skill(&native, "pdf", "pdf tools", "native");
+        write_skill(&custom_dir, "pdf", "pdf tools", "custom");
+        write_skill(&native, "third-party-x", "x", "x body");
+        write_skill(&native, "keep", "k", "k body");
+        // Identical copy in a second provider dir must still dedup when glob-hidden.
+        write_skill(&native, "dup", "d", "d body");
+        write_skill(&project.join(".omp").join("skills"), "dup", "d", "d body");
+        let res = discover(&SkillDiscoveryOptions {
+            cwd: project,
+            user_dir: Some(root.join("noruma-home")),
+            home_dir: Some(root.join("empty-home")),
+            managed_dir: Some(root.join("managed-skills")),
+            sources: SkillDiscoverySources::native_only(),
+            custom_dirs: vec![custom_dir],
+            manual_skills: vec![
+                "pdf".into(),
+                " third-* ".into(),
+                String::new(),
+                "dup".into(),
+            ],
+            ..SkillDiscoveryOptions::default()
+        });
+        let hidden: HashMap<&str, bool> = res
+            .skills
+            .iter()
+            .map(|s| (s.name.as_str(), s.hide))
+            .collect();
+        assert_eq!(hidden.get("pdf"), Some(&true), "{hidden:?}");
+        assert_eq!(hidden.get("native/pdf"), Some(&true), "{hidden:?}");
+        assert_eq!(hidden.get("third-party-x"), Some(&true), "{hidden:?}");
+        assert_eq!(hidden.get("keep"), Some(&false), "{hidden:?}");
+        assert_eq!(hidden.get("dup"), Some(&true), "{hidden:?}");
+        assert!(!hidden.contains_key("native/dup"), "{hidden:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_match_segments() {
+        assert!(!manual_match("*", "native/pdf"));
+        assert!(manual_match("**", "native/pdf"));
+        assert!(manual_match("native/*", "native/pdf"));
+        assert!(manual_match("**/pdf", "pdf"));
+        assert!(manual_match("pdf", "pdf"));
+        assert!(!manual_match("pdf", "native/pdf"));
+        assert!(!manual_match("[", "pdf"));
     }
 }

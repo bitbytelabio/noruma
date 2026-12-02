@@ -14,7 +14,7 @@ pub use bucket::{
 };
 pub use discovery::{DiscoveryOptions, DiscoveryResult, DiscoverySources, discover, load_dir};
 pub use inspector::{FileDigest, ToolInspection, inspect_tool_final, inspect_tool_partial};
-pub use manager::TtsrManager;
+pub use manager::{SkillResolver, TtsrManager};
 pub use parse::{ParsedRule, parse, parse_detailed};
 pub use rule::{
     ContextMode, InterruptMode, RepeatMode, Rule, RuleProviderKind, Settings, SourceMeta,
