@@ -150,12 +150,10 @@ pub struct Options {
     pub keenable_search_api_key: String,
     /// `KeenableSearchTitle`.
     pub keenable_search_title: String,
-    /// `DeepSeekSearchBaseURL`.
-    pub deepseek_search_base_url: String,
     /// `DeepSeekSearchAPIKey`.
     pub deepseek_search_api_key: String,
-    /// `DeepSeekSearchModel`.
-    pub deepseek_search_model: String,
+    /// `ExaSearchAPIKey`.
+    pub exa_search_api_key: String,
     /// `WebSearchProxy`.
     pub web_search_proxy: String,
     /// `WebSearchCACert`.
@@ -532,9 +530,8 @@ impl Session {
                 tavily_api_key: opts.tavily_search_api_key.clone(),
                 keenable_api_key: opts.keenable_search_api_key.clone(),
                 keenable_title: opts.keenable_search_title.clone(),
-                deepseek_base_url: opts.deepseek_search_base_url.clone(),
                 deepseek_api_key: opts.deepseek_search_api_key.clone(),
-                deepseek_model: opts.deepseek_search_model.clone(),
+                exa_api_key: opts.exa_search_api_key.clone(),
                 proxy: opts.web_search_proxy.clone(),
                 ca_cert: opts.web_search_ca_cert.clone(),
                 insecure_tls: opts.web_search_insecure_tls,

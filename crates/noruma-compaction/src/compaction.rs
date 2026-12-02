@@ -83,7 +83,7 @@ const COMPACTABLE_TOOLS: [&str; 8] = [
     "Grep",
     "Glob",
     "WebFetch",
-    "WebSearch",
+    "web_search",
     "Edit",
     "Write",
 ];
@@ -730,6 +730,15 @@ mod tests {
         assert!(result_text(&msgs[1].blocks()[0]).contains("cleared"));
         assert!(result_text(&msgs[3].blocks()[0]).contains("cleared"));
         assert_eq!(count_cleared(&msgs), 2);
+    }
+
+    #[test]
+    fn micro_compact_clears_web_search() {
+        let mut msgs: Vec<Message> = (0..MICRO_KEEP_RECENT + 1)
+            .flat_map(|i| tool_pair("web_search", &format!("w{i}"), "y"))
+            .collect();
+        assert!(micro_compact(&mut msgs));
+        assert_eq!(count_cleared(&msgs), 1);
     }
 
     #[test]

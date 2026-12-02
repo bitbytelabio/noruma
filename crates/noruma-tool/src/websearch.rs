@@ -1,4 +1,4 @@
-//! Web search tool supporting DuckDuckGo HTML scrape, Brave, Tavily, Keenable, and DeepSeek.
+//! Web search tool supporting DuckDuckGo HTML scrape, Brave, Tavily, Keenable, DeepSeek Search, and Exa.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,7 +6,9 @@ use std::time::Duration;
 use noruma_llm::context::{Ctx, Error};
 use noruma_permission::pipeline as permission;
 use reqwest::Method;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, REFERER, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, REFERER, USER_AGENT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
@@ -37,9 +39,8 @@ pub struct WebSearchConfig {
     pub tavily_api_key: String,
     pub keenable_api_key: String,
     pub keenable_title: String,
-    pub deepseek_base_url: String,
     pub deepseek_api_key: String,
-    pub deepseek_model: String,
+    pub exa_api_key: String,
     pub proxy: String,
     pub ca_cert: String,
     pub insecure_tls: bool,
@@ -51,6 +52,8 @@ const TAVILY_ENDPOINT: &str = "https://api.tavily.com/search";
 const KEENABLE_PUBLIC_ENDPOINT: &str = "https://api.keenable.ai/v1/search/public";
 const KEENABLE_KEYED_ENDPOINT: &str = "https://api.keenable.ai/v1/search";
 const KEENABLE_DEFAULT_TITLE: &str = "Norma";
+const DEEPSEEK_ENDPOINT: &str = "https://api.deepseek.com/v1/tools/search";
+const EXA_ENDPOINT: &str = "https://api.exa.ai/search";
 
 /// Search failure error text.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,7 +86,8 @@ enum Backend {
     Brave { api_key: String },
     Tavily { api_key: String },
     Keenable { api_key: String, title: String },
-    DeepSeek { api_key: String, model: String },
+    DeepSeek { api_key: String },
+    Exa { api_key: String },
 }
 
 fn set_hdr(req: &mut reqwest::Request, name: HeaderName, val: &str) {
@@ -100,11 +104,8 @@ impl Provider {
             Backend::Tavily { .. } => "tavily",
             Backend::Keenable { .. } => "keenable",
             Backend::DeepSeek { .. } => "deepseek",
+            Backend::Exa { .. } => "exa",
         }
-    }
-
-    fn timeout(&self) -> Option<Duration> {
-        matches!(self.kind, Backend::DeepSeek { .. }).then_some(Duration::from_secs(120))
     }
 
     async fn search(
@@ -120,9 +121,8 @@ impl Provider {
             Backend::Keenable { api_key, title } => {
                 self.keenable(ctx, api_key, title, query, limit).await
             }
-            Backend::DeepSeek { api_key, model } => {
-                self.deepseek(ctx, api_key, model, query, limit).await
-            }
+            Backend::DeepSeek { api_key } => self.deepseek(ctx, api_key, query, limit).await,
+            Backend::Exa { api_key } => self.exa(ctx, api_key, query, limit).await,
         }
     }
 
@@ -305,51 +305,103 @@ impl Provider {
         &self,
         ctx: &Ctx,
         api_key: &str,
-        model: &str,
         query: &str,
         limit: i64,
     ) -> Result<Vec<SearchResult>, SearchError> {
-        let max_uses = (limit.saturating_add(9) / 10).clamp(1, 3);
+        let body = serde_json::to_vec(&json!({"query": query, "count": limit}))
+            .map_err(|e| SearchError(e.to_string()))?;
+        let u = Url::parse(&self.endpoint).map_err(|e| SearchError(e.to_string()))?;
+        let mut req = reqwest::Request::new(Method::POST, u);
+        *req.body_mut() = Some(reqwest::Body::from(body));
+        set_hdr(&mut req, CONTENT_TYPE, "application/json");
+        set_hdr(&mut req, ACCEPT, "application/json");
+        set_hdr(&mut req, AUTHORIZATION, &format!("Bearer {api_key}"));
+        let mut resp = self.send(ctx, req).await?;
+        if resp.status_code == 429 {
+            return Err("DeepSeek Search rate limited (HTTP 429)".to_owned().into());
+        }
+        if resp.status_code != 200 {
+            let (raw, _) = resp.read_limited(4096).await;
+            let msg = serde_json::from_slice::<DeepSeekErrorBody>(&raw)
+                .map(|b| b.error.message)
+                .unwrap_or_default();
+            return Err(http_error("DeepSeek Search", resp.status_code, &msg));
+        }
+        let (raw, _) = resp.read_limited(MAX_FETCH_BYTES).await;
+        let payload: DeepSeekPayload = serde_json::from_slice(&raw)
+            .map_err(|e| SearchError(format!("could not parse DeepSeek Search response: {e}")))?;
+        Ok(collect(
+            payload.results.into_iter().map(|r| {
+                let desc = if r.summary.trim().is_empty() {
+                    r.snippet
+                } else {
+                    r.summary
+                };
+                (r.title, r.url, desc)
+            }),
+            limit,
+            true,
+        ))
+    }
+
+    async fn exa(
+        &self,
+        ctx: &Ctx,
+        api_key: &str,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<SearchResult>, SearchError> {
         let body = serde_json::to_vec(&json!({
-            "model": model,
-            "max_tokens": 1024,
-            "stream": true,
-            "messages": [{
-                "role": "user",
-                "content": format!(
-                    "Search the web for: {query}\n\nUse the web_search tool. Do not answer from memory; reply with at most one short sentence once the search is done."
-                ),
-            }],
-            "tools": [{
-                "type": "web_search_20250305",
-                "name": "web_search",
-                "max_uses": max_uses,
-            }],
+            "query": query,
+            "type": "auto",
+            "numResults": limit,
+            "contents": {"highlights": true},
         }))
         .map_err(|e| SearchError(e.to_string()))?;
         let u = Url::parse(&self.endpoint).map_err(|e| SearchError(e.to_string()))?;
         let mut req = reqwest::Request::new(Method::POST, u);
         *req.body_mut() = Some(reqwest::Body::from(body));
         set_hdr(&mut req, CONTENT_TYPE, "application/json");
-        set_hdr(&mut req, ACCEPT, "text/event-stream");
+        set_hdr(&mut req, ACCEPT, "application/json");
         set_hdr(&mut req, HeaderName::from_static("x-api-key"), api_key);
-        set_hdr(
-            &mut req,
-            HeaderName::from_static("anthropic-version"),
-            "2023-06-01",
-        );
         let mut resp = self.send(ctx, req).await?;
+        if resp.status_code == 429 {
+            return Err("Exa Search rate limited (HTTP 429)".to_owned().into());
+        }
         if resp.status_code != 200 {
             let (raw, _) = resp.read_limited(4096).await;
-            let body_s = String::from_utf8_lossy(&raw);
-            return Err(SearchError(format!(
-                "DeepSeek search returned HTTP {}: {}",
-                resp.status_code,
-                truncate(body_s.trim(), 300)
-            )));
+            let msg = serde_json::from_slice::<ExaErrorBody>(&raw)
+                .map(|b| b.error)
+                .unwrap_or_default();
+            return Err(http_error("Exa Search", resp.status_code, &msg));
         }
-        let data = resp.read_limited(MAX_FETCH_BYTES).await;
-        parse_deepseek_stream(data, limit)
+        let (raw, _) = resp.read_limited(MAX_FETCH_BYTES).await;
+        let payload: ExaPayload = serde_json::from_slice(&raw)
+            .map_err(|e| SearchError(format!("could not parse Exa Search response: {e}")))?;
+        Ok(collect(
+            payload.results.into_iter().map(|r| {
+                let desc = r
+                    .highlights
+                    .iter()
+                    .map(|h| h.trim())
+                    .filter(|h| !h.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" … ");
+                (r.title.unwrap_or_default(), r.url, desc)
+            }),
+            limit,
+            true,
+        ))
+    }
+}
+
+/// Formats a non-200 API response, appending the API's own message when it sent one.
+fn http_error(service: &str, code: u16, msg: &str) -> SearchError {
+    let msg = msg.trim();
+    if msg.is_empty() {
+        SearchError(format!("{service} returned HTTP {code}"))
+    } else {
+        SearchError(format!("{service} returned HTTP {code}: {msg}"))
     }
 }
 
@@ -422,6 +474,54 @@ struct KeenableResult {
     title: String,
     url: String,
     snippet: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DeepSeekPayload {
+    results: Vec<DeepSeekResult>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DeepSeekResult {
+    title: String,
+    url: String,
+    snippet: String,
+    summary: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DeepSeekErrorBody {
+    error: DeepSeekErrorDetail,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DeepSeekErrorDetail {
+    message: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ExaPayload {
+    results: Vec<ExaResult>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ExaResult {
+    // Exa sends `"title": null` for pages without one.
+    title: Option<String>,
+    url: String,
+    highlights: Vec<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ExaErrorBody {
+    error: String,
 }
 
 /// Builds the `web_search` tool.
@@ -548,29 +648,23 @@ fn new_search_provider(
                     "web_search: backend {backend:?} requires a DeepSeek API key"
                 ));
             }
-            let base = cfg.deepseek_base_url.trim().to_owned();
-            if base.is_empty() {
-                return Err(format!(
-                    "web_search: backend {backend:?} requires the Anthropic-format base URL of the DeepSeek profile"
-                ));
-            }
-            let model = cfg.deepseek_model.trim().to_owned();
-            if model.is_empty() {
-                return Err(format!(
-                    "web_search: backend {backend:?} requires a model name"
-                ));
-            }
             (
-                Backend::DeepSeek {
-                    api_key: key,
-                    model,
-                },
-                deepseek_messages_url(&base),
+                Backend::DeepSeek { api_key: key },
+                DEEPSEEK_ENDPOINT.to_owned(),
             )
+        }
+        "exa" => {
+            let key = cfg.exa_api_key.trim().to_owned();
+            if key.is_empty() {
+                return Err(format!(
+                    "web_search: backend {backend:?} requires an Exa API key"
+                ));
+            }
+            (Backend::Exa { api_key: key }, EXA_ENDPOINT.to_owned())
         }
         _ => {
             return Err(format!(
-                "web_search: unknown backend {backend:?} (want \"ddgs\", \"brave-free\", \"tavily\", \"keenable\", or \"deepseek\")"
+                "web_search: unknown backend {backend:?} (want \"ddgs\", \"brave-free\", \"tavily\", \"keenable\", \"deepseek\", or \"exa\")"
             ));
         }
     };
@@ -629,7 +723,7 @@ async fn web_search(prov: &Provider, ctx: &Ctx, input: &RawValue) -> Result<Tool
     } else {
         r#in.limit.min(20)
     };
-    let wall = prov.timeout().unwrap_or(Duration::from_secs(30));
+    let wall = Duration::from_secs(30);
     let (cctx, _cancel) = ctx.with_timeout(wall);
     let results = match prov.search(&cctx, query, limit).await {
         Ok(r) => r,
@@ -650,46 +744,61 @@ async fn web_search(prov: &Provider, ctx: &Ctx, input: &RawValue) -> Result<Tool
     Ok(text(truncate(&out, 50000)))
 }
 
+/// Reads each `.result` container's own anchor and snippet, so a hit without a snippet
+/// never borrows the next hit's.
 fn parse_ddgs(doc: &Document, limit: i64) -> Vec<SearchResult> {
-    let mut hits: Vec<(String, String)> = Vec::new();
-    let mut snippets: Vec<String> = Vec::new();
-    fn walk(
-        doc: &Document,
-        id: NodeId,
-        hits: &mut Vec<(String, String)>,
-        snippets: &mut Vec<String>,
-    ) {
+    fn walk(doc: &Document, id: NodeId, rows: &mut Vec<(String, String, String)>) {
         let n = doc.node(id);
-        if n.node_type == NodeType::Element && n.data == b"a" && has_class(doc, id, "result__a") {
-            hits.push((node_text(doc, id), unwrap_ddg_href(attr(doc, id, b"href"))));
-        }
-        if n.node_type == NodeType::Element && has_class(doc, id, "result__snippet") {
-            snippets.push(node_text(doc, id));
+        if n.node_type == NodeType::Element && has_class(doc, id, "result") {
+            // Sponsored hits link through `duckduckgo.com/y.js` click trackers.
+            if has_class(doc, id, "result--ad") {
+                return;
+            }
+            let anchor = find_first(doc, id, &|c| {
+                let cn = doc.node(c);
+                cn.node_type == NodeType::Element
+                    && cn.data == b"a"
+                    && has_class(doc, c, "result__a")
+            });
+            if let Some(a) = anchor {
+                let snippet = find_first(doc, id, &|c| {
+                    doc.node(c).node_type == NodeType::Element
+                        && has_class(doc, c, "result__snippet")
+                })
+                .map(|s| node_text(doc, s))
+                .unwrap_or_default();
+                rows.push((
+                    node_text(doc, a).trim().to_owned(),
+                    unwrap_ddg_href(attr(doc, a, b"href")),
+                    snippet.trim().to_owned(),
+                ));
+                return;
+            }
         }
         let mut c = n.first_child;
         while let Some(cid) = c {
-            walk(doc, cid, hits, snippets);
+            walk(doc, cid, rows);
             c = doc.node(cid).next_sibling;
         }
     }
-    walk(doc, doc.root(), &mut hits, &mut snippets);
-    let mut out: Vec<SearchResult> = Vec::new();
-    for (i, (title, href)) in hits.into_iter().enumerate() {
-        if i64::try_from(out.len()).unwrap_or(i64::MAX) >= limit {
-            break;
-        }
-        if href.is_empty() {
-            continue;
-        }
-        let desc = snippets.get(i).cloned().unwrap_or_default();
-        out.push(SearchResult {
-            title: title.trim().to_owned(),
-            url: href,
-            description: desc.trim().to_owned(),
-            position: i64::try_from(out.len()).unwrap_or(0) + 1,
-        });
+    let mut rows = Vec::new();
+    walk(doc, doc.root(), &mut rows);
+    collect(rows.into_iter(), limit, true)
+}
+
+/// Depth-first search of `id`'s subtree (including `id`) for the first node matching `pred`.
+fn find_first(doc: &Document, id: NodeId, pred: &dyn Fn(NodeId) -> bool) -> Option<NodeId> {
+    if pred(id) {
+        return Some(id);
     }
-    out
+    let mut c = doc.node(id).first_child;
+    while let Some(cid) = c {
+        if let Some(hit) = find_first(doc, cid, pred) {
+            return Some(hit);
+        }
+        c = doc.node(cid).next_sibling;
+    }
+    None
 }
 
 fn unwrap_ddg_href(href: &[u8]) -> String {
@@ -729,130 +838,6 @@ fn node_text(doc: &Document, id: NodeId) -> String {
         .join(" ")
 }
 
-/// Normalizes a DeepSeek Anthropic-format base URL to its `/v1/messages` endpoint.
-pub fn deepseek_messages_url(base: &str) -> String {
-    let b = base.trim().trim_end_matches('/');
-    if b.ends_with("/v1/messages") {
-        b.to_owned()
-    } else if b.ends_with("/v1") {
-        format!("{b}/messages")
-    } else {
-        format!("{b}/v1/messages")
-    }
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Frame {
-    r#type: String,
-    content_block: FrameBlock,
-    error: FrameError,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct FrameBlock {
-    r#type: String,
-    content: Vec<FrameHit>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct FrameHit {
-    title: String,
-    url: String,
-    error_code: String,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct FrameError {
-    message: String,
-}
-
-fn parse_deepseek_stream(
-    (data, read_err): (Vec<u8>, Option<String>),
-    limit: i64,
-) -> Result<Vec<SearchResult>, SearchError> {
-    let mut out: Vec<SearchResult> = Vec::new();
-    let mut tool_err = String::new();
-    let mut seen = std::collections::HashSet::new();
-    let too_long = data.len() >= MAX_FETCH_BYTES && !data.contains(&b'\n');
-    let text = String::from_utf8_lossy(&data);
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    if too_long {
-        lines.clear();
-    }
-    for raw in lines {
-        let line = raw.strip_suffix('\r').unwrap_or(raw).trim();
-        let Some(payload) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let payload = payload.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            continue;
-        }
-        let Ok(frame) = serde_json::from_str::<Frame>(payload) else {
-            continue;
-        };
-        if frame.r#type == "error" && !frame.error.message.is_empty() {
-            return Err(format!("DeepSeek search stream error: {}", frame.error.message).into());
-        }
-        if frame.r#type != "content_block_start"
-            || frame.content_block.r#type != "web_search_tool_result"
-        {
-            continue;
-        }
-        for hit in frame.content_block.content {
-            if !hit.error_code.is_empty() {
-                if tool_err.is_empty() {
-                    tool_err = hit.error_code;
-                }
-                continue;
-            }
-            if hit.url.is_empty() || !seen.insert(hit.url.clone()) {
-                continue;
-            }
-            let title = if hit.title.trim().is_empty() {
-                host_of(&hit.url)
-            } else {
-                hit.title
-            };
-            out.push(SearchResult {
-                title,
-                url: hit.url,
-                description: String::new(),
-                position: i64::try_from(out.len()).unwrap_or(0) + 1,
-            });
-            if i64::try_from(out.len()).unwrap_or(i64::MAX) >= limit {
-                return Ok(out);
-            }
-        }
-    }
-    if too_long {
-        return Err("could not read DeepSeek search stream: line too long"
-            .to_owned()
-            .into());
-    }
-    if let Some(e) = read_err {
-        return Err(format!("could not read DeepSeek search stream: {e}").into());
-    }
-    if out.is_empty() && !tool_err.is_empty() {
-        return Err(format!("DeepSeek web search failed: {tool_err}").into());
-    }
-    Ok(out)
-}
-
-fn host_of(raw: &str) -> String {
-    match Url::parse(raw) {
-        Ok(u) if u.host_str().is_some() => u.host_str().unwrap_or(raw).to_owned(),
-        _ => raw.to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -880,29 +865,163 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_urls_and_stream() {
+    fn ddgs_snippet_alignment() {
+        let page = br#"<html><body>
+	<div class="result results_links result--ad">
+	  <a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=x.com">Ad</a>
+	  <a class="result__snippet">Buy now.</a>
+	</div>
+	<div class="result results_links">
+	  <a class="result__a" href="https://example.com/a">No Snippet</a>
+	</div>
+	<div class="result results_links">
+	  <h2><a class="result__a" href="https://example.org/b">Second</a></h2>
+	  <a class="result__snippet">Second snippet.</a>
+	</div>
+	</body></html>"#;
+        let doc = html::parse(page).expect("parses");
+        let res = parse_ddgs(&doc, 5);
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].description, "");
+        assert_eq!(res[1].title, "Second");
+        assert_eq!(res[1].description, "Second snippet.");
+    }
+
+    /// Request captured by [`canned`]: method, URL, headers, body.
+    type Seen = Arc<std::sync::Mutex<Vec<(Method, String, http::HeaderMap, Vec<u8>)>>>;
+
+    /// Transport answering every request with `status`/`body` and recording the request.
+    fn canned(status: u16, body: &'static str) -> (Transport, Seen) {
+        let seen: Seen = Arc::default();
+        let log = Arc::clone(&seen);
+        let t: Transport = Arc::new(move |req: reqwest::Request| {
+            let bytes = req
+                .body()
+                .and_then(|b| b.as_bytes())
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default();
+            log.lock().unwrap().push((
+                req.method().clone(),
+                req.url().to_string(),
+                req.headers().clone(),
+                bytes,
+            ));
+            Box::pin(async move {
+                Ok(FetchResponse::from_bytes(
+                    status,
+                    http::HeaderMap::new(),
+                    body.as_bytes().to_vec(),
+                    None,
+                ))
+            })
+        });
+        (t, seen)
+    }
+
+    async fn run(cfg: &WebSearchConfig, t: Transport) -> ToolResult {
+        let tool = new_web_search_with(cfg, Some(t)).expect("valid config");
+        let input = RawValue::from_string(r#"{"query":"rust","limit":2}"#.into()).unwrap();
+        tool.call(&Ctx::background(), &input, None).await.unwrap()
+    }
+
+    fn descriptions(out: &Value) -> Vec<&str> {
+        out["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["description"].as_str().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn deepseek_search_api() {
+        let (t, seen) = canned(
+            200,
+            r#"{"results":[
+                {"title":"T1","url":"https://a/1","snippet":"s1","summary":"S1"},
+                {"title":"T2","url":"https://a/2","snippet":"s2","summary":""},
+                {"title":"T3","url":"https://a/3","snippet":"s3","summary":"S3"}
+            ]}"#,
+        );
+        let cfg = WebSearchConfig {
+            backend: "deepseek".into(),
+            deepseek_api_key: "k".into(),
+            ..WebSearchConfig::default()
+        };
+        let res = run(&cfg, t).await;
+        assert!(!res.is_error, "{}", res.flatten());
+        let seen = seen.lock().unwrap();
+        let (method, url, hdr, body) = &seen[0];
+        assert_eq!(*method, Method::POST);
+        assert_eq!(url, "https://api.deepseek.com/v1/tools/search");
+        assert_eq!(hdr["authorization"], "Bearer k");
+        let body: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(body, json!({"query": "rust", "count": 2}));
+        let out: Value = serde_json::from_str(&res.flatten()).unwrap();
+        assert_eq!(out["backend"], "deepseek");
+        assert_eq!(descriptions(&out), ["S1", "s2"]);
+    }
+
+    #[tokio::test]
+    async fn deepseek_http_error() {
+        let (t, _) = canned(
+            401,
+            r#"{"error":{"message":"bad key","type":"x","param":null,"code":"x"}}"#,
+        );
+        let cfg = WebSearchConfig {
+            backend: "deepseek".into(),
+            deepseek_api_key: "k".into(),
+            ..WebSearchConfig::default()
+        };
+        let res = run(&cfg, t).await;
+        assert!(res.is_error);
         assert_eq!(
-            deepseek_messages_url("https://x/anthropic/"),
-            "https://x/anthropic/v1/messages"
+            res.flatten(),
+            "Error searching web via deepseek: DeepSeek Search returned HTTP 401: bad key"
         );
-        assert_eq!(
-            deepseek_messages_url("https://x/v1"),
-            "https://x/v1/messages"
+    }
+
+    #[tokio::test]
+    async fn exa_search_api() {
+        let (t, seen) = canned(
+            200,
+            r#"{"results":[
+                {"title":null,"url":"https://e/1","highlights":["a"," b ",""]},
+                {"title":"No URL","url":"","highlights":["x"]},
+                {"title":"T3","url":"https://e/3","highlights":[]}
+            ]}"#,
         );
-        assert_eq!(
-            deepseek_messages_url(" https://x/v1/messages "),
-            "https://x/v1/messages"
-        );
-        let stream = b"data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"web_search_tool_result\",\"content\":[{\"url\":\"https://a.example/x\",\"title\":\"\"},{\"type\":\"web_search_tool_result_error\",\"error_code\":\"max_uses_exceeded\"}]}}\n";
-        let res = parse_deepseek_stream((stream.to_vec(), None), 5).expect("parses");
-        assert_eq!(res[0].title, "a.example");
-        let err = parse_deepseek_stream(
-            (
-                b"data: {\"type\":\"error\",\"error\":{\"message\":\"boom\"}}".to_vec(),
-                None,
-            ),
-            5,
-        );
-        assert_eq!(err.unwrap_err().0, "DeepSeek search stream error: boom");
+        let cfg = WebSearchConfig {
+            backend: "exa".into(),
+            exa_api_key: "k".into(),
+            ..WebSearchConfig::default()
+        };
+        let res = run(&cfg, t).await;
+        assert!(!res.is_error, "{}", res.flatten());
+        let seen = seen.lock().unwrap();
+        let (method, url, hdr, body) = &seen[0];
+        assert_eq!(*method, Method::POST);
+        assert_eq!(url, "https://api.exa.ai/search");
+        assert_eq!(hdr["x-api-key"], "k");
+        let body: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(body["type"], "auto");
+        assert_eq!(body["numResults"], 2);
+        assert_eq!(body["contents"]["highlights"], true);
+        let out: Value = serde_json::from_str(&res.flatten()).unwrap();
+        assert_eq!(out["backend"], "exa");
+        assert_eq!(out["results"][0]["title"], "");
+        assert_eq!(out["results"][1]["url"], "https://e/3");
+        assert_eq!(descriptions(&out), ["a … b", ""]);
+    }
+
+    #[test]
+    fn exa_requires_key() {
+        let err = new_web_search(&WebSearchConfig {
+            backend: "exa".into(),
+            ..WebSearchConfig::default()
+        })
+        .err()
+        .expect("missing key rejected");
+        assert!(err.contains("requires an Exa API key"), "{err}");
     }
 }
