@@ -6,7 +6,7 @@
 
 **The agent core of the RedTeam Platform.**<br>
 Autonomous, tool-wielding agents in pure Rust: they read, write, execute, and keep going when one account hits its limit.<br>
-Agent Harness SDK + multi-account OAuth gateway for Claude Code Max and OpenAI Codex.
+Agent Harness SDK + multi-account OAuth gateway for LLM subscriptions.
 
 [![CI](https://github.com/bitbytelabio/noruma/actions/workflows/ci.yml/badge.svg)](https://github.com/bitbytelabio/noruma/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
@@ -23,7 +23,7 @@ noruma is the engine every agent on the **RedTeam Platform** runs on. One `Sessi
 
 - **Built for long, hostile runs**: turn, time, context, and token budgets are enforced by the harness, not hoped for in the prompt.
 - **Gated by default**: every mutating tool call passes a permission pipeline (rules, modes, hooks, human approval) before it touches the box.
-- **Never rate-limited into silence**: the OAuth pool spreads load across Claude Code Max and ChatGPT accounts and fails over on 429/401/403 mid-run.
+- **Never rate-limited into silence**: the OAuth pool spreads load across subscription accounts and fails over on 429/401/403 mid-run.
 - **One static binary, no runtime**: pure Rust, `unsafe` forbidden, rustls, embeddable as a library or run as a gateway.
 
 ## The name
