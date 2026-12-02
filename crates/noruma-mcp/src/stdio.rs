@@ -307,7 +307,8 @@ impl Transport for StdioTransport {
     ) -> BoxFuture<'a, Result<SubscriptionHandle, Error>> {
         Box::pin(async move {
             let id = self.alloc_id();
-            let data = Self::encode_line(&RpcRequest::request(&id, "subscriptions/listen", &params))?;
+            let data =
+                Self::encode_line(&RpcRequest::request(&id, "subscriptions/listen", &params))?;
             let (ack_rx, ev_rx) = self.router.register_subscription(id.clone());
             lock(&self.st).subscription_ids.insert(id.clone());
 
@@ -382,7 +383,10 @@ impl Transport for StdioTransport {
 
     fn set_negotiated(&self, _proto: NegotiatedProtocol, _legacy_session_id: Option<String>) {}
 
-    fn watch_task(&self, task_id: &str) -> Option<tokio::sync::mpsc::Receiver<crate::protocol::GetTaskResult>> {
+    fn watch_task(
+        &self,
+        task_id: &str,
+    ) -> Option<tokio::sync::mpsc::Receiver<crate::protocol::GetTaskResult>> {
         Some(self.router.register_task_watcher(task_id))
     }
 
@@ -726,7 +730,10 @@ mod tests {
         assert_eq!(lines(&after), [b"first"]);
     }
 
-    fn spawn_scripted<F>(f: F, cfg: ClientConfig) -> BoxFuture<'static, Result<(Client, Arc<StdioTransport>), Error>>
+    fn spawn_scripted<F>(
+        f: F,
+        cfg: ClientConfig,
+    ) -> BoxFuture<'static, Result<(Client, Arc<StdioTransport>), Error>>
     where
         F: FnOnce(io::PipeReader, io::PipeWriter) + Send + 'static,
     {
@@ -893,7 +900,10 @@ mod tests {
             NegotiatedProtocol::Stateless2026(PROTOCOL_VERSION_2_0.into())
         );
         assert_eq!(client.server_info().unwrap().name, "v2-srv");
-        assert_eq!(client.server_instructions().as_deref(), Some("Test instructions"));
+        assert_eq!(
+            client.server_instructions().as_deref(),
+            Some("Test instructions")
+        );
 
         let tools = client.tools(&Ctx::background()).await.expect("tools");
         assert_eq!(tools.len(), 2);
@@ -905,8 +915,15 @@ mod tests {
         assert!(!tools[0].is_concurrency_safe(&empty_in));
 
         // Cached tools/list should not hit server again.
-        let _ = client.list_tools(&Ctx::background()).await.expect("cached tools");
-        assert_eq!(list_calls.load(Ordering::SeqCst), 2, "2 pages fetched once then cached");
+        let _ = client
+            .list_tools(&Ctx::background())
+            .await
+            .expect("cached tools");
+        assert_eq!(
+            list_calls.load(Ordering::SeqCst),
+            2,
+            "2 pages fetched once then cached"
+        );
 
         // Progress forwarding into ToolContext::emit.
         let progress_msgs = Arc::new(Mutex::new(Vec::new()));
@@ -925,14 +942,31 @@ mod tests {
         assert_eq!(lock(&progress_msgs).as_slice(), ["halfway"]);
 
         // Resources, prompts, completions.
-        assert_eq!(client.list_resources(&Ctx::background()).await.unwrap().len(), 1);
         assert_eq!(
-            client.list_resource_templates(&Ctx::background()).await.unwrap().len(),
+            client
+                .list_resources(&Ctx::background())
+                .await
+                .unwrap()
+                .len(),
             1
         );
-        let rr = client.read_resource(&Ctx::background(), "file:///doc.md").await.unwrap();
+        assert_eq!(
+            client
+                .list_resource_templates(&Ctx::background())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let rr = client
+            .read_resource(&Ctx::background(), "file:///doc.md")
+            .await
+            .unwrap();
         assert_eq!(rr.contents.len(), 1);
-        assert_eq!(client.list_prompts(&Ctx::background()).await.unwrap().len(), 1);
+        assert_eq!(
+            client.list_prompts(&Ctx::background()).await.unwrap().len(),
+            1
+        );
         let pr = client
             .get_prompt(&Ctx::background(), "review", BTreeMap::new())
             .await
@@ -1003,7 +1037,8 @@ mod tests {
                             // Legacy requests must NOT carry io.modelcontextprotocol/* _meta keys.
                             let meta = req.pointer("/params/_meta");
                             assert!(
-                                meta.and_then(|m| m.get(meta_key::PROTOCOL_VERSION)).is_none(),
+                                meta.and_then(|m| m.get(meta_key::PROTOCOL_VERSION))
+                                    .is_none(),
                                 "legacy request must omit v2 _meta"
                             );
                             write_json(
@@ -1282,7 +1317,11 @@ mod tests {
             .await
             .expect("subscribe");
         assert_eq!(sub.acknowledged().tools_list_changed, Some(true));
-        let ev = sub.recv(&Ctx::background()).await.expect("event").expect("ok");
+        let ev = sub
+            .recv(&Ctx::background())
+            .await
+            .expect("event")
+            .expect("ok");
         assert!(matches!(ev, SubscriptionEvent::ToolsListChanged));
         drop(sub);
         tokio::time::sleep(Duration::from_millis(50)).await;

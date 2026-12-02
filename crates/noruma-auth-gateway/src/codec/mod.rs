@@ -1,5 +1,6 @@
 //! Wire-protocol codecs translating Anthropic Messages, OpenAI Responses, and OpenAI Chat
-//! Completions to/from `noruma-llm`'s canonical [`CompletionRequest`] and [`StreamEvent`] types.
+//! Completions to/from `noruma-llm`'s canonical [`CompletionRequest`] and
+//! [`StreamEvent`](noruma_llm::types::StreamEvent) types.
 
 pub mod anthropic;
 pub mod chat;

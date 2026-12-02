@@ -18,8 +18,7 @@ use crate::protocol::{
 };
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock()
-        .expect("mcp lock: no code panics while holding it")
+    m.lock().expect("mcp lock: no code panics while holding it")
 }
 
 /// Callback receiving `notifications/progress` updates for an in-flight call.
@@ -281,7 +280,9 @@ impl NotificationRouter {
             g.pending_sub_acks.remove(id)
         };
         if let Some(tx) = ack {
-            let _ = tx.send(Err(errorf("mcp: subscription closed before acknowledgement")));
+            let _ = tx.send(Err(errorf(
+                "mcp: subscription closed before acknowledgement",
+            )));
         }
     }
 

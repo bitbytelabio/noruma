@@ -312,8 +312,18 @@ mod tests {
             60_000,
             CacheScope::Public,
         );
-        cache.put_resource_read("file:///a", ReadResourceResult::default(), 60_000, CacheScope::Private);
-        cache.put_resource_read("file:///b", ReadResourceResult::default(), 60_000, CacheScope::Private);
+        cache.put_resource_read(
+            "file:///a",
+            ReadResourceResult::default(),
+            60_000,
+            CacheScope::Private,
+        );
+        cache.put_resource_read(
+            "file:///b",
+            ReadResourceResult::default(),
+            60_000,
+            CacheScope::Private,
+        );
 
         cache.invalidate_tools();
         assert!(cache.get_tools().is_none());

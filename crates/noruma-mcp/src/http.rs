@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
 use http::HeaderMap;
+use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
 use noruma_llm::context::{
     BoxFuture, Ctx, Error, HttpClient, HttpStatusError, Request, errorf, wrap,
 };
@@ -302,7 +302,9 @@ impl Transport for HttpTransport {
             if bytes.is_empty() {
                 return Ok(None);
             }
-            match parse_frame(&bytes).map_err(|e| errorf(format!("mcp http: bad JSON-RPC body: {e}")))? {
+            match parse_frame(&bytes)
+                .map_err(|e| errorf(format!("mcp http: bad JSON-RPC body: {e}")))?
+            {
                 IncomingFrame::Response(rpc) => match rpc.error {
                     Some(e) => Err(Box::new(e)),
                     None => Ok(rpc.result),
@@ -340,8 +342,9 @@ impl Transport for HttpTransport {
     ) -> BoxFuture<'a, Result<SubscriptionHandle, Error>> {
         Box::pin(async move {
             let id = self.alloc_id();
-            let body = serde_json::to_vec(&RpcRequest::request(&id, "subscriptions/listen", &params))
-                .map_err(|e| errorf(e.to_string()))?;
+            let body =
+                serde_json::to_vec(&RpcRequest::request(&id, "subscriptions/listen", &params))
+                    .map_err(|e| errorf(e.to_string()))?;
             let req = self
                 .build_post(ctx, "subscriptions/listen", body, &CallMeta::default())
                 .await?;
@@ -644,7 +647,11 @@ mod tests {
                     req.header.get(ACCEPT).and_then(|v| v.to_str().ok()),
                     Some("application/json, text/event-stream")
                 );
-                if let Some(auth) = req.header.get("authorization").and_then(|v| v.to_str().ok()) {
+                if let Some(auth) = req
+                    .header
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                {
                     lock(&seen_auth_s).push(auth.to_owned());
                 }
 
@@ -659,7 +666,10 @@ mod tests {
                     .get(header::PROTOCOL_VERSION)
                     .and_then(|v| v.to_str().ok());
                 let body_ver = params
-                    .pointer(&format!("/_meta/{}", meta_key::PROTOCOL_VERSION.replace('/', "~1")))
+                    .pointer(&format!(
+                        "/_meta/{}",
+                        meta_key::PROTOCOL_VERSION.replace('/', "~1")
+                    ))
                     .and_then(Value::as_str);
                 let hdr_method = req.header.get(header::METHOD).and_then(|v| v.to_str().ok());
                 if hdr_ver != body_ver || hdr_method != Some(method) {
@@ -731,11 +741,15 @@ mod tests {
                         if name == "query" {
                             // Verify x-mcp-header projection into Mcp-Param-* headers.
                             assert_eq!(
-                                req.header.get("mcp-param-region").and_then(|v| v.to_str().ok()),
+                                req.header
+                                    .get("mcp-param-region")
+                                    .and_then(|v| v.to_str().ok()),
                                 Some("us-east1")
                             );
                             assert_eq!(
-                                req.header.get("mcp-param-limit").and_then(|v| v.to_str().ok()),
+                                req.header
+                                    .get("mcp-param-limit")
+                                    .and_then(|v| v.to_str().ok()),
                                 Some("10")
                             );
                             let ptok = params
@@ -967,16 +981,19 @@ mod tests {
                 })
             })),
             client: ClientConfig {
-                input_handler: Some(elicit_handler(ElicitationCapabilities::form_only(), |_, req| {
-                    Box::pin(async move {
-                        match req {
-                            ElicitRequest::Form { .. } => Ok(ElicitResult::accept_form(
-                                BTreeMap::from([("env".into(), json!("prod"))]),
-                            )),
-                            ElicitRequest::Url { .. } => Ok(ElicitResult::decline()),
-                        }
-                    })
-                })),
+                input_handler: Some(elicit_handler(
+                    ElicitationCapabilities::form_only(),
+                    |_, req| {
+                        Box::pin(async move {
+                            match req {
+                                ElicitRequest::Form { .. } => Ok(ElicitResult::accept_form(
+                                    BTreeMap::from([("env".into(), json!("prod"))]),
+                                )),
+                                ElicitRequest::Url { .. } => Ok(ElicitResult::decline()),
+                            }
+                        })
+                    },
+                )),
                 ..Default::default()
             },
             ..Default::default()
@@ -997,10 +1014,9 @@ mod tests {
             })),
             ..Default::default()
         };
-        let input = serde_json::value::RawValue::from_string(
-            r#"{"region":"us-east1","limit":10}"#.into(),
-        )
-        .unwrap();
+        let input =
+            serde_json::value::RawValue::from_string(r#"{"region":"us-east1","limit":10}"#.into())
+                .unwrap();
         let res = tools[0]
             .call(&Ctx::background(), &input, Some(&tc))
             .await

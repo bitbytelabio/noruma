@@ -1,64 +1,166 @@
-# noruma
+<div align="center">
 
-**noruma** is a pure-Rust **Agent Harness SDK** and **multi-account OAuth HTTP gateway** for Claude Code Max and OpenAI Codex.
+<img src="docs/banner.gif" alt="noruma — pure-Rust agent harness SDK and OAuth gateway" width="100%">
 
-It is an idiomatic Rust port of [Norma](https://github.com/Autumn-27/norma) (`github.com/Autumn-27/norma`, Apache-2.0 — see [NOTICE](NOTICE) for attribution), originally ported via `fujin` and rewritten into pure Rust without Go compatibility shims, paired with a standalone multi-account OAuth pool and HTTP gateway ported from `oh-my-pi` (`omp`).
+# noruma <sub><sup>ノルマ</sup></sub>
+
+**A pure-Rust agent harness that works to a quota.**<br>
+Agent Harness SDK + multi-account OAuth gateway for Claude Code Max and OpenAI Codex.
+
+[![CI](https://github.com/bitbytelabio/noruma/actions/workflows/ci.yml/badge.svg)](https://github.com/bitbytelabio/noruma/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust 1.97+](https://img.shields.io/badge/rust-1.97%2B-orange.svg)](https://www.rust-lang.org)
+![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)
+
+[Quick Start](#quick-start) · [Auth Gateway](#auth-gateway) · [Crates](#crates) · [Development](#development)
+
+</div>
+
+## The name
+
+**ノルマ** (*noruma*) is the Japanese reading of *Norma*, the Go project this SDK is ported from. In Japanese the word means a **quota you are held to**: the target you must hit and the limit you may not cross.
+
+Every run in noruma works against one:
+
+| Quota | How noruma holds it |
+|---|---|
+| Turns and time | `max_turns` and `max_duration` stop the loop, then a short settlement phase lets the agent wrap up instead of being cut off. |
+| Context window | Automatic compaction, micro-compact, and the NOA compression engine keep the transcript under the model's window. |
+| Output tokens | `max_tokens` truncations are escalated and resumed rather than dropped. |
+| Subscription limits | The gateway ranks Claude Code Max and ChatGPT accounts by remaining quota and rotates on 429/401/403. |
+
+## Highlights
+
+- **Agent harness SDK**: a streaming tool-use loop that runs read-only tools in parallel and mutating tools in order, with permissions, hooks, MCP, plan mode, memory, skills, stream rules, and transcripts.
+- **One `Provider` trait**: Anthropic (API key and Claude Code OAuth), OpenAI Chat, OpenAI Responses, and OpenAI Codex.
+- **OAuth gateway**: many accounts behind one local Anthropic- and OpenAI-compatible endpoint, with session pinning and scoped client tokens.
+- **Pure Rust**: `unsafe_code = "forbid"`, rustls TLS, and SQLite or PostgreSQL storage via SQLx.
+
+```mermaid
+flowchart LR
+    subgraph SDK["Agent Harness SDK"]
+        agentcore["agentcore<br>Session"] --> harness["harness<br>query loop"]
+        harness --> tool["tool"]
+        harness --> permission["permission"]
+        harness --> hook["hook · mcp · ttsr"]
+        harness --> compaction["compaction · noa"]
+    end
+    subgraph GW["Auth Gateway"]
+        gateway["auth-gateway<br>/v1/*"] --> auth["auth<br>account pool"]
+    end
+    harness --> llm["llm<br>Provider"]
+    gateway --> llm
+    llm --> anthropic(["Anthropic"])
+    llm --> openai(["OpenAI / Codex"])
+```
+
+The SDK is an idiomatic Rust port of [Norma](https://github.com/Autumn-27/norma); the gateway is ported from [oh-my-pi](https://github.com/can1357/oh-my-pi). Attribution is in [NOTICE](NOTICE).
 
 ## Crates
 
+Depend on the `noruma` façade; it re-exports every crate below under a short name (`noruma::llm`, `noruma::agentcore`, …).
+
+**Core**
+
 | Crate | Responsibility |
 |---|---|
-| `noruma` | Façade crate re-exporting all SDK crates (`llm`, `agentcore`, `auth`, `noa_adapter`, …). |
-| `noruma-llm` | Vendor-neutral message model (`Message` / `ContentBlock` / `StreamEvent`), `Provider` trait, and Anthropic (API key + Claude Code OAuth), OpenAI Chat, OpenAI Responses, and OpenAI Codex adapters. |
-| `noruma-tool` | Fail-closed `Tool` contract, `Registry`, JSON Schema validation, core file/shell tools (`Read`, `Write`, `Edit`, `MultiEdit`, `LS`, `Glob`, `Grep`, `Bash`), `WebFetch` / `WebSearch`, `TodoWrite`, `AskUserQuestion`, background tasks, and deferred tools. |
-| `noruma-permission` | Safety boundary: `allow` / `deny` / `ask` decisions, six permission modes, deny-priority rule matching, and the four-stage `evaluate` pipeline. |
-| `noruma-harness` | Streaming query loop: dispatches read-only tools in parallel and mutating tools serially, guarantees every `tool_use` receives a `tool_result`, enforces termination bounds, and threads `Ctx` cancellation. |
-| `noruma-compaction` | Automatic context-window compaction, micro-compact, circuit breaker, reactive overflow recovery, and `compact_boundary` summaries. |
-| `noruma-hook` | Lifecycle hook registry (`PreToolUse`, `PostToolUse`, `Stop`, …) that can allow, block, rewrite input, or inject context. |
-| `noruma-mcp` | Model Context Protocol (MCP 2.0 / `2026-07-28`) stdio and stateless Streamable HTTP client (with legacy 1.x fallback), MRTR/elicitation, tasks, subscriptions, and in-process servers exposing `mcp__<server>__<tool>` tools. |
-| `noruma-plan` | Plan mode controller (`EnterPlanMode` / `ExitPlanMode`) shifting permission mode mid-loop upon approval. |
-| `noruma-memory` | File-backed long-term memory with YAML frontmatter, `MEMORY.md` indexing, relevance recall, and `RecallMemory` / `RecordMemory` tools. |
-| `noruma-skill` | Reusable instruction packages loaded from `SKILL.md` files and injected via the `Skill` tool (surviving compaction). |
-| `noruma-transcript` | Append-only JSONL transcript writer and store supporting session persistence and resume. |
-| `noruma-noa` | Model-driven context compression engine (NOA): boundary resolution, pruning, archival, nudging, and compression pipelines. |
-| `noruma-noa-adapter` | Bridges `noruma-noa` into `noruma-agentcore` sessions as a host `Compactor` with file/reuse archival. |
-| `noruma-agentcore` | High-level stateful `Session` (`prompt`, `resume`) and one-shot `run` aggregating all crates above. |
-| `noruma-auth` | Multi-account OAuth pool (async SQLx store for SQLite & PostgreSQL, single-flight cross-process refresh leases, Claude/Codex usage fetching, 12-step ranking, scoped blocks, session pinning, rotation, `omp` DB import). |
-| `noruma-auth-gateway` | Standalone binary & library exposing `/v1/messages`, `/v1/responses`, `/v1/chat/completions`, `/v1/models`, `/v1/usage`, `/v1/credentials/check`, and `/healthz` with bearer/`x-api-key` auth and scoped `clients.json`. |
+| `noruma-agentcore` | Stateful `Session` (`prompt`, `resume`) and one-shot `run` that wire all crates together. |
+| `noruma-harness` | Streaming query loop: parallel read-only tools, serial mutating tools, a `tool_result` for every `tool_use`, turn and time bounds, `Ctx` cancellation. |
+| `noruma-llm` | Vendor-neutral `Message` / `ContentBlock` / `StreamEvent` model, the `Provider` trait, and the Anthropic, OpenAI Chat, OpenAI Responses, and Codex adapters. |
+| `noruma-tool` | Fail-closed `Tool` contract, `Registry`, JSON Schema validation, file and shell tools (`Read`, `Write`, `Edit`, `MultiEdit`, `LS`, `Glob`, `Grep`, `Bash`), `WebFetch`, `WebSearch`, `TodoWrite`, `AskUserQuestion`, background tasks, deferred tools. |
+| `noruma-permission` | `allow` / `deny` / `ask` decisions, six permission modes, deny-first rule matching, four-stage `evaluate` pipeline. |
+
+**Extensions**
+
+| Crate | Responsibility |
+|---|---|
+| `noruma-hook` | Lifecycle hooks (`PreToolUse`, `PostToolUse`, `Stop`, …) that allow, block, rewrite input, or inject context. |
+| `noruma-mcp` | MCP 2.0 (`2026-07-28`) stdio and stateless Streamable HTTP client with 1.x fallback, elicitation, tasks, subscriptions, and in-process servers as `mcp__<server>__<tool>` tools. |
+| `noruma-plan` | Plan mode (`EnterPlanMode` / `ExitPlanMode`) that switches permission mode mid-loop on approval. |
+| `noruma-memory` | File-backed long-term memory with YAML frontmatter, a `MEMORY.md` index, relevance recall, and `RecallMemory` / `RecordMemory` tools. |
+| `noruma-skill` | `SKILL.md` instruction packages loaded through the `Skill` tool; they survive compaction. |
+| `noruma-ttsr` | Time-Traveling Stream Rules that watch the model's stream and interrupt on a match, plus the always-apply / rulebook / TTSR rule pipeline with discovery. |
+
+**Context and persistence**
+
+| Crate | Responsibility |
+|---|---|
+| `noruma-compaction` | Automatic context compaction, micro-compact, circuit breaker, overflow recovery, `compact_boundary` summaries. |
+| `noruma-noa` | NOA, a model-driven compression engine: boundary resolution, pruning, archival, nudging. |
+| `noruma-noa-adapter` | Plugs NOA into `agentcore` sessions as a `Compactor` with file and reuse archival. |
+| `noruma-transcript` | Append-only JSONL transcripts for session persistence and resume. |
+
+**Gateway**
+
+| Crate | Responsibility |
+|---|---|
+| `noruma-auth` | Multi-account OAuth pool: SQLx store (SQLite, PostgreSQL), single-flight cross-process refresh, Claude and Codex usage fetching, 12-step ranking, scoped blocks, session pinning, rotation, `omp` import. |
+| `noruma-auth-gateway` | Binary and library serving `/v1/messages`, `/v1/responses`, `/v1/chat/completions`, `/v1/models`, `/v1/usage`, `/v1/credentials/check`, and `/healthz`, with bearer or `x-api-key` auth and scoped `clients.json`. |
+
+## Installation
+
+The crates are not on crates.io yet; depend on the Git repository:
+
+```toml
+[dependencies]
+noruma = { git = "https://github.com/bitbytelabio/noruma" }
+futures = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+Façade feature flags (all on by default):
+
+| Feature | Enables |
+|---|---|
+| `auth` | `noruma::auth` (OAuth pool, no storage backend on its own) |
+| `auth-sqlite` | `auth` with the SQLite store |
+| `auth-postgres` | `auth` with the PostgreSQL store |
+| `noa-adapter` | `noruma::noa_adapter` (NOA compression as a session `Compactor`) |
+
+Use `default-features = false` to get only the harness SDK without SQLx.
+
+Install the gateway binary from source, or download a prebuilt archive from [Releases](https://github.com/bitbytelabio/noruma/releases):
+
+```sh
+cargo install --git https://github.com/bitbytelabio/noruma noruma-auth-gateway
+```
 
 ## Quick Start
 
-```rust
+```rust,no_run
 use futures::StreamExt as _;
 use noruma::agentcore::{Options, Session};
 use noruma::harness::event::KIND_TEXT;
 use noruma::llm::{self, Config, Ctx, FORMAT_ANTHROPIC};
 
-# async fn example() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-let provider = llm::new_provider(Config {
-    format: FORMAT_ANTHROPIC.into(),
-    model: "claude-sonnet-4-6".into(),
-    api_key: std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
-    ..Default::default()
-})?;
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let provider = llm::new_provider(Config {
+        format: FORMAT_ANTHROPIC.into(),
+        model: "claude-sonnet-4-6".into(),
+        api_key: std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
+        ..Default::default()
+    })?;
 
-let mut session = Session::new(Options {
-    provider: Some(provider),
-    system_prompt: vec!["You are a helpful coding agent.".into()],
-    ..Default::default()
-});
+    let mut session = Session::new(Options {
+        provider: Some(provider),
+        system_prompt: vec!["You are a helpful coding agent.".into()],
+        ..Default::default()
+    });
 
-let ctx = Ctx::background();
-let mut events = session.prompt(&ctx, "Summarize Cargo.toml.").await;
-while let Some(item) = events.next().await {
-    let ev = item?;
-    if ev.kind == KIND_TEXT {
-        print!("{}", ev.text);
+    let ctx = Ctx::background();
+    let mut events = session.prompt(&ctx, "Summarize Cargo.toml.").await;
+    while let Some(item) = events.next().await {
+        let ev = item?;
+        if ev.kind == KIND_TEXT {
+            print!("{}", ev.text);
+        }
     }
+    Ok(())
 }
-# Ok(())
-# }
 ```
+
+To go through the [Auth Gateway](#auth-gateway) instead, set `base_url: "http://127.0.0.1:4000".into()` and use the gateway token as `api_key`.
 
 ## Auth Gateway
 
@@ -165,6 +267,8 @@ max_connections = 16
 
 ## Development
 
+Toolchain is pinned in `rust-toolchain.toml`; the MSRV is Rust 1.97 (edition 2024).
+
 ```sh
 cargo build --workspace
 cargo test --workspace
@@ -172,7 +276,22 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
-## Reference Sources
+PostgreSQL integration tests are skipped unless `NORUMA_TEST_PG_DSN` is set:
 
-- `.ref/norma` — upstream Go Norma repository (Apache-2.0 — see [NOTICE](NOTICE) for attribution).
-- `.ref/omp` — upstream `oh-my-pi` reference checkout pinned at commit [`796a9031ac6b2ee87acc3fb35872fa5790b0e3c8`](.ref/omp/REVISION).
+```sh
+docker run --rm -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17
+NORUMA_TEST_PG_DSN='postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable' \
+  cargo test -p noruma-auth --test postgres
+```
+
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs rustfmt, clippy, rustdoc, tests on Linux and macOS, the PostgreSQL suite, and façade feature combinations. Pushing a `v*` tag runs [`release.yml`](.github/workflows/release.yml), which builds `noruma-auth-gateway` for Linux x86_64/aarch64 and macOS aarch64 and attaches the archives to a GitHub release.
+
+The README banner is a [Remotion](https://www.remotion.dev) project in `docs/banner`:
+
+```sh
+cd docs/banner && bun install && bun run render
+```
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE). Third-party attribution is in [NOTICE](NOTICE).

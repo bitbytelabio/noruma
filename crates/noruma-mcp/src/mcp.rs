@@ -194,7 +194,10 @@ impl InProcessServer {
 
     /// Returns MCP 2.0 [`ToolDef`] descriptors for all registered tools.
     pub fn tool_defs(&self) -> Vec<ToolDef> {
-        self.tools.iter().map(InProcessToolSpec::to_tool_def).collect()
+        self.tools
+            .iter()
+            .map(InProcessToolSpec::to_tool_def)
+            .collect()
     }
 
     /// Builds `noruma_tool::tool::Tool` adapters named `mcp__<server>__<tool>`.

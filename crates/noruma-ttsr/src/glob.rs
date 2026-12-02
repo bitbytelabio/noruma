@@ -113,7 +113,7 @@ pub fn normalize_brace_whitespace(pattern: &str) -> String {
     out
 }
 
-/// Expands `{a,b}` brace groups (bounded to [`MAX_BRACE_EXPANSIONS`] results).
+/// Expands `{a,b}` brace groups (bounded to `MAX_BRACE_EXPANSIONS` results).
 pub fn expand_braces(pattern: &str) -> Vec<String> {
     let mut queue = vec![pattern.to_owned()];
     let mut expanded = Vec::new();

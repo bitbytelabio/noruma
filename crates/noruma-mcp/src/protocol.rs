@@ -636,7 +636,10 @@ pub fn project_header_params(
             Value::String(s) => s.clone(),
             Value::Bool(b) => b.to_string(),
             Value::Number(n) if n.is_i64() || n.is_u64() => n.to_string(),
-            Value::Number(n) if n.as_f64().is_some_and(|f| f.fract() == 0.0 && f.is_finite()) => {
+            Value::Number(n)
+                if n.as_f64()
+                    .is_some_and(|f| f.fract() == 0.0 && f.is_finite()) =>
+            {
                 n.to_string()
             }
             _ => continue,
@@ -661,8 +664,7 @@ pub fn is_valid_header_token(s: &str) -> bool {
 /// Validates that a string is safe as an HTTP field-value (no CR, LF, NUL, or control bytes
 /// other than HTAB).
 pub fn is_valid_header_value(s: &str) -> bool {
-    s.bytes()
-        .all(|b| b == b'\t' || (0x20..=0x7E).contains(&b))
+    s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b))
 }
 
 fn is_primitive_header_schema(prop: &Map<String, Value>) -> bool {
@@ -1781,8 +1783,8 @@ mod tests {
     #[test]
     fn decode_outcome_handles_complete_default_mrtr_and_task() {
         // Legacy result without resultType defaults to Complete.
-        let raw = RawValue::from_string(r#"{"content":[{"type":"text","text":"ok"}]}"#.into())
-            .unwrap();
+        let raw =
+            RawValue::from_string(r#"{"content":[{"type":"text","text":"ok"}]}"#.into()).unwrap();
         match decode_outcome::<CallToolResult>(Some(&raw)).unwrap() {
             CallOutcome::Complete(c) => assert_eq!(c.content.len(), 1),
             other => panic!("expected Complete, got {other:?}"),
