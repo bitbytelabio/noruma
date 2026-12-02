@@ -1,31 +1,44 @@
-//! MCP tool naming (`mcp__<server>__<tool>`), in-process servers, newline-delimited JSON-RPC 2.0
-//! transport, and [`Client`].
+//! MCP 2.0 (`2026-07-28`) client, dual-stack 1.x fallback, MRTR/elicitation, tasks extension,
+//! subscriptions, tool naming (`mcp__<server>__<tool>`), and in-process tool servers.
 
-use std::collections::HashMap;
-use std::io::{ErrorKind, Read, Write};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
-use std::thread;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use noruma_llm::context::{BoxFuture, Ctx, Error, errorf};
-use noruma_llm::types::{RawJson, text_block};
-use noruma_permission::pipeline as permission;
+use noruma_llm::context::{BoxFuture, Ctx, Error, HttpStatusError, errorf, find_in_chain};
 use noruma_tool::helpers::capture;
 use noruma_tool::schema::{self, Schema};
-use noruma_tool::tool::{self, Spec, Tool, ToolContext, ToolResult};
-use serde::{Deserialize, Serialize};
+use noruma_tool::tool::{self, BoolFn, Spec, Tool, ToolContext};
+use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
-use serde_json::{Value, json};
-use tokio::sync::oneshot;
-use tokio_util::sync::CancellationToken;
+use serde_json::{Map, Value, json};
 
-use super::decode::{self, RemoteTool};
+use crate::cache::ResponseCache;
+use crate::protocol::{
+    CacheScope, CallOutcome, CallToolResult, ClientCapabilities, CompleteResult,
+    CompletionArgument, CompletionContext, CompletionRef, CreateTaskResult, DiscoverResult,
+    ElicitRequest, ElicitResult, ElicitationCapabilities, GetPromptOutcome, GetPromptResult,
+    GetTaskResult, Icon, Implementation, InputRequest, InputResponse, LEGACY_PROTOCOL_VERSIONS,
+    LegacyInitializeResult, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+    ListToolsResult, NegotiatedProtocol, PROTOCOL_VERSION_2_0, PROTOCOL_VERSION_2025_11_25, Prompt,
+    ProtocolMode, ReadResourceOutcome, ReadResourceResult, RequestId, Resource, ResourceTemplate,
+    SUPPORTED_PROTOCOL_VERSIONS, ServerCapabilities, SubscriptionEvent, SubscriptionFilter,
+    TaskStatus, ToolAnnotations, ToolCallOutcome, ToolDef, decode_discover, decode_or_default,
+    decode_outcome, error_code, extension, is_stateless_v2_version, meta_key,
+    project_header_params, select_protocol_version,
+};
+use crate::transport::{CallMeta, SubscriptionHandle, Transport, lock};
+
+pub use crate::protocol::RpcError;
 
 /// Builds the three-segment MCP tool name `mcp__<server>__<name>`.
 pub fn tool_name(server: &str, name: &str) -> String {
     format!("mcp__{server}__{name}")
 }
 
-/// Async handler for an in-process MCP tool.
+// ---------------------------------------------------------------- In-process tool servers
+
+/// Async handler for a simple text in-process MCP tool.
 pub type Handler = Arc<
     dyn for<'a> Fn(&'a Ctx, &'a RawValue) -> BoxFuture<'a, Result<String, Error>> + Send + Sync,
 >;
@@ -41,7 +54,25 @@ where
     Arc::new(f)
 }
 
-/// Native tool exposed under the MCP naming convention.
+/// Async handler for an MCP 2.0 in-process tool returning a rich [`CallToolResult`].
+pub type RichHandler = Arc<
+    dyn for<'a> Fn(&'a Ctx, &'a RawValue) -> BoxFuture<'a, Result<CallToolResult, Error>>
+        + Send
+        + Sync,
+>;
+
+/// Wraps a closure as a [`RichHandler`].
+pub fn rich_handler<F>(f: F) -> RichHandler
+where
+    F: for<'a> Fn(&'a Ctx, &'a RawValue) -> BoxFuture<'a, Result<CallToolResult, Error>>
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(f)
+}
+
+/// Native tool exposed under the MCP naming convention (backward-compatible simple form).
 #[derive(Clone)]
 pub struct InProcessTool {
     pub name: String,
@@ -81,361 +112,1363 @@ pub fn in_process_server(server: &str, tools: &[InProcessTool]) -> Vec<Tool> {
         .collect()
 }
 
-// ---------------------------------------------------------------- JSON-RPC transport
-
-#[derive(Serialize)]
-struct RpcRequest<'a> {
-    jsonrpc: &'a str,
-    #[serde(skip_serializing_if = "is_zero")]
-    id: i64,
-    method: &'a str,
-    params: &'a Value,
+/// Rich MCP 2.0 in-process tool declaration supporting annotations, `outputSchema`, `icons`,
+/// and multi-block / `structuredContent` results.
+#[derive(Clone)]
+pub struct InProcessToolSpec {
+    pub name: String,
+    pub title: Option<String>,
+    pub description: String,
+    pub input_schema: Option<Schema>,
+    pub output_schema: Option<Value>,
+    pub annotations: Option<ToolAnnotations>,
+    pub icons: Option<Vec<Icon>>,
+    /// Fail-closed by default (`false`). When `true`, `annotations.read_only_hint` and
+    /// `annotations.idempotent_hint` are forwarded to `noruma-tool`.
+    pub trust_annotations: bool,
+    pub handler: RichHandler,
 }
 
-fn is_zero(id: &i64) -> bool {
-    *id == 0
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub(crate) struct RpcResponse {
-    id: i64,
-    result: Option<RawJson>,
-    error: Option<RpcError>,
-}
-
-/// JSON-RPC error object returned by an MCP server.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(default)]
-pub struct RpcError {
-    pub code: i64,
-    pub message: String,
-}
-
-impl std::fmt::Display for RpcError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "mcp rpc error {}: {}", self.code, self.message)
+impl InProcessToolSpec {
+    /// Converts this spec's metadata into a wire [`ToolDef`].
+    pub fn to_tool_def(&self) -> ToolDef {
+        ToolDef {
+            name: self.name.clone(),
+            title: self.title.clone(),
+            description: self.description.clone(),
+            input_schema: self.input_schema.clone(),
+            output_schema: self.output_schema.clone(),
+            annotations: self.annotations.clone(),
+            execution: None,
+            icons: self.icons.clone(),
+            meta: None,
+        }
     }
 }
 
-impl std::error::Error for RpcError {}
-
-pub(crate) struct ConnState {
-    w: Box<dyn Write + Send>,
-    next_id: i64,
-    pub(crate) pending: HashMap<i64, oneshot::Sender<RpcResponse>>,
+/// Builder for an MCP 2.0 in-process tool server.
+pub struct InProcessServer {
+    server: String,
+    tools: Vec<InProcessToolSpec>,
 }
 
-struct Job {
-    method: &'static str,
-    params: Value,
-    reply: Option<oneshot::Sender<RpcResponse>>,
-    wrote: oneshot::Sender<Result<(), Error>>,
-}
+impl InProcessServer {
+    /// Creates an empty in-process MCP server named `server`.
+    pub fn new(server: impl Into<String>) -> Self {
+        Self {
+            server: server.into(),
+            tools: Vec::new(),
+        }
+    }
 
-pub(crate) struct Conn {
-    #[cfg(test)]
-    pub(crate) st: Arc<Mutex<ConnState>>,
-    jobs: mpsc::Sender<Job>,
-    closed: CancellationToken,
-}
+    /// Registers a rich MCP 2.0 tool.
+    pub fn tool(mut self, spec: InProcessToolSpec) -> Self {
+        self.tools.push(spec);
+        self
+    }
 
-pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().expect("mcp lock: no code panics while holding it")
-}
-
-const START_BUF: usize = 64 * 1024;
-const MAX_LINE: usize = 8 * 1024 * 1024;
-
-impl Conn {
-    pub(crate) fn new(mut r: Box<dyn Read + Send>, w: Box<dyn Write + Send>) -> Arc<Conn> {
-        let st = Arc::new(Mutex::new(ConnState {
-            w,
-            next_id: 0,
-            pending: HashMap::new(),
-        }));
-        let closed = CancellationToken::new();
-        let (jobs, queue) = mpsc::channel();
-        let wst = Arc::clone(&st);
-        thread::spawn(move || write_loop(&wst, queue));
-        let (rst, rclosed) = (Arc::clone(&st), closed.clone());
-        thread::spawn(move || read_loop(&rst, &rclosed, &mut *r));
-        Arc::new(Conn {
-            #[cfg(test)]
-            st,
-            jobs,
-            closed,
+    /// Registers a simple text [`InProcessTool`].
+    pub fn simple_tool(self, it: InProcessTool) -> Self {
+        let h = Arc::clone(&it.handler);
+        self.tool(InProcessToolSpec {
+            name: it.name,
+            title: None,
+            description: it.description,
+            input_schema: it.schema,
+            output_schema: None,
+            annotations: None,
+            icons: None,
+            trust_annotations: false,
+            handler: rich_handler(move |ctx, input| {
+                let h = Arc::clone(&h);
+                Box::pin(async move {
+                    let text = h(ctx, input).await?;
+                    Ok(CallToolResult {
+                        content: vec![crate::protocol::ContentBlock::text(text)],
+                        ..Default::default()
+                    })
+                })
+            }),
         })
     }
 
-    async fn write(
-        &self,
-        method: &'static str,
-        params: Value,
-        reply: Option<oneshot::Sender<RpcResponse>>,
-    ) -> Result<(), Error> {
-        let (wrote, written) = oneshot::channel();
-        self.jobs
-            .send(Job {
-                method,
-                params,
-                reply,
-                wrote,
+    /// Returns MCP 2.0 [`ToolDef`] descriptors for all registered tools.
+    pub fn tool_defs(&self) -> Vec<ToolDef> {
+        self.tools.iter().map(InProcessToolSpec::to_tool_def).collect()
+    }
+
+    /// Builds `noruma_tool::tool::Tool` adapters named `mcp__<server>__<tool>`.
+    pub fn build(self) -> Vec<Tool> {
+        self.tools
+            .into_iter()
+            .map(|spec| {
+                let full = tool_name(&self.server, &spec.name);
+                let ask = format!("call MCP tool {full}?");
+                let (read_only, concurrent) =
+                    annotation_predicates(spec.trust_annotations, spec.annotations.as_ref());
+                let h = Arc::clone(&spec.handler);
+                tool::build(Spec {
+                    name: full,
+                    description: spec.description,
+                    prompt: String::new(),
+                    schema: spec.input_schema,
+                    read_only,
+                    concurrent,
+                    permissions: Some(Arc::new(move |_, _, _| permission::ask_user(&ask))),
+                    run: tool::run_fn(move |ctx, input, tc| {
+                        let h = Arc::clone(&h);
+                        Box::pin(async move {
+                            Ok(match h(ctx, input).await {
+                                Err(e) => tool::errorf(format!("Error: {e}")),
+                                Ok(res) => res.into_tool_result(tc),
+                            })
+                        })
+                    }),
+                    raw_input: false,
+                })
             })
-            .expect("the mcp writer thread runs as long as its connection");
-        written
-            .await
-            .expect("the mcp writer thread answers every job")
-    }
-
-    pub(crate) async fn notify(&self, method: &'static str, params: Value) -> Result<(), Error> {
-        self.write(method, params, None).await
-    }
-
-    pub(crate) async fn call(
-        &self,
-        ctx: &Ctx,
-        method: &'static str,
-        params: Value,
-    ) -> Result<Option<RawJson>, Error> {
-        let (tx, rx) = oneshot::channel();
-        self.write(method, params, Some(tx)).await?;
-        tokio::select! {
-            biased;
-            Ok(resp) = rx => match resp.error {
-                Some(e) => Err(Box::new(e)),
-                None => Ok(resp.result),
-            },
-            () = ctx.done() => Err(ctx.err_boxed()),
-            () = self.closed.cancelled() => Err(errorf("mcp: connection closed")),
-        }
+            .collect()
     }
 }
 
-fn read_loop(st: &Mutex<ConnState>, closed: &CancellationToken, r: &mut dyn Read) {
-    let mut sc = Scanner::new();
-    while let Some(line) = sc.scan(r) {
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(resp) = serde_json::from_slice::<RpcResponse>(line) else {
-            continue;
-        };
-        if resp.id == 0 {
-            continue;
-        }
-        let ch = lock(st).pending.remove(&resp.id);
-        if let Some(ch) = ch {
-            let _ = ch.send(resp);
-        }
+fn annotation_predicates(
+    trust: bool,
+    annotations: Option<&ToolAnnotations>,
+) -> (Option<BoolFn>, Option<BoolFn>) {
+    if !trust {
+        return (None, None);
     }
-    closed.cancel();
+    let Some(ann) = annotations else {
+        return (None, None);
+    };
+    let ro = ann.read_only_hint.unwrap_or(false);
+    let conc = ro && ann.idempotent_hint.unwrap_or(false);
+    let read_only: Option<BoolFn> = ro.then(|| Arc::new(|_: &RawValue| true) as BoolFn);
+    let concurrent: Option<BoolFn> = conc.then(|| Arc::new(|_: &RawValue| true) as BoolFn);
+    (read_only, concurrent)
 }
 
-fn write_loop(st: &Mutex<ConnState>, jobs: mpsc::Receiver<Job>) {
-    for job in jobs {
-        let mut g = lock(st);
-        let id = match job.reply {
-            Some(tx) => {
-                g.next_id += 1;
-                let id = g.next_id;
-                g.pending.insert(id, tx);
-                id
-            }
-            None => 0,
-        };
-        let req = RpcRequest {
-            jsonrpc: "2.0",
-            id,
-            method: job.method,
-            params: &job.params,
-        };
-        let res = write_locked(&mut g, &req);
-        drop(g);
-        let _ = job.wrote.send(res);
-    }
-}
+use noruma_permission::pipeline as permission;
 
-fn write_locked(st: &mut ConnState, v: &RpcRequest<'_>) -> Result<(), Error> {
-    let mut data = serde_json::to_vec(v).map_err(|e| errorf(e.to_string()))?;
-    data.push(b'\n');
-    st.w.write_all(&data).map_err(|e| errorf(e.to_string()))
-}
-
-struct Scanner {
-    buf: Vec<u8>,
-    start: usize,
-    end: usize,
-    done: bool,
-}
-
-impl Scanner {
-    fn new() -> Scanner {
-        Scanner {
-            buf: vec![0; START_BUF],
-            start: 0,
-            end: 0,
-            done: false,
-        }
-    }
-
-    fn scan(&mut self, r: &mut dyn Read) -> Option<&[u8]> {
-        loop {
-            if self.end > self.start || self.done {
-                let data = &self.buf[self.start..self.end];
-                if let Some(i) = data.iter().position(|&b| b == b'\n') {
-                    let s = self.start;
-                    self.start += i + 1;
-                    return Some(drop_cr(&self.buf[s..s + i]));
-                }
-                if self.done {
-                    if data.is_empty() {
-                        return None;
-                    }
-                    let (s, e) = (self.start, self.end);
-                    self.start = e;
-                    return Some(drop_cr(&self.buf[s..e]));
-                }
-            }
-            if self.done {
-                return None;
-            }
-            let len = self.buf.len();
-            if self.start > 0 && (self.end == len || self.start > len / 2) {
-                self.buf.copy_within(self.start..self.end, 0);
-                self.end -= self.start;
-                self.start = 0;
-            }
-            if self.end == len {
-                if len >= MAX_LINE {
-                    self.done = true;
-                    self.start = self.end;
-                    return None;
-                }
-                self.buf.resize((len * 2).min(MAX_LINE), 0);
-            }
-            loop {
-                match r.read(&mut self.buf[self.end..]) {
-                    Ok(0) => self.done = true,
-                    Ok(n) => self.end += n,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => self.done = true,
-                }
-                break;
-            }
-        }
-    }
-}
-
-fn drop_cr(line: &[u8]) -> &[u8] {
-    line.strip_suffix(b"\r").unwrap_or(line)
-}
-
-// ---------------------------------------------------------------- client
+// ---------------------------------------------------------------- Host hooks & client config
 
 /// Transport close hook behind [`Client`].
 pub trait Closer: Send + Sync {
     fn close(&self) -> Result<(), Error>;
 }
 
-/// Connected MCP client.
+/// Host handler fulfilling server-initiated Multi Round-Trip Requests (MRTR) and task
+/// `input_required` prompts (primarily form and URL elicitation).
+pub trait InputHandler: Send + Sync {
+    /// Elicitation modes advertised in `_meta["io.modelcontextprotocol/clientCapabilities"]`.
+    fn capabilities(&self) -> ElicitationCapabilities {
+        ElicitationCapabilities::both()
+    }
+
+    /// Handles an `elicitation/create` request (form or URL mode).
+    fn elicit<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        req: ElicitRequest,
+    ) -> BoxFuture<'a, Result<ElicitResult, Error>>;
+
+    /// Dispatches any [`InputRequest`]; defaults to routing `elicitation/create` to
+    /// [`Self::elicit`] and rejecting unsupported methods.
+    fn handle_input<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        req: InputRequest,
+    ) -> BoxFuture<'a, Result<InputResponse, Error>> {
+        Box::pin(async move {
+            match req {
+                InputRequest::Elicit(e) => self.elicit(ctx, e).await.map(InputResponse::Elicit),
+                InputRequest::Raw { method, .. } => Err(errorf(format!(
+                    "mcp: unsupported server input request method {method:?}"
+                ))),
+            }
+        })
+    }
+}
+
+struct ClosureElicitHandler<F> {
+    caps: ElicitationCapabilities,
+    f: F,
+}
+
+impl<F> InputHandler for ClosureElicitHandler<F>
+where
+    F: for<'a> Fn(&'a Ctx, ElicitRequest) -> BoxFuture<'a, Result<ElicitResult, Error>>
+        + Send
+        + Sync
+        + 'static,
+{
+    fn capabilities(&self) -> ElicitationCapabilities {
+        self.caps.clone()
+    }
+
+    fn elicit<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        req: ElicitRequest,
+    ) -> BoxFuture<'a, Result<ElicitResult, Error>> {
+        (self.f)(ctx, req)
+    }
+}
+
+/// Wraps a closure as an [`InputHandler`] advertising `capabilities`.
+pub fn elicit_handler<F>(capabilities: ElicitationCapabilities, f: F) -> Arc<dyn InputHandler>
+where
+    F: for<'a> Fn(&'a Ctx, ElicitRequest) -> BoxFuture<'a, Result<ElicitResult, Error>>
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(ClosureElicitHandler {
+        caps: capabilities,
+        f,
+    })
+}
+
+/// Configuration for an MCP 2.0 [`Client`].
+#[derive(Clone)]
+pub struct ClientConfig {
+    /// Client identity sent in `_meta["io.modelcontextprotocol/clientInfo"]` (v2) or
+    /// `initialize.params.clientInfo` (v1).
+    pub client_info: Implementation,
+    /// Protocol negotiation mode (defaults to [`ProtocolMode::Auto`]).
+    pub protocol_mode: ProtocolMode,
+    /// Additional client capabilities / extensions advertised to servers.
+    pub capabilities: ClientCapabilities,
+    /// Optional host callback for MRTR & task `input_required` elicitation prompts.
+    pub input_handler: Option<Arc<dyn InputHandler>>,
+    /// Advertise and transparently poll `io.modelcontextprotocol/tasks` background tasks.
+    pub enable_tasks: bool,
+    /// Security toggle: when `false` (default, fail-closed), remote `ToolAnnotations` do NOT
+    /// mark tools read-only or concurrency-safe. Set `true` only for trusted servers.
+    pub trust_annotations: bool,
+    /// Enable client-side `ttlMs` caching for `CacheableResult` endpoints (default `true`).
+    pub cache_enabled: bool,
+    /// Safety cap on MRTR `input_required` retries per call (default `16`).
+    pub max_round_trips: usize,
+    /// Safety cap on cursor pagination pages per `list_*` call (default `1_000`).
+    pub max_pages: usize,
+    /// Fallback task polling interval when a server returns `pollIntervalMs == 0` (default `500ms`).
+    pub default_poll_interval: Duration,
+    /// Upper clamp on server-suggested `pollIntervalMs` (default `30s`).
+    pub max_poll_interval: Duration,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            client_info: Implementation {
+                name: "noruma".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                ..Default::default()
+            },
+            protocol_mode: ProtocolMode::Auto,
+            capabilities: ClientCapabilities::default(),
+            input_handler: None,
+            enable_tasks: true,
+            trust_annotations: false,
+            cache_enabled: true,
+            max_round_trips: 16,
+            max_pages: 1_000,
+            default_poll_interval: Duration::from_millis(500),
+            max_poll_interval: Duration::from_secs(30),
+        }
+    }
+}
+
+impl ClientConfig {
+    fn effective_capabilities(&self) -> ClientCapabilities {
+        let mut caps = self.capabilities.clone();
+        if let Some(h) = &self.input_handler {
+            let ec = h.capabilities();
+            if !ec.is_empty() && caps.elicitation.is_none() {
+                caps.elicitation = Some(ec);
+            }
+        }
+        if self.enable_tasks {
+            caps.extensions
+                .get_or_insert_with(BTreeMap::new)
+                .entry(extension::TASKS.to_owned())
+                .or_insert_with(|| json!({}));
+        }
+        caps
+    }
+}
+
+// ---------------------------------------------------------------- Subscriptions handle
+
+/// Active `subscriptions/listen` notification stream returned by [`Client::subscribe`].
+///
+/// Dropping or closing a `Subscription` automatically cancels it on the server (via closing the
+/// HTTP SSE stream on Streamable HTTP, or sending `notifications/cancelled` over `stdio`).
+pub struct Subscription {
+    id: RequestId,
+    acknowledged: SubscriptionFilter,
+    rx: tokio::sync::mpsc::Receiver<Result<SubscriptionEvent, Error>>,
+    cancel: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl Subscription {
+    fn from_handle(h: SubscriptionHandle) -> Self {
+        Self {
+            id: h.id,
+            acknowledged: h.acknowledged,
+            rx: h.rx,
+            cancel: h.cancel,
+        }
+    }
+
+    /// The `io.modelcontextprotocol/subscriptionId` assigned to this stream.
+    pub fn id(&self) -> &RequestId {
+        &self.id
+    }
+
+    /// Subset of requested notification filters confirmed by the server in
+    /// `notifications/subscriptions/acknowledged`.
+    pub fn acknowledged(&self) -> &SubscriptionFilter {
+        &self.acknowledged
+    }
+
+    /// Receives the next notification event, or `None` when the server closes the stream
+    /// gracefully. Returns `Some(Err(ctx.err_boxed()))` if `ctx` cancels while waiting.
+    pub async fn recv(&mut self, ctx: &Ctx) -> Option<Result<SubscriptionEvent, Error>> {
+        tokio::select! {
+            biased;
+            item = self.rx.recv() => item,
+            () = ctx.done() => Some(Err(ctx.err_boxed())),
+        }
+    }
+
+    /// Explicitly closes and cancels this subscription stream.
+    pub fn close(mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Connected MCP client
+
+struct ClientState {
+    protocol: NegotiatedProtocol,
+    server_info: Option<Implementation>,
+    server_capabilities: Option<ServerCapabilities>,
+    server_instructions: Option<String>,
+}
+
+struct ClientInner {
+    server: String,
+    transport: Arc<dyn Transport>,
+    cache: Arc<ResponseCache>,
+    cfg: ClientConfig,
+    state: Mutex<ClientState>,
+}
+
+/// Connected MCP client speaking MCP 2.0 (`2026-07-28`) with optional dual-stack legacy 1.x
+/// fallback over `stdio` or stateless Streamable HTTP.
+#[derive(Clone)]
 pub struct Client {
-    pub(crate) server: String,
-    pub(crate) conn: Arc<Conn>,
-    pub(crate) closer: Option<Box<dyn Closer>>,
+    inner: Arc<ClientInner>,
 }
 
 impl Client {
-    pub(crate) async fn initialize(&self, ctx: &Ctx) -> Result<(), Error> {
-        let params = json!({
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {
-                "name": "noruma",
-                "version": "0.1",
-            },
-        });
-        self.conn.call(ctx, "initialize", params).await?;
-        self.conn
-            .notify("notifications/initialized", json!({}))
+    pub(crate) fn from_parts(
+        server: String,
+        transport: Arc<dyn Transport>,
+        cache: Arc<ResponseCache>,
+        cfg: ClientConfig,
+    ) -> Self {
+        let initial_proto = match &cfg.protocol_mode {
+            ProtocolMode::Legacy(v) => NegotiatedProtocol::Legacy1x(v.clone()),
+            ProtocolMode::Auto | ProtocolMode::Stateless2026 => {
+                NegotiatedProtocol::Stateless2026(PROTOCOL_VERSION_2_0.to_owned())
+            }
+        };
+        Self {
+            inner: Arc::new(ClientInner {
+                server,
+                transport,
+                cache,
+                cfg,
+                state: Mutex::new(ClientState {
+                    protocol: initial_proto,
+                    server_info: None,
+                    server_capabilities: None,
+                    server_instructions: None,
+                }),
+            }),
+        }
+    }
+
+    pub(crate) async fn handshake(&self, ctx: &Ctx) -> Result<(), Error> {
+        self.inner.handshake(ctx).await
+    }
+
+    /// Active protocol version and mode negotiated with the server.
+    pub fn protocol(&self) -> NegotiatedProtocol {
+        lock(&self.inner.state).protocol.clone()
+    }
+
+    /// Server identity returned by `server/discover` or legacy `initialize`.
+    pub fn server_info(&self) -> Option<Implementation> {
+        lock(&self.inner.state).server_info.clone()
+    }
+
+    /// Server capabilities returned by `server/discover` or legacy `initialize`.
+    pub fn server_capabilities(&self) -> Option<ServerCapabilities> {
+        lock(&self.inner.state).server_capabilities.clone()
+    }
+
+    /// Natural-language server instructions returned by `server/discover` or legacy `initialize`.
+    pub fn server_instructions(&self) -> Option<String> {
+        lock(&self.inner.state).server_instructions.clone()
+    }
+
+    /// Queries server capabilities and identity via `server/discover` (serving from the `ttlMs`
+    /// cache when fresh).
+    pub async fn discover(&self, ctx: &Ctx) -> Result<DiscoverResult, Error> {
+        if let Some(cached) = self.inner.cache.get_discover() {
+            return Ok(cached);
+        }
+        self.discover_fresh(ctx).await
+    }
+
+    /// Calls `server/discover` bypassing any cached entry and refreshing cached server metadata.
+    pub async fn discover_fresh(&self, ctx: &Ctx) -> Result<DiscoverResult, Error> {
+        let params = self.inner.with_meta(json!({}));
+        let raw = self
+            .inner
+            .transport
+            .call(ctx, "server/discover", params, CallMeta::default())
+            .await?;
+        let res = decode_discover(raw.as_deref())?;
+        self.inner.update_server_metadata(&res);
+        self.inner
+            .cache
+            .put_discover(res.clone(), res.ttl_ms, res.cache_scope);
+        Ok(res)
+    }
+
+    /// Fetches a single page of `tools/list`.
+    pub async fn list_tools_page(
+        &self,
+        ctx: &Ctx,
+        cursor: Option<&str>,
+    ) -> Result<ListToolsResult, Error> {
+        let mut params = Map::new();
+        if let Some(c) = cursor {
+            params.insert("cursor".into(), Value::String(c.to_owned()));
+        }
+        let params = self.inner.with_meta(Value::Object(params));
+        let raw = self
+            .inner
+            .transport
+            .call(ctx, "tools/list", params, CallMeta::default())
+            .await?;
+        let res: ListToolsResult = decode_or_default(raw.as_deref())?;
+        self.inner.cache.record_tool_header_params(&res.tools);
+        Ok(res)
+    }
+
+    /// Lists all remote tools across all pages (serving from the `ttlMs` cache when fresh).
+    pub async fn list_tools(&self, ctx: &Ctx) -> Result<Vec<ToolDef>, Error> {
+        if let Some(cached) = self.inner.cache.get_tools() {
+            return Ok(cached);
+        }
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut min_ttl: Option<u64> = None;
+        let mut scope = CacheScope::Public;
+        for _ in 0..self.inner.cfg.max_pages {
+            let page = self.list_tools_page(ctx, cursor.as_deref()).await?;
+            min_ttl = Some(min_ttl.map_or(page.ttl_ms, |m| m.min(page.ttl_ms)));
+            if page.cache_scope == CacheScope::Private {
+                scope = CacheScope::Private;
+            }
+            all.extend(page.tools);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => cursor = Some(next),
+                _ => break,
+            }
+        }
+        self.inner
+            .cache
+            .put_tools(all.clone(), min_ttl.unwrap_or(0), scope);
+        Ok(all)
+    }
+
+    /// Discovers remote tools (auto-paginated & cached per `ttlMs`) and wraps each as a [`Tool`].
+    pub async fn tools(&self, ctx: &Ctx) -> Result<Vec<Tool>, Error> {
+        let defs = self.list_tools(ctx).await?;
+        Ok(defs.into_iter().map(|rt| self.inner.wrap(rt)).collect())
+    }
+
+    /// Sends one raw `tools/call` round-trip without automatically resolving MRTR or tasks.
+    pub async fn call_tool_raw(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        arguments: Value,
+    ) -> Result<ToolCallOutcome, Error> {
+        let meta = self.inner.tool_call_meta(name, &arguments, None)?;
+        let params = self.inner.with_meta(json!({
+            "name": name,
+            "arguments": arguments,
+        }));
+        let raw = self
+            .inner
+            .transport
+            .call(ctx, "tools/call", params, meta)
+            .await?;
+        decode_outcome(raw.as_deref())
+    }
+
+    /// Invokes a remote tool, transparently resolving MRTR (`input_required`) and background
+    /// tasks (`io.modelcontextprotocol/tasks`).
+    pub async fn call_tool(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        arguments: Value,
+    ) -> Result<CallToolResult, Error> {
+        self.inner
+            .call_tool_with_context(ctx, name, arguments, None)
             .await
     }
 
-    /// Discovers remote tools and wraps each as a [`Tool`].
-    pub async fn tools(&self, ctx: &Ctx) -> Result<Vec<Tool>, Error> {
-        let raw = self.conn.call(ctx, "tools/list", json!({})).await?;
-        let res = decode::tool_list(raw.as_deref()).map_err(|e| errorf(e.to_string()))?;
-        Ok(res.tools.into_iter().map(|rt| self.wrap(rt)).collect())
+    /// Fetches a single page of `resources/list`.
+    pub async fn list_resources_page(
+        &self,
+        ctx: &Ctx,
+        cursor: Option<&str>,
+    ) -> Result<ListResourcesResult, Error> {
+        let mut params = Map::new();
+        if let Some(c) = cursor {
+            params.insert("cursor".into(), Value::String(c.to_owned()));
+        }
+        let params = self.inner.with_meta(Value::Object(params));
+        let raw = self
+            .inner
+            .transport
+            .call(ctx, "resources/list", params, CallMeta::default())
+            .await?;
+        decode_or_default(raw.as_deref())
     }
 
-    fn wrap(&self, rt: RemoteTool) -> Tool {
+    /// Lists all server resources across all pages (cached per `ttlMs`).
+    pub async fn list_resources(&self, ctx: &Ctx) -> Result<Vec<Resource>, Error> {
+        if let Some(cached) = self.inner.cache.get_resources() {
+            return Ok(cached);
+        }
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut min_ttl: Option<u64> = None;
+        let mut scope = CacheScope::Public;
+        for _ in 0..self.inner.cfg.max_pages {
+            let page = self.list_resources_page(ctx, cursor.as_deref()).await?;
+            min_ttl = Some(min_ttl.map_or(page.ttl_ms, |m| m.min(page.ttl_ms)));
+            if page.cache_scope == CacheScope::Private {
+                scope = CacheScope::Private;
+            }
+            all.extend(page.resources);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => cursor = Some(next),
+                _ => break,
+            }
+        }
+        self.inner
+            .cache
+            .put_resources(all.clone(), min_ttl.unwrap_or(0), scope);
+        Ok(all)
+    }
+
+    /// Fetches a single page of `resources/templates/list`.
+    pub async fn list_resource_templates_page(
+        &self,
+        ctx: &Ctx,
+        cursor: Option<&str>,
+    ) -> Result<ListResourceTemplatesResult, Error> {
+        let mut params = Map::new();
+        if let Some(c) = cursor {
+            params.insert("cursor".into(), Value::String(c.to_owned()));
+        }
+        let params = self.inner.with_meta(Value::Object(params));
+        let raw = self
+            .inner
+            .transport
+            .call(ctx, "resources/templates/list", params, CallMeta::default())
+            .await?;
+        decode_or_default(raw.as_deref())
+    }
+
+    /// Lists all resource URI templates across all pages (cached per `ttlMs`).
+    pub async fn list_resource_templates(&self, ctx: &Ctx) -> Result<Vec<ResourceTemplate>, Error> {
+        if let Some(cached) = self.inner.cache.get_resource_templates() {
+            return Ok(cached);
+        }
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut min_ttl: Option<u64> = None;
+        let mut scope = CacheScope::Public;
+        for _ in 0..self.inner.cfg.max_pages {
+            let page = self
+                .list_resource_templates_page(ctx, cursor.as_deref())
+                .await?;
+            min_ttl = Some(min_ttl.map_or(page.ttl_ms, |m| m.min(page.ttl_ms)));
+            if page.cache_scope == CacheScope::Private {
+                scope = CacheScope::Private;
+            }
+            all.extend(page.resource_templates);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => cursor = Some(next),
+                _ => break,
+            }
+        }
+        self.inner
+            .cache
+            .put_resource_templates(all.clone(), min_ttl.unwrap_or(0), scope);
+        Ok(all)
+    }
+
+    /// Sends one raw `resources/read` round-trip without automatically resolving MRTR or tasks.
+    pub async fn read_resource_raw(
+        &self,
+        ctx: &Ctx,
+        uri: &str,
+    ) -> Result<ReadResourceOutcome, Error> {
+        let params = self.inner.with_meta(json!({ "uri": uri }));
+        let meta = CallMeta {
+            mcp_name: Some(uri.to_owned()),
+            ..Default::default()
+        };
+        let raw = self
+            .inner
+            .transport
+            .call(ctx, "resources/read", params, meta)
+            .await?;
+        decode_outcome(raw.as_deref())
+    }
+
+    /// Reads a resource by `uri` (cached per `ttlMs`, transparently resolving MRTR and tasks).
+    pub async fn read_resource(&self, ctx: &Ctx, uri: &str) -> Result<ReadResourceResult, Error> {
+        if let Some(cached) = self.inner.cache.get_resource_read(uri) {
+            return Ok(cached);
+        }
+        let meta = CallMeta {
+            mcp_name: Some(uri.to_owned()),
+            ..Default::default()
+        };
+        let res: ReadResourceResult = self
+            .inner
+            .execute_with_mrtr_and_tasks(ctx, "resources/read", json!({ "uri": uri }), meta, None)
+            .await?;
+        self.inner
+            .cache
+            .put_resource_read(uri, res.clone(), res.ttl_ms, res.cache_scope);
+        Ok(res)
+    }
+
+    /// Fetches a single page of `prompts/list`.
+    pub async fn list_prompts_page(
+        &self,
+        ctx: &Ctx,
+        cursor: Option<&str>,
+    ) -> Result<ListPromptsResult, Error> {
+        let mut params = Map::new();
+        if let Some(c) = cursor {
+            params.insert("cursor".into(), Value::String(c.to_owned()));
+        }
+        let params = self.inner.with_meta(Value::Object(params));
+        let raw = self
+            .inner
+            .transport
+            .call(ctx, "prompts/list", params, CallMeta::default())
+            .await?;
+        decode_or_default(raw.as_deref())
+    }
+
+    /// Lists all server prompts across all pages (cached per `ttlMs`).
+    pub async fn list_prompts(&self, ctx: &Ctx) -> Result<Vec<Prompt>, Error> {
+        if let Some(cached) = self.inner.cache.get_prompts() {
+            return Ok(cached);
+        }
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut min_ttl: Option<u64> = None;
+        let mut scope = CacheScope::Public;
+        for _ in 0..self.inner.cfg.max_pages {
+            let page = self.list_prompts_page(ctx, cursor.as_deref()).await?;
+            min_ttl = Some(min_ttl.map_or(page.ttl_ms, |m| m.min(page.ttl_ms)));
+            if page.cache_scope == CacheScope::Private {
+                scope = CacheScope::Private;
+            }
+            all.extend(page.prompts);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => cursor = Some(next),
+                _ => break,
+            }
+        }
+        self.inner
+            .cache
+            .put_prompts(all.clone(), min_ttl.unwrap_or(0), scope);
+        Ok(all)
+    }
+
+    /// Sends one raw `prompts/get` round-trip without automatically resolving MRTR or tasks.
+    pub async fn get_prompt_raw(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        arguments: BTreeMap<String, String>,
+    ) -> Result<GetPromptOutcome, Error> {
+        let mut base = Map::new();
+        base.insert("name".into(), Value::String(name.to_owned()));
+        if !arguments.is_empty() {
+            base.insert(
+                "arguments".into(),
+                serde_json::to_value(arguments).map_err(|e| errorf(e.to_string()))?,
+            );
+        }
+        let params = self.inner.with_meta(Value::Object(base));
+        let meta = CallMeta {
+            mcp_name: Some(name.to_owned()),
+            ..Default::default()
+        };
+        let raw = self
+            .inner
+            .transport
+            .call(ctx, "prompts/get", params, meta)
+            .await?;
+        decode_outcome(raw.as_deref())
+    }
+
+    /// Renders a server prompt template by `name` (transparently resolving MRTR and tasks).
+    pub async fn get_prompt(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        arguments: BTreeMap<String, String>,
+    ) -> Result<GetPromptResult, Error> {
+        let mut base = Map::new();
+        base.insert("name".into(), Value::String(name.to_owned()));
+        if !arguments.is_empty() {
+            base.insert(
+                "arguments".into(),
+                serde_json::to_value(arguments).map_err(|e| errorf(e.to_string()))?,
+            );
+        }
+        let meta = CallMeta {
+            mcp_name: Some(name.to_owned()),
+            ..Default::default()
+        };
+        self.inner
+            .execute_with_mrtr_and_tasks(ctx, "prompts/get", Value::Object(base), meta, None)
+            .await
+    }
+
+    /// Requests autocompletion candidates for a prompt argument or resource template variable
+    /// (`completion/complete`).
+    pub async fn complete(
+        &self,
+        ctx: &Ctx,
+        reference: CompletionRef,
+        argument: CompletionArgument,
+        context: Option<CompletionContext>,
+    ) -> Result<CompleteResult, Error> {
+        let mut base = Map::new();
+        base.insert(
+            "ref".into(),
+            serde_json::to_value(reference).map_err(|e| errorf(e.to_string()))?,
+        );
+        base.insert(
+            "argument".into(),
+            serde_json::to_value(argument).map_err(|e| errorf(e.to_string()))?,
+        );
+        if let Some(c) = context {
+            base.insert(
+                "context".into(),
+                serde_json::to_value(c).map_err(|e| errorf(e.to_string()))?,
+            );
+        }
+        let params = self.inner.with_meta(Value::Object(base));
+        let raw = self
+            .inner
+            .transport
+            .call(ctx, "completion/complete", params, CallMeta::default())
+            .await?;
+        decode_or_default(raw.as_deref())
+    }
+
+    /// Polls status (and terminal result/error) of an asynchronous task (`tasks/get`).
+    pub async fn get_task(&self, ctx: &Ctx, task_id: &str) -> Result<GetTaskResult, Error> {
+        self.inner.get_task(ctx, task_id).await
+    }
+
+    /// Supplies `inputResponses` to a task currently in `input_required` status (`tasks/update`).
+    pub async fn update_task(
+        &self,
+        ctx: &Ctx,
+        task_id: &str,
+        input_responses: BTreeMap<String, InputResponse>,
+    ) -> Result<(), Error> {
+        self.inner.update_task(ctx, task_id, input_responses).await
+    }
+
+    /// Requests cooperative cancellation of a background task (`tasks/cancel`).
+    pub async fn cancel_task(
+        &self,
+        ctx: &Ctx,
+        task_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(), Error> {
+        self.inner.cancel_task(ctx, task_id, reason).await
+    }
+
+    /// Opens a unified MCP 2.0 `subscriptions/listen` notification stream and waits for
+    /// `notifications/subscriptions/acknowledged`.
+    pub async fn subscribe(
+        &self,
+        ctx: &Ctx,
+        filter: SubscriptionFilter,
+    ) -> Result<Subscription, Error> {
+        if !self.protocol().is_stateless_v2() {
+            return Err(errorf(
+                "mcp: subscriptions/listen requires MCP 2.0 (2026-07-28)",
+            ));
+        }
+        let params = self.inner.with_meta(json!({
+            "notifications": filter,
+        }));
+        let handle = self.inner.transport.subscribe(ctx, params).await?;
+        Ok(Subscription::from_handle(handle))
+    }
+
+    /// Clears all cached `CacheableResult` entries (`discover`, `tools`, `resources`, `prompts`).
+    pub fn clear_cache(&self) {
+        self.inner.cache.clear_all();
+    }
+
+    /// Shuts down the client's transport.
+    pub fn close(&self) -> Result<(), Error> {
+        self.inner.transport.close()
+    }
+}
+
+impl ClientInner {
+    async fn handshake(&self, ctx: &Ctx) -> Result<(), Error> {
+        match &self.cfg.protocol_mode {
+            ProtocolMode::Legacy(ver) => {
+                let version = if ver.is_empty() {
+                    PROTOCOL_VERSION_2025_11_25
+                } else {
+                    ver.as_str()
+                };
+                self.initialize_legacy(ctx, version).await
+            }
+            ProtocolMode::Stateless2026 => {
+                let params = self.with_v2_meta(json!({}), PROTOCOL_VERSION_2_0);
+                let raw = self
+                    .transport
+                    .call(ctx, "server/discover", params, CallMeta::default())
+                    .await?;
+                let res = decode_discover(raw.as_deref())?;
+                let chosen = select_protocol_version(
+                    &[PROTOCOL_VERSION_2_0],
+                    &res.supported_versions,
+                )
+                .ok_or_else(|| {
+                    errorf(format!(
+                        "mcp: server does not support MCP 2.0 ({PROTOCOL_VERSION_2_0}); supported: {:?}",
+                        res.supported_versions
+                    ))
+                })?;
+                self.set_v2_state(chosen, &res);
+                Ok(())
+            }
+            ProtocolMode::Auto => self.handshake_auto(ctx).await,
+        }
+    }
+
+    async fn handshake_auto(&self, ctx: &Ctx) -> Result<(), Error> {
+        let params = self.with_v2_meta(json!({}), PROTOCOL_VERSION_2_0);
+        match self
+            .transport
+            .call(ctx, "server/discover", params, CallMeta::default())
+            .await
+        {
+            Ok(raw) => {
+                let res = decode_discover(raw.as_deref())?;
+                if let Some(chosen) =
+                    select_protocol_version(SUPPORTED_PROTOCOL_VERSIONS, &res.supported_versions)
+                {
+                    if is_stateless_v2_version(chosen) {
+                        self.set_v2_state(chosen, &res);
+                        return Ok(());
+                    }
+                    return self.initialize_legacy(ctx, chosen).await;
+                }
+                if res.supported_versions.is_empty() {
+                    // Defensive fallback for legacy/minimal servers that return `{}` or `null`
+                    // instead of `-32601` for unknown methods.
+                    return self
+                        .initialize_legacy(ctx, PROTOCOL_VERSION_2025_11_25)
+                        .await;
+                }
+                Err(errorf(format!(
+                    "mcp: no compatible protocol version in server supportedVersions {:?}",
+                    res.supported_versions
+                )))
+            }
+            Err(err) => {
+                if let Some(rpc) = find_in_chain::<RpcError>(err.as_ref()) {
+                    if rpc.is_unsupported_protocol_version() {
+                        if let Some(info) = rpc.unsupported_version_info()
+                            && let Some(legacy_ver) =
+                                select_protocol_version(LEGACY_PROTOCOL_VERSIONS, &info.supported)
+                        {
+                            return self.initialize_legacy(ctx, legacy_ver).await;
+                        }
+                        return Err(err);
+                    }
+                    if rpc.code == error_code::METHOD_NOT_FOUND
+                        || rpc.code == error_code::INVALID_REQUEST
+                    {
+                        return self
+                            .initialize_legacy(ctx, PROTOCOL_VERSION_2025_11_25)
+                            .await;
+                    }
+                }
+                if let Some(http_err) = find_in_chain::<HttpStatusError>(err.as_ref())
+                    && matches!(http_err.status, 400 | 404)
+                {
+                    return self
+                        .initialize_legacy(ctx, PROTOCOL_VERSION_2025_11_25)
+                        .await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn set_v2_state(&self, chosen: &str, res: &DiscoverResult) {
+        let proto = NegotiatedProtocol::Stateless2026(chosen.to_owned());
+        self.transport.set_negotiated(proto.clone(), None);
+        {
+            let mut st = lock(&self.state);
+            st.protocol = proto;
+            st.server_info = res.server_info.clone();
+            st.server_capabilities = Some(res.capabilities.clone());
+            st.server_instructions = res.instructions.clone();
+        }
+        self.cache
+            .put_discover(res.clone(), res.ttl_ms, res.cache_scope);
+    }
+
+    fn update_server_metadata(&self, res: &DiscoverResult) {
+        let mut st = lock(&self.state);
+        if res.server_info.is_some() {
+            st.server_info = res.server_info.clone();
+        }
+        st.server_capabilities = Some(res.capabilities.clone());
+        st.server_instructions = res.instructions.clone();
+    }
+
+    async fn initialize_legacy(&self, ctx: &Ctx, version: &str) -> Result<(), Error> {
+        let initial = NegotiatedProtocol::Legacy1x(version.to_owned());
+        self.transport.set_negotiated(initial.clone(), None);
+        lock(&self.state).protocol = initial;
+
+        let params = json!({
+            "protocolVersion": version,
+            "capabilities": self.cfg.effective_capabilities(),
+            "clientInfo": self.cfg.client_info,
+        });
+        let raw = self
+            .transport
+            .call(ctx, "initialize", params, CallMeta::default())
+            .await?;
+        let res: LegacyInitializeResult = decode_or_default(raw.as_deref())?;
+        let final_ver = if res.protocol_version.is_empty() {
+            version.to_owned()
+        } else {
+            res.protocol_version
+        };
+        let final_proto = NegotiatedProtocol::Legacy1x(final_ver);
+        self.transport.set_negotiated(final_proto.clone(), None);
+        {
+            let mut st = lock(&self.state);
+            st.protocol = final_proto;
+            st.server_info = res.server_info;
+            st.server_capabilities = Some(res.capabilities);
+            st.server_instructions = res.instructions;
+        }
+        self.transport
+            .notify(ctx, "notifications/initialized", json!({}))
+            .await
+    }
+
+    fn with_meta(&self, params: Value) -> Value {
+        let proto = lock(&self.state).protocol.clone();
+        match proto {
+            NegotiatedProtocol::Stateless2026(ver) => self.with_v2_meta(params, &ver),
+            NegotiatedProtocol::Legacy1x(_) => params,
+        }
+    }
+
+    fn with_v2_meta(&self, mut params: Value, version: &str) -> Value {
+        if !params.is_object() {
+            params = Value::Object(Map::new());
+        }
+        let obj = params.as_object_mut().expect("ensured object");
+        let meta = obj
+            .entry("_meta")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if !meta.is_object() {
+            *meta = Value::Object(Map::new());
+        }
+        if let Some(m) = meta.as_object_mut() {
+            m.insert(
+                meta_key::PROTOCOL_VERSION.to_owned(),
+                Value::String(version.to_owned()),
+            );
+            if let Ok(info) = serde_json::to_value(&self.cfg.client_info) {
+                m.insert(meta_key::CLIENT_INFO.to_owned(), info);
+            }
+            if let Ok(caps) = serde_json::to_value(self.cfg.effective_capabilities()) {
+                m.insert(meta_key::CLIENT_CAPABILITIES.to_owned(), caps);
+            }
+        }
+        params
+    }
+
+    fn tool_call_meta(
+        &self,
+        name: &str,
+        arguments: &Value,
+        tc: Option<&ToolContext>,
+    ) -> Result<CallMeta, Error> {
+        let header_params = match self.cache.tool_header_params(name) {
+            Some(mappings) => project_header_params(&mappings, arguments)?,
+            None => Vec::new(),
+        };
+        let on_progress = tc.and_then(|tc| tc.emit.clone()).map(|emit| {
+            Arc::new(move |p: crate::protocol::ProgressNotification| {
+                let msg = match (p.message, p.total) {
+                    (Some(m), _) if !m.is_empty() => m,
+                    (_, Some(total)) if total > 0.0 => format!("{:.0}/{:.0}", p.progress, total),
+                    _ => format!("progress: {}", p.progress),
+                };
+                emit(tool::ProgressInfo { message: msg });
+            }) as crate::transport::ProgressCallback
+        });
+        Ok(CallMeta {
+            mcp_name: Some(name.to_owned()),
+            header_params,
+            on_progress,
+        })
+    }
+
+    async fn call_tool_with_context(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        arguments: Value,
+        tc: Option<&ToolContext>,
+    ) -> Result<CallToolResult, Error> {
+        let meta = self.tool_call_meta(name, &arguments, tc)?;
+        self.execute_with_mrtr_and_tasks(
+            ctx,
+            "tools/call",
+            json!({
+                "name": name,
+                "arguments": arguments,
+            }),
+            meta,
+            tc,
+        )
+        .await
+    }
+
+    async fn execute_with_mrtr_and_tasks<T: DeserializeOwned + Default>(
+        &self,
+        ctx: &Ctx,
+        method: &'static str,
+        base_params: Value,
+        meta: CallMeta,
+        tc: Option<&ToolContext>,
+    ) -> Result<T, Error> {
+        let mut pending_responses: Option<BTreeMap<String, InputResponse>> = None;
+        let mut pending_state: Option<String> = None;
+
+        for round in 0..=self.cfg.max_round_trips {
+            let mut req_params = base_params.clone();
+            if let Some(obj) = req_params.as_object_mut() {
+                if let Some(resps) = pending_responses.take() {
+                    obj.insert(
+                        "inputResponses".into(),
+                        serde_json::to_value(resps).map_err(|e| errorf(e.to_string()))?,
+                    );
+                }
+                if let Some(state) = pending_state.take() {
+                    // Echo requestState verbatim without inspecting or modifying it.
+                    obj.insert("requestState".into(), Value::String(state));
+                }
+            }
+            let wire_params = self.with_meta(req_params);
+            let raw = self
+                .transport
+                .call(ctx, method, wire_params, meta.clone())
+                .await?;
+            match decode_outcome::<T>(raw.as_deref())? {
+                CallOutcome::Complete(res) => return Ok(res),
+                CallOutcome::InputRequired(ir) => {
+                    if round >= self.cfg.max_round_trips {
+                        return Err(errorf(format!(
+                            "mcp: exceeded max MRTR round trips ({})",
+                            self.cfg.max_round_trips
+                        )));
+                    }
+                    let responses = self.fulfill_inputs(ctx, ir.input_requests).await?;
+                    pending_responses = Some(responses);
+                    pending_state = ir.request_state;
+                }
+                CallOutcome::Task(task) => {
+                    return self.poll_task(ctx, task, tc).await;
+                }
+            }
+        }
+        Err(errorf("mcp: MRTR loop exhausted"))
+    }
+
+    async fn fulfill_inputs(
+        &self,
+        ctx: &Ctx,
+        requests: BTreeMap<String, InputRequest>,
+    ) -> Result<BTreeMap<String, InputResponse>, Error> {
+        let Some(handler) = &self.cfg.input_handler else {
+            return Err(errorf(
+                "mcp: server requested input (input_required) but no InputHandler is configured",
+            ));
+        };
+        let mut out = BTreeMap::new();
+        for (key, req) in requests {
+            let resp = handler.handle_input(ctx, req).await?;
+            out.insert(key, resp);
+        }
+        Ok(out)
+    }
+
+    async fn get_task(&self, ctx: &Ctx, task_id: &str) -> Result<GetTaskResult, Error> {
+        let params = self.with_meta(json!({ "taskId": task_id }));
+        let raw = self
+            .transport
+            .call(ctx, "tasks/get", params, CallMeta::default())
+            .await?;
+        decode_or_default(raw.as_deref())
+    }
+
+    async fn update_task(
+        &self,
+        ctx: &Ctx,
+        task_id: &str,
+        input_responses: BTreeMap<String, InputResponse>,
+    ) -> Result<(), Error> {
+        let params = self.with_meta(json!({
+            "taskId": task_id,
+            "inputResponses": input_responses,
+        }));
+        self.transport
+            .call(ctx, "tasks/update", params, CallMeta::default())
+            .await?;
+        Ok(())
+    }
+
+    async fn cancel_task(
+        &self,
+        ctx: &Ctx,
+        task_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(), Error> {
+        let mut obj = Map::new();
+        obj.insert("taskId".into(), Value::String(task_id.to_owned()));
+        if let Some(r) = reason {
+            obj.insert("reason".into(), Value::String(r.to_owned()));
+        }
+        let params = self.with_meta(Value::Object(obj));
+        self.transport
+            .call(ctx, "tasks/cancel", params, CallMeta::default())
+            .await?;
+        Ok(())
+    }
+
+    async fn poll_task<T: DeserializeOwned + Default>(
+        &self,
+        ctx: &Ctx,
+        initial: CreateTaskResult,
+        tc: Option<&ToolContext>,
+    ) -> Result<T, Error> {
+        struct TaskWatchGuard<'a> {
+            transport: &'a dyn Transport,
+            task_id: String,
+        }
+        impl Drop for TaskWatchGuard<'_> {
+            fn drop(&mut self) {
+                self.transport.unwatch_task(&self.task_id);
+            }
+        }
+
+        let task_id = initial.task_id;
+        let mut last_msg = initial.status_message.clone();
+        if let Some(msg) = &last_msg
+            && !msg.is_empty()
+        {
+            tool::progress(tc, msg);
+        }
+
+        let mut watch_rx = self.transport.watch_task(&task_id);
+        let _guard = TaskWatchGuard {
+            transport: self.transport.as_ref(),
+            task_id: task_id.clone(),
+        };
+
+        let mut poll_interval = self.clamp_poll_interval(initial.poll_interval_ms);
+        let mut immediate_poll = false;
+
+        loop {
+            let state = if immediate_poll {
+                immediate_poll = false;
+                self.get_task(ctx, &task_id).await?
+            } else {
+                enum Wake {
+                    Poll,
+                    Push(Box<GetTaskResult>),
+                    Canceled,
+                }
+                let wake = match &mut watch_rx {
+                    Some(rx) => tokio::select! {
+                        biased;
+                        () = ctx.done() => Wake::Canceled,
+                        Some(pushed) = rx.recv() => Wake::Push(Box::new(pushed)),
+                        () = tokio::time::sleep(poll_interval) => Wake::Poll,
+                    },
+                    None => tokio::select! {
+                        biased;
+                        () = ctx.done() => Wake::Canceled,
+                        () = tokio::time::sleep(poll_interval) => Wake::Poll,
+                    },
+                };
+                match wake {
+                    Wake::Canceled => {
+                        let reason = ctx
+                            .err()
+                            .map_or_else(|| "context canceled".to_owned(), |e| e.to_string());
+                        let (cancel_ctx, _c) =
+                            Ctx::background().with_timeout(Duration::from_secs(2));
+                        let _ = self.cancel_task(&cancel_ctx, &task_id, Some(&reason)).await;
+                        return Err(ctx.err_boxed());
+                    }
+                    Wake::Push(pushed) => *pushed,
+                    Wake::Poll => self.get_task(ctx, &task_id).await?,
+                }
+            };
+
+            if state.poll_interval_ms > 0 {
+                poll_interval = self.clamp_poll_interval(state.poll_interval_ms);
+            }
+            if let Some(msg) = &state.status_message
+                && !msg.is_empty()
+                && last_msg.as_deref() != Some(msg.as_str())
+            {
+                tool::progress(tc, msg);
+                last_msg = Some(msg.clone());
+            }
+
+            match state.status {
+                TaskStatus::Working => continue,
+                TaskStatus::InputRequired => {
+                    let reqs = state.input_requests.unwrap_or_default();
+                    let responses = self.fulfill_inputs(ctx, reqs).await?;
+                    self.update_task(ctx, &task_id, responses).await?;
+                    immediate_poll = true;
+                }
+                TaskStatus::Completed => {
+                    return decode_or_default::<T>(state.result.as_deref());
+                }
+                TaskStatus::Failed => {
+                    return Err(Box::new(state.error.unwrap_or_else(|| RpcError {
+                        code: error_code::INTERNAL_ERROR,
+                        message: format!("task {task_id} failed"),
+                        data: None,
+                    })));
+                }
+                TaskStatus::Cancelled => {
+                    return Err(errorf(format!("mcp: task {task_id} was cancelled")));
+                }
+            }
+        }
+    }
+
+    fn clamp_poll_interval(&self, ms: u64) -> Duration {
+        let raw = if ms == 0 {
+            self.cfg.default_poll_interval
+        } else {
+            Duration::from_millis(ms)
+        };
+        raw.clamp(Duration::from_millis(10), self.cfg.max_poll_interval)
+    }
+
+    fn wrap(self: &Arc<Self>, rt: ToolDef) -> Tool {
         let schema: Schema = rt
             .input_schema
             .unwrap_or_else(|| schema::map([("type", schema::s("object"))]));
         let full = tool_name(&self.server, &rt.name);
         let ask = format!("call MCP tool {full}?");
-        let conn = Arc::clone(&self.conn);
+        let (read_only, concurrent) =
+            annotation_predicates(self.cfg.trust_annotations, rt.annotations.as_ref());
+        let inner = Arc::clone(self);
         let name = rt.name;
         tool::build(Spec {
             name: full,
             description: rt.description,
             prompt: String::new(),
             schema: Some(schema),
-            read_only: None,
-            concurrent: None,
+            read_only,
+            concurrent,
             permissions: Some(Arc::new(move |_, _, _| permission::ask_user(&ask))),
             run: tool::run_fn(move |ctx, input, tc| {
-                let conn = Arc::clone(&conn);
+                let inner = Arc::clone(&inner);
                 let name = name.clone();
-                Box::pin(async move { Ok(run_remote(&conn, ctx, &name, input, tc).await) })
+                Box::pin(async move {
+                    let args = serde_json::from_str::<Value>(input.get()).unwrap_or(Value::Null);
+                    Ok(
+                        match inner.call_tool_with_context(ctx, &name, args, tc).await {
+                            Ok(res) => res.into_tool_result(tc),
+                            Err(e) => tool::errorf(format!("Error: {e}")),
+                        },
+                    )
+                })
             }),
             raw_input: false,
         })
-    }
-
-    /// Shuts down the client's transport.
-    pub fn close(&self) -> Result<(), Error> {
-        match &self.closer {
-            Some(c) => c.close(),
-            None => Ok(()),
-        }
-    }
-}
-
-async fn run_remote(
-    conn: &Conn,
-    ctx: &Ctx,
-    name: &str,
-    input: &RawValue,
-    tc: Option<&ToolContext>,
-) -> ToolResult {
-    let args = serde_json::from_str::<Value>(input.get()).unwrap_or(Value::Null);
-    let params = json!({
-        "name": name,
-        "arguments": args,
-    });
-    let raw = match conn.call(ctx, "tools/call", params).await {
-        Ok(raw) => raw,
-        Err(e) => return tool::errorf(format!("Error: {e}")),
-    };
-    let res = match decode::call_result(raw.as_deref()) {
-        Ok(res) => res,
-        Err(e) => return tool::errorf(format!("Error: bad MCP response: {e}")),
-    };
-    let mut text = String::new();
-    for blk in res.content {
-        text.push_str(&blk.text);
-    }
-    ToolResult {
-        content: vec![text_block(capture(tc, &text))],
-        is_error: res.is_error,
-        extra: Vec::new(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ContentBlock;
 
     #[tokio::test]
     async fn in_process_server_naming_and_call() {
@@ -467,33 +1500,41 @@ mod tests {
         );
     }
 
-    fn lines(input: &[u8]) -> Vec<Vec<u8>> {
-        let mut sc = Scanner::new();
-        let mut r = input;
-        let mut out = Vec::new();
-        while let Some(l) = sc.scan(&mut r) {
-            out.push(l.to_vec());
-        }
-        out
-    }
-
-    #[test]
-    fn scanner_splits_lines() {
-        assert_eq!(lines(b"a\r\nb\r\r\n\nc"), [&b"a"[..], b"b\r", b"", b"c"]);
-        assert_eq!(lines(b"x\r"), [b"x"]);
-        assert!(lines(b"").is_empty());
-    }
-
-    #[test]
-    fn scanner_line_limit() {
-        let ok = [vec![b'a'; MAX_LINE - 1], b"\nz".to_vec()].concat();
-        assert_eq!(lines(&ok).len(), 2);
-        let too_long = [vec![b'a'; MAX_LINE], b"\nz".to_vec()].concat();
-        assert!(lines(&too_long).is_empty());
-        let at_eof = vec![b'a'; MAX_LINE];
-        assert!(lines(&at_eof).is_empty());
-        assert_eq!(lines(&vec![b'a'; MAX_LINE - 1]).len(), 1);
-        let after = [b"first\n".to_vec(), vec![b'a'; MAX_LINE], b"\n".to_vec()].concat();
-        assert_eq!(lines(&after), [b"first"]);
+    #[tokio::test]
+    async fn rich_in_process_server_supports_annotations_and_structured_content() {
+        let server = InProcessServer::new("local").tool(InProcessToolSpec {
+            name: "inspect".into(),
+            title: Some("Inspect".into()),
+            description: "inspects state".into(),
+            input_schema: Some(schema::map([("type", schema::s("object"))])),
+            output_schema: Some(json!({ "type": "object" })),
+            annotations: Some(ToolAnnotations {
+                read_only_hint: Some(true),
+                idempotent_hint: Some(true),
+                ..Default::default()
+            }),
+            icons: None,
+            trust_annotations: true,
+            handler: rich_handler(|_, _| {
+                Box::pin(async {
+                    Ok(CallToolResult {
+                        content: vec![ContentBlock::image("image/png", "AAAA")],
+                        structured_content: Some(json!({ "ok": true })),
+                        ..Default::default()
+                    })
+                })
+            }),
+        });
+        assert_eq!(server.tool_defs()[0].title.as_deref(), Some("Inspect"));
+        let tools = server.build();
+        let empty = RawValue::from_string("{}".into()).unwrap();
+        assert!(tools[0].is_read_only(&empty));
+        assert!(tools[0].is_concurrency_safe(&empty));
+        let res = tools[0]
+            .call(&Ctx::background(), &empty, None)
+            .await
+            .expect("call");
+        assert_eq!(res.content.len(), 1);
+        assert_eq!(res.content[0].r#type, noruma_llm::types::BLOCK_IMAGE);
     }
 }

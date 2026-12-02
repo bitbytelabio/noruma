@@ -15,7 +15,7 @@ It is an idiomatic Rust port of [Norma](https://github.com/Autumn-27/norma) (`gi
 | `noruma-harness` | Streaming query loop: dispatches read-only tools in parallel and mutating tools serially, guarantees every `tool_use` receives a `tool_result`, enforces termination bounds, and threads `Ctx` cancellation. |
 | `noruma-compaction` | Automatic context-window compaction, micro-compact, circuit breaker, reactive overflow recovery, and `compact_boundary` summaries. |
 | `noruma-hook` | Lifecycle hook registry (`PreToolUse`, `PostToolUse`, `Stop`, …) that can allow, block, rewrite input, or inject context. |
-| `noruma-mcp` | Model Context Protocol (MCP) stdio JSON-RPC client and in-process servers exposing `mcp__<server>__<tool>` tools. |
+| `noruma-mcp` | Model Context Protocol (MCP 2.0 / `2026-07-28`) stdio and stateless Streamable HTTP client (with legacy 1.x fallback), MRTR/elicitation, tasks, subscriptions, and in-process servers exposing `mcp__<server>__<tool>` tools. |
 | `noruma-plan` | Plan mode controller (`EnterPlanMode` / `ExitPlanMode`) shifting permission mode mid-loop upon approval. |
 | `noruma-memory` | File-backed long-term memory with YAML frontmatter, `MEMORY.md` indexing, relevance recall, and `RecallMemory` / `RecordMemory` tools. |
 | `noruma-skill` | Reusable instruction packages loaded from `SKILL.md` files and injected via the `Skill` tool (surviving compaction). |

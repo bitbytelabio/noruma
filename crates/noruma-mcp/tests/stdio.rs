@@ -8,6 +8,7 @@ use std::{fs, process, thread};
 
 use noruma_llm::context::Ctx;
 use noruma_mcp::mcp::Client;
+use noruma_mcp::protocol::{NegotiatedProtocol, PROTOCOL_VERSION_2_0, PROTOCOL_VERSION_2024_11_05};
 use noruma_mcp::stdio::{new_stdio_client, new_stdio_client_with};
 use noruma_tool::sys::Sys;
 use noruma_tool::tool::Tool;
@@ -16,20 +17,29 @@ use serde_json::value::RawValue;
 
 const SERVER: &str = r#"echo $$ > "$1"
 IFS= read -r _
-printf '{"jsonrpc":"2.0","id":1,"result":{}}\n'
+printf '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"}}\n'
 IFS= read -r _
-IFS= read -r _
-printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"%s-%s-%s"}]}}\n' "${A-unset}" "${B-unset}" "${HOME-unset}"
+printf '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[{"name":"%s-%s-%s"}],"ttlMs":0,"cacheScope":"private"}}\n' "${A-unset}" "${B-unset}" "${HOME-unset}"
 exec /bin/sleep 30
 "#;
 
 const HOLDING_SERVER: &str = r#"echo $$ > "$1"
 IFS= read -r _
-printf '{"jsonrpc":"2.0","id":1,"result":{}}\n'
+printf '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"}}\n'
 IFS= read -r _
-IFS= read -r _
-printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"}]}}\n'
+printf '{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","tools":[{"name":"echo"}],"ttlMs":0,"cacheScope":"private"}}\n'
 /bin/sh -c 'echo $$ > "$1"; exec /bin/sleep 30' sh "$1.child"; :
+"#;
+
+const LEGACY_SERVER: &str = r#"echo $$ > "$1"
+IFS= read -r _
+printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}\n'
+IFS= read -r _
+printf '{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"old-bash","version":"0.9"}}}\n'
+IFS= read -r _
+IFS= read -r _
+printf '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"legacy_ok"}]}}\n'
+exec /bin/sleep 30
 "#;
 
 struct Case(PathBuf);
@@ -86,6 +96,10 @@ async fn close_kills_and_reaps_the_server() {
     )
     .await
     .expect("handshake");
+    assert_eq!(
+        client.protocol(),
+        NegotiatedProtocol::Stateless2026(PROTOCOL_VERSION_2_0.into())
+    );
     let pid = case.pid();
     assert!(alive(pid));
     assert!(client.close().is_ok());
@@ -97,6 +111,31 @@ async fn close_kills_and_reaps_the_server() {
         .err()
         .expect("closed stdin");
     assert_eq!(err.to_string(), "write |1: file already closed");
+}
+
+#[tokio::test]
+async fn legacy_stdio_server_fallback() {
+    let case = Case::new("legacy");
+    let client = new_stdio_client(
+        &Ctx::background(),
+        "s",
+        "bash",
+        &BTreeMap::new(),
+        &case.args_for(LEGACY_SERVER),
+    )
+    .await
+    .expect("legacy handshake");
+    assert_eq!(
+        client.protocol(),
+        NegotiatedProtocol::Legacy1x(PROTOCOL_VERSION_2024_11_05.into())
+    );
+    assert_eq!(client.server_info().unwrap().name, "old-bash");
+    let tools = client.tools(&Ctx::background()).await.expect("tools");
+    assert_eq!(tools[0].name(), "mcp__s__legacy_ok");
+    let pid = case.pid();
+    assert!(alive(pid));
+    client.close().expect("close");
+    assert!(!alive(pid));
 }
 
 #[tokio::test]
