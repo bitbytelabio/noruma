@@ -68,7 +68,7 @@ struct SpyRecorder {
 
 impl Recorder for SpyRecorder {
     fn record_message(&self, _m: &Message, _usage: Usage) {}
-    fn record_boundary(&self, _meta: &BoundaryMeta) {}
+    fn record_compaction(&self, _meta: &BoundaryMeta, _snapshot: &[Message]) {}
     fn record_ttsr_injection(&self, rule_names: &[String]) {
         self.injected.lock().unwrap().push(rule_names.to_vec());
     }

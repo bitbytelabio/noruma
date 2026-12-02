@@ -194,8 +194,10 @@ pub trait Recorder: Send + Sync {
     /// `RecordMessage`: once per new message in birth order; `usage` is the turn's token delta
     /// for assistant messages, zero otherwise.
     fn record_message(&self, m: &Message, usage: Usage);
-    /// `RecordBoundary`: a boundary compaction inserted (observability only).
-    fn record_boundary(&self, meta: &BoundaryMeta);
+    /// A boundary compaction happened. `snapshot` is the working history from the new marker on
+    /// (marker, summary, re-injections, kept tail); it is persisted as one unit so a resume can
+    /// start from it.
+    fn record_compaction(&self, meta: &BoundaryMeta, snapshot: &[Message]);
     /// Records injected TTSR rule names so suppression survives compaction and resume.
     fn record_ttsr_injection(&self, _rule_names: &[String]) {}
 }
@@ -759,13 +761,8 @@ impl Loop {
             return;
         }
         if let Ok(i) = usize::try_from(last_boundary_index(&self.messages)) {
-            let (meta, ok) = parse_boundary_meta(&self.messages[i]);
-            if ok {
-                rec.record_boundary(&meta);
-            }
-            for m in &self.messages[i..] {
-                rec.record_message(m, Usage::default());
-            }
+            let (meta, _) = parse_boundary_meta(&self.messages[i]);
+            rec.record_compaction(&meta, &self.messages[i..]);
         }
         self.boundary_count = c;
     }

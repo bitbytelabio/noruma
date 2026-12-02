@@ -5,7 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
-description = "JSONL session transcript storage and writer for noruma"
+description = "Session transcript storage (JSONL, SQLite, PostgreSQL), writer and resume for noruma"
+
+[features]
+default = ["sqlite", "postgres"]
+sqlite = ["dep:sqlx", "sqlx/sqlite"]
+postgres = ["dep:sqlx", "sqlx/postgres"]
 
 [dependencies]
 chrono.workspace = true
@@ -13,6 +18,8 @@ getrandom.workspace = true
 noruma-llm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqlx = { workspace = true, optional = true }
+tokio.workspace = true
 
 [lints]
 workspace = true

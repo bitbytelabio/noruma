@@ -9,7 +9,7 @@ use noruma_llm::boundary::BoundaryMeta;
 use noruma_llm::context::Ctx;
 use noruma_llm::types::{Message, ROLE_ASSISTANT, ROLE_USER, Usage, text_block, user_text};
 use noruma_transcript::{
-    self, Record, Store, last_uuid, messages, new_agent_id, new_session_id, new_store,
+    self, JsonlStore, Record, Store, last_uuid, messages, new_agent_id, new_session_id, new_store,
     session_id_from, with_session_id,
 };
 
@@ -32,8 +32,8 @@ fn temp_store() -> TempStore {
     }
 }
 
-#[test]
-fn record_and_load_round_trip() {
+#[tokio::test]
+async fn record_and_load_round_trip() {
     let t = temp_store();
     let s = &t.store;
     let w = s.new_writer("sess", "");
@@ -46,7 +46,7 @@ fn record_and_load_round_trip() {
     };
     w.record_message(&yo, usage);
     assert!(w.err().is_none());
-    let recs = s.load(&s.main_path("sess")).expect("load");
+    let recs = s.load("sess", "").await.expect("load");
     assert_eq!(recs.len(), 2);
     let (msgs, total) = messages(&recs);
     assert_eq!(msgs.len(), 2);
@@ -55,20 +55,22 @@ fn record_and_load_round_trip() {
     assert_eq!(total, usage);
 }
 
-#[test]
-fn boundary_record_skipped_in_reconstruction() {
+#[tokio::test]
+async fn boundary_record_skipped_in_reconstruction() {
     let t = temp_store();
     let s = &t.store;
     let w = s.new_writer("sess", "");
     w.record_message(&user_text("before"), Usage::default());
-    w.record_boundary(&BoundaryMeta {
-        trigger: "auto".into(),
-        pre_tokens: 1234,
-        messages_summarized: 3,
-        ..BoundaryMeta::default()
-    });
-    w.record_message(&user_text("after"), Usage::default());
-    let recs = s.load(&s.main_path("sess")).expect("load");
+    w.record_compaction(
+        &BoundaryMeta {
+            trigger: "auto".into(),
+            pre_tokens: 1234,
+            messages_summarized: 3,
+            ..BoundaryMeta::default()
+        },
+        &[user_text("after")],
+    );
+    let recs = s.load("sess", "").await.expect("load");
     assert_eq!(recs.len(), 3);
     let b: Vec<&Record> = recs
         .iter()
@@ -81,55 +83,52 @@ fn boundary_record_skipped_in_reconstruction() {
     assert_eq!(texts, ["before", "after"]);
 }
 
-#[test]
-fn parent_chain_and_last_uuid() {
+#[tokio::test]
+async fn parent_chain_and_last_uuid() {
     let t = temp_store();
     let s = &t.store;
     let w = s.new_writer("sess", "");
     w.record_message(&user_text("a"), Usage::default());
     w.record_message(&user_text("b"), Usage::default());
-    let recs = s.load(&s.main_path("sess")).expect("load");
+    let recs = s.load("sess", "").await.expect("load");
     assert_eq!(recs[0].parent_uuid, "");
     assert_eq!(recs[1].parent_uuid, recs[0].uuid);
     assert_eq!(last_uuid(&recs), recs[1].uuid);
     assert_eq!(last_uuid(&[]), "");
 }
 
-#[test]
-fn resume_writer_continues_chain() {
+#[tokio::test]
+async fn resume_writer_continues_chain() {
     let t = temp_store();
     let s = &t.store;
     s.new_writer("sess", "")
         .record_message(&user_text("first"), Usage::default());
-    let recs = s.load(&s.main_path("sess")).expect("load");
+    let recs = s.load("sess", "").await.expect("load");
     let last = last_uuid(&recs);
     s.resume_writer("sess", &last)
         .record_message(&user_text("second"), Usage::default());
-    let recs2 = s.load(&s.main_path("sess")).expect("load");
+    let recs2 = s.load("sess", "").await.expect("load");
     assert_eq!(recs2.len(), 2);
     assert_eq!(recs2[1].parent_uuid, last);
 }
 
-#[test]
-fn subagent_sidechain_path() {
+#[tokio::test]
+async fn subagent_sidechain_path() {
     let t = temp_store();
     let s = &t.store;
     s.new_writer("sess", "agent1")
         .record_message(&user_text("sub"), Usage::default());
-    let side = s.load(&s.agent_path("sess", "agent1")).expect("load");
+    let side = s.load("sess", "agent1").await.expect("load");
     assert_eq!(side.len(), 1);
     assert!(side[0].is_sidechain);
     assert_eq!(side[0].agent_id, "agent1");
-    assert!(s.load(&s.main_path("sess")).expect("load").is_empty());
+    assert!(s.load("sess", "").await.expect("load").is_empty());
 }
 
-#[test]
-fn load_missing_file_is_fresh_session() {
+#[tokio::test]
+async fn load_missing_file_is_fresh_session() {
     let t = temp_store();
-    let recs = t
-        .store
-        .load(&t.store.main_path("does-not-exist"))
-        .expect("no error");
+    let recs = t.store.load("does-not-exist", "").await.expect("no error");
     assert!(recs.is_empty());
 }
 
@@ -190,9 +189,10 @@ fn new_ids_are_distinct_and_hex() {
 #[test]
 fn load_corrupt_line_errors() {
     let t = temp_store();
-    let s = &t.store;
+    let s = JsonlStore::new(&t.dir);
     let path = s.main_path("sess");
-    s.new_writer("sess", "")
+    t.store
+        .new_writer("sess", "")
         .record_message(&user_text("ok"), Usage::default());
     let mut f = std::fs::OpenOptions::new()
         .append(true)
@@ -211,7 +211,7 @@ fn load_corrupt_line_errors() {
 #[test]
 fn concurrent_appends_keep_whole_lines() {
     let t = temp_store();
-    let s = &t.store;
+    let s = &JsonlStore::new(&t.dir);
     let path = s.main_path("sess");
     std::thread::scope(|sc| {
         for t in 0..8 {
@@ -254,7 +254,8 @@ fn concurrent_writer_keeps_a_linear_chain() {
             });
         }
     });
-    let recs = s.load(&s.main_path("sess")).expect("load");
+    let j = JsonlStore::new(&t.dir);
+    let recs = j.load(&j.main_path("sess")).expect("load");
     assert_eq!(recs.len(), 320);
     assert_eq!(recs[0].parent_uuid, "");
     for pair in recs.windows(2) {
@@ -264,23 +265,26 @@ fn concurrent_writer_keeps_a_linear_chain() {
     assert_eq!(ids.len(), recs.len());
 }
 
-#[test]
-fn ttsr_injection_records_survive_boundary_and_skip_messages() {
+#[tokio::test]
+async fn ttsr_injection_records_survive_boundary_and_skip_messages() {
     let t = temp_store();
     let s = &t.store;
     let w = s.new_writer("sess", "");
     w.record_message(&user_text("before"), Usage::default());
     w.record_ttsr_injection(&["no-leak".into(), "typed-retries".into()]);
-    w.record_boundary(&BoundaryMeta {
-        trigger: "auto".into(),
-        pre_tokens: 999,
-        active_rules: vec!["no-leak".into()],
-        ..BoundaryMeta::default()
-    });
+    w.record_compaction(
+        &BoundaryMeta {
+            trigger: "auto".into(),
+            pre_tokens: 999,
+            active_rules: vec!["no-leak".into()],
+            ..BoundaryMeta::default()
+        },
+        &[],
+    );
     w.record_ttsr_injection(&["typed-retries".into(), "no-unwrap".into()]);
     w.record_message(&user_text("after"), Usage::default());
 
-    let recs = s.load(&s.main_path("sess")).expect("load");
+    let recs = s.load("sess", "").await.expect("load");
     assert_eq!(recs.len(), 5);
     let (msgs, _) = messages(&recs);
     let texts: Vec<String> = msgs.iter().map(Message::text).collect();
@@ -288,4 +292,85 @@ fn ttsr_injection_records_survive_boundary_and_skip_messages() {
 
     let injected = noruma_transcript::injected_ttsr_rules(&recs);
     assert_eq!(injected, vec!["no-leak", "typed-retries", "no-unwrap"]);
+}
+
+fn append_raw(path: &std::path::Path, bytes: &[u8]) {
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .expect("open");
+    std::io::Write::write_all(&mut f, bytes).expect("append");
+}
+
+fn assert_whole_chain(path: &std::path::Path, want: usize) {
+    let text = std::fs::read_to_string(path).expect("read");
+    assert!(text.ends_with('\n'), "file ends in a newline: {text:?}");
+    let recs: Vec<Record> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("every line parses"))
+        .collect();
+    assert_eq!(recs.len(), want);
+    assert_eq!(recs[0].parent_uuid, "");
+    for pair in recs.windows(2) {
+        assert_eq!(pair[1].parent_uuid, pair[0].uuid, "unbroken parent chain");
+    }
+}
+
+#[tokio::test]
+async fn torn_final_line_is_skipped_and_repaired() {
+    let t = temp_store();
+    let s = &t.store;
+    let path = JsonlStore::new(&t.dir).main_path("sess");
+    let w = s.new_writer("sess", "");
+    w.record_message(&user_text("one"), Usage::default());
+    w.record_message(&user_text("two"), Usage::default());
+    drop(w);
+    append_raw(&path, br#"{"uuid":"x","ty"#);
+
+    let r = s.resume("sess").await.expect("resume");
+    assert_eq!(r.messages.len(), 2);
+    assert_eq!(s.load("sess", "").await.expect("load").len(), 2);
+
+    let w = s.resume_writer("sess", &r.last_uuid);
+    w.record_message(&user_text("three"), Usage::default());
+    w.flush().await.expect("flush");
+    let recs = s.load("sess", "").await.expect("load");
+    assert_eq!(recs.len(), 3);
+    assert_whole_chain(&path, 3);
+}
+
+#[tokio::test]
+async fn complete_final_line_without_newline_is_kept() {
+    let t = temp_store();
+    let s = &t.store;
+    let path = JsonlStore::new(&t.dir).main_path("sess");
+    let w = s.new_writer("sess", "");
+    w.record_message(&user_text("one"), Usage::default());
+    w.record_message(&user_text("two"), Usage::default());
+    drop(w);
+    let len = std::fs::metadata(&path).expect("stat").len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .and_then(|f| f.set_len(len - 1))
+        .expect("strip newline");
+
+    let recs = s.load("sess", "").await.expect("load");
+    assert_eq!(recs.len(), 2);
+    s.resume_writer("sess", &last_uuid(&recs))
+        .record_message(&user_text("three"), Usage::default());
+    assert_whole_chain(&path, 3);
+}
+
+#[tokio::test]
+async fn writer_error_surfaces_on_flush() {
+    let t = temp_store();
+    std::fs::create_dir_all(&t.dir).expect("mkdir");
+    let file = t.dir.join("not-a-dir");
+    std::fs::write(&file, b"x").expect("write");
+    let s = Arc::new(Store::new(&file));
+    let w = s.new_writer("sess", "");
+    w.record_message(&user_text("lost"), Usage::default());
+    assert!(w.flush().await.is_err());
+    assert!(w.err().is_some());
 }

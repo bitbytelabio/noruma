@@ -31,6 +31,7 @@ tracing.workspace = true
 [dev-dependencies]
 noruma-hook.workspace = true
 noruma-nemo.workspace = true
+noruma-transcript = { workspace = true, features = ["sqlite"] }
 
 [lints]
 workspace = true

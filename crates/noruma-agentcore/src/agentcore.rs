@@ -54,8 +54,7 @@ use noruma_tool::tool::Tool;
 use noruma_tool::webfetch::{WebFetchConfig, new_web_fetch};
 use noruma_tool::websearch::{WebSearchConfig, new_web_search};
 use noruma_transcript::transcript::{
-    Store as TranscriptStore, Writer, injected_ttsr_rules as transcript_injected_ttsr_rules,
-    last_uuid, messages as transcript_messages, new_session_id, with_session_id,
+    Store as TranscriptStore, Writer, new_session_id, with_session_id,
 };
 use noruma_ttsr::{
     ActiveRules, BucketOptions, DiscoveryOptions, Rule, Settings as TtsrSettings, TtsrManager,
@@ -857,26 +856,27 @@ impl Session {
         self.active_rules.clone()
     }
 
-    /// `Resume`: reloads a transcript, repairs it ([`clean_resumed`]) and continues it.
-    pub fn resume(&mut self, session_id: &str) -> Result<(), Error> {
-        let Some(store) = &self.store else {
+    /// `Resume`: reloads a transcript from its last compaction boundary on, repairs it
+    /// ([`clean_resumed`]) and continues it. [`Session::messages`] then holds only that tail;
+    /// usage and injected TTSR rules cover the whole chain.
+    pub async fn resume(&mut self, session_id: &str) -> Result<(), Error> {
+        if let Some(w) = &self.writer {
+            let _ = w.flush().await;
+        }
+        let Some(store) = self.store.clone() else {
             return Err(errorf("agentcore: Resume requires Options.Transcript"));
         };
-        let recs = store
-            .load(&store.main_path(session_id))
-            .map_err(|e| e.err)?;
-        let (msgs, usage) = transcript_messages(&recs);
-        let injected = transcript_injected_ttsr_rules(&recs);
-        self.messages = clean_resumed(msgs);
-        self.usage = usage;
+        let r = store.resume(session_id).await?;
+        self.messages = clean_resumed(r.messages);
+        self.usage = r.usage;
         self.session_id = session_id.to_owned();
         if let Some(t) = &self.agent_tree {
             t.set_session_id(session_id);
         }
-        self.writer = Some(Arc::new(store.resume_writer(session_id, &last_uuid(&recs))));
+        self.writer = Some(Arc::new(store.resume_writer(session_id, &r.last_uuid)));
         if let Some(mgr) = &self.ttsr_manager {
             mgr.reset_session();
-            mgr.restore_injected(&injected);
+            mgr.restore_injected(&r.injected_rules);
         }
         Ok(())
     }
@@ -1095,10 +1095,11 @@ impl Session {
         let bg_non_streaming = o.non_streaming;
         let bg_deps = o.deps.clone();
         let bg_ctx = ctx.clone();
+        let bg_writer = self.writer.clone();
 
         let (messages, usage) = (&mut self.messages, &mut self.usage);
         inner
-            .map(move |item| {
+            .then(move |item| {
                 if let Ok(ev) = &item {
                     if ev.kind == KIND_TOOL_RESULT
                         && let Some(ctrl) = &bg_autolearn
@@ -1155,7 +1156,18 @@ impl Session {
                         }
                     }
                 }
-                item
+                // Surface transcript write errors once the prompt has settled.
+                let flush = matches!(&item, Ok(ev) if ev.kind == KIND_RESULT)
+                    .then(|| bg_writer.clone())
+                    .flatten();
+                async move {
+                    if let Some(w) = flush
+                        && let Err(e) = w.flush().await
+                    {
+                        log_warn!("transcript: {e}");
+                    }
+                    item
+                }
             })
             .boxed()
     }
@@ -1276,8 +1288,8 @@ impl Recorder for TranscriptRecorder {
         self.0.record_message(m, usage);
     }
 
-    fn record_boundary(&self, meta: &BoundaryMeta) {
-        self.0.record_boundary(meta);
+    fn record_compaction(&self, meta: &BoundaryMeta, snapshot: &[Message]) {
+        self.0.record_compaction(meta, snapshot);
     }
 
     fn record_ttsr_injection(&self, rule_names: &[String]) {

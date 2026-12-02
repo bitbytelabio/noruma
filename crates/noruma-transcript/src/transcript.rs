@@ -1,34 +1,39 @@
-//! Append-only JSONL session transcript storage and reconstruction for resume.
+//! Append-only session transcript storage and resume.
 //!
-//! The main session goes to `<dir>/<session_id>.jsonl`; each subagent writes to its own sidechain
-//! `<dir>/<session_id>/subagents/agent-<agent_id>.jsonl`.
+//! [`Store`] fronts one backend: JSONL files ([`JsonlStore`], the zero-dependency default) or,
+//! behind the `sqlite` / `postgres` features, an SQL database. A resume only materializes the
+//! main chain from its last compaction boundary on ([`Resumed`]).
 
 use std::error::Error as StdError;
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use noruma_llm::boundary::BoundaryMeta;
-use noruma_llm::context::{self, Ctx, Error, MessageError};
+use noruma_llm::boundary::{BoundaryMeta, is_boundary_marker};
+use noruma_llm::context::{Ctx, Error, errorf};
 use noruma_llm::types::{Message, Usage};
 use serde::{Deserialize, Serialize};
 
+use crate::jsonl::{JsonlStore, write_unit};
+#[cfg(any(feature = "sqlite", feature = "postgres"))]
+use crate::sql::{Op, Row, SqlStore};
+
 /// Record type for a conversation message.
 pub const TYPE_MESSAGE: &str = "message";
-/// Record type for a compaction boundary (observability only, skipped by [`messages`]).
+/// Record type for a compaction boundary (skipped by [`messages`]); a resume starts after the
+/// last one.
 pub const TYPE_BOUNDARY: &str = "boundary";
 /// Record type for a TTSR rule injection audit record (skipped by [`messages`], restored on resume).
 pub const TYPE_TTSR_INJECTION: &str = "ttsr_injection";
-
-const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+/// Record type closing the copied history of a forked session ([`Store::fork`]).
+pub const TYPE_FORK: &str = "fork";
 
 fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// One line of a JSONL transcript.
+/// One transcript record (one JSONL line, one SQL row).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Record {
@@ -47,7 +52,7 @@ pub struct Record {
     pub is_sidechain: bool,
     /// UTC RFC3339 timestamp with fractional seconds trimmed.
     pub timestamp: String,
-    /// [`TYPE_MESSAGE`] or [`TYPE_BOUNDARY`].
+    /// [`TYPE_MESSAGE`], [`TYPE_BOUNDARY`], [`TYPE_TTSR_INJECTION`] or [`TYPE_FORK`].
     pub r#type: String,
     /// Message payload (omitted when `None`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -61,11 +66,60 @@ pub struct Record {
     /// Injected TTSR rule names when `type` is `"ttsr_injection"`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub injected_rules: Vec<String>,
+    /// Source session id when `type` is `"fork"`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub parent_session: String,
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+fn is_empty_str(s: &&str) -> bool {
+    s.is_empty()
+}
+
+fn is_empty_slice(s: &&[String]) -> bool {
+    s.is_empty()
+}
+
+/// Borrowing mirror of [`Record`] (same field order and skip rules) so a write never clones the
+/// message.
+#[derive(Serialize)]
+struct RecordRef<'a> {
+    uuid: &'a str,
+    #[serde(skip_serializing_if = "is_empty_str")]
+    parent_uuid: &'a str,
+    session_id: &'a str,
+    #[serde(skip_serializing_if = "is_empty_str")]
+    agent_id: &'a str,
+    #[serde(skip_serializing_if = "is_false")]
+    is_sidechain: bool,
+    timestamp: &'a str,
+    r#type: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<&'a Message>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Usage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boundary: Option<&'a BoundaryMeta>,
+    #[serde(skip_serializing_if = "is_empty_slice")]
+    injected_rules: &'a [String],
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock()
         .expect("transcript lock: no code panics while holding it")
+}
+
+/// Appends the unseen non-empty names of `names` to `dst`, keeping first-seen order.
+pub(crate) fn push_rules(dst: &mut Vec<String>, names: &[String]) {
+    for name in names {
+        if !name.is_empty() && !dst.contains(name) {
+            dst.push(name.clone());
+        }
+    }
+}
+
+/// Listing preview of a message: its trimmed text, at most 200 chars.
+pub(crate) fn preview_of(m: &Message) -> String {
+    m.text().trim().chars().take(200).collect()
 }
 
 /// Error returned by [`Store::load`].
@@ -89,130 +143,313 @@ impl StdError for LoadError {
     }
 }
 
-/// Directory of session transcripts.
-#[derive(Debug)]
-pub struct Store {
-    dir: PathBuf,
-    mu: Mutex<()>,
+/// What a resume needs; history before the last compaction boundary is never materialized.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Resumed {
+    /// Messages from the last boundary marker on; every message when there is none.
+    pub messages: Vec<Message>,
+    /// Usage summed over the whole chain.
+    pub usage: Usage,
+    /// Injected TTSR rule names over the whole chain, first-seen order.
+    pub injected_rules: Vec<String>,
+    /// UUID of the last record, `""` for a missing session.
+    pub last_uuid: String,
 }
 
-/// Creates an `Arc<Store>` rooted at `dir` (created lazily on first write).
+/// One main chain in [`Store::list_sessions`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionInfo {
+    /// Session identifier.
+    pub session_id: String,
+    /// Timestamp of the first record, Unix milliseconds.
+    pub created_at_ms: i64,
+    /// Timestamp of the last record, Unix milliseconds.
+    pub updated_at_ms: i64,
+    /// Records in the main chain.
+    pub records: u64,
+    /// Text of the first user message, at most 200 chars.
+    pub preview: String,
+    /// Usage summed over the main chain.
+    pub usage: Usage,
+    /// Source session of the latest fork marker, `""` unless forked.
+    pub parent_session: String,
+}
+
+/// Session transcripts on one backend.
+pub struct Store {
+    backend: Backend,
+}
+
+enum Backend {
+    Jsonl(Arc<JsonlStore>),
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    Sql(SqlStore),
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.backend {
+            Backend::Jsonl(j) => f.debug_tuple("Store").field(j).finish(),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Backend::Sql(s) => f.debug_tuple("Store").field(&s.kind()).finish(),
+        }
+    }
+}
+
+/// Creates an `Arc<Store>` of JSONL files rooted at `dir` (created lazily on first write).
 pub fn new_store(dir: impl Into<PathBuf>) -> Arc<Store> {
     Arc::new(Store::new(dir))
 }
 
+/// Runs blocking file I/O off the async worker threads.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, Error> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| errorf(format!("transcript: load task failed: {e}")))
+}
+
+fn not_found(session_id: &str) -> Error {
+    errorf(format!("transcript: session {session_id:?} not found"))
+}
+
 impl Store {
-    /// Creates a store rooted at `dir`.
+    /// A JSONL store rooted at `dir` (created lazily on first write).
     pub fn new(dir: impl Into<PathBuf>) -> Store {
         Store {
-            dir: dir.into(),
-            mu: Mutex::new(()),
+            backend: Backend::Jsonl(Arc::new(JsonlStore::new(dir))),
         }
     }
 
-    /// `<dir>/<session_id>.jsonl`.
-    pub fn main_path(&self, session_id: &str) -> PathBuf {
-        self.dir.join(format!("{session_id}.jsonl"))
+    /// Opens (creating if missing) an SQLite database at `path`: parent directory `0700`, file
+    /// `0600`, WAL journal.
+    #[cfg(feature = "sqlite")]
+    pub async fn open_sqlite(path: impl AsRef<std::path::Path>) -> Result<Store, Error> {
+        let s = crate::sql::sqlite::SqliteStore::open(path.as_ref()).await?;
+        Ok(Store {
+            backend: Backend::Sql(SqlStore::Sqlite(s)),
+        })
     }
 
-    /// `<dir>/<session_id>/subagents/agent-<agent_id>.jsonl`.
-    pub fn agent_path(&self, session_id: &str, agent_id: &str) -> PathBuf {
-        self.dir
-            .join(session_id)
-            .join("subagents")
-            .join(format!("agent-{agent_id}.jsonl"))
+    /// Uses an existing SQLite pool, creating the transcript tables if missing.
+    #[cfg(feature = "sqlite")]
+    pub async fn from_sqlite_pool(pool: sqlx::SqlitePool) -> Result<Store, Error> {
+        let s = crate::sql::sqlite::SqliteStore::from_pool(pool).await?;
+        Ok(Store {
+            backend: Backend::Sql(SqlStore::Sqlite(s)),
+        })
     }
 
-    /// Appends `recs` to `path` as JSONL, creating parent directories and file lazily.
-    pub fn append(&self, path: &Path, recs: &[Record]) -> Result<(), Error> {
-        if recs.is_empty() {
-            return Ok(());
-        }
-        let _g = lock(&self.mu);
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| Box::new(e) as Error)?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| Box::new(e) as Error)?;
-        let mut w = BufWriter::new(file);
-        for r in recs {
-            serde_json::to_writer(&mut w, r).map_err(|e| Box::new(e) as Error)?;
-            w.write_all(b"\n").map_err(|e| Box::new(e) as Error)?;
-        }
-        w.flush().map_err(|e| Box::new(e) as Error)
+    /// Connects to PostgreSQL with a URL `dsn` and keeps the tables in `schema` (`""` means
+    /// `public`; otherwise `[A-Za-z_][A-Za-z0-9_]*`, at most 63 chars), creating them if
+    /// missing. Errors never echo the DSN.
+    #[cfg(feature = "postgres")]
+    pub async fn open_postgres(dsn: &str, schema: &str) -> Result<Store, Error> {
+        let s = crate::sql::postgres::PgStore::open(dsn, schema).await?;
+        Ok(Store {
+            backend: Backend::Sql(SqlStore::Postgres(s)),
+        })
     }
 
-    /// Loads all records from `path`. A missing file is a fresh session (empty vec).
-    pub fn load(&self, path: &Path) -> Result<Vec<Record>, LoadError> {
-        let fail = |records, err| Err(LoadError { records, err });
-        let file = match fs::File::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return fail(Vec::new(), Box::new(e)),
-        };
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
-        let mut recs = Vec::new();
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            let n = match reader.read_until(b'\n', &mut buf) {
-                Ok(n) => n,
-                Err(e) => return fail(recs, Box::new(e)),
-            };
-            if n == 0 {
-                break;
-            }
-            if buf.len() > MAX_LINE_BYTES {
-                return fail(
-                    recs,
-                    Box::new(MessageError("transcript: line too long".into())),
-                );
-            }
-            while matches!(buf.last(), Some(b'\n' | b'\r')) {
-                buf.pop();
-            }
-            if buf.is_empty() {
-                continue;
-            }
-            match serde_json::from_slice::<Record>(&buf) {
-                Ok(r) => recs.push(r),
-                Err(e) => {
-                    let msg = format!("transcript: corrupt line: {e}");
-                    return fail(Vec::new(), context::wrap(msg, Box::new(e)));
-                }
-            }
-        }
-        Ok(recs)
+    /// Uses an existing PostgreSQL pool; `schema` as for [`Store::open_postgres`].
+    #[cfg(feature = "postgres")]
+    pub async fn from_pg_pool(pool: sqlx::PgPool, schema: &str) -> Result<Store, Error> {
+        let s = crate::sql::postgres::PgStore::from_pool(pool, schema).await?;
+        Ok(Store {
+            backend: Backend::Sql(SqlStore::Postgres(s)),
+        })
     }
 
-    /// Creates a writer for a fresh transcript file.
+    /// Creates a writer for a fresh chain: the main chain for `agent_id == ""`, a subagent
+    /// sidechain otherwise. On an SQL backend the writes go through an ordered background
+    /// queue on the runtime that opened the store; [`Writer::flush`] waits for it.
     pub fn new_writer(self: &Arc<Self>, session_id: &str, agent_id: &str) -> Writer {
-        let (path, is_sidechain) = if agent_id.is_empty() {
-            (self.main_path(session_id), false)
-        } else {
-            (self.agent_path(session_id, agent_id), true)
+        let err = Arc::new(Mutex::new(None));
+        let sink = match &self.backend {
+            Backend::Jsonl(j) => Sink::Jsonl {
+                store: Arc::clone(j),
+                path: j.chain_path(session_id, agent_id),
+            },
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Backend::Sql(s) => Sink::Sql(s.spawn_writer(session_id, agent_id, Arc::clone(&err))),
         };
         Writer {
-            store: Arc::clone(self),
-            path,
+            sink,
             session_id: session_id.to_owned(),
             agent_id: agent_id.to_owned(),
-            is_sidechain,
-            state: Mutex::new(WriterState::default()),
+            is_sidechain: !agent_id.is_empty(),
+            state: Mutex::new(WriterState {
+                preview_sent: !agent_id.is_empty(),
+                ..WriterState::default()
+            }),
+            err,
             now: Box::new(Utc::now),
         }
     }
 
-    /// Creates a writer continuing the main-session file after `last_uuid`.
+    /// Creates a writer continuing the main chain after `last_uuid`.
     pub fn resume_writer(self: &Arc<Self>, session_id: &str, last_uuid: &str) -> Writer {
         let w = self.new_writer(session_id, "");
-        lock(&w.state).last = last_uuid.to_owned();
+        {
+            let mut st = lock(&w.state);
+            last_uuid.clone_into(&mut st.last);
+            // An empty chain (resume of a fresh id) still takes its preview from this writer.
+            st.preview_sent = !last_uuid.is_empty();
+        }
         w
+    }
+
+    /// Appends `recs` unchanged to a chain (`agent_id == ""` for the main chain) as one write.
+    pub async fn append(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        recs: &[Record],
+    ) -> Result<(), Error> {
+        match &self.backend {
+            Backend::Jsonl(j) => j.append(&j.chain_path(session_id, agent_id), recs),
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Backend::Sql(s) => s.append(session_id, agent_id, recs).await,
+        }
+    }
+
+    /// Loads every record of a chain (`agent_id == ""` for the main chain). A missing chain is
+    /// empty.
+    pub async fn load(&self, session_id: &str, agent_id: &str) -> Result<Vec<Record>, LoadError> {
+        match &self.backend {
+            Backend::Jsonl(j) => {
+                let j = Arc::clone(j);
+                let path = j.chain_path(session_id, agent_id);
+                blocking(move || j.load(&path))
+                    .await
+                    .map_err(|err| LoadError {
+                        records: Vec::new(),
+                        err,
+                    })?
+            }
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Backend::Sql(s) => s.load(session_id, agent_id).await,
+        }
+    }
+
+    /// The main chain from its last compaction boundary on, plus whole-chain totals.
+    pub async fn resume(&self, session_id: &str) -> Result<Resumed, Error> {
+        match &self.backend {
+            Backend::Jsonl(j) => {
+                let (j, sid) = (Arc::clone(j), session_id.to_owned());
+                blocking(move || j.resume(&sid)).await?
+            }
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Backend::Sql(s) => s.resume(session_id).await,
+        }
+    }
+
+    /// Subagent ids with a sidechain under `session_id`, sorted.
+    pub async fn agent_ids(&self, session_id: &str) -> Result<Vec<String>, Error> {
+        match &self.backend {
+            Backend::Jsonl(j) => {
+                let (j, sid) = (Arc::clone(j), session_id.to_owned());
+                blocking(move || j.agent_ids(&sid)).await?
+            }
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Backend::Sql(s) => s.agent_ids(session_id).await,
+        }
+    }
+
+    /// Main chains, newest first; `limit == 0` means all.
+    pub async fn list_sessions(&self, limit: usize) -> Result<Vec<SessionInfo>, Error> {
+        match &self.backend {
+            Backend::Jsonl(j) => {
+                let j = Arc::clone(j);
+                blocking(move || j.list(limit)).await?
+            }
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Backend::Sql(s) => s.list(limit).await,
+        }
+    }
+
+    /// Copies the main chain up to and including the message record `at_uuid` (all of it for
+    /// `None`) into the empty session `new_session_id`, closed by a [`TYPE_FORK`] record.
+    /// Sidechains are not copied. Returns the number of records copied.
+    pub async fn fork(
+        &self,
+        session_id: &str,
+        at_uuid: Option<&str>,
+        new_session_id: &str,
+    ) -> Result<usize, Error> {
+        let mut recs = self.load(session_id, "").await.map_err(|e| e.err)?;
+        if recs.is_empty() {
+            return Err(not_found(session_id));
+        }
+        if let Some(u) = at_uuid {
+            let Some(i) = recs.iter().position(|r| r.uuid == u) else {
+                return Err(errorf(format!(
+                    "transcript: record {u:?} not found in session {session_id:?}"
+                )));
+            };
+            let r = &recs[i];
+            if r.r#type != TYPE_MESSAGE || r.message.as_ref().is_none_or(is_boundary_marker) {
+                return Err(errorf(
+                    "transcript: cannot fork at a non-message or compaction-boundary record",
+                ));
+            }
+            recs.truncate(i + 1);
+        }
+        if !self
+            .load(new_session_id, "")
+            .await
+            .map_err(|e| e.err)?
+            .is_empty()
+        {
+            return Err(errorf(format!(
+                "transcript: session {new_session_id:?} already exists"
+            )));
+        }
+        let copied = recs.len();
+        for r in &mut recs {
+            new_session_id.clone_into(&mut r.session_id);
+        }
+        let parent_uuid = recs.last().map(|r| r.uuid.clone()).unwrap_or_default();
+        recs.push(Record {
+            uuid: new_id(),
+            parent_uuid,
+            session_id: new_session_id.to_owned(),
+            timestamp: format_ts(Utc::now()),
+            r#type: TYPE_FORK.into(),
+            parent_session: session_id.to_owned(),
+            ..Record::default()
+        });
+        self.append(new_session_id, "", &recs).await?;
+        Ok(copied)
+    }
+
+    /// Copies the main chain and sidechains of `session_id` from `src`, skipping chains already
+    /// present here. Each chain lands in one write, so a failed import is safe to rerun.
+    /// Returns the number of records copied.
+    pub async fn import_session(&self, src: &Store, session_id: &str) -> Result<usize, Error> {
+        let main = src.load(session_id, "").await.map_err(|e| e.err)?;
+        if main.is_empty() {
+            return Err(not_found(session_id));
+        }
+        let mut copied = self.import_chain(session_id, "", &main).await?;
+        for agent_id in src.agent_ids(session_id).await? {
+            let recs = src.load(session_id, &agent_id).await.map_err(|e| e.err)?;
+            copied += self.import_chain(session_id, &agent_id, &recs).await?;
+        }
+        Ok(copied)
+    }
+
+    async fn import_chain(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        recs: &[Record],
+    ) -> Result<usize, Error> {
+        let present = self.load(session_id, agent_id).await.map_err(|e| e.err)?;
+        if recs.is_empty() || !present.is_empty() {
+            return Ok(0);
+        }
+        self.append(session_id, agent_id, recs).await?;
+        Ok(recs.len())
     }
 }
 
@@ -241,16 +478,10 @@ pub fn last_uuid(recs: &[Record]) -> String {
 /// Returns all unique TTSR rule names recorded across `recs` (in first-seen order), scanning the
 /// entire transcript across compaction boundaries.
 pub fn injected_ttsr_rules(recs: &[Record]) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for r in recs {
-        if r.r#type != TYPE_TTSR_INJECTION {
-            continue;
-        }
-        for name in &r.injected_rules {
-            if !name.is_empty() && seen.insert(name.as_str()) {
-                out.push(name.clone());
-            }
+        if r.r#type == TYPE_TTSR_INJECTION {
+            push_rules(&mut out, &r.injected_rules);
         }
     }
     out
@@ -259,77 +490,201 @@ pub fn injected_ttsr_rules(recs: &[Record]) -> Vec<String> {
 /// First append error observed by a [`Writer`].
 pub type SharedError = Arc<dyn StdError + Send + Sync + 'static>;
 
+pub(crate) fn latch(slot: &Mutex<Option<SharedError>>, e: Error) {
+    let mut g = lock(slot);
+    if g.is_none() {
+        *g = Some(Arc::from(e));
+    }
+}
+
 #[derive(Default)]
 struct WriterState {
     last: String,
-    err: Option<SharedError>,
+    buf: Vec<u8>,
+    file: Option<File>,
+    preview_sent: bool,
 }
 
-/// Appends timestamped, parent-chained records for one session or subagent sidechain.
+enum Sink {
+    Jsonl {
+        store: Arc<JsonlStore>,
+        path: PathBuf,
+    },
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    Sql(tokio::sync::mpsc::UnboundedSender<Op>),
+}
+
+enum Item<'a> {
+    Message(&'a Message, Usage),
+    Boundary(&'a BoundaryMeta),
+    Ttsr(&'a [String]),
+}
+
+/// Appends timestamped, parent-chained records for one session or subagent sidechain. Write
+/// errors never interrupt the caller: the first one is kept for [`Writer::err`] and
+/// [`Writer::flush`].
 pub struct Writer {
-    store: Arc<Store>,
-    path: PathBuf,
+    sink: Sink,
     session_id: String,
     agent_id: String,
     is_sidechain: bool,
     state: Mutex<WriterState>,
+    err: Arc<Mutex<Option<SharedError>>>,
     pub(crate) now: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 }
 
 impl std::fmt::Debug for Writer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Writer")
-            .field("path", &self.path)
             .field("session_id", &self.session_id)
             .field("agent_id", &self.agent_id)
             .finish_non_exhaustive()
     }
 }
 
-fn format_ts(t: DateTime<Utc>) -> String {
+pub(crate) fn format_ts(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::AutoSi, true)
 }
+
+const WRITE_BUF_KEEP: usize = 64 * 1024;
 
 impl Writer {
     /// Returns the first append error, if any.
     pub fn err(&self) -> Option<SharedError> {
-        lock(&self.state).err.clone()
+        lock(&self.err).clone()
     }
 
-    fn write(&self, mut r: Record) {
-        let mut st = lock(&self.state);
-        r.session_id.clone_from(&self.session_id);
-        r.agent_id.clone_from(&self.agent_id);
-        r.is_sidechain = self.is_sidechain;
-        r.uuid = new_id();
-        r.parent_uuid.clone_from(&st.last);
-        r.timestamp = format_ts((self.now)());
-        if let Err(e) = self.store.append(&self.path, std::slice::from_ref(&r)) {
-            if st.err.is_none() {
-                st.err = Some(Arc::from(e));
+    /// Waits until every record handed to this writer is stored, then returns the first append
+    /// error, if any.
+    pub async fn flush(&self) -> Result<(), SharedError> {
+        match &self.sink {
+            Sink::Jsonl { .. } => {}
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Sink::Sql(tx) => {
+                let (done, wait) = tokio::sync::oneshot::channel();
+                if tx.send(Op::Flush(done)).is_err() || wait.await.is_err() {
+                    latch(&self.err, errorf("transcript: writer task stopped"));
+                }
             }
-            return;
         }
-        st.last = r.uuid;
+        self.err().map_or(Ok(()), Err)
+    }
+
+    /// Records `items` as one unit: one write, sharing one timestamp.
+    fn write<'a>(&self, items: impl IntoIterator<Item = Item<'a>>) {
+        let mut guard = lock(&self.state);
+        let st = &mut *guard;
+        let now = (self.now)();
+        let ts = format_ts(now);
+        let mut last = st.last.clone();
+        st.buf.clear();
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
+        let mut rows = Vec::new();
+        let mut encoded = Ok(());
+        for item in items {
+            let uuid = new_id();
+            let mut rec = RecordRef {
+                uuid: &uuid,
+                parent_uuid: &last,
+                session_id: &self.session_id,
+                agent_id: &self.agent_id,
+                is_sidechain: self.is_sidechain,
+                timestamp: &ts,
+                r#type: TYPE_MESSAGE,
+                message: None,
+                usage: None,
+                boundary: None,
+                injected_rules: &[],
+            };
+            match item {
+                Item::Message(m, u) => {
+                    rec.message = Some(m);
+                    rec.usage = (u != Usage::default()).then_some(u);
+                }
+                Item::Boundary(meta) => {
+                    rec.r#type = TYPE_BOUNDARY;
+                    rec.boundary = Some(meta);
+                }
+                Item::Ttsr(names) => {
+                    rec.r#type = TYPE_TTSR_INJECTION;
+                    rec.injected_rules = names;
+                }
+            }
+            match &self.sink {
+                Sink::Jsonl { .. } => {
+                    encoded = serde_json::to_writer(&mut st.buf, &rec);
+                    st.buf.push(b'\n');
+                }
+                #[cfg(any(feature = "sqlite", feature = "postgres"))]
+                Sink::Sql(_) => match serde_json::to_string(&rec) {
+                    Ok(payload) => {
+                        let mut preview = String::new();
+                        if !st.preview_sent
+                            && let Some(m) = rec.message
+                            && m.role == noruma_llm::types::ROLE_USER
+                        {
+                            preview = preview_of(m);
+                            st.preview_sent = !preview.is_empty();
+                        }
+                        rows.push(Row {
+                            boundary: rec.r#type == TYPE_BOUNDARY,
+                            uuid: uuid.clone(),
+                            payload,
+                            ts_ms: now.timestamp_millis(),
+                            usage: rec.usage,
+                            rules: rec.injected_rules.to_vec(),
+                            preview,
+                            parent_session: String::new(),
+                        });
+                    }
+                    Err(e) => encoded = Err(e),
+                },
+            }
+            if encoded.is_err() {
+                break;
+            }
+            last = uuid;
+        }
+        let res = match encoded {
+            Err(e) => Err(Box::new(e) as Error),
+            Ok(()) => match &self.sink {
+                Sink::Jsonl { store, path } => {
+                    let _g = lock(&store.mu);
+                    let file = match st.file.take() {
+                        Some(f) => Ok(f),
+                        None => store.open_for_append(path),
+                    };
+                    file.and_then(|mut f| {
+                        write_unit(path, &mut f, &st.buf)?;
+                        // Kept open only after a whole write; a reopen repairs a torn line.
+                        st.file = Some(f);
+                        Ok(())
+                    })
+                }
+                #[cfg(any(feature = "sqlite", feature = "postgres"))]
+                Sink::Sql(tx) => tx
+                    .send(Op::Rows(rows))
+                    .map_err(|_| errorf("transcript: writer task stopped")),
+            },
+        };
+        st.buf.clear();
+        st.buf.shrink_to(WRITE_BUF_KEEP);
+        match res {
+            Ok(()) => st.last = last,
+            Err(e) => latch(&self.err, e),
+        }
     }
 
     /// Persists a message record with optional non-zero usage.
     pub fn record_message(&self, m: &Message, usage: Usage) {
-        self.write(Record {
-            r#type: TYPE_MESSAGE.into(),
-            message: Some(m.clone()),
-            usage: (usage != Usage::default()).then_some(usage),
-            ..Record::default()
-        });
+        self.write([Item::Message(m, usage)]);
     }
 
-    /// Persists a compaction boundary record.
-    pub fn record_boundary(&self, meta: &BoundaryMeta) {
-        self.write(Record {
-            r#type: TYPE_BOUNDARY.into(),
-            boundary: Some(meta.clone()),
-            ..Record::default()
-        });
+    /// Persists a boundary compaction as one unit: the boundary record, then `snapshot` (the
+    /// working history from the new marker on), so a resume can start from it.
+    pub fn record_compaction(&self, meta: &BoundaryMeta, snapshot: &[Message]) {
+        let msgs = snapshot.iter().map(|m| Item::Message(m, Usage::default()));
+        self.write(std::iter::once(Item::Boundary(meta)).chain(msgs));
     }
 
     /// Persists a TTSR rule-injection audit record.
@@ -337,11 +692,7 @@ impl Writer {
         if rule_names.is_empty() {
             return;
         }
-        self.write(Record {
-            r#type: TYPE_TTSR_INJECTION.into(),
-            injected_rules: rule_names.to_vec(),
-            ..Record::default()
-        });
+        self.write([Item::Ttsr(rule_names)]);
     }
 }
 
@@ -356,7 +707,7 @@ fn hex(b: &[u8]) -> String {
     s
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     let mut b = [0u8; 16];
     match getrandom::fill(&mut b) {
         Ok(()) => hex(&b),
@@ -392,7 +743,7 @@ pub fn session_id_from(ctx: &Ctx) -> String {
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone as _;
-    use noruma_llm::types::user_text;
+    use noruma_llm::types::{ROLE_ASSISTANT, text_block, user_text};
 
     use super::*;
 
@@ -401,16 +752,88 @@ mod tests {
         (new_store(&dir), dir)
     }
 
-    #[test]
-    fn timestamps_are_utc_rfc3339() {
+    #[tokio::test]
+    async fn timestamps_are_utc_rfc3339() {
         let (s, dir) = temp_store("ts");
         let t = Utc.timestamp_opt(1_700_000_000, 120_000_000).unwrap();
         let mut w = s.new_writer("sess", "");
         w.now = Box::new(move || t);
         w.record_message(&user_text("x"), Usage::default());
         assert!(w.err().is_none());
-        let recs = s.load(&s.main_path("sess")).expect("load");
+        let recs = s.load("sess", "").await.expect("load");
         assert_eq!(recs[0].timestamp, "2023-11-14T22:13:20.120Z");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_ref_serializes_like_record() {
+        let msg = Message::new(ROLE_ASSISTANT, vec![text_block("yo")]);
+        let meta = BoundaryMeta {
+            trigger: "auto".into(),
+            pre_tokens: 7,
+            ..BoundaryMeta::default()
+        };
+        let rules = vec!["a".to_owned(), "b".to_owned()];
+        let usage = Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            cache_read_tokens: 3,
+            cache_write_tokens: 4,
+        };
+        let full = Record {
+            uuid: "u".into(),
+            parent_uuid: "p".into(),
+            session_id: "s".into(),
+            agent_id: "a".into(),
+            is_sidechain: true,
+            timestamp: "t".into(),
+            r#type: "x".into(),
+            message: Some(msg.clone()),
+            usage: Some(usage),
+            boundary: Some(meta.clone()),
+            injected_rules: rules.clone(),
+            parent_session: String::new(),
+        };
+        let r = RecordRef {
+            uuid: "u",
+            parent_uuid: "p",
+            session_id: "s",
+            agent_id: "a",
+            is_sidechain: true,
+            timestamp: "t",
+            r#type: "x",
+            message: Some(&msg),
+            usage: Some(usage),
+            boundary: Some(&meta),
+            injected_rules: &rules,
+        };
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            serde_json::to_string(&full).unwrap()
+        );
+        let empty = RecordRef {
+            uuid: "u",
+            parent_uuid: "",
+            session_id: "s",
+            agent_id: "",
+            is_sidechain: false,
+            timestamp: "t",
+            r#type: "x",
+            message: None,
+            usage: None,
+            boundary: None,
+            injected_rules: &[],
+        };
+        let bare = Record {
+            uuid: "u".into(),
+            session_id: "s".into(),
+            timestamp: "t".into(),
+            r#type: "x".into(),
+            ..Record::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&empty).unwrap(),
+            serde_json::to_string(&bare).unwrap()
+        );
     }
 }

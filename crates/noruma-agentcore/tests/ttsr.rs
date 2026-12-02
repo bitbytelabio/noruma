@@ -210,7 +210,7 @@ Don't reach for Box::leak in production code paths; use Arc<str> instead."#,
     // `ttsr_injection` was persisted and restored on `resume()`.
     let (model2, reqs2) = recording_script(vec![text_turn("Mentioning Box::leak again.")]);
     let mut s2 = Session::new(make_opts(model2, RepeatMode::Once, 10));
-    s2.resume(&session_id).unwrap();
+    s2.resume(&session_id).await.unwrap();
     let (kinds2, final2) = run_prompt(&mut s2, "Follow up").await;
     assert_eq!(final2, "Mentioning Box::leak again.");
     assert!(
@@ -225,7 +225,7 @@ Don't reach for Box::leak in production code paths; use Arc<str> instead."#,
         text_turn("Fixed after reset."),
     ]);
     let mut s3 = Session::new(make_opts(model3, RepeatMode::Once, 10));
-    s3.resume(&session_id).unwrap();
+    s3.resume(&session_id).await.unwrap();
     s3.reset();
     let (kinds3, final3) = run_prompt(&mut s3, "Fresh start").await;
     assert!(kinds3.iter().any(|k| k == KIND_TTSR));
@@ -240,7 +240,7 @@ Don't reach for Box::leak in production code paths; use Arc<str> instead."#,
         text_turn("Turn 2 retried cleanly."),
     ]);
     let mut s4 = Session::new(make_opts(model4, RepeatMode::AfterGap, 2));
-    s4.resume(&session_id).unwrap();
+    s4.resume(&session_id).await.unwrap();
     let (k_t0, _) = run_prompt(&mut s4, "p0").await;
     assert!(!k_t0.iter().any(|k| k == KIND_TTSR));
     let (k_t1, _) = run_prompt(&mut s4, "p1").await;
@@ -309,8 +309,7 @@ async fn compaction_reinjects_triggered_ttsr_rule_inside_live_session() {
     let (_, final2) = run_prompt(&mut s, &"z".repeat(40_000)).await;
     assert_eq!(final2, "Still following Arc<str> rule.");
 
-    let sent = reqs.lock().unwrap();
-    let post_compact_req = sent.last().unwrap();
+    let post_compact_req = reqs.lock().unwrap().last().cloned().unwrap();
     assert!(
         post_compact_req
             .messages
@@ -326,7 +325,7 @@ async fn compaction_reinjects_triggered_ttsr_rule_inside_live_session() {
         "triggered TTSR rule must be re-injected behind the compact boundary"
     );
 
-    let recs = store.load(&store.main_path(s.session_id())).unwrap();
+    let recs = store.load(s.session_id(), "").await.unwrap();
     assert_eq!(
         noruma_transcript::injected_ttsr_rules(&recs),
         vec!["no-box-leak"]
@@ -334,6 +333,83 @@ async fn compaction_reinjects_triggered_ttsr_rule_inside_live_session() {
     let boundaries: Vec<_> = recs.iter().filter_map(|r| r.boundary.as_ref()).collect();
     assert_eq!(boundaries.len(), 1);
     assert_eq!(boundaries[0].active_rules, vec!["no-box-leak"]);
+
+    // A resume starts at the compaction unit: the pre-compaction prompt is never reloaded.
+    let (model2, reqs2) = recording_script(vec![text_turn("Resumed.")]);
+    let mut s2 = Session::new(Options {
+        tools: Some(Vec::new()),
+        disable_background_tasks: true,
+        permission_mode: mode::BYPASS.to_owned(),
+        transcript: Some(Arc::clone(&store)),
+        deps: QueryDeps {
+            call_model: Some(model2),
+            ..QueryDeps::default()
+        },
+        ..Options::default()
+    });
+    s2.resume(s.session_id()).await.unwrap();
+    assert!(
+        noruma_llm::boundary::is_boundary_marker(&s2.messages()[0]),
+        "resumed history starts at the boundary marker"
+    );
+    let (_, final3) = run_prompt(&mut s2, "After resume").await;
+    assert_eq!(final3, "Resumed.");
+    let sent2 = reqs2.lock().unwrap();
+    let req = &sent2[0];
+    assert!(
+        req.messages
+            .iter()
+            .any(|m| m.text().contains("CONCISE SUMMARY"))
+    );
+    assert!(
+        !req.messages.iter().any(|m| m.text() == "First prompt"),
+        "pre-compaction history must not be resent"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The SQLite backend persists a prompt (flushed at its end, no explicit flush) and resumes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_transcript_persists_and_resumes() {
+    let root = temp_dir("sqlite");
+    let store = Arc::new(
+        noruma_transcript::Store::open_sqlite(root.join("t.db"))
+            .await
+            .unwrap(),
+    );
+    let opts = |model| Options {
+        tools: Some(Vec::new()),
+        disable_background_tasks: true,
+        permission_mode: mode::BYPASS.to_owned(),
+        transcript: Some(Arc::clone(&store)),
+        deps: QueryDeps {
+            call_model: Some(model),
+            ..QueryDeps::default()
+        },
+        ..Options::default()
+    };
+
+    let (model, _) = recording_script(vec![text_turn("hi there")]);
+    let mut s = Session::new(opts(model));
+    let (_, final1) = run_prompt(&mut s, "hello").await;
+    assert_eq!(final1, "hi there");
+    let sid = s.session_id().to_owned();
+    assert_eq!(store.load(&sid, "").await.unwrap().len(), 2);
+
+    let (model2, reqs2) = recording_script(vec![text_turn("again")]);
+    let mut s2 = Session::new(opts(model2));
+    s2.resume(&sid).await.unwrap();
+    assert_eq!(s2.messages().len(), 2);
+    run_prompt(&mut s2, "more").await;
+    // The request is the date reminder, then the resumed history and the new prompt.
+    let sent: Vec<String> = reqs2.lock().unwrap()[0]
+        .messages
+        .iter()
+        .map(|m| m.text())
+        .filter(|t| !t.starts_with("<system-reminder>"))
+        .collect();
+    assert_eq!(sent, ["hello", "hi there", "more"]);
 
     let _ = fs::remove_dir_all(&root);
 }
