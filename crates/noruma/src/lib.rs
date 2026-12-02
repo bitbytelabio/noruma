@@ -5,6 +5,7 @@ pub use noruma_agentcore as agentcore;
 pub use noruma_auth as auth;
 pub use noruma_autolearn as autolearn;
 pub use noruma_compaction as compaction;
+pub use noruma_dap as dap;
 pub use noruma_harness as harness;
 pub use noruma_hook as hook;
 pub use noruma_llm as llm;

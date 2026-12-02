@@ -25,6 +25,7 @@ noruma-agentcore.workspace = true
 noruma-auth = { workspace = true, default-features = false, optional = true }
 noruma-autolearn.workspace = true
 noruma-compaction.workspace = true
+noruma-dap.workspace = true
 noruma-harness.workspace = true
 noruma-hook.workspace = true
 noruma-llm.workspace = true

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt as _;
 use noruma_agentcore::{Options, Session, run};
 use noruma_compaction::Config as CompactionConfig;
+use noruma_dap::DebugOptions;
 use noruma_harness::QueryDeps;
 use noruma_harness::event::{KIND_RESULT, KIND_TOOL_RESULT, KIND_TOOL_USE};
 use noruma_harness::query::CallModelFn;
@@ -459,6 +460,32 @@ async fn compaction_without_a_provider_crashes_like_go() {
     });
     drain(&mut s, &"x".repeat(8000)).await;
     drain(&mut s, "again").await;
+}
+
+// `Options::debug` adds the Debug tool even when the host passes its own (empty) tool list.
+#[tokio::test]
+async fn debug_options_expose_the_debug_tool() {
+    let call_model = scripted(vec![
+        tool_turn("d1", "Debug", r#"{"action":"sessions"}"#),
+        text_turn("done"),
+    ]);
+    let mut s = Session::new(Options {
+        debug: Some(DebugOptions::default()),
+        ..quiet(call_model)
+    });
+    let mut events = s.prompt(&Ctx::background(), "debug").await;
+    let mut result = None;
+    while let Some(ev) = events.next().await {
+        let ev = ev.unwrap();
+        if ev.kind == KIND_TOOL_RESULT {
+            let b = ev.tool_result.unwrap();
+            let txt: String = b.content.iter().map(|c| c.text.as_str()).collect();
+            result = Some((b.is_error, txt));
+        }
+    }
+    drop(events);
+    s.close().unwrap();
+    assert_eq!(result, Some((false, "No debug sessions.".to_owned())));
 }
 
 /// A test-owned working folder; on drop it kills the background sleep whose pid the model's

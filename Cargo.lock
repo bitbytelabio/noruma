@@ -2248,6 +2248,7 @@ dependencies = [
  "noruma-auth",
  "noruma-autolearn",
  "noruma-compaction",
+ "noruma-dap",
  "noruma-harness",
  "noruma-hook",
  "noruma-llm",
@@ -2274,6 +2275,7 @@ dependencies = [
  "futures",
  "noruma-autolearn",
  "noruma-compaction",
+ "noruma-dap",
  "noruma-harness",
  "noruma-hook",
  "noruma-llm",
@@ -2375,6 +2377,20 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "noruma-dap"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "noruma-llm",
+ "noruma-permission",
+ "noruma-tool",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

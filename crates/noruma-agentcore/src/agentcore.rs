@@ -18,6 +18,7 @@ use noruma_autolearn::{
 };
 use noruma_compaction::compaction::{Compactor as Compaction, Config, PreCompactionContextFn};
 use noruma_compaction::summarizer::provider_summarizer;
+use noruma_dap::{DebugManager, DebugOptions};
 use noruma_harness::Inbox;
 use noruma_harness::event::{
     Event, KIND_RESULT, KIND_TOOL_RESULT, REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS,
@@ -165,6 +166,8 @@ pub struct Options {
     pub todos: Option<Arc<TodoStore>>,
     /// `AskUser`: adds AskUserQuestion.
     pub ask_user: Option<AskUserFunc>,
+    /// `Debug`: adds the Debug tool (DAP client with IDA symbol-map support).
+    pub debug: Option<DebugOptions>,
     /// `SystemReminderFunc`.
     pub system_reminder_func: Option<ReminderFn>,
     /// `MaxTurns`.
@@ -322,6 +325,8 @@ pub struct Session {
     agent_tree: Option<Arc<AgentTree>>,
     /// Messages from other agents.
     inbox: Option<Arc<Inbox>>,
+    /// Owner of the Debug tool's adapter processes.
+    debug: Option<Arc<DebugManager>>,
 }
 
 /// The stream [`Session::prompt`] returns: Go's `iter.Seq2[harness.Event, error]`.
@@ -543,6 +548,13 @@ impl Session {
         if let Some(ask) = &opts.ask_user {
             tools.push(new_ask_user_question(Some(Arc::clone(ask))));
         }
+        let debug = opts
+            .debug
+            .as_ref()
+            .map(|d| DebugManager::new(d.clone(), &opts.working_dir));
+        if let Some(d) = &debug {
+            tools.push(d.tool());
+        }
         // A session id is always needed: it names the background-task folder too.
         let session_id = if opts.session_id.is_empty() {
             new_session_id()
@@ -740,6 +752,7 @@ impl Session {
             link,
             agent_tree,
             inbox,
+            debug,
         }
     }
 
@@ -751,6 +764,9 @@ impl Session {
         }
         if let Some(t) = &self.agent_tree {
             t.shutdown();
+        }
+        if let Some(d) = &self.debug {
+            d.shutdown();
         }
         if let Some(t) = self.tasks.take() {
             t.cleanup();

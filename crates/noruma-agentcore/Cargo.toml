@@ -12,6 +12,7 @@ chrono.workspace = true
 futures.workspace = true
 noruma-autolearn.workspace = true
 noruma-compaction.workspace = true
+noruma-dap.workspace = true
 noruma-harness.workspace = true
 noruma-llm.workspace = true
 noruma-memory.workspace = true

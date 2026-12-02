@@ -47,6 +47,7 @@ noruma-permission = { path = "crates/noruma-permission" }
 noruma-noa = { path = "crates/noruma-noa" }
 noruma-tool = { path = "crates/noruma-tool" }
 noruma-compaction = { path = "crates/noruma-compaction" }
+noruma-dap = { path = "crates/noruma-dap" }
 noruma-transcript = { path = "crates/noruma-transcript", default-features = false }
 noruma-harness = { path = "crates/noruma-harness" }
 noruma-memory = { path = "crates/noruma-memory" }
