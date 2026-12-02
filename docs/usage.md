@@ -131,6 +131,7 @@ cargo run -p noruma --example mini_agent                               # REPL
 cargo run -p noruma --example mini_agent -- "explain Cargo.toml"       # one-shot
 cargo run -p noruma --example mini_agent -- --codex "explain Cargo.toml"
 cargo run -p noruma --example mini_agent -- --yolo "fix the typo in README.md"
+cargo run -p noruma --example mini_agent -- --ida "open /tmp/a.out in IDA"  # + ida-mcp tools
 ```
 
 | Option | Effect |

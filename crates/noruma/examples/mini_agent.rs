@@ -25,6 +25,17 @@
 //! Read-only tools (Read, LS, Glob, Grep) run freely; Write, Edit, Bash, ... ask for
 //! approval unless `--yolo` is given (answer the `[y/N]` prompt with a line). Ctrl-C
 //! cancels the running turn; at the prompt, Ctrl-C, Ctrl-D or `/exit` quits.
+//!
+//! `--ida` adds the IDA Pro tools of [ida-mcp](https://github.com/HexRaysSA/ida-mcp), started as
+//! `ida-mcp stdio --agent=noruma`: `$IDA_MCP` if set (e.g. a venv path), else `ida-mcp` on
+//! `PATH`, else `uvx ida-mcp` (needs uv). The
+//! session then keeps a JSONL transcript in `$NORUMA_HOME/transcripts`, and the
+//! [`mcp_session_meta`] hook sends its path with every `mcp__ida__*` call, so the ida-mcp
+//! dashboard links its trace to the transcript:
+//!
+//! ```sh
+//! cargo run -p noruma --example mini_agent -- --ida "open /bin/ls in IDA and list 5 functions"
+//! ```
 
 use std::io::{self, Write as _};
 use std::mem;
@@ -35,9 +46,16 @@ use futures::StreamExt as _;
 use noruma::agentcore::{Options, Session};
 use noruma::auth::store::{PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX};
 use noruma::auth::{CHECK_MODEL_CODEX, Pool};
+use noruma::harness::HookRunner;
 use noruma::harness::event::{KIND_RESULT, KIND_TEXT, KIND_TOOL_RESULT, KIND_TOOL_USE};
+use noruma::hook::hook::{PRE_TOOL_USE, Registry, mcp_session_meta};
 use noruma::llm::{self, Ctx, FORMAT_ANTHROPIC, FORMAT_OPENAI_CODEX};
+use noruma::mcp::mcp::Client;
+use noruma::mcp::stdio::{StdioConfig, connect_stdio};
 use noruma::permission::{CanUseTool, allowed, denied, mode};
+use noruma::tool::registry::default_tools;
+use noruma::tool::tool::Tool;
+use noruma::transcript::transcript::{Store as TranscriptStore, new_store};
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
@@ -82,6 +100,47 @@ struct Agent {
     cwd: String,
     yolo: bool,
     input: Input,
+    ida: Option<Ida>,
+}
+
+/// A running ida-mcp server and what each session needs to use it.
+struct Ida {
+    /// Owns the server process; the tools call through it.
+    _client: Client,
+    tools: Vec<Tool>,
+    hooks: Arc<dyn HookRunner>,
+    transcript: Arc<TranscriptStore>,
+}
+
+impl Ida {
+    async fn start(home: &std::path::Path) -> Result<Ida, BoxError> {
+        // `IDA_MCP`, else `ida-mcp` on PATH, else `uvx ida-mcp` (the PyPI release).
+        let (command, mut args) = match std::env::var("IDA_MCP") {
+            Ok(cmd) => (cmd, vec![]),
+            Err(_) if on_path("ida-mcp") => ("ida-mcp".to_owned(), vec![]),
+            Err(_) => ("uvx".to_owned(), vec!["ida-mcp".to_owned()]),
+        };
+        args.extend(["stdio".to_owned(), "--agent=noruma".to_owned()]);
+        let client = connect_stdio(
+            &Ctx::background(),
+            StdioConfig {
+                server: "ida".into(),
+                command,
+                args,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let tools = client.tools(&Ctx::background()).await?;
+        let mut hooks = Registry::new();
+        hooks.on(PRE_TOOL_USE, mcp_session_meta("ida", "noruma"));
+        Ok(Ida {
+            _client: client,
+            tools,
+            hooks: Arc::new(hooks),
+            transcript: new_store(home.join("transcripts")),
+        })
+    }
 }
 
 impl Agent {
@@ -105,8 +164,23 @@ impl Agent {
                 Some(approval_prompt(Arc::clone(&self.input))),
             )
         };
+        let (tools, hooks, transcript) = match &self.ida {
+            Some(ida) => {
+                let mut tools = default_tools();
+                tools.extend(ida.tools.iter().cloned());
+                (
+                    Some(tools),
+                    Some(Arc::clone(&ida.hooks)),
+                    Some(Arc::clone(&ida.transcript)),
+                )
+            }
+            None => (None, None, None),
+        };
         Ok(Session::new(Options {
             provider: Some(provider),
+            tools,
+            hooks,
+            transcript,
             system_prompt: vec![SYSTEM.into()],
             working_dir: self.cwd.clone(),
             permission_mode: permission_mode.into(),
@@ -120,11 +194,13 @@ impl Agent {
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
     let mut yolo = false;
+    let mut ida = false;
     let mut chosen = None;
     let mut words = Vec::new();
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
             "--yolo" => yolo = true,
+            "--ida" => ida = true,
             "--claude" => chosen = Some(&BACKENDS[0]),
             "--codex" => chosen = Some(&BACKENDS[1]),
             _ => words.push(arg),
@@ -139,6 +215,11 @@ async fn main() -> Result<(), BoxError> {
         cwd: std::env::current_dir()?.display().to_string(),
         yolo,
         input: read_stdin_lines(),
+        ida: if ida {
+            Some(Ida::start(&home).await?)
+        } else {
+            None
+        },
     };
     let backend = match chosen {
         Some(b) => b,
@@ -334,4 +415,10 @@ fn trunc(s: &str, max: usize) -> String {
         out.push('…');
     }
     out.replace('\n', "⏎")
+}
+
+/// Whether `name` is an executable file in a `PATH` directory.
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
