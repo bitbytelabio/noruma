@@ -62,12 +62,12 @@ impl Pool {
     ) -> Option<noruma_llm::ResolvedKey> {
         let inner = &self.0;
         let store = &inner.store;
-        if store.poll_external_changes() {
+        if store.poll_external_changes().await {
             inner.affinity.clear_memory();
         }
         let now = now_ms();
 
-        let mut rows = store.list(provider).ok()?;
+        let mut rows = store.list(provider).await.ok()?;
         rows.retain(|r| r.disabled_cause.is_none() && !exclude.contains(&r.cred.access));
         if let Some(keys) = inner.affinity.allowed(provider, session_id) {
             rows.retain(|r| {
@@ -84,15 +84,19 @@ impl Pool {
 
         // Warm-pin fast path: keep sticky session on its pinned account without re-ranking
         // when the pin is unblocked, not allowance-spent, and (for Anthropic) used within 1h.
-        let pin_info = inner.affinity.pinned_info(store, provider, session_id, now);
+        let pin_info = inner
+            .affinity
+            .pinned_info(store, provider, session_id, now)
+            .await;
         if let Some(pin) = pin_info
             && let Some(pinned_row) = rows.iter().find(|r| r.id == pin.credential_id)
         {
             let blocked = inner
                 .blocks
                 .blocked_until(store, provider, pinned_row.id, &read_scopes)
+                .await
                 .is_some_and(|u| u > now);
-            let cached = cache::report(store, provider, pinned_row.id, now);
+            let cached = cache::report(store, provider, pinned_row.id, now).await;
             let spent = cached
                 .as_ref()
                 .is_some_and(|u| rank::is_allowance_spent(provider, model, u, now));
@@ -105,7 +109,8 @@ impl Pool {
             {
                 inner
                     .affinity
-                    .set_pin(store, provider, session_id, pinned_row.id, now);
+                    .set_pin(store, provider, session_id, pinned_row.id, now)
+                    .await;
                 return Some(key);
             }
         }
@@ -121,19 +126,21 @@ impl Pool {
             rows.rotate_left(offset);
         }
 
-        let mut candidates: Vec<Candidate> = rows
-            .iter()
-            .enumerate()
-            .map(|(pos, row)| Candidate {
+        let mut candidates: Vec<Candidate> = Vec::with_capacity(rows.len());
+        for (pos, row) in rows.iter().enumerate() {
+            let usage = cache::report(store, provider, row.id, now).await;
+            let blocked_until = inner
+                .blocks
+                .blocked_until(store, provider, row.id, &read_scopes)
+                .await;
+            candidates.push(Candidate {
                 account: Account::from(row),
-                usage: cache::report(store, provider, row.id, now),
+                usage,
                 order_pos: pos as i64,
-                blocked_until: inner
-                    .blocks
-                    .blocked_until(store, provider, row.id, &read_scopes),
+                blocked_until,
                 blocked_scope: None,
-            })
-            .collect();
+            });
+        }
 
         // Only fetch usage & rank when there is more than one candidate.
         if candidates.len() > 1 {
@@ -146,26 +153,24 @@ impl Pool {
                 if let Some(ref report) = candidate.usage {
                     inner
                         .blocks
-                        .heal(store, provider, candidate.account.id, report, now);
+                        .heal(store, provider, candidate.account.id, report, now)
+                        .await;
                     if let Some(reset_opt) =
                         rank::scoped_exhausted_reset_ms(provider, model, report, now)
                     {
                         let until = reset_opt
                             .filter(|&r| r > now)
                             .unwrap_or(now + EXHAUSTED_FALLBACK_BLOCK_MS);
-                        inner.blocks.mark(
-                            store,
-                            candidate.account.id,
-                            provider,
-                            &write_scope,
-                            until,
-                        );
+                        inner
+                            .blocks
+                            .mark(store, candidate.account.id, provider, &write_scope, until)
+                            .await;
                     }
                 }
-                candidate.blocked_until =
-                    inner
-                        .blocks
-                        .blocked_until(store, provider, candidate.account.id, &read_scopes);
+                candidate.blocked_until = inner
+                    .blocks
+                    .blocked_until(store, provider, candidate.account.id, &read_scopes)
+                    .await;
             }
 
             candidates = rank::rank(provider, model, candidates, now);
@@ -185,7 +190,8 @@ impl Pool {
             {
                 inner
                     .affinity
-                    .set_pin(store, provider, session_id, row.id, now);
+                    .set_pin(store, provider, session_id, row.id, now)
+                    .await;
                 return Some(key);
             }
         }
@@ -211,19 +217,16 @@ impl Pool {
         now: i64,
     ) {
         let store = &self.0.store;
-        let ids_to_fetch: Vec<(usize, i64)> = candidates
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, c)| {
-                let id = c.account.id;
-                let has_fresh = cache::fresh_report(store, provider, id, now).is_some();
-                if has_fresh || cache::failed_recently(store, provider, id, now) {
-                    None
-                } else {
-                    Some((idx, id))
-                }
-            })
-            .collect();
+        let mut ids_to_fetch: Vec<(usize, i64)> = Vec::new();
+        for (idx, c) in candidates.iter().enumerate() {
+            let id = c.account.id;
+            let has_fresh = cache::fresh_report(store, provider, id, now)
+                .await
+                .is_some();
+            if !has_fresh && !cache::failed_recently(store, provider, id, now).await {
+                ids_to_fetch.push((idx, id));
+            }
+        }
 
         if ids_to_fetch.is_empty() {
             return;
@@ -236,8 +239,10 @@ impl Pool {
 
         if let Ok(reports) = results {
             for ((idx, id), fetched) in ids_to_fetch.into_iter().zip(reports) {
-                candidates[idx].usage =
-                    fetched.or_else(|| cache::last_good_report(store, provider, id, now));
+                candidates[idx].usage = match fetched {
+                    Some(rep) => Some(rep),
+                    None => cache::last_good_report(store, provider, id, now).await,
+                };
             }
         }
     }
@@ -264,7 +269,8 @@ impl Pool {
         let inner = &self.0;
         let row = inner
             .store
-            .get(credential_id)?
+            .get(credential_id)
+            .await?
             .ok_or_else(|| format!("credential {credential_id} missing"))?;
         if row.disabled_cause.is_some() {
             return Err(row.disabled_cause.unwrap_or_else(|| "disabled".to_owned()));
@@ -313,27 +319,31 @@ impl Pool {
                     credential_id,
                     &report,
                     report.fetched_at_ms,
-                );
+                )
+                .await;
                 Ok(Some(report))
             }
             Ok(Ok(None)) => {
-                cache::mark_failed(&inner.store, provider, credential_id, now);
+                cache::mark_failed(&inner.store, provider, credential_id, now).await;
                 Ok(None)
             }
             Ok(Err(err)) => {
                 tracing::debug!(provider, credential_id, %err, "usage fetch rejected");
-                cache::purge(&inner.store, provider, credential_id);
-                inner.blocks.mark(
-                    &inner.store,
-                    credential_id,
-                    provider,
-                    SCOPE_AUTH,
-                    now + 60_000,
-                );
+                cache::purge(&inner.store, provider, credential_id).await;
+                inner
+                    .blocks
+                    .mark(
+                        &inner.store,
+                        credential_id,
+                        provider,
+                        SCOPE_AUTH,
+                        now + 60_000,
+                    )
+                    .await;
                 Err(err)
             }
             Err(_) => {
-                cache::mark_failed(&inner.store, provider, credential_id, now);
+                cache::mark_failed(&inner.store, provider, credential_id, now).await;
                 Ok(None)
             }
         }

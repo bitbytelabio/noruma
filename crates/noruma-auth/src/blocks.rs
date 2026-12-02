@@ -30,14 +30,14 @@ impl BlockStore {
     }
 
     /// Returns the furthest block deadline across `""`, `"auth"`, and all `scopes`.
-    pub fn blocked_until(
+    pub async fn blocked_until(
         &self,
         store: &Store,
         provider: &str,
         credential_id: i64,
         scopes: &[String],
     ) -> Option<i64> {
-        let rows = store.blocks_load(&provider_key(provider)).ok()?;
+        let rows = store.blocks_load(&provider_key(provider)).await.ok()?;
         let mut best: Option<i64> = None;
         for row in rows.iter().filter(|r| r.credential_id == credential_id) {
             let relevant = row.block_scope.is_empty()
@@ -51,7 +51,7 @@ impl BlockStore {
     }
 
     /// Records a block scope until `until_ms`, keeping the longest deadline.
-    pub fn mark(
+    pub async fn mark(
         &self,
         store: &Store,
         credential_id: i64,
@@ -59,22 +59,28 @@ impl BlockStore {
         scope: &str,
         until_ms: i64,
     ) {
-        let _ = store.blocks_upsert(credential_id, &provider_key(provider), scope, until_ms);
+        let _ = store
+            .blocks_upsert(credential_id, &provider_key(provider), scope, until_ms)
+            .await;
     }
 
     /// Clears the `"auth"` block for `credential_id` (e.g. after a successful refresh).
-    pub fn clear_auth(&self, store: &Store, credential_id: i64, provider: &str) {
-        let _ = store.blocks_delete_scope(credential_id, &provider_key(provider), SCOPE_AUTH);
+    pub async fn clear_auth(&self, store: &Store, credential_id: i64, provider: &str) {
+        let _ = store
+            .blocks_delete_scope(credential_id, &provider_key(provider), SCOPE_AUTH)
+            .await;
     }
 
     /// Clears all blocks for `credential_id` (e.g. after a fresh interactive re-login).
-    pub fn clear_all(&self, store: &Store, credential_id: i64, provider: &str) {
-        let _ = store.blocks_delete_for_credential(credential_id, &provider_key(provider));
+    pub async fn clear_all(&self, store: &Store, credential_id: i64, provider: &str) {
+        let _ = store
+            .blocks_delete_for_credential(credential_id, &provider_key(provider))
+            .await;
     }
 
     /// Clears scopes a fresh usage report (≤ 5 min old) proves healthy, never within
     /// [`PROBE_AFTER_MS`] of a mark, and never heals `"auth"` or `"model-policy:*"`.
-    pub fn heal(
+    pub async fn heal(
         &self,
         store: &Store,
         provider: &str,
@@ -85,7 +91,7 @@ impl BlockStore {
         if now - report.fetched_at_ms > HEAL_WINDOW_MS {
             return;
         }
-        let Ok(rows) = store.blocks_load(&provider_key(provider)) else {
+        let Ok(rows) = store.blocks_load(&provider_key(provider)).await else {
             return;
         };
         let eval_time = now.min(report.fetched_at_ms);
@@ -99,7 +105,9 @@ impl BlockStore {
                 continue;
             }
             if scope_proven_healthy(provider, report, scope, now) {
-                let _ = store.blocks_delete_scope(credential_id, &provider_key(provider), scope);
+                let _ = store
+                    .blocks_delete_scope(credential_id, &provider_key(provider), scope)
+                    .await;
             }
         }
     }

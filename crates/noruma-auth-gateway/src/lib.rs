@@ -4,6 +4,7 @@
 pub mod cli;
 pub mod clients;
 pub mod codec;
+pub mod config;
 pub mod error;
 pub mod models;
 pub mod server;
@@ -11,5 +12,6 @@ pub mod session;
 pub mod token;
 
 pub use clients::{ClientConfig, ClientScope, ClientTable, parse_clients_json};
+pub use config::GatewayConfig;
 pub use models::{MODELS, ModelCatalog, ModelEntry, ModelListRow};
 pub use server::{GatewayState, build_router};

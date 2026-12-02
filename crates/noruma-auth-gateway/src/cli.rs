@@ -6,14 +6,15 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use noruma_auth::Pool;
 use noruma_auth::oauth::LoginMode;
 use noruma_auth::store::{PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX, now_ms};
 use noruma_auth::usage::LimitUnit;
+use noruma_auth::{DatabaseConfig, DbBackend, Pool, PoolOptions};
 use noruma_llm::noruma_home;
 use serde_json::json;
 
 use crate::clients::ClientTable;
+use crate::config::GatewayConfig;
 use crate::models::ModelCatalog;
 use crate::server::{GatewayState, build_router};
 use crate::token;
@@ -22,8 +23,54 @@ use crate::token;
 #[derive(Debug, Parser)]
 #[command(name = "noruma-auth-gateway", version, about)]
 pub struct Cli {
+    #[command(flatten)]
+    pub db: DbArgs,
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// Global database backend overrides (take precedence over env and `$NORUMA_HOME/gateway.toml`).
+#[derive(Clone, Debug, Default, Args)]
+pub struct DbArgs {
+    /// Database backend (`sqlite` or `postgres`).
+    #[arg(long, global = true, value_enum)]
+    pub db_backend: Option<DbBackendArg>,
+    /// Database connection URL or libpq DSN.
+    #[arg(long, global = true)]
+    pub db_url: Option<String>,
+    /// SQLite database file path (relative paths resolve against `$NORUMA_HOME`).
+    #[arg(long, global = true)]
+    pub db_path: Option<PathBuf>,
+    /// PostgreSQL schema name (default: `public`).
+    #[arg(long, global = true)]
+    pub db_schema: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum DbBackendArg {
+    Sqlite,
+    Postgres,
+}
+
+impl From<DbBackendArg> for DbBackend {
+    fn from(arg: DbBackendArg) -> Self {
+        match arg {
+            DbBackendArg::Sqlite => DbBackend::Sqlite,
+            DbBackendArg::Postgres => DbBackend::Postgres,
+        }
+    }
+}
+
+impl DbArgs {
+    fn to_overlay(&self) -> DatabaseConfig {
+        DatabaseConfig {
+            backend: self.db_backend.map(DbBackend::from),
+            url: self.db_url.clone(),
+            path: self.db_path.clone(),
+            schema: self.db_schema.clone(),
+            ..DatabaseConfig::default()
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -179,7 +226,16 @@ pub async fn run(cli: Cli) -> ExitCode {
     }
 }
 
+async fn open_context(db_args: &DbArgs) -> Result<(PathBuf, GatewayConfig, Pool), String> {
+    let home = noruma_home();
+    let cfg = GatewayConfig::load(&home)?;
+    let db_cfg = cfg.resolve_database(&db_args.to_overlay())?;
+    let pool = Pool::open_with_config(&home, &db_cfg, PoolOptions::default()).await?;
+    Ok((home, cfg, pool))
+}
+
 async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
+    let db_args = cli.db;
     match cli.command {
         Command::Clients(args) => {
             match args.command {
@@ -207,7 +263,7 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
             if args.device && matches!(args.provider, ProviderArg::Anthropic) {
                 return Err("--device is only supported for openai-codex".to_owned());
             }
-            let pool = Pool::open(&noruma_home())?;
+            let (_, _, pool) = open_context(&db_args).await?;
             let mode = if args.device {
                 LoginMode::Device
             } else {
@@ -221,8 +277,10 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Logout(args) => {
-            let pool = Pool::open(&noruma_home())?;
-            let removed = pool.remove(Some(args.provider.as_str()), &args.target)?;
+            let (_, _, pool) = open_context(&db_args).await?;
+            let removed = pool
+                .remove(Some(args.provider.as_str()), &args.target)
+                .await?;
             if removed {
                 println!(
                     "Removed {} credential {}",
@@ -239,8 +297,10 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
             }
         }
         Command::Accounts(args) => {
-            let pool = Pool::open(&noruma_home())?;
-            let accounts = pool.accounts(args.provider.map(ProviderArg::as_str))?;
+            let (_, _, pool) = open_context(&db_args).await?;
+            let accounts = pool
+                .accounts(args.provider.map(ProviderArg::as_str))
+                .await?;
             if args.json {
                 println!(
                     "{}",
@@ -271,7 +331,7 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Usage(args) => {
-            let pool = Pool::open(&noruma_home())?;
+            let (_, _, pool) = open_context(&db_args).await?;
             let rows = pool
                 .usage(args.provider.map(ProviderArg::as_str), args.refresh)
                 .await?;
@@ -322,7 +382,7 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Check(args) => {
-            let pool = Pool::open(&noruma_home())?;
+            let (_, _, pool) = open_context(&db_args).await?;
             let rows = pool.check(args.strict).await?;
             let any_failed = rows.iter().any(|r| !r.ok);
             if args.json {
@@ -355,10 +415,9 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
             }
         }
         Command::Status(args) => {
-            let home = noruma_home();
-            let pool = Pool::open(&home)?;
-            let catalog = ModelCatalog::load(&home);
-            let accounts = pool.accounts(None)?;
+            let (home, cfg, pool) = open_context(&db_args).await?;
+            let catalog = ModelCatalog::from_config(&cfg);
+            let accounts = pool.accounts(None).await?;
             let active = accounts
                 .iter()
                 .filter(|a| a.disabled_cause.is_none())
@@ -366,10 +425,11 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
             let disabled = accounts.len() - active;
             let token_exists = token::token_path(&home).exists();
             if args.json {
-                let out = json!({
+                let mut out = json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "home": home,
-                    "dbPath": pool.db_path(),
+                    "dbBackend": pool.backend().as_str(),
+                    "dbTarget": pool.db_display(),
                     "tokenPresent": token_exists,
                     "accounts": {
                         "total": accounts.len(),
@@ -378,11 +438,15 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
                     },
                     "configuredModels": catalog.all().len(),
                 });
+                if let Some(path) = pool.db_path() {
+                    out["dbPath"] = json!(path);
+                }
                 println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
             } else {
                 println!("noruma-auth-gateway {}", env!("CARGO_PKG_VERSION"));
                 println!("  home:      {}", home.display());
-                println!("  db:        {}", pool.db_path().display());
+                println!("  backend:   {}", pool.backend());
+                println!("  db:        {}", pool.db_display());
                 println!(
                     "  token:     {}",
                     if token_exists {
@@ -397,21 +461,21 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Command::ImportOmp(args) => {
-            let pool = Pool::open(&noruma_home())?;
-            let (path, count) = import_omp_with_fallback(&pool, args.db.as_deref())?;
+            let (_, _, pool) = open_context(&db_args).await?;
+            let (path, count) = import_omp_with_fallback(&pool, args.db.as_deref()).await?;
             println!("Imported {count} credential(s) from {}", path.display());
             Ok(ExitCode::SUCCESS)
         }
-        Command::Serve(args) => serve(args).await,
+        Command::Serve(args) => serve(args, &db_args).await,
     }
 }
 
-fn import_omp_with_fallback(
+async fn import_omp_with_fallback(
     pool: &Pool,
     explicit: Option<&Path>,
 ) -> Result<(PathBuf, usize), String> {
     if let Some(p) = explicit {
-        let count = pool.import_omp(p)?;
+        let count = pool.import_omp(p).await?;
         return Ok((p.to_path_buf(), count));
     }
     let home = dirs::home_dir()
@@ -425,7 +489,7 @@ fn import_omp_with_fallback(
         if !path.exists() {
             continue;
         }
-        match pool.import_omp(&path) {
+        match pool.import_omp(&path).await {
             Ok(count) => return Ok((path, count)),
             Err(err) => last_err = err,
         }
@@ -442,10 +506,9 @@ fn import_omp_with_fallback(
     }
 }
 
-async fn serve(args: ServeArgs) -> Result<ExitCode, String> {
-    let home = noruma_home();
-    let pool = Pool::open(&home)?;
-    let catalog = ModelCatalog::load(&home);
+async fn serve(args: ServeArgs, db_args: &DbArgs) -> Result<ExitCode, String> {
+    let (home, cfg, pool) = open_context(db_args).await?;
+    let catalog = ModelCatalog::from_config(&cfg);
 
     let gateway_token = if args.no_auth {
         None

@@ -368,10 +368,10 @@ mod tests {
         assert_eq!(parsed[0].name, "ci");
     }
 
-    #[test]
-    fn reload_error_installs_empty_table_and_in_flight_arc_retains_lease() {
+    #[tokio::test]
+    async fn reload_error_installs_empty_table_and_in_flight_arc_retains_lease() {
         let dir = std::env::temp_dir().join(format!("noruma-gw-clients-{}", Uuid::new_v4()));
-        let pool = Pool::open(&dir).expect("pool");
+        let pool = Pool::open(&dir).await.expect("pool");
         let table = ClientTable::new(pool.clone(), &["gw-master".to_owned()]);
         let digest = sha256_hex("client-1");
         let json = format!(

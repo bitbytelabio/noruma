@@ -1,5 +1,7 @@
 //! Refresh single-flight (8 concurrent resolves -> 1 token call), definitive disable, and transient block.
 
+#![cfg(feature = "sqlite")]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -72,7 +74,7 @@ async fn spawn_mock(mock: Arc<Mock>) -> String {
     format!("http://{addr}")
 }
 
-fn pool_at(base: &str, name: &str) -> Pool {
+async fn pool_at(base: &str, name: &str) -> Pool {
     let dir = std::env::temp_dir().join(format!(
         "noruma-auth-refresh-{name}-{}-{}",
         std::process::id(),
@@ -87,6 +89,7 @@ fn pool_at(base: &str, name: &str) -> Pool {
             codex_backend_base: base.to_owned(),
         },
     )
+    .await
     .expect("open pool")
 }
 
@@ -97,7 +100,7 @@ async fn eight_concurrent_resolves_refresh_expired_credential_once() {
         refreshes: AtomicUsize::new(0),
     });
     let base = spawn_mock(Arc::clone(&mock)).await;
-    let pool = pool_at(&base, "single-flight-8");
+    let pool = pool_at(&base, "single-flight-8").await;
     pool.store()
         .upsert(
             "openai-codex",
@@ -110,6 +113,7 @@ async fn eight_concurrent_resolves_refresh_expired_credential_once() {
                 ..Default::default()
             },
         )
+        .await
         .expect("upsert");
 
     let futs = (0..8).map(|i| {
@@ -133,7 +137,7 @@ async fn invalid_grant_disables_credential_row() {
         refreshes: AtomicUsize::new(0),
     });
     let base = spawn_mock(Arc::clone(&mock)).await;
-    let pool = pool_at(&base, "invalid-grant");
+    let pool = pool_at(&base, "invalid-grant").await;
     let id = pool
         .store()
         .upsert(
@@ -147,6 +151,7 @@ async fn invalid_grant_disables_credential_row() {
                 ..Default::default()
             },
         )
+        .await
         .expect("upsert");
 
     let resolved = pool
@@ -154,7 +159,7 @@ async fn invalid_grant_disables_credential_row() {
         .await;
     assert!(resolved.is_none());
 
-    let row = pool.store().get(id).unwrap().unwrap();
+    let row = pool.store().get(id).await.unwrap().unwrap();
     let cause = row.disabled_cause.expect("row must be disabled");
     assert!(cause.starts_with("refresh: "), "cause: {cause}");
     assert!(cause.contains("invalid_grant"));
@@ -167,7 +172,7 @@ async fn transient_refresh_error_blocks_auth_five_minutes_without_disabling() {
         refreshes: AtomicUsize::new(0),
     });
     let base = spawn_mock(Arc::clone(&mock)).await;
-    let pool = pool_at(&base, "transient");
+    let pool = pool_at(&base, "transient").await;
     let id = pool
         .store()
         .upsert(
@@ -181,6 +186,7 @@ async fn transient_refresh_error_blocks_auth_five_minutes_without_disabling() {
                 ..Default::default()
             },
         )
+        .await
         .expect("upsert");
 
     let before = noruma_auth::store::now_ms();
@@ -190,11 +196,12 @@ async fn transient_refresh_error_blocks_auth_five_minutes_without_disabling() {
             .is_none()
     );
 
-    let row = pool.store().get(id).unwrap().unwrap();
+    let row = pool.store().get(id).await.unwrap().unwrap();
     assert!(row.disabled_cause.is_none(), "transient must not disable");
     let blocks = pool
         .store()
         .blocks_load(&provider_key("openai-codex"))
+        .await
         .unwrap();
     let auth_block = blocks
         .iter()

@@ -216,6 +216,7 @@ async fn spawn_gateway(seed_two_anthropic: bool) -> TestEnv {
             codex_backend_base: upstream_base.clone(),
         },
     )
+    .await
     .expect("open pool");
 
     let far_future = now_ms() + 86_400_000;
@@ -232,6 +233,7 @@ async fn spawn_gateway(seed_two_anthropic: bool) -> TestEnv {
                 ..Default::default()
             },
         )
+        .await
         .expect("seed anthropic a");
 
     if seed_two_anthropic {
@@ -248,6 +250,7 @@ async fn spawn_gateway(seed_two_anthropic: bool) -> TestEnv {
                     ..Default::default()
                 },
             )
+            .await
             .expect("seed anthropic b");
     }
 
@@ -265,6 +268,7 @@ async fn spawn_gateway(seed_two_anthropic: bool) -> TestEnv {
                 org_name: Some("pro".into()),
             },
         )
+        .await
         .expect("seed codex");
 
     let gateway_token = "gw-master-secret-token".to_owned();

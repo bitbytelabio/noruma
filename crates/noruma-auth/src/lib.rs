@@ -1,12 +1,13 @@
 //! Multi-account OAuth pool for Claude Code Max and OpenAI Codex.
 //!
-//! One [`Pool`] owns a SQLite credential store, a single-flight refresher, per-credential
-//! block scopes, usage caching, and session affinity. It implements
+//! One [`Pool`] owns an async SQLx credential store (SQLite or PostgreSQL), a single-flight
+//! refresher, per-credential block scopes, usage caching, and session affinity. It implements
 //! [`noruma_llm::CredentialResolver`], so providers built with [`Pool::provider`] rotate
 //! accounts transparently.
 
 pub mod affinity;
 pub mod blocks;
+pub mod config;
 pub mod oauth;
 pub mod rank;
 pub mod refresh;
@@ -33,10 +34,11 @@ use crate::affinity::{Affinity, Lease};
 use crate::blocks::BlockStore;
 use crate::oauth::LoginMode;
 use crate::refresh::Refresher;
-use crate::store::{Account, PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX, Store, now_ms};
+use crate::store::{Account, PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX, now_ms};
 use crate::usage::{UsageReport, cache};
 
-pub use crate::store::OAuthCredential;
+pub use crate::config::{DatabaseConfig, DbBackend};
+pub use crate::store::{OAuthCredential, Store};
 
 /// Default model used by `Pool::check(strict=true)` for Anthropic credentials.
 pub const CHECK_MODEL_ANTHROPIC: &str = "claude-haiku-4-5";
@@ -105,21 +107,35 @@ pub struct CheckRow {
 }
 
 impl Pool {
-    /// Opens (or creates) the pool under `home` with default endpoints.
-    pub fn open(home: &Path) -> Result<Pool, String> {
-        Pool::open_with(home, PoolOptions::default())
+    /// Opens (or creates) the default SQLite pool under `home` with default endpoints.
+    pub async fn open(home: &Path) -> Result<Pool, String> {
+        Pool::open_with(home, PoolOptions::default()).await
     }
 
-    /// Opens (or creates) the pool under `home` with explicit endpoints.
-    pub fn open_with(home: &Path, opts: PoolOptions) -> Result<Pool, String> {
-        let store = Store::open(home)?;
+    /// Opens (or creates) the default SQLite pool under `home` with explicit endpoints.
+    pub async fn open_with(home: &Path, opts: PoolOptions) -> Result<Pool, String> {
+        Pool::open_with_config(home, &DatabaseConfig::sqlite_in_home(home), opts).await
+    }
+
+    /// Connects a pool using an explicit [`DatabaseConfig`] (SQLite or PostgreSQL).
+    pub async fn open_with_config(
+        home: &Path,
+        db: &DatabaseConfig,
+        opts: PoolOptions,
+    ) -> Result<Pool, String> {
+        let store = Store::connect(db, home).await?;
+        Pool::from_store(home.to_path_buf(), store, opts)
+    }
+
+    /// Wraps an already-connected [`Store`] (e.g. built from Fujin's shared `PgPool`).
+    pub fn from_store(home: PathBuf, store: Store, opts: PoolOptions) -> Result<Pool, String> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .user_agent(format!("noruma/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| format!("build http client: {e}"))?;
         Ok(Pool(Arc::new(Inner {
-            home: home.to_path_buf(),
+            home,
             store,
             blocks: BlockStore::new(),
             refresher: Refresher::new(),
@@ -183,30 +199,36 @@ impl Pool {
             },
             other => return Err(format!("unknown provider: {other}")),
         };
-        let id = inner.store.upsert(provider, &cred)?;
-        inner.blocks.clear_all(&inner.store, id, provider);
-        cache::invalidate(&inner.store, provider, id);
+        let id = inner.store.upsert(provider, &cred).await?;
+        inner.blocks.clear_all(&inner.store, id, provider).await;
+        cache::invalidate(&inner.store, provider, id).await;
         let row = inner
             .store
-            .get(id)?
+            .get(id)
+            .await?
             .ok_or_else(|| format!("credential {id} vanished after upsert"))?;
         Ok(Account::from(&row))
     }
 
     /// Lists accounts, redacted of tokens.
-    pub fn accounts(&self, provider: Option<&str>) -> Result<Vec<Account>, String> {
+    pub async fn accounts(&self, provider: Option<&str>) -> Result<Vec<Account>, String> {
         let rows = match provider {
-            Some(provider) => self.0.store.list(provider)?,
-            None => self.0.store.list_all()?,
+            Some(provider) => self.0.store.list(provider).await?,
+            None => self.0.store.list_all().await?,
         };
         Ok(rows.iter().map(Account::from).collect())
     }
 
     /// Removes an account by identity key or numeric id.
-    pub fn remove(&self, provider: Option<&str>, identity_or_id: &str) -> Result<bool, String> {
+    pub async fn remove(
+        &self,
+        provider: Option<&str>,
+        identity_or_id: &str,
+    ) -> Result<bool, String> {
         self.0
             .store
             .remove_by_identity_or_id(provider, identity_or_id)
+            .await
     }
 
     /// Fetches usage for every enabled account (in parallel), honoring the 5-minute TTL unless `force`.
@@ -216,8 +238,8 @@ impl Pool {
         force: bool,
     ) -> Result<Vec<(Account, Option<UsageReport>)>, String> {
         let rows: Vec<_> = match provider {
-            Some(provider) => self.0.store.list(provider)?,
-            None => self.0.store.list_all()?,
+            Some(provider) => self.0.store.list(provider).await?,
+            None => self.0.store.list_all().await?,
         }
         .into_iter()
         .filter(|r| r.disabled_cause.is_none())
@@ -227,19 +249,25 @@ impl Pool {
             let account = Account::from(&row);
             let now = now_ms();
             let report = if force {
-                self.fetch_usage(&row.provider, row.id)
-                    .await
-                    .or_else(|| cache::last_good_report(&self.0.store, &row.provider, row.id, now))
+                match self.fetch_usage(&row.provider, row.id).await {
+                    Some(rep) => Some(rep),
+                    None => {
+                        cache::last_good_report(&self.0.store, &row.provider, row.id, now).await
+                    }
+                }
             } else if let Some(fresh) =
-                cache::fresh_report(&self.0.store, &row.provider, row.id, now)
+                cache::fresh_report(&self.0.store, &row.provider, row.id, now).await
             {
                 Some(fresh)
-            } else if cache::failed_recently(&self.0.store, &row.provider, row.id, now) {
-                cache::last_good_report(&self.0.store, &row.provider, row.id, now)
+            } else if cache::failed_recently(&self.0.store, &row.provider, row.id, now).await {
+                cache::last_good_report(&self.0.store, &row.provider, row.id, now).await
             } else {
-                self.fetch_usage(&row.provider, row.id)
-                    .await
-                    .or_else(|| cache::last_good_report(&self.0.store, &row.provider, row.id, now))
+                match self.fetch_usage(&row.provider, row.id).await {
+                    Some(rep) => Some(rep),
+                    None => {
+                        cache::last_good_report(&self.0.store, &row.provider, row.id, now).await
+                    }
+                }
             };
             (account, report)
         });
@@ -249,7 +277,7 @@ impl Pool {
     /// Checks every account sequentially: token refresh + usage reachability, plus a 16-token
     /// completion pinned specifically to that credential when `strict` is true.
     pub async fn check(&self, strict: bool) -> Result<Vec<CheckRow>, String> {
-        let rows = self.0.store.list_all()?;
+        let rows = self.0.store.list_all().await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let account = Account::from(&row);
@@ -335,9 +363,9 @@ impl Pool {
             .map_err(|e| e.to_string())
     }
 
-    /// Imports credentials from an omp SQLite database.
-    pub fn import_omp(&self, omp_db_path: &Path) -> Result<usize, String> {
-        self.0.store.import_omp(omp_db_path)
+    /// Imports credentials from an omp SQLite database into this pool's backing store.
+    pub async fn import_omp(&self, omp_db_path: &Path) -> Result<usize, String> {
+        self.0.store.import_omp(omp_db_path).await
     }
 
     /// Builds a provider that resolves credentials through this pool.
@@ -361,8 +389,18 @@ impl Pool {
         })
     }
 
-    /// Path of the SQLite database backing this pool.
-    pub fn db_path(&self) -> PathBuf {
-        self.0.store.db_path().to_path_buf()
+    /// Active database backend engine (`sqlite` or `postgres`).
+    pub fn backend(&self) -> DbBackend {
+        self.0.store.backend()
+    }
+
+    /// Filesystem path of the SQLite database backing this pool, if any.
+    pub fn db_path(&self) -> Option<PathBuf> {
+        self.0.store.db_path().map(Path::to_path_buf)
+    }
+
+    /// Log-safe display string for the database target (path or redacted DSN).
+    pub fn db_display(&self) -> &str {
+        self.0.store.display_target()
     }
 }

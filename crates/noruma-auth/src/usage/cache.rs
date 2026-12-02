@@ -40,65 +40,90 @@ fn jitter() -> f64 {
 }
 
 /// Returns the fresh cached report (within its 5-minute ±25% TTL), or `None` if expired.
-pub fn fresh_report(store: &Store, provider: &str, id: i64, now: i64) -> Option<UsageReport> {
+pub async fn fresh_report(store: &Store, provider: &str, id: i64, now: i64) -> Option<UsageReport> {
     store
         .cache_get(&report_key(provider, id), now)
+        .await
         .and_then(|raw| serde_json::from_str::<UsageReport>(&raw).ok())
 }
 
 /// Returns the 24-hour last-good fallback report, if any.
-pub fn last_good_report(store: &Store, provider: &str, id: i64, now: i64) -> Option<UsageReport> {
+pub async fn last_good_report(
+    store: &Store,
+    provider: &str,
+    id: i64,
+    now: i64,
+) -> Option<UsageReport> {
     store
         .cache_get(&last_good_key(provider, id), now)
+        .await
         .and_then(|raw| serde_json::from_str::<UsageReport>(&raw).ok())
 }
 
 /// Returns the fresh cached report if available, otherwise falls back to the 24h last-good report.
-pub fn report(store: &Store, provider: &str, id: i64, now: i64) -> Option<UsageReport> {
-    fresh_report(store, provider, id, now).or_else(|| last_good_report(store, provider, id, now))
+pub async fn report(store: &Store, provider: &str, id: i64, now: i64) -> Option<UsageReport> {
+    match fresh_report(store, provider, id, now).await {
+        Some(rep) => Some(rep),
+        None => last_good_report(store, provider, id, now).await,
+    }
 }
 
 /// Stores a fetched report under the jittered 5-minute TTL and as 24-hour last-good.
-pub fn put(store: &Store, provider: &str, id: i64, report: &UsageReport, now: i64) {
+pub async fn put(store: &Store, provider: &str, id: i64, report: &UsageReport, now: i64) {
     let Ok(json) = serde_json::to_string(report) else {
         return;
     };
     let ttl = (REPORT_TTL_MS as f64 * jitter()) as i64;
-    store.cache_set(&report_key(provider, id), &json, now + ttl);
-    store.cache_set(&last_good_key(provider, id), &json, now + LAST_GOOD_TTL_MS);
+    store
+        .cache_set(&report_key(provider, id), &json, now + ttl)
+        .await;
+    store
+        .cache_set(&last_good_key(provider, id), &json, now + LAST_GOOD_TTL_MS)
+        .await;
 }
 
 /// Removes the fresh report, forcing the next lookup to refetch.
-pub fn invalidate(store: &Store, provider: &str, id: i64) {
-    store.cache_delete(&report_key(provider, id));
+pub async fn invalidate(store: &Store, provider: &str, id: i64) {
+    store.cache_delete(&report_key(provider, id)).await;
 }
 
 /// Purges both fresh and last-good cached reports (called on 401/403 auth rejection).
-pub fn purge(store: &Store, provider: &str, id: i64) {
-    store.cache_delete(&report_key(provider, id));
-    store.cache_delete(&last_good_key(provider, id));
+pub async fn purge(store: &Store, provider: &str, id: i64) {
+    store.cache_delete(&report_key(provider, id)).await;
+    store.cache_delete(&last_good_key(provider, id)).await;
 }
 
 /// True when a soft failure happened within the provider's cooldown.
-pub fn failed_recently(store: &Store, provider: &str, id: i64, now: i64) -> bool {
-    store.cache_get(&failure_key(provider, id), now).is_some()
+pub async fn failed_recently(store: &Store, provider: &str, id: i64, now: i64) -> bool {
+    store
+        .cache_get(&failure_key(provider, id), now)
+        .await
+        .is_some()
 }
 
 /// Records a soft failure for the provider's cooldown window (60s Claude / 10s Codex).
-pub fn mark_failed(store: &Store, provider: &str, id: i64, now: i64) {
+pub async fn mark_failed(store: &Store, provider: &str, id: i64, now: i64) {
     let cooldown = if provider == crate::store::PROVIDER_ANTHROPIC {
         super::claude::FAILURE_BACKOFF_MS
     } else {
         super::codex::FAILURE_BACKOFF_MS
     };
-    store.cache_set(&failure_key(provider, id), "1", now + cooldown);
+    store
+        .cache_set(&failure_key(provider, id), "1", now + cooldown)
+        .await;
 }
 
 /// Merges header-derived limits directly into the cached report by limit id without extending
 /// or invalidating the fresh cache TTL.
 ///
 /// Throttled to at most once per 60 seconds per credential unless an incoming limit is `Exhausted`.
-pub fn ingest_headers(store: &Store, provider: &str, id: i64, limits: &[UsageLimit], now: i64) {
+pub async fn ingest_headers(
+    store: &Store,
+    provider: &str,
+    id: i64,
+    limits: &[UsageLimit],
+    now: i64,
+) {
     if limits.is_empty() {
         return;
     }
@@ -106,13 +131,18 @@ pub fn ingest_headers(store: &Store, provider: &str, id: i64, limits: &[UsageLim
     if !exhausted
         && store
             .cache_get(&header_stamp_key(provider, id), now)
+            .await
             .is_some()
     {
         return;
     }
 
-    let fresh_entry = store.cache_get_with_expiry(&report_key(provider, id), now);
-    let last_good_entry = store.cache_get_with_expiry(&last_good_key(provider, id), now);
+    let fresh_entry = store
+        .cache_get_with_expiry(&report_key(provider, id), now)
+        .await;
+    let last_good_entry = store
+        .cache_get_with_expiry(&last_good_key(provider, id), now)
+        .await;
 
     let (mut base_report, fresh_exp) = if let Some((raw, exp)) = fresh_entry
         && let Ok(r) = serde_json::from_str::<UsageReport>(&raw)
@@ -142,14 +172,18 @@ pub fn ingest_headers(store: &Store, provider: &str, id: i64, limits: &[UsageLim
     };
     // Preserve the remaining fresh TTL (never extend or invalidate it).
     if let Some(exp) = fresh_exp {
-        store.cache_set(&report_key(provider, id), &json, exp);
+        store.cache_set(&report_key(provider, id), &json, exp).await;
     }
-    store.cache_set(&last_good_key(provider, id), &json, now + LAST_GOOD_TTL_MS);
-    store.cache_set(
-        &header_stamp_key(provider, id),
-        "1",
-        now + HEADER_SNAPSHOT_INTERVAL_MS,
-    );
+    store
+        .cache_set(&last_good_key(provider, id), &json, now + LAST_GOOD_TTL_MS)
+        .await;
+    store
+        .cache_set(
+            &header_stamp_key(provider, id),
+            "1",
+            now + HEADER_SNAPSHOT_INTERVAL_MS,
+        )
+        .await;
 }
 
 fn merge_limits(target: &mut Vec<UsageLimit>, incoming: &[UsageLimit]) {

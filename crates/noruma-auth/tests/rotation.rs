@@ -1,6 +1,8 @@
 //! Rotation, retry-after block durations, scope isolation (chat vs spark, model-policy),
 //! and body-based usage-limit rotation against a mock `/wham/usage` upstream.
 
+#![cfg(feature = "sqlite")]
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -56,7 +58,7 @@ async fn spawn_mock(mock: Arc<Mock>) -> String {
     format!("http://{addr}")
 }
 
-fn pool_at(base: &str, name: &str) -> Pool {
+async fn pool_at(base: &str, name: &str) -> Pool {
     let dir = std::env::temp_dir().join(format!(
         "noruma-auth-rotation-{name}-{}-{}",
         std::process::id(),
@@ -71,10 +73,11 @@ fn pool_at(base: &str, name: &str) -> Pool {
             codex_backend_base: base.to_owned(),
         },
     )
+    .await
     .expect("open pool")
 }
 
-fn seed(pool: &Pool, access: &str, email: &str) -> i64 {
+async fn seed(pool: &Pool, access: &str, email: &str) -> i64 {
     pool.store()
         .upsert(
             "openai-codex",
@@ -87,6 +90,7 @@ fn seed(pool: &Pool, access: &str, email: &str) -> i64 {
                 ..Default::default()
             },
         )
+        .await
         .expect("upsert")
 }
 
@@ -119,9 +123,9 @@ const SPARK_MODEL: &str = "gpt-5.3-codex-spark";
 async fn rotate_429_respects_retry_after_30s_and_isolates_chat_from_spark() {
     let mock = Mock::new();
     let base = spawn_mock(Arc::clone(&mock)).await;
-    let pool = pool_at(&base, "retry-30");
-    let id_a = seed(&pool, "tok-a", "a@example.com");
-    seed(&pool, "tok-b", "b@example.com");
+    let pool = pool_at(&base, "retry-30").await;
+    let id_a = seed(&pool, "tok-a", "a@example.com").await;
+    seed(&pool, "tok-b", "b@example.com").await;
     mock.set_usage("tok-a", codex_body(10.0, 5.0));
     mock.set_usage("tok-b", codex_body(40.0, 50.0));
 
@@ -152,6 +156,7 @@ async fn rotate_429_respects_retry_after_30s_and_isolates_chat_from_spark() {
     let blocks = pool
         .store()
         .blocks_load(&provider_key("openai-codex"))
+        .await
         .unwrap();
     let a_blocks: Vec<_> = blocks.iter().filter(|b| b.credential_id == id_a).collect();
     assert_eq!(a_blocks.len(), 1);
@@ -174,9 +179,9 @@ async fn rotate_429_respects_retry_after_30s_and_isolates_chat_from_spark() {
 async fn body_usage_limit_on_400_and_live_reset_extension() {
     let mock = Mock::new();
     let base = spawn_mock(Arc::clone(&mock)).await;
-    let pool = pool_at(&base, "body-400");
-    let id_a = seed(&pool, "tok-a", "a@example.com");
-    seed(&pool, "tok-b", "b@example.com");
+    let pool = pool_at(&base, "body-400").await;
+    let id_a = seed(&pool, "tok-a", "a@example.com").await;
+    seed(&pool, "tok-b", "b@example.com").await;
     mock.set_usage("tok-a", codex_body(10.0, 10.0));
     mock.set_usage("tok-b", codex_body(20.0, 20.0));
 
@@ -217,6 +222,7 @@ async fn body_usage_limit_on_400_and_live_reset_extension() {
     let blocks = pool
         .store()
         .blocks_load(&provider_key("openai-codex"))
+        .await
         .unwrap();
     let chat_block = blocks
         .iter()
@@ -229,9 +235,9 @@ async fn body_usage_limit_on_400_and_live_reset_extension() {
 async fn policy_403_with_model_body_blocks_only_that_model() {
     let mock = Mock::new();
     let base = spawn_mock(Arc::clone(&mock)).await;
-    let pool = pool_at(&base, "policy-403");
-    seed(&pool, "tok-a", "a@example.com");
-    seed(&pool, "tok-b", "b@example.com");
+    let pool = pool_at(&base, "policy-403").await;
+    seed(&pool, "tok-a", "a@example.com").await;
+    seed(&pool, "tok-b", "b@example.com").await;
     mock.set_usage("tok-a", codex_body(10.0, 10.0));
     mock.set_usage("tok-b", codex_body(20.0, 20.0));
 

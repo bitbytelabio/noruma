@@ -74,8 +74,15 @@ impl CredentialResolver for Pool {
         } else {
             codex::ingest_headers(headers, Some(200))
         };
-        if let Some(limits) = limits {
-            cache::ingest_headers(&self.0.store, provider, id, &limits, now_ms());
+        if let Some(limits) = limits
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let store = self.0.store.clone();
+            let provider = provider.to_owned();
+            let now = now_ms();
+            handle.spawn(async move {
+                cache::ingest_headers(&store, &provider, id, &limits, now).await;
+            });
         }
     }
 }
@@ -110,27 +117,29 @@ impl Pool {
     ) -> Option<ResolvedKey> {
         let inner = &self.0;
         let store = &inner.store;
-        let row = credential_id
-            .and_then(|id| store.get(id).ok().flatten())
-            .or_else(|| {
-                if !failed_token.is_empty() {
-                    store
-                        .list(provider)
-                        .ok()
-                        .and_then(|rows| rows.into_iter().find(|r| r.cred.access == failed_token))
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                inner
-                    .affinity
-                    .pinned(store, provider, session_id, now_ms())
-                    .and_then(|id| store.get(id).ok().flatten())
-            })?;
+        let mut row = None;
+        if let Some(id) = credential_id {
+            row = store.get(id).await.ok().flatten();
+        }
+        if row.is_none() && !failed_token.is_empty() {
+            row = store
+                .list(provider)
+                .await
+                .ok()
+                .and_then(|rows| rows.into_iter().find(|r| r.cred.access == failed_token));
+        }
+        if row.is_none()
+            && let Some(id) = inner
+                .affinity
+                .pinned(store, provider, session_id, now_ms())
+                .await
+        {
+            row = store.get(id).await.ok().flatten();
+        }
+        let row = row?;
 
         if row.disabled_cause.is_some() {
-            inner.affinity.clear_pin(store, provider, session_id);
+            inner.affinity.clear_pin(store, provider, session_id).await;
             return None;
         }
         let fresh = inner

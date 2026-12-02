@@ -6,6 +6,7 @@ Standalone multi-account OAuth HTTP gateway and CLI translating Anthropic Messag
 
 - `GatewayState`, `build_router` — axum router with CORS, bearer/`x-api-key` auth, `/healthz`, `/v1/models`, `/v1/usage`, `/v1/credentials/check`
 - `ClientTable`, `ClientScope`, `parse_clients_json` — hot-reloading scoped `clients.json`
+- `GatewayConfig` — `$NORUMA_HOME/gateway.toml` loader for `[database]` (`sqlite` / `postgres`) and `[models]`
 - `ModelCatalog`, `ModelEntry`, `MODELS` — bundled chat catalog with `$NORUMA_HOME/gateway.toml` overrides
 - `codec::{anthropic, responses, chat}` — streaming and non-streaming wire codecs
 

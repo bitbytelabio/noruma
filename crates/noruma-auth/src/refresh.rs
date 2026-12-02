@@ -62,16 +62,36 @@ pub fn classify_refresh_error(msg: &str) -> RefreshFailureKind {
     RefreshFailureKind::Other
 }
 
-/// RAII guard releasing the cross-process refresh lease on drop (including cancellation).
-struct LeaseGuard<'a> {
-    store: &'a Store,
+/// RAII guard releasing the cross-process refresh lease explicitly on normal exit and via a
+/// detached runtime task on cancellation or panic.
+struct LeaseGuard {
+    store: Store,
     credential_id: i64,
-    owner: &'a str,
+    owner: String,
+    released: bool,
 }
 
-impl Drop for LeaseGuard<'_> {
+impl LeaseGuard {
+    async fn release(mut self) {
+        self.released = true;
+        self.store
+            .lease_release(self.credential_id, &self.owner)
+            .await;
+    }
+}
+
+impl Drop for LeaseGuard {
     fn drop(&mut self) {
-        self.store.lease_release(self.credential_id, self.owner);
+        if !self.released
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let store = self.store.clone();
+            let credential_id = self.credential_id;
+            let owner = self.owner.clone();
+            handle.spawn(async move {
+                store.lease_release(credential_id, &owner).await;
+            });
+        }
     }
 }
 
@@ -126,7 +146,8 @@ impl Refresher {
 
         // Re-read after acquiring single-flight lock: another task may have refreshed it already.
         let latest = store
-            .get(row.id)?
+            .get(row.id)
+            .await?
             .ok_or_else(|| format!("credential {} was removed", row.id))?;
         if latest.disabled_cause.is_some() {
             return Err(format!("credential {} is disabled", row.id));
@@ -141,13 +162,15 @@ impl Refresher {
         }
 
         // Cross-process lease acquisition: never execute a token exchange without holding the lease.
-        let mut acquired = store.lease_acquire(row.id, &self.owner, LEASE_TTL_MS, now)?;
+        let mut acquired = store
+            .lease_acquire(row.id, &self.owner, LEASE_TTL_MS, now)
+            .await?;
         if !acquired {
             let mut waited = 0u64;
             while waited < LEASE_POLL_MAX_MS {
                 tokio::time::sleep(Duration::from_millis(LEASE_POLL_INTERVAL_MS)).await;
                 waited += LEASE_POLL_INTERVAL_MS;
-                if let Some(updated) = store.get(row.id)? {
+                if let Some(updated) = store.get(row.id).await? {
                     if updated.disabled_cause.is_some() {
                         return Err(format!("credential {} is disabled", row.id));
                     }
@@ -157,13 +180,16 @@ impl Refresher {
                         return Ok(updated);
                     }
                 }
-                if store.lease_acquire(row.id, &self.owner, LEASE_TTL_MS, now_ms())? {
+                if store
+                    .lease_acquire(row.id, &self.owner, LEASE_TTL_MS, now_ms())
+                    .await?
+                {
                     acquired = true;
                     break;
                 }
             }
             if !acquired {
-                if let Some(updated) = store.get(row.id)? {
+                if let Some(updated) = store.get(row.id).await? {
                     if updated.disabled_cause.is_some() {
                         return Err(format!("credential {} is disabled", row.id));
                     }
@@ -179,97 +205,113 @@ impl Refresher {
         }
 
         // Guard releases the lease AFTER DB persistence (or on drop/cancellation).
-        let _lease_guard = LeaseGuard {
-            store,
+        let lease_guard = LeaseGuard {
+            store: store.clone(),
             credential_id: row.id,
-            owner: &self.owner,
+            owner: self.owner.clone(),
+            released: false,
         };
 
-        // Re-check DB after acquiring the lease in case the previous lease holder just committed.
-        let latest = store
-            .get(row.id)?
-            .ok_or_else(|| format!("credential {} was removed", row.id))?;
-        if latest.disabled_cause.is_some() {
-            return Err(format!("credential {} is disabled", row.id));
-        }
-        let now = now_ms();
-        if (!force && !Self::needs_refresh(&latest.cred, now))
-            || (force
-                && latest.cred.access != row.cred.access
-                && !Self::needs_refresh(&latest.cred, now))
-        {
-            return Ok(latest);
-        }
+        let result = async {
+            // Re-check DB after acquiring the lease in case the previous lease holder just committed.
+            let latest = store
+                .get(row.id)
+                .await?
+                .ok_or_else(|| format!("credential {} was removed", row.id))?;
+            if latest.disabled_cause.is_some() {
+                return Err(format!("credential {} is disabled", row.id));
+            }
+            let now = now_ms();
+            if (!force && !Self::needs_refresh(&latest.cred, now))
+                || (force
+                    && latest.cred.access != row.cred.access
+                    && !Self::needs_refresh(&latest.cred, now))
+            {
+                return Ok(latest);
+            }
 
-        // Renew lease mid-flight if the HTTP request takes >5s.
-        let refresh_res = {
-            let http_fut = async {
-                match latest.provider.as_str() {
-                    PROVIDER_ANTHROPIC => {
-                        oauth::anthropic::refresh(
-                            http,
-                            anthropic_api_base,
-                            anthropic_oauth_base,
-                            &latest.cred,
-                        )
-                        .await
+            // Renew lease mid-flight if the HTTP request takes >5s.
+            let refresh_res = {
+                let http_fut = async {
+                    match latest.provider.as_str() {
+                        PROVIDER_ANTHROPIC => {
+                            oauth::anthropic::refresh(
+                                http,
+                                anthropic_api_base,
+                                anthropic_oauth_base,
+                                &latest.cred,
+                            )
+                            .await
+                        }
+                        PROVIDER_OPENAI_CODEX => {
+                            oauth::codex::refresh(http, codex_auth_base, &latest.cred).await
+                        }
+                        other => Err(format!("unsupported provider for refresh: {other}")),
                     }
-                    PROVIDER_OPENAI_CODEX => {
-                        oauth::codex::refresh(http, codex_auth_base, &latest.cred).await
-                    }
-                    other => Err(format!("unsupported provider for refresh: {other}")),
-                }
-            };
-            let renew_fut = async {
-                let mut ticker = tokio::time::interval(Duration::from_secs(5));
-                ticker.tick().await;
-                loop {
+                };
+                let renew_fut = async {
+                    let mut ticker = tokio::time::interval(Duration::from_secs(5));
                     ticker.tick().await;
-                    store.lease_renew(row.id, &self.owner, LEASE_TTL_MS, now_ms());
+                    loop {
+                        ticker.tick().await;
+                        store
+                            .lease_renew(row.id, &self.owner, LEASE_TTL_MS, now_ms())
+                            .await;
+                    }
+                };
+                tokio::select! {
+                    res = http_fut => res,
+                    () = renew_fut => unreachable!(),
                 }
             };
-            tokio::select! {
-                res = http_fut => res,
-                () = renew_fut => unreachable!(),
-            }
-        };
 
-        match refresh_res {
-            Ok(new_cred) => {
-                let swapped = store.update_if_matches(latest.id, &latest.cred.access, &new_cred)?;
-                blocks.clear_auth(store, latest.id, &latest.provider);
-                if !swapped && let Some(fresh) = store.get(latest.id)? {
-                    if fresh.disabled_cause.is_some() {
-                        return Err(format!("credential {} is disabled", latest.id));
+            match refresh_res {
+                Ok(new_cred) => {
+                    let swapped = store
+                        .update_if_matches(latest.id, &latest.cred.access, &new_cred)
+                        .await?;
+                    blocks.clear_auth(store, latest.id, &latest.provider).await;
+                    if !swapped && let Some(fresh) = store.get(latest.id).await? {
+                        if fresh.disabled_cause.is_some() {
+                            return Err(format!("credential {} is disabled", latest.id));
+                        }
+                        return Ok(fresh);
                     }
-                    return Ok(fresh);
+                    let mut updated = latest;
+                    updated.cred = new_cred;
+                    Ok(updated)
                 }
-                let mut updated = latest;
-                updated.cred = new_cred;
-                Ok(updated)
-            }
-            Err(err_msg) => {
-                match classify_refresh_error(&err_msg) {
-                    RefreshFailureKind::Definitive => {
-                        let _ = store.try_disable_if_matches(
-                            latest.id,
-                            &latest.cred.access,
-                            &format!("refresh: {err_msg}"),
-                        );
+                Err(err_msg) => {
+                    match classify_refresh_error(&err_msg) {
+                        RefreshFailureKind::Definitive => {
+                            let _ = store
+                                .try_disable_if_matches(
+                                    latest.id,
+                                    &latest.cred.access,
+                                    &format!("refresh: {err_msg}"),
+                                )
+                                .await;
+                        }
+                        RefreshFailureKind::Transient => {
+                            blocks
+                                .mark(
+                                    store,
+                                    latest.id,
+                                    &latest.provider,
+                                    SCOPE_AUTH,
+                                    now_ms() + TRANSIENT_AUTH_BLOCK_MS,
+                                )
+                                .await;
+                        }
+                        RefreshFailureKind::Other => {}
                     }
-                    RefreshFailureKind::Transient => {
-                        blocks.mark(
-                            store,
-                            latest.id,
-                            &latest.provider,
-                            SCOPE_AUTH,
-                            now_ms() + TRANSIENT_AUTH_BLOCK_MS,
-                        );
-                    }
-                    RefreshFailureKind::Other => {}
+                    Err(err_msg)
                 }
-                Err(err_msg)
             }
         }
+        .await;
+
+        lease_guard.release().await;
+        result
     }
 }

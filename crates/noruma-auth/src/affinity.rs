@@ -75,7 +75,7 @@ impl Affinity {
     }
 
     /// Returns the pinned `(credential_id, last_used_ms)` for `(provider, session_id)`, if any.
-    pub fn pinned_info(
+    pub async fn pinned_info(
         &self,
         store: &Store,
         provider: &str,
@@ -85,32 +85,43 @@ impl Affinity {
         if session_id.is_empty() {
             return None;
         }
-        if let Ok(mut map) = self.pins.lock()
-            && let Some(lru) = map.get_mut(provider)
-            && let Some(&pin) = lru.get(session_id)
         {
-            return Some(pin);
+            if let Ok(mut map) = self.pins.lock()
+                && let Some(lru) = map.get_mut(provider)
+                && let Some(&pin) = lru.get(session_id)
+            {
+                return Some(pin);
+            }
         }
         let key = Self::pin_key(provider, session_id);
-        let raw = store.cache_get(&key, now)?;
+        let raw = store.cache_get(&key, now).await?;
         let pin: Pin = serde_json::from_str(&raw).ok()?;
-        if let Ok(mut map) = self.pins.lock() {
-            map.entry(provider.to_owned())
-                .or_insert_with(|| LruCache::new(Self::lru_cap()))
-                .put(session_id.to_owned(), pin);
+        {
+            if let Ok(mut map) = self.pins.lock() {
+                map.entry(provider.to_owned())
+                    .or_insert_with(|| LruCache::new(Self::lru_cap()))
+                    .put(session_id.to_owned(), pin);
+            }
         }
         Some(pin)
     }
 
     /// Returns the pinned credential id for `(provider, session_id)`, if any.
-    pub fn pinned(&self, store: &Store, provider: &str, session_id: &str, now: i64) -> Option<i64> {
+    pub async fn pinned(
+        &self,
+        store: &Store,
+        provider: &str,
+        session_id: &str,
+        now: i64,
+    ) -> Option<i64> {
         self.pinned_info(store, provider, session_id, now)
+            .await
             .map(|p| p.credential_id)
     }
 
     /// Pins a session to a credential. Persists immediately when the credential id changed,
     /// otherwise throttles DB rewrites to at most once per minute.
-    pub fn set_pin(
+    pub async fn set_pin(
         &self,
         store: &Store,
         provider: &str,
@@ -125,53 +136,62 @@ impl Affinity {
             credential_id,
             last_used_ms: now,
         };
-        if let Ok(mut map) = self.pins.lock() {
-            map.entry(provider.to_owned())
-                .or_insert_with(|| LruCache::new(Self::lru_cap()))
-                .put(session_id.to_owned(), pin);
+        {
+            if let Ok(mut map) = self.pins.lock() {
+                map.entry(provider.to_owned())
+                    .or_insert_with(|| LruCache::new(Self::lru_cap()))
+                    .put(session_id.to_owned(), pin);
+            }
         }
 
-        let same_recently_written = self
-            .written
-            .lock()
-            .ok()
-            .and_then(|mut map| {
-                map.get_mut(provider)
-                    .and_then(|lru| lru.get(session_id).copied())
-            })
-            .is_some_and(|(written_id, at)| {
-                written_id == credential_id && now - at < PIN_REWRITE_MS
-            });
+        let same_recently_written = {
+            self.written
+                .lock()
+                .ok()
+                .and_then(|mut map| {
+                    map.get_mut(provider)
+                        .and_then(|lru| lru.get(session_id).copied())
+                })
+                .is_some_and(|(written_id, at)| {
+                    written_id == credential_id && now - at < PIN_REWRITE_MS
+                })
+        };
         if same_recently_written {
             return;
         }
         let key = Self::pin_key(provider, session_id);
         if let Ok(json) = serde_json::to_string(&pin) {
-            store.cache_set(&key, &json, now + PIN_TTL_MS);
+            store.cache_set(&key, &json, now + PIN_TTL_MS).await;
         }
-        if let Ok(mut map) = self.written.lock() {
-            map.entry(provider.to_owned())
-                .or_insert_with(|| LruCache::new(Self::lru_cap()))
-                .put(session_id.to_owned(), (credential_id, now));
+        {
+            if let Ok(mut map) = self.written.lock() {
+                map.entry(provider.to_owned())
+                    .or_insert_with(|| LruCache::new(Self::lru_cap()))
+                    .put(session_id.to_owned(), (credential_id, now));
+            }
         }
     }
 
     /// Drops a session pin from memory and store.
-    pub fn clear_pin(&self, store: &Store, provider: &str, session_id: &str) {
+    pub async fn clear_pin(&self, store: &Store, provider: &str, session_id: &str) {
         if session_id.is_empty() {
             return;
         }
-        if let Ok(mut map) = self.pins.lock()
-            && let Some(lru) = map.get_mut(provider)
         {
-            lru.pop(session_id);
+            if let Ok(mut map) = self.pins.lock()
+                && let Some(lru) = map.get_mut(provider)
+            {
+                lru.pop(session_id);
+            }
+            if let Ok(mut map) = self.written.lock()
+                && let Some(lru) = map.get_mut(provider)
+            {
+                lru.pop(session_id);
+            }
         }
-        if let Ok(mut map) = self.written.lock()
-            && let Some(lru) = map.get_mut(provider)
-        {
-            lru.pop(session_id);
-        }
-        store.cache_delete(&Self::pin_key(provider, session_id));
+        store
+            .cache_delete(&Self::pin_key(provider, session_id))
+            .await;
     }
 
     /// Restricts credential resolution for `provider` on sessions starting with `session_id`

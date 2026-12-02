@@ -42,9 +42,10 @@ pub struct GatewayState {
 }
 
 impl GatewayState {
-    fn enabled_providers(&self) -> HashSet<String> {
+    async fn enabled_providers(&self) -> HashSet<String> {
         self.pool
             .accounts(None)
+            .await
             .unwrap_or_default()
             .into_iter()
             .filter(|a| a.disabled_cause.is_none())
@@ -240,7 +241,7 @@ async fn handle_models(State(state): State<Arc<GatewayState>>, headers: HeaderMa
     let Some(identity) = authenticate(&state, &headers) else {
         return unauthorized_response();
     };
-    let enabled = state.enabled_providers();
+    let enabled = state.enabled_providers().await;
     let models = state.catalog.list_served(&enabled, |prov, id| {
         identity.client().is_none_or(|c| c.allows(prov, id))
     });
@@ -430,7 +431,7 @@ async fn dispatch_chat(
         Err(msg) => return wire.error(400, "invalid_request_error", &msg),
     };
 
-    let enabled = state.enabled_providers();
+    let enabled = state.enabled_providers().await;
     let Some(resolved) = state.catalog.resolve(&parsed.model, &enabled, |prov, id| {
         identity.client().is_none_or(|c| c.allows(prov, id))
     }) else {

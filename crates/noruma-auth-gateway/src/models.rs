@@ -1,12 +1,13 @@
 //! Model catalog, optional `$NORUMA_HOME/gateway.toml` overrides, and request model resolution.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 use noruma_auth::store::{PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX};
 use noruma_llm::{FORMAT_ANTHROPIC, FORMAT_OPENAI_CODEX};
 use serde::Serialize;
+
+use crate::config::GatewayConfig;
 
 /// Bundled chat model catalog extracted from omp's catalog for `anthropic` and `openai-codex`.
 ///
@@ -318,12 +319,18 @@ impl Default for ModelCatalog {
 impl ModelCatalog {
     /// Loads bundled defaults, applying `[models]` overrides from `$home/gateway.toml` when present.
     pub fn load(home: &Path) -> ModelCatalog {
-        let config_path = home.join("gateway.toml");
-        let overrides = match fs::read_to_string(&config_path) {
-            Ok(text) => parse_gateway_toml_models(&text),
-            Err(_) => HashMap::new(),
-        };
-        Self::from_overrides(&overrides)
+        match GatewayConfig::load(home) {
+            Ok(cfg) => Self::from_config(&cfg),
+            Err(err) => {
+                tracing::warn!(%err, "failed to load gateway.toml for model catalog; using defaults");
+                Self::default()
+            }
+        }
+    }
+
+    /// Builds a catalog from a parsed [`GatewayConfig`].
+    pub fn from_config(cfg: &GatewayConfig) -> ModelCatalog {
+        Self::from_overrides(&cfg.models)
     }
 
     /// Builds a catalog replacing each provider listed in `overrides`.
@@ -477,131 +484,11 @@ fn default_dims<'a>(provider: &str, id: &'a str) -> (&'a str, u64, u64) {
     }
 }
 
-/// Minimal TOML reader for the `[models]` section of `gateway.toml`.
-///
-/// Supports comments (`#`), single/double-quoted keys and strings, and single- or multi-line
-/// string arrays for `anthropic = [...]` and `openai-codex = [...]`.
+/// Extracts the `[models]` section of `gateway.toml` using the standard TOML parser.
 pub fn parse_gateway_toml_models(input: &str) -> HashMap<String, Vec<String>> {
-    let mut out = HashMap::new();
-    let mut in_models = false;
-    let mut pending_key: Option<String> = None;
-    let mut pending_buf = String::new();
-
-    for raw_line in input.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(ref key) = pending_key {
-            pending_buf.push(' ');
-            pending_buf.push_str(line);
-            if pending_buf.contains(']') {
-                if let Some(items) = parse_toml_string_array(&pending_buf) {
-                    out.insert(key.clone(), items);
-                }
-                pending_key = None;
-                pending_buf.clear();
-            }
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let section = line[1..line.len() - 1].trim();
-            in_models = section == "models";
-            continue;
-        }
-        if !in_models {
-            continue;
-        }
-        let Some((lhs, rhs)) = line.split_once('=') else {
-            continue;
-        };
-        let key = unquote_toml_str(lhs.trim());
-        let val = rhs.trim();
-        if val.starts_with('[') {
-            if val.contains(']') {
-                if let Some(items) = parse_toml_string_array(val) {
-                    out.insert(key, items);
-                }
-            } else {
-                pending_key = Some(key);
-                pending_buf.clear();
-                pending_buf.push_str(val);
-            }
-        }
-    }
-    out
-}
-
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (idx, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double {
-            match ch {
-                '\\' => escaped = true,
-                '"' => in_double = false,
-                _ => {}
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '#' => return &line[..idx],
-                _ => {}
-            }
-        }
-    }
-    line
-}
-
-fn unquote_toml_str(s: &str) -> String {
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        serde_json::from_str::<String>(s).unwrap_or_else(|_| s[1..s.len() - 1].to_owned())
-    } else if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
-        s[1..s.len() - 1].to_owned()
-    } else {
-        s.to_owned()
-    }
-}
-
-fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
-    let start = raw.find('[')?;
-    let end = raw.rfind(']')?;
-    if end < start {
-        return None;
-    }
-    let inner = &raw[start + 1..end];
-    let mut items = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in inner.chars() {
-        if let Some(q) = quote {
-            if escaped {
-                cur.push(ch);
-                escaped = false;
-            } else if q == '"' && ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                items.push(std::mem::take(&mut cur));
-                quote = None;
-            } else {
-                cur.push(ch);
-            }
-        } else if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-        }
-    }
-    Some(items)
+    GatewayConfig::parse(input)
+        .map(|cfg| cfg.models)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

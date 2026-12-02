@@ -23,7 +23,7 @@ It is an idiomatic Rust port of [Norma](https://github.com/Autumn-27/norma) (`gi
 | `noruma-noa` | Model-driven context compression engine (NOA): boundary resolution, pruning, archival, nudging, and compression pipelines. |
 | `noruma-noa-adapter` | Bridges `noruma-noa` into `noruma-agentcore` sessions as a host `Compactor` with file/reuse archival. |
 | `noruma-agentcore` | High-level stateful `Session` (`prompt`, `resume`) and one-shot `run` aggregating all crates above. |
-| `noruma-auth` | Multi-account OAuth pool (SQLite store, single-flight cross-process refresh leases, Claude/Codex usage fetching, 12-step ranking, scoped blocks, session pinning, rotation, `omp` DB import). |
+| `noruma-auth` | Multi-account OAuth pool (async SQLx store for SQLite & PostgreSQL, single-flight cross-process refresh leases, Claude/Codex usage fetching, 12-step ranking, scoped blocks, session pinning, rotation, `omp` DB import). |
 | `noruma-auth-gateway` | Standalone binary & library exposing `/v1/messages`, `/v1/responses`, `/v1/chat/completions`, `/v1/models`, `/v1/usage`, `/v1/credentials/check`, and `/healthz` with bearer/`x-api-key` auth and scoped `clients.json`. |
 
 ## Quick Start
@@ -144,8 +144,24 @@ Per-model subscription plan gating (e.g. restricting specific Codex models to Pl
 
 ## Environment Variables
 
-- `NORUMA_HOME` — state directory holding `auth.db`, `auth-gateway.token`, `install-id`, and optional `gateway.toml` (defaults to `~/.noruma`).
+- `NORUMA_HOME` — state directory holding `auth.db` (when using SQLite), `auth-gateway.token`, `install-id`, and optional `gateway.toml` (defaults to `~/.noruma`).
+- `NORUMA_DB_BACKEND` — database backend override (`sqlite` or `postgres`; defaults to `sqlite`).
+- `NORUMA_DB_URL` (or `NORUMA_PG_DSN`) — database connection URL or libpq DSN (`postgres://...`, `sqlite:...`).
+- `NORUMA_DB_PATH` / `NORUMA_DB_SCHEMA` / `NORUMA_DB_MAX_CONNECTIONS` — SQLite path, PostgreSQL schema (default `public`), and pool size overrides.
+- `NORUMA_PG_HOST`, `NORUMA_PG_PORT`, `NORUMA_PG_USER`, `NORUMA_PG_PASSWORD`, `NORUMA_PG_DBNAME`, `NORUMA_PG_SSLMODE` — Fujin-compatible PostgreSQL component overrides.
 - `NORUMA_CLAUDE_CODE_VERSION` — overrides the Claude Code CLI version sent in Anthropic OAuth billing headers and `User-Agent` (default `2.1.321`; automatically adopts newer server-required versions on `claude_code_version_too_old`).
+
+### Database Backend Settings (`$NORUMA_HOME/gateway.toml`)
+
+Precedence: CLI flags (`--db-backend`, `--db-url`, `--db-path`, `--db-schema`) > environment variables > `$NORUMA_HOME/gateway.toml` > default SQLite (`$NORUMA_HOME/auth.db`).
+
+```toml
+[database]
+backend = "postgres" # or "sqlite" (default)
+url = "postgres://postgres:fujin@127.0.0.1:5432/fujin?sslmode=disable"
+schema = "noruma_auth" # optional, default "public"
+max_connections = 16
+```
 
 ## Development
 

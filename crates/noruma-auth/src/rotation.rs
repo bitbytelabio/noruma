@@ -46,20 +46,23 @@ impl Pool {
         }
 
         // Identify the offending credential by failed_token first, falling back to session pin.
-        let failed_row = if !failed_token.is_empty() {
+        let mut failed_row = if !failed_token.is_empty() {
             store
                 .list(provider)
+                .await
                 .ok()
                 .and_then(|rows| rows.into_iter().find(|r| r.cred.access == failed_token))
         } else {
             None
-        }
-        .or_else(|| {
-            inner
+        };
+        if failed_row.is_none()
+            && let Some(id) = inner
                 .affinity
                 .pinned(store, provider, session_id, now)
-                .and_then(|id| store.get(id).ok().flatten())
-        });
+                .await
+        {
+            failed_row = store.get(id).await.ok().flatten();
+        }
 
         let is_usage_limit = status == Some(429) || USAGE_LIMIT_RE.is_match(body);
 
@@ -70,7 +73,8 @@ impl Pool {
                 let wait = retry_after_ms(headers, now).unwrap_or(DEFAULT_RATE_LIMIT_MS);
                 inner
                     .blocks
-                    .mark(store, row.id, provider, &write_scope, now + wait);
+                    .mark(store, row.id, provider, &write_scope, now + wait)
+                    .await;
 
                 // Fetch live usage and extend the block to the latest exhausted reset.
                 if let Some(report) = self.fetch_usage(provider, row.id).await
@@ -80,30 +84,36 @@ impl Pool {
                 {
                     inner
                         .blocks
-                        .mark(store, row.id, provider, &write_scope, latest_reset);
+                        .mark(store, row.id, provider, &write_scope, latest_reset)
+                        .await;
                 }
             } else if status == Some(401) {
                 inner
                     .blocks
-                    .mark(store, row.id, provider, SCOPE_AUTH, now + AUTH_BLOCK_MS);
+                    .mark(store, row.id, provider, SCOPE_AUTH, now + AUTH_BLOCK_MS)
+                    .await;
             } else if status == Some(403) {
                 if body.to_ascii_lowercase().contains("model") && !model.is_empty() {
-                    inner.blocks.mark(
-                        store,
-                        row.id,
-                        provider,
-                        &format!("model-policy:{model}"),
-                        now + MODEL_POLICY_BLOCK_MS,
-                    );
+                    inner
+                        .blocks
+                        .mark(
+                            store,
+                            row.id,
+                            provider,
+                            &format!("model-policy:{model}"),
+                            now + MODEL_POLICY_BLOCK_MS,
+                        )
+                        .await;
                 } else {
                     inner
                         .blocks
-                        .mark(store, row.id, provider, SCOPE_AUTH, now + AUTH_BLOCK_MS);
+                        .mark(store, row.id, provider, SCOPE_AUTH, now + AUTH_BLOCK_MS)
+                        .await;
                 }
             }
         }
 
-        inner.affinity.clear_pin(store, provider, session_id);
+        inner.affinity.clear_pin(store, provider, session_id).await;
 
         let force_refresh = status == Some(401);
         self.resolve_inner(provider, model, session_id, force_refresh, &exclude, false)
