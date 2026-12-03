@@ -17,3 +17,5 @@ target/
 .ref/
 .omp/
 
+.codegraph/
+.env
