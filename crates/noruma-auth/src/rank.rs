@@ -458,3 +458,551 @@ fn compare(am: &Metrics, a: &Candidate, bm: &Metrics, b: &Candidate) -> Ordering
         .then_with(|| compare_metric(a_primary_used, b_primary_used))
         .then(a.order_pos.cmp(&b.order_pos))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::usage::{LimitScope, LimitUnit, status_from_fraction};
+
+    const NOW: i64 = 1_000_000;
+
+    fn account(id: i64, provider: &str) -> Account {
+        Account {
+            id,
+            provider: provider.to_owned(),
+            identity_key: format!("account:{id}"),
+            email: None,
+            account_id: None,
+            org_id: None,
+            org_name: None,
+            expires: 0,
+            disabled_cause: None,
+        }
+    }
+
+    fn limit(
+        id: &str,
+        shared: bool,
+        window_id: &str,
+        tier: Option<&str>,
+        used: f64,
+        window_ms: Option<i64>,
+        reset_ms: Option<i64>,
+    ) -> UsageLimit {
+        UsageLimit {
+            id: id.to_owned(),
+            label: window_id.to_owned(),
+            scope: LimitScope {
+                shared,
+                window_id: window_id.to_owned(),
+                tier: tier.map(str::to_owned),
+            },
+            used_fraction: Some(used),
+            window_ms,
+            resets_at_ms: reset_ms,
+            unit: LimitUnit::Percent,
+            status: status_from_fraction(used),
+        }
+    }
+
+    fn codex_limit(
+        id: &str,
+        window_id: &str,
+        window_ms: i64,
+        used: f64,
+        reset_ms: Option<i64>,
+    ) -> UsageLimit {
+        limit(id, true, window_id, None, used, Some(window_ms), reset_ms)
+    }
+
+    fn report(provider: &str, limits: Vec<UsageLimit>) -> UsageReport {
+        UsageReport {
+            provider: provider.to_owned(),
+            fetched_at_ms: 1_000,
+            limits,
+            metadata: Default::default(),
+        }
+    }
+
+    fn candidate(
+        id: i64,
+        provider: &str,
+        order_pos: i64,
+        limits: Vec<UsageLimit>,
+        blocked_until: Option<i64>,
+    ) -> Candidate {
+        Candidate {
+            account: account(id, provider),
+            usage: Some(report(provider, limits)),
+            order_pos,
+            blocked_until,
+            blocked_scope: None,
+        }
+    }
+
+    fn codex_candidate(
+        id: i64,
+        order_pos: i64,
+        primary: Option<f64>,
+        secondary: Option<f64>,
+        blocked_until: Option<i64>,
+    ) -> Candidate {
+        let mut limits = Vec::new();
+        if let Some(used) = primary {
+            limits.push(codex_limit(
+                codex::ID_PRIMARY,
+                "5h",
+                5 * 3_600_000,
+                used,
+                Some(4_000_000),
+            ));
+        }
+        if let Some(used) = secondary {
+            limits.push(codex_limit(
+                codex::ID_SECONDARY,
+                "7d",
+                7 * 86_400_000,
+                used,
+                Some(9_000_000),
+            ));
+        }
+        candidate(id, PROVIDER_OPENAI_CODEX, order_pos, limits, blocked_until)
+    }
+
+    fn ids(candidates: Vec<Candidate>) -> Vec<i64> {
+        candidates.into_iter().map(|c| c.account.id).collect()
+    }
+
+    fn limit_ids(limits: Vec<&UsageLimit>) -> Vec<&str> {
+        limits.into_iter().map(|l| l.id.as_str()).collect()
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn required_drain_defaults_and_clamps() {
+        let now = 10_000_000;
+        assert!(close(required_drain(None, 3_600_000, now), 0.5));
+
+        let l = limit(
+            "x",
+            true,
+            "5h",
+            None,
+            0.2,
+            Some(5 * 3_600_000),
+            Some(now + 3_600_000),
+        );
+        assert!(close(required_drain(Some(&l), 1, now), 0.8));
+
+        // Past reset: remaining is floored at 60s.
+        let l = limit(
+            "x",
+            true,
+            "5h",
+            None,
+            0.5,
+            Some(5 * 3_600_000),
+            Some(now - 1),
+        );
+        assert!(close(required_drain(Some(&l), 1, now), 30.0));
+
+        // Reset beyond the window is clamped to the window length.
+        let l = limit(
+            "x",
+            true,
+            "1h",
+            None,
+            0.5,
+            Some(3_600_000),
+            Some(now + 36_000_000),
+        );
+        assert!(close(required_drain(Some(&l), 1, now), 0.5));
+
+        // Zero window uses the fallback.
+        let l = limit("x", true, "1h", None, 0.5, Some(0), None);
+        assert!(close(required_drain(Some(&l), 2 * 3_600_000, now), 0.25));
+
+        let l = limit("x", true, "1h", None, 1.5, Some(3_600_000), None);
+        assert!(close(required_drain(Some(&l), 1, now), 0.0));
+    }
+
+    #[test]
+    fn scoped_exhausted_reset_ms_variants() {
+        let model = "claude-sonnet-4";
+        let ok = report(
+            PROVIDER_ANTHROPIC,
+            vec![limit(
+                "anthropic:5h",
+                true,
+                "5h",
+                None,
+                0.3,
+                None,
+                Some(NOW + 10),
+            )],
+        );
+        assert_eq!(
+            scoped_exhausted_reset_ms(PROVIDER_ANTHROPIC, model, &ok, NOW),
+            None
+        );
+
+        let no_reset = report(
+            PROVIDER_ANTHROPIC,
+            vec![limit("anthropic:5h", true, "5h", None, 1.0, None, None)],
+        );
+        assert_eq!(
+            scoped_exhausted_reset_ms(PROVIDER_ANTHROPIC, model, &no_reset, NOW),
+            Some(None)
+        );
+
+        let two = report(
+            PROVIDER_ANTHROPIC,
+            vec![
+                limit("anthropic:5h", true, "5h", None, 1.0, None, Some(NOW + 10)),
+                limit("anthropic:7d", true, "7d", None, 1.0, None, Some(NOW + 20)),
+            ],
+        );
+        assert_eq!(
+            scoped_exhausted_reset_ms(PROVIDER_ANTHROPIC, model, &two, NOW),
+            Some(Some(NOW + 20))
+        );
+
+        let expired = report(
+            PROVIDER_ANTHROPIC,
+            vec![
+                limit("anthropic:5h", true, "5h", None, 1.0, None, Some(NOW)),
+                limit("anthropic:7d", true, "7d", None, 1.0, None, Some(NOW - 5)),
+            ],
+        );
+        assert_eq!(
+            scoped_exhausted_reset_ms(PROVIDER_ANTHROPIC, model, &expired, NOW),
+            None
+        );
+    }
+
+    #[test]
+    fn allowance_spent_via_fraction_ignores_expired() {
+        let mut l = limit("anthropic:5h", true, "5h", None, 1.0, None, Some(NOW + 1));
+        l.status = LimitStatus::Warning;
+        let r = report(PROVIDER_ANTHROPIC, vec![l.clone()]);
+        assert!(is_allowance_spent(
+            PROVIDER_ANTHROPIC,
+            "claude-opus",
+            &r,
+            NOW
+        ));
+
+        l.resets_at_ms = Some(NOW);
+        let r = report(PROVIDER_ANTHROPIC, vec![l]);
+        assert!(!is_allowance_spent(
+            PROVIDER_ANTHROPIC,
+            "claude-opus",
+            &r,
+            NOW
+        ));
+    }
+
+    #[test]
+    fn scoped_limits_claude_families() {
+        let r = report(
+            PROVIDER_ANTHROPIC,
+            vec![
+                limit("anthropic:5h", true, "5h", None, 0.1, None, None),
+                limit("anthropic:7d", true, "7d", None, 0.1, None, None),
+                limit(
+                    "anthropic:7d:sonnet",
+                    false,
+                    "7d",
+                    Some("sonnet"),
+                    0.1,
+                    None,
+                    None,
+                ),
+                limit(
+                    "anthropic:7d:opus",
+                    false,
+                    "7d",
+                    Some("opus"),
+                    0.1,
+                    None,
+                    None,
+                ),
+            ],
+        );
+        assert_eq!(
+            limit_ids(scoped_limits(PROVIDER_ANTHROPIC, "claude-sonnet-4-5", &r)),
+            ["anthropic:5h", "anthropic:7d", "anthropic:7d:sonnet"]
+        );
+        assert_eq!(
+            limit_ids(scoped_limits(PROVIDER_ANTHROPIC, "claude-haiku-4-5", &r)),
+            ["anthropic:5h", "anthropic:7d"]
+        );
+
+        // Fable with only a mythos weekly row falls back to that row.
+        let r = report(
+            PROVIDER_ANTHROPIC,
+            vec![
+                limit("anthropic:5h", true, "5h", None, 0.1, None, None),
+                limit(
+                    "anthropic:7d:mythos",
+                    false,
+                    "7d",
+                    Some("mythos"),
+                    0.1,
+                    None,
+                    None,
+                ),
+            ],
+        );
+        assert_eq!(
+            limit_ids(scoped_limits(PROVIDER_ANTHROPIC, "claude-fable-1", &r)),
+            ["anthropic:5h", "anthropic:7d:mythos"]
+        );
+
+        // A tier row with a 5h window is not a weekly tier gate.
+        let r = report(
+            PROVIDER_ANTHROPIC,
+            vec![
+                limit("anthropic:5h", true, "5h", None, 0.1, None, None),
+                limit(
+                    "anthropic:5h:fable",
+                    false,
+                    "5h",
+                    Some("fable"),
+                    0.1,
+                    None,
+                    None,
+                ),
+                limit(
+                    "anthropic:7d:fable",
+                    false,
+                    "7d",
+                    Some("fable"),
+                    0.1,
+                    None,
+                    None,
+                ),
+            ],
+        );
+        assert_eq!(
+            limit_ids(scoped_limits(PROVIDER_ANTHROPIC, "claude-fable-1", &r)),
+            ["anthropic:5h", "anthropic:7d:fable"]
+        );
+    }
+
+    #[test]
+    fn scoped_limits_codex_selection() {
+        let spend = codex_limit(codex::ID_SPEND_CAP, "spend-cap", 0, 0.1, None);
+        let r = report(
+            PROVIDER_OPENAI_CODEX,
+            vec![
+                codex_limit(codex::ID_PRIMARY, "5h", 1, 0.1, None),
+                codex_limit(codex::ID_SECONDARY, "7d", 1, 0.1, None),
+                codex_limit("openai-codex:spark:primary", "5h", 1, 0.1, None),
+                spend.clone(),
+            ],
+        );
+        assert_eq!(
+            limit_ids(scoped_limits(
+                PROVIDER_OPENAI_CODEX,
+                "gpt-5.3-codex-spark",
+                &r
+            )),
+            ["openai-codex:spark:primary"]
+        );
+        assert_eq!(
+            limit_ids(scoped_limits(PROVIDER_OPENAI_CODEX, "gpt-5.3-codex", &r)),
+            [codex::ID_PRIMARY, codex::ID_SECONDARY]
+        );
+
+        let r = report(PROVIDER_OPENAI_CODEX, vec![spend]);
+        assert_eq!(
+            limit_ids(scoped_limits(PROVIDER_OPENAI_CODEX, "gpt-5.3-codex", &r)),
+            [codex::ID_SPEND_CAP]
+        );
+    }
+
+    #[test]
+    fn codex_weekly_only_primary_is_secondary_and_boosted() {
+        let c = candidate(
+            1,
+            PROVIDER_OPENAI_CODEX,
+            0,
+            vec![codex_limit(
+                codex::ID_PRIMARY,
+                "7d",
+                7 * 86_400_000,
+                0.4,
+                Some(NOW + 1),
+            )],
+            None,
+        );
+        let m = metrics(PROVIDER_OPENAI_CODEX, "gpt-5.3-codex", &c, NOW);
+        assert_eq!(m.primary_used, None);
+        assert_eq!(m.secondary_used, Some(0.4));
+        assert!(m.priority_boost);
+
+        let c = candidate(
+            1,
+            PROVIDER_OPENAI_CODEX,
+            0,
+            vec![codex_limit(
+                "openai-codex:spark:primary",
+                "7d",
+                7 * 86_400_000,
+                0.4,
+                Some(NOW + 1),
+            )],
+            None,
+        );
+        let m = metrics(PROVIDER_OPENAI_CODEX, "gpt-5.3-codex-spark", &c, NOW);
+        assert_eq!(m.primary_used, None);
+        assert_eq!(m.secondary_used, Some(0.4));
+        assert!(!m.priority_boost);
+    }
+
+    #[test]
+    fn reserve_and_blocked_boundaries() {
+        let model = "gpt-5.3-codex";
+        let m = metrics(
+            PROVIDER_OPENAI_CODEX,
+            model,
+            &codex_candidate(1, 0, Some(0.1), Some(0.90), None),
+            NOW,
+        );
+        assert!(m.in_reserve);
+        let m = metrics(
+            PROVIDER_OPENAI_CODEX,
+            model,
+            &codex_candidate(1, 0, Some(0.1), Some(0.89), None),
+            NOW,
+        );
+        assert!(!m.in_reserve);
+
+        let m = metrics(
+            PROVIDER_OPENAI_CODEX,
+            model,
+            &codex_candidate(1, 0, Some(0.1), Some(0.1), Some(NOW)),
+            NOW,
+        );
+        assert!(!m.blocked);
+        let m = metrics(
+            PROVIDER_OPENAI_CODEX,
+            model,
+            &codex_candidate(1, 0, Some(0.1), Some(0.1), Some(NOW + 1)),
+            NOW,
+        );
+        assert!(m.blocked);
+    }
+
+    #[test]
+    fn rank_ties_within_epsilon_fall_to_order_pos() {
+        let ranked = rank(
+            PROVIDER_OPENAI_CODEX,
+            "gpt-5.3-codex",
+            vec![
+                codex_candidate(10, 1, Some(0.3), Some(0.5), None),
+                codex_candidate(20, 0, Some(0.3), Some(0.500_000_000_1), None),
+            ],
+            NOW,
+        );
+        assert_eq!(ids(ranked), [20, 10]);
+    }
+
+    #[test]
+    fn blocked_equal_deadline_uses_order_pos() {
+        let ranked = rank(
+            PROVIDER_OPENAI_CODEX,
+            "gpt-5.3-codex",
+            vec![
+                codex_candidate(10, 1, Some(0.3), Some(0.1), Some(NOW + 100)),
+                codex_candidate(20, 0, Some(0.3), Some(0.9), Some(NOW + 100)),
+            ],
+            NOW,
+        );
+        assert_eq!(ids(ranked), [20, 10]);
+    }
+
+    #[test]
+    fn hot_primary_threshold_is_inclusive() {
+        let model = "gpt-5.3-codex";
+        // A has the better secondary but a hot (0.85) primary, so it ranks last.
+        let ranked = rank(
+            PROVIDER_OPENAI_CODEX,
+            model,
+            vec![
+                codex_candidate(1, 0, Some(0.85), Some(0.1), None),
+                codex_candidate(2, 1, Some(0.8499), Some(0.5), None),
+            ],
+            NOW,
+        );
+        assert_eq!(ids(ranked), [2, 1]);
+
+        // 0.8499 is not hot: the better secondary wins.
+        let ranked = rank(
+            PROVIDER_OPENAI_CODEX,
+            model,
+            vec![
+                codex_candidate(1, 1, Some(0.8499), Some(0.1), None),
+                codex_candidate(2, 0, Some(0.8), Some(0.5), None),
+            ],
+            NOW,
+        );
+        assert_eq!(ids(ranked), [1, 2]);
+    }
+
+    #[test]
+    fn claude_secondary_picks_highest_pressure() {
+        let now = 100 * 86_400_000;
+        let c = candidate(
+            1,
+            PROVIDER_ANTHROPIC,
+            0,
+            vec![
+                limit(
+                    claude::ID_SEVEN_DAY,
+                    true,
+                    "7d",
+                    None,
+                    0.3,
+                    Some(7 * 86_400_000),
+                    Some(now + 6 * 86_400_000),
+                ),
+                limit(
+                    claude::ID_SEVEN_DAY_OI,
+                    false,
+                    "7d",
+                    Some("fable"),
+                    0.5,
+                    Some(7 * 86_400_000),
+                    Some(now + 86_400_000),
+                ),
+            ],
+            None,
+        );
+        let m = metrics(PROVIDER_ANTHROPIC, "claude-fable-1", &c, now);
+        assert_eq!(m.secondary_used, Some(0.3));
+    }
+
+    #[test]
+    fn plan_type_edges() {
+        assert_eq!(normalize_codex_plan_type(""), CodexPlanClass::Unknown);
+        assert_eq!(
+            normalize_codex_plan_type("chatgpt_"),
+            CodexPlanClass::Unknown
+        );
+        assert_eq!(
+            normalize_codex_plan_type("ChatGPT Pro Lite"),
+            CodexPlanClass::Paid
+        );
+        assert_eq!(normalize_codex_plan_type("pro-max"), CodexPlanClass::Pro);
+        assert_eq!(normalize_codex_plan_type("free_plus"), CodexPlanClass::Paid);
+        assert_eq!(
+            normalize_codex_plan_type("professional"),
+            CodexPlanClass::Unknown
+        );
+    }
+}

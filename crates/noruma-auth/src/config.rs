@@ -665,3 +665,312 @@ pub fn redact_dsn(dsn: &str) -> String {
 
     LIBPQ_SECRET_RE.replace_all(trimmed, "$1=****").into_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env(pairs: &[(&str, &str)]) -> Result<DatabaseConfig, String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        DatabaseConfig::from_env_with(|k| map.get(k).cloned())
+    }
+
+    fn home() -> PathBuf {
+        PathBuf::from("/home/u/.noruma")
+    }
+
+    fn sqlite_resolved(
+        cfg: &DatabaseConfig,
+    ) -> (Option<PathBuf>, Option<String>, u32, Duration, bool) {
+        match cfg.resolve(&home()).unwrap() {
+            ResolvedDatabase::Sqlite {
+                path,
+                url,
+                max_connections,
+                acquire_timeout,
+                auto_migrate,
+            } => (path, url, max_connections, acquire_timeout, auto_migrate),
+            other => panic!("expected sqlite, got {other:?}"),
+        }
+    }
+
+    fn pg_resolved(cfg: &DatabaseConfig) -> (String, String, u32) {
+        match cfg.resolve(&home()).unwrap() {
+            ResolvedDatabase::Postgres {
+                dsn,
+                schema,
+                max_connections,
+                ..
+            } => (dsn, schema, max_connections),
+            other => panic!("expected postgres, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn backend_from_str_aliases() {
+        assert_eq!(DbBackend::from_str(" SQLite3 "), Ok(DbBackend::Sqlite));
+        assert_eq!(DbBackend::from_str("pg"), Ok(DbBackend::Postgres));
+        assert_eq!(DbBackend::from_str("PostgreSQL"), Ok(DbBackend::Postgres));
+        let err = DbBackend::from_str("mysql").unwrap_err();
+        assert!(
+            err.contains("unsupported database backend \"mysql\""),
+            "{err}"
+        );
+        assert_eq!(
+            serde_json::from_str::<DbBackend>("\"pg\"").unwrap(),
+            DbBackend::Postgres
+        );
+    }
+
+    #[test]
+    fn env_rejects_invalid_numbers() {
+        assert_eq!(
+            env(&[("NORUMA_DB_MAX_CONNECTIONS", "0")]).unwrap_err(),
+            "NORUMA_DB_MAX_CONNECTIONS must be >= 1"
+        );
+        let err = env(&[("NORUMA_DB_MAX_CONNECTIONS", "abc")]).unwrap_err();
+        assert!(err.contains("not a positive integer"), "{err}");
+        assert!(env(&[("NORUMA_DB_ACQUIRE_TIMEOUT_SECS", "0")]).is_err());
+        for port in ["0", "70000"] {
+            let err = env(&[("NORUMA_PG_PORT", port)]).unwrap_err();
+            assert!(err.contains("not a valid TCP port"), "{err}");
+        }
+        assert!(env(&[("NORUMA_DB_BACKEND", "x")]).is_err());
+    }
+
+    #[test]
+    fn env_trims_all_but_password_and_url_precedence() {
+        let cfg = env(&[
+            ("NORUMA_PG_HOST", "   "),
+            ("NORUMA_PG_USER", " bob "),
+            ("NORUMA_PG_PASSWORD", " p "),
+            ("NORUMA_DB_URL", " postgres://a/db "),
+            ("NORUMA_PG_DSN", "postgres://b/db"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.host, None);
+        assert_eq!(cfg.user.as_deref(), Some("bob"));
+        assert_eq!(cfg.password.as_deref(), Some(" p "));
+        assert_eq!(cfg.url.as_deref(), Some("postgres://a/db"));
+
+        let cfg = env(&[
+            ("NORUMA_PG_PASSWORD", ""),
+            ("NORUMA_PG_DSN", "postgres://b/db"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.password, None);
+        assert_eq!(cfg.url.as_deref(), Some("postgres://b/db"));
+    }
+
+    #[test]
+    fn merge_cli_sqlite_over_pg_file_drops_pg_fields() {
+        let file = DatabaseConfig {
+            backend: Some(DbBackend::Postgres),
+            url: Some("postgres://u:pw@h/db".to_owned()),
+            host: Some("h".to_owned()),
+            user: Some("u".to_owned()),
+            password: Some("pw".to_owned()),
+            schema: Some("s".to_owned()),
+            ..DatabaseConfig::default()
+        };
+        let out = file.merge_overlay(&DatabaseConfig::sqlite("x.db"));
+        assert_eq!(out.backend, Some(DbBackend::Sqlite));
+        assert_eq!(out.url, None);
+        assert_eq!(out.host, None);
+        assert_eq!(out.user, None);
+        assert_eq!(out.password, None);
+        assert_eq!(out.schema, None);
+        assert_eq!(out.path, Some(PathBuf::from("x.db")));
+    }
+
+    #[test]
+    fn merge_pg_url_overlay_clears_components_and_path() {
+        let base = DatabaseConfig {
+            host: Some("h".to_owned()),
+            port: Some(5433),
+            path: Some(PathBuf::from("a.db")),
+            ..DatabaseConfig::default()
+        };
+        let out = base.merge_overlay(&DatabaseConfig::postgres_url("postgres://x/db"));
+        assert_eq!(out.host, None);
+        assert_eq!(out.port, None);
+        assert_eq!(out.path, None);
+        assert_eq!(out.url.as_deref(), Some("postgres://x/db"));
+        assert_eq!(out.backend, Some(DbBackend::Postgres));
+
+        let with_url = DatabaseConfig::postgres_url("postgres://x/db");
+        let overlay = DatabaseConfig {
+            host: Some("h2".to_owned()),
+            ..DatabaseConfig::default()
+        };
+        let out = with_url.merge_overlay(&overlay);
+        assert_eq!(out.url, None);
+        assert_eq!(out.host.as_deref(), Some("h2"));
+    }
+
+    #[test]
+    fn merge_ignores_empty_overlay_strings() {
+        let base = DatabaseConfig {
+            host: Some("h".to_owned()),
+            password: Some("pw".to_owned()),
+            max_connections: Some(3),
+            auto_migrate: Some(true),
+            ..DatabaseConfig::default()
+        };
+        let overlay = DatabaseConfig {
+            host: Some("  ".to_owned()),
+            password: Some(String::new()),
+            max_connections: Some(9),
+            auto_migrate: Some(false),
+            ..DatabaseConfig::default()
+        };
+        let out = base.merge_overlay(&overlay);
+        assert_eq!(out.host.as_deref(), Some("h"));
+        assert_eq!(out.password.as_deref(), Some("pw"));
+        assert_eq!(out.max_connections, Some(9));
+        assert_eq!(out.auto_migrate, Some(false));
+    }
+
+    #[test]
+    fn resolve_backend_inference_and_errors() {
+        let (path, url, max, timeout, migrate) = sqlite_resolved(&DatabaseConfig::default());
+        assert_eq!(path, Some(home().join("auth.db")));
+        assert_eq!(url, None);
+        assert_eq!(max, 5);
+        assert_eq!(timeout, Duration::from_secs(10));
+        assert!(migrate);
+
+        let mismatch = DatabaseConfig {
+            backend: Some(DbBackend::Sqlite),
+            url: Some("postgres://u:secret@h/db".to_owned()),
+            ..DatabaseConfig::default()
+        };
+        let err = mismatch.resolve(&home()).unwrap_err();
+        assert!(err.contains("database config mismatch"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+
+        let unknown = DatabaseConfig {
+            url: Some("mysql://x".to_owned()),
+            ..DatabaseConfig::default()
+        };
+        let err = unknown.resolve(&home()).unwrap_err();
+        assert!(err.contains("cannot infer database backend"), "{err}");
+
+        let host_only = DatabaseConfig {
+            host: Some("db".to_owned()),
+            ..DatabaseConfig::default()
+        };
+        let (dsn, schema, max) = pg_resolved(&host_only);
+        assert_eq!(dsn, "postgres://db:5432/?sslmode=disable");
+        assert_eq!(schema, "public");
+        assert_eq!(max, 16);
+
+        let bare_pg = DatabaseConfig {
+            backend: Some(DbBackend::Postgres),
+            ..DatabaseConfig::default()
+        };
+        let err = bare_pg.resolve(&home()).unwrap_err();
+        assert!(err.contains("without connection details"), "{err}");
+    }
+
+    #[test]
+    fn resolve_sqlite_paths() {
+        let (path, ..) = sqlite_resolved(&DatabaseConfig::sqlite("rel/x.db"));
+        assert_eq!(path, Some(home().join("rel/x.db")));
+        let (path, ..) = sqlite_resolved(&DatabaseConfig::sqlite("/abs/x.db"));
+        assert_eq!(path, Some(PathBuf::from("/abs/x.db")));
+        let (path, url, ..) = sqlite_resolved(&DatabaseConfig::sqlite(":memory:"));
+        assert_eq!(path, None);
+        assert_eq!(url.as_deref(), Some("sqlite::memory:"));
+
+        let by_url = |u: &str| {
+            sqlite_resolved(&DatabaseConfig {
+                url: Some(u.to_owned()),
+                ..DatabaseConfig::default()
+            })
+        };
+        let (path, url, ..) = by_url("sqlite://data/x.db?mode=rwc");
+        assert_eq!(path, Some(PathBuf::from("data/x.db")));
+        assert_eq!(url.as_deref(), Some("sqlite://data/x.db?mode=rwc"));
+        assert_eq!(by_url("sqlite://?mode=memory").0, None);
+        assert_eq!(by_url("sqlite:").0, None);
+    }
+
+    #[test]
+    fn resolve_clamps_and_schema() {
+        let cfg = DatabaseConfig {
+            max_connections: Some(0),
+            acquire_timeout_secs: Some(0),
+            ..DatabaseConfig::default()
+        };
+        let (_, _, max, timeout, _) = sqlite_resolved(&cfg);
+        assert_eq!(max, 1);
+        assert_eq!(timeout, Duration::from_secs(1));
+
+        let bad_schema = DatabaseConfig {
+            schema: Some("bad-name".to_owned()),
+            ..DatabaseConfig::postgres_url("postgres://h/db")
+        };
+        assert!(bad_schema.resolve(&home()).is_err());
+    }
+
+    #[test]
+    fn infer_backend_from_url_cases() {
+        assert_eq!(
+            infer_backend_from_url("host=localhost dbname=x"),
+            Some(DbBackend::Postgres)
+        );
+        assert_eq!(
+            infer_backend_from_url("SQLITE:foo.db"),
+            Some(DbBackend::Sqlite)
+        );
+        assert_eq!(
+            infer_backend_from_url(" postgres://h "),
+            Some(DbBackend::Postgres)
+        );
+        assert_eq!(infer_backend_from_url("mysql://x"), None);
+    }
+
+    #[test]
+    fn validate_schema_edges() {
+        assert!(validate_pg_schema(&"a".repeat(63)).is_ok());
+        assert!(validate_pg_schema(&"a".repeat(64)).is_err());
+        assert_eq!(validate_pg_schema(" abc ").unwrap(), "abc");
+        assert!(validate_pg_schema("_x").is_ok());
+        assert!(validate_pg_schema("a-b").is_err());
+        assert!(validate_pg_schema("é").is_err());
+    }
+
+    #[test]
+    fn build_dsn_defaults_and_ipv6() {
+        assert_eq!(
+            build_postgres_dsn_from_parts(None, None, None, None, None, None).unwrap(),
+            "postgres://127.0.0.1:5432/?sslmode=disable"
+        );
+        assert_eq!(
+            build_postgres_dsn_from_parts(Some("::1"), None, None, None, None, None).unwrap(),
+            "postgres://[::1]:5432/?sslmode=disable"
+        );
+        let dsn = build_postgres_dsn_from_parts(None, None, None, Some("pw"), None, None).unwrap();
+        assert!(!dsn.contains("pw"), "{dsn}");
+        let err = build_postgres_dsn_from_parts(Some("bad host"), None, None, None, None, None)
+            .unwrap_err();
+        assert!(err.contains("invalid postgres host"), "{err}");
+    }
+
+    #[test]
+    fn redact_dsn_extra() {
+        assert_eq!(redact_dsn("  "), "");
+        assert_eq!(redact_dsn("sqlite:///x.db"), "sqlite:///x.db");
+        assert_eq!(redact_dsn("postgres://u@h/db"), "postgres://u@h/db");
+        assert_eq!(redact_dsn("PASSWORD=x host=h"), "PASSWORD=**** host=h");
+        assert_eq!(
+            redact_dsn(r#"password="a\"b c" host=h"#),
+            "password=**** host=h"
+        );
+    }
+}

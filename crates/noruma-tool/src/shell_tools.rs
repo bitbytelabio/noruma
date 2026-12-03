@@ -618,3 +618,180 @@ fn shell_list(sys: &dyn Sys, tc: Option<&ToolContext>) -> ToolResult {
         .collect();
     json_result(&json!({ "sessions": out }))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    struct TestSys {
+        tmp: PathBuf,
+        disabled: bool,
+    }
+
+    impl Sys for TestSys {
+        fn getenv(&self, key: &str) -> Option<String> {
+            match key {
+                "TMPDIR" => Some(self.tmp.to_string_lossy().into_owned()),
+                "AGENT_CORE_DISABLE_INTERACTIVE_SHELL" if self.disabled => Some("1".into()),
+                _ => None,
+            }
+        }
+        fn getwd(&self) -> std::io::Result<PathBuf> {
+            std::env::current_dir()
+        }
+        fn environ(&self) -> Vec<(String, String)> {
+            Vec::new()
+        }
+    }
+
+    fn sys(name: &str, disabled: bool) -> Arc<dyn Sys> {
+        Arc::new(TestSys {
+            tmp: std::env::temp_dir()
+                .join(format!("noruma-tool-{}-shell-{name}", std::process::id())),
+            disabled,
+        })
+    }
+
+    fn raw(s: &str) -> Box<RawValue> {
+        RawValue::from_string(s.to_owned()).unwrap()
+    }
+
+    async fn call(t: &Tool, input: &str, tc: Option<&ToolContext>) -> ToolResult {
+        t.call(&Ctx::background(), &raw(input), tc).await.unwrap()
+    }
+
+    /// Runs `f` with a [`ToolContext`] holding a fresh task manager, then cleans up.
+    async fn with_manager<F>(name: &str, f: F)
+    where
+        F: AsyncFnOnce(&[Tool], &ToolContext),
+    {
+        let tmp = std::env::temp_dir().join(format!("noruma-tool-{}-{name}", std::process::id()));
+        let s: Arc<dyn Sys> = Arc::new(TestSys {
+            tmp: tmp.clone(),
+            disabled: false,
+        });
+        let m = Arc::new(Manager::new_with(Arc::clone(&s), "w").expect("manager"));
+        let tc = ToolContext {
+            tasks: Some(Arc::clone(&m)),
+            ..ToolContext::default()
+        };
+        let tools = shell_session_tools_with(s);
+        f(&tools, &tc).await;
+        m.cleanup();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tool_set_names_and_read_only() {
+        let tools = shell_session_tools_with(sys("names", false));
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "shell_open",
+                "shell_send",
+                "shell_read",
+                "shell_close",
+                "shell_list"
+            ]
+        );
+        let input = raw("{}");
+        let ro: Vec<bool> = tools.iter().map(|t| t.is_read_only(&input)).collect();
+        assert_eq!(ro, [false, false, true, false, true]);
+        assert_eq!(
+            tools[0].input_schema().unwrap()["required"],
+            serde_json::json!(["command"])
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_env_blocks_all() {
+        for t in shell_session_tools_with(sys("disabled", true)) {
+            let r = call(&t, r#"{"command":"x","session_id":"s"}"#, None).await;
+            assert!(r.is_error, "{}", t.name());
+            assert_eq!(
+                r.flatten(),
+                "interactive shell is globally disabled (AGENT_CORE_DISABLE_INTERACTIVE_SHELL)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_manager() {
+        for t in shell_session_tools_with(sys("nomgr", false)) {
+            let r = call(&t, r#"{"command":"x","session_id":"s"}"#, None).await;
+            assert!(r.is_error, "{}", t.name());
+            assert_eq!(
+                r.flatten(),
+                "interactive shell requires the background task manager (not enabled)"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_validation_order() {
+        with_manager("open", async |tools, tc| {
+            let open = &tools[0];
+            let cases = [
+                ("{}", "command is required"),
+                (
+                    r#"{"command":"x","mode":"bogus"}"#,
+                    "mode must be interactive | hands-free | dispatch | monitor",
+                ),
+                (
+                    r#"{"command":"x","mode":"monitor"}"#,
+                    "monitor mode requires watch (the keywords/regexes to watch)",
+                ),
+            ];
+            for (input, want) in cases {
+                let r = call(open, input, Some(tc)).await;
+                assert!(r.is_error, "{input}");
+                assert_eq!(r.flatten(), want, "{input}");
+            }
+            let r = call(
+                open,
+                r#"{"command":"x","mode":"monitor","watch":["("]}"#,
+                Some(tc),
+            )
+            .await;
+            assert!(r.is_error);
+            assert!(
+                r.flatten().starts_with("invalid watch regex ("),
+                "{}",
+                r.flatten()
+            );
+            let r = call(open, r#"{"command":"x","prompt_regex":"["}"#, Some(tc)).await;
+            assert!(r.is_error);
+            assert!(
+                r.flatten().starts_with("invalid prompt_regex:"),
+                "{}",
+                r.flatten()
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn unknown_session_and_empty_list() {
+        with_manager("unknown", async |tools, tc| {
+            for t in &tools[1..4] {
+                let r = call(t, r#"{"session_id":"nope"}"#, Some(tc)).await;
+                assert!(r.is_error, "{}", t.name());
+                assert_eq!(r.flatten(), "session not found: nope", "{}", t.name());
+            }
+            let r = call(&tools[4], "{}", Some(tc)).await;
+            assert!(!r.is_error);
+            assert_eq!(r.flatten(), r#"{"sessions":[]}"#);
+        })
+        .await;
+    }
+
+    #[test]
+    fn ms_defaults() {
+        assert_eq!(ms(0, 8000), Duration::from_secs(8));
+        assert_eq!(ms(-5, 8000), Duration::from_secs(8));
+        assert_eq!(ms(250, 8000), Duration::from_millis(250));
+    }
+}

@@ -13,6 +13,9 @@ pub mod refs;
 pub mod tokenize;
 pub mod types;
 
+#[cfg(test)]
+mod test_support;
+
 pub use boundaries::{
     BoundaryNotFoundError, BoundaryRef, ResolvedRange, TierDecision, TurnGroup,
     adjust_boundaries_for_reasoning_pairs, adjust_boundaries_for_tool_pairs,

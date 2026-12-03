@@ -725,3 +725,478 @@ pub fn format_tier_target_blocks(blocks: &[CompressionBlock]) -> String {
         lines.join("\n")
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{asst, block, call, result, user};
+    use crate::types::{SUMMARY_HEADER, default_config};
+
+    fn input(token_count: i64) -> DecideNudgeInput {
+        DecideNudgeInput {
+            config: default_config(100_000),
+            token_count,
+            ..DecideNudgeInput::default()
+        }
+    }
+
+    fn range(chars: i64, tokens: i64) -> RangeInfo {
+        RangeInfo {
+            start_ref: "m00001".into(),
+            end_ref: "m00002".into(),
+            chars,
+            tokens,
+            ..RangeInfo::default()
+        }
+    }
+
+    fn with_ranges(mut i: DecideNudgeInput, ranges: Vec<RangeInfo>) -> DecideNudgeInput {
+        i.recommendation.compressible_ranges = Some(ranges);
+        i
+    }
+
+    fn t1_blocks(n: usize, summary_chars: usize) -> Vec<CompressionBlock> {
+        (1..=n)
+            .map(|i| CompressionBlock {
+                summary: "s".repeat(summary_chars),
+                ..block(&format!("b{i}"), 1, true, &[])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn growth_floor_math() {
+        assert_eq!(nudge_growth_floor(&default_config(200_000)), 22_500);
+        let mut c = default_config(2_000_000);
+        c.nudge.growth_cap = 200_000;
+        c.nudge.growth_floor = 10_000;
+        assert_eq!(
+            resolve_adaptive_growth(c.model_context_limit, &c.nudge),
+            100_000
+        );
+        assert_eq!(nudge_growth_floor(&c), 45_000);
+        c.model_context_limit = 0;
+        assert_eq!(resolve_adaptive_growth(0, &c.nudge), 10_000);
+        assert_eq!(nudge_growth_floor(&c), 20_000);
+    }
+
+    #[test]
+    fn pressure_below_benefit() {
+        let d = decide_nudge(&input(80_000));
+        assert!(!d.should_inject);
+        assert_eq!(
+            d.reason,
+            "pressure at 80% but best tier reclaims only 0 (< 5000 minimum benefit); ready: T1(0)/T2(0)/T3(0)"
+        );
+        assert!(d.breakdown.over_limit);
+        assert!(!d.breakdown.emergency);
+        assert_eq!(d.breakdown.min_pressure_benefit, 5000);
+    }
+
+    #[test]
+    fn pressure_tier1() {
+        let d = decide_nudge(&with_ranges(input(80_000), vec![range(6000, 8000)]));
+        assert!(d.should_inject);
+        assert_eq!(d.tier, 1);
+        assert_eq!(
+            d.reason,
+            "pressure at 80%: tier 1 reclaims 8000; ready: T1(8.0K)/T2(0)/T3(0)"
+        );
+        assert_eq!(d.tier_target_blocks, None);
+        assert_eq!(d.breakdown.pending_t1, 8000);
+
+        let d = decide_nudge(&with_ranges(input(80_000), vec![range(4999, 8000)]));
+        assert!(!d.should_inject);
+        assert_eq!(d.breakdown.pending_t1, 0);
+    }
+
+    #[test]
+    fn pressure_prefers_higher_tier_only_if_strictly_larger() {
+        let mut i = with_ranges(input(80_000), vec![range(6000, 6000)]);
+        i.state.blocks = Some(t1_blocks(2, 28_000));
+        let d = decide_nudge(&i);
+        assert!(d.should_inject);
+        assert_eq!(d.tier, 2);
+        assert_eq!(d.breakdown.pending_t2, 14_000);
+        let targets: Vec<&str> = sl(&d.tier_target_blocks)
+            .iter()
+            .map(|b| b.block_id.as_str())
+            .collect();
+        assert_eq!(targets, ["b1", "b2"]);
+
+        let mut tie = with_ranges(input(80_000), vec![range(6000, 7000)]);
+        tie.state.blocks = Some(t1_blocks(1, 28_000));
+        assert_eq!(decide_nudge(&tie).tier, 1);
+
+        i.config.tiers.enabled = false;
+        let d = decide_nudge(&i);
+        assert_eq!(d.tier, 1);
+
+        i.token_count = 95_000;
+        let d = decide_nudge(&i);
+        assert!(d.breakdown.emergency);
+        assert!(d.should_inject);
+    }
+
+    #[test]
+    fn below_cadence() {
+        let d = decide_nudge(&input(50_000));
+        assert!(!d.should_inject);
+        assert_eq!(
+            d.reason,
+            "below cadence: grew 0 of 22500 since last nudge; ready: T1(0)/T2(0)/T3(0)"
+        );
+    }
+
+    #[test]
+    fn growth_tier1() {
+        let mut i = with_ranges(input(60_000), vec![range(200_000, 50_000)]);
+        i.state.nudge.last_nudge_shown_tokens = 30_000;
+        let d = decide_nudge(&i);
+        assert!(d.should_inject);
+        assert_eq!(d.tier, 1);
+        assert_eq!(
+            d.reason,
+            "growth: tier 1 has 50000 pending (>= 50000); ready: T1(50K)/T2(0)/T3(0)"
+        );
+        assert_eq!(d.breakdown.growth, 30_000);
+    }
+
+    #[test]
+    fn growth_tier2_count_and_cadence() {
+        let mut i = input(50_000);
+        i.state.nudge.last_nudge_shown_tokens = 20_000;
+        i.state.blocks = Some(t1_blocks(5, 0));
+        let d = decide_nudge(&i);
+        assert!(d.should_inject);
+        assert_eq!(d.tier, 2);
+        assert!(
+            d.reason.starts_with("growth: tier 2 ready (5 block(s), "),
+            "{}",
+            d.reason
+        );
+        assert_eq!(sl(&d.tier_target_blocks).len(), 5);
+
+        i.state.nudge.last_shown_by_tier.insert(2, 50_000 - 100);
+        let d = decide_nudge(&i);
+        assert!(!d.should_inject);
+        assert!(
+            d.reason.starts_with("blocked: T2 (cadence); "),
+            "{}",
+            d.reason
+        );
+
+        i.state.blocks = None;
+        let d = decide_nudge(&i);
+        assert!(!d.should_inject);
+        assert!(
+            d.reason.starts_with("growth ready but no tier qualifies; "),
+            "{}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn growth_reference() {
+        let mut i = input(50_000);
+        i.state.nudge.last_per_message_nudge_tokens = 10_000;
+        let d = decide_nudge(&i);
+        assert_eq!(d.breakdown.growth_reference, 10_000);
+        assert_eq!(d.breakdown.growth, 40_000);
+    }
+
+    #[test]
+    fn stamp_nudge_rules() {
+        let cfg = default_config(100_000);
+        let none = NudgeDecision::default();
+
+        let mut st = CompressionState::default();
+        stamp_nudge(&mut st, &cfg, 1234, &none);
+        assert_eq!(st.nudge.last_per_message_nudge_tokens, 1234);
+        assert_eq!(st.nudge.last_nudge_shown_tokens, 0);
+
+        let mut st = CompressionState::default();
+        st.nudge.last_per_message_nudge_tokens = 100_000;
+        st.nudge.last_nudge_shown_tokens = 90_000;
+        st.nudge.last_shown_by_tier.insert(2, 1);
+        stamp_nudge(&mut st, &cfg, 40_000, &none);
+        assert_eq!(st.nudge.last_per_message_nudge_tokens, 40_000);
+        assert_eq!(st.nudge.last_nudge_shown_tokens, 0);
+        assert!(st.nudge.last_shown_by_tier.is_empty());
+
+        let inject = |tier| NudgeDecision {
+            should_inject: true,
+            tier,
+            ..NudgeDecision::default()
+        };
+        stamp_nudge(&mut st, &cfg, 45_000, &inject(2));
+        assert_eq!(st.nudge.last_per_message_nudge_tokens, 40_000);
+        assert_eq!(st.nudge.last_nudge_shown_tokens, 45_000);
+        assert_eq!(st.nudge.last_shown_by_tier.get(&2), Some(&45_000));
+
+        let mut st = CompressionState::default();
+        stamp_nudge(&mut st, &cfg, 7, &inject(0));
+        assert_eq!(st.nudge.last_nudge_shown_tokens, 7);
+        assert!(st.nudge.last_shown_by_tier.is_empty());
+    }
+
+    #[test]
+    fn context_breakdown_buckets() {
+        let msgs = vec![
+            result("s", "X", "Bash", &format!("{SUMMARY_HEADER} abcd")),
+            call("c", "Y", "Bash", "abcdefgh"),
+            asst("k", "```rs```"),
+            user("t", "abcd"),
+            user("e", ""),
+        ];
+        let bd = compute_context_breakdown(&msgs, None);
+        assert_eq!(
+            bd.get("summaries"),
+            Some(&default_count_tokens(&msgs[0].text))
+        );
+        assert_eq!(bd.get("tool"), Some(&2));
+        assert_eq!(bd.get("code"), Some(&2));
+        assert_eq!(bd.get("text"), Some(&1));
+
+        let bd = compute_context_breakdown(&[user("e", "")], None);
+        assert_eq!(bd.get("text"), Some(&0));
+
+        let fixed: TokenCountFn = std::sync::Arc::new(|_| 10);
+        let bd = compute_context_breakdown(&msgs[3..], Some(&fixed));
+        assert_eq!(bd.get("text"), Some(&20));
+    }
+
+    #[test]
+    fn format_breakdown_cases() {
+        let mut d = NudgeDecision {
+            context_breakdown: Some(
+                [
+                    ("text".to_owned(), 500),
+                    ("tool".to_owned(), 2000),
+                    ("code".to_owned(), 0),
+                ]
+                .into(),
+            ),
+            ..NudgeDecision::default()
+        };
+        d.breakdown.growth = 1500;
+        assert_eq!(
+            format_breakdown(&d),
+            "Context breakdown: 2.0K tool | 500 text\n+1.5K since last nudge"
+        );
+        d.breakdown.growth = 0;
+        assert_eq!(
+            format_breakdown(&d),
+            "Context breakdown: 2.0K tool | 500 text"
+        );
+        d.context_breakdown = Some([("text".to_owned(), 0)].into());
+        assert_eq!(format_breakdown(&d), "");
+        d.context_breakdown = None;
+        assert_eq!(format_breakdown(&d), "");
+    }
+
+    fn cr(start: &str, end: &str, count: i64, tokens: i64) -> RangeInfo {
+        RangeInfo {
+            start_ref: start.into(),
+            end_ref: end.into(),
+            count,
+            tokens,
+            tool_pct: 60,
+            text_pct: 40,
+            ..RangeInfo::default()
+        }
+    }
+
+    fn pr(start: &str, end: &str, count: i64, tokens: i64) -> ProtectedRange {
+        ProtectedRange {
+            start_ref: start.into(),
+            end_ref: end.into(),
+            count,
+            tokens,
+            tools: Some(vec!["Compress".into()]),
+        }
+    }
+
+    #[test]
+    fn format_ranges_cases() {
+        assert_eq!(
+            format_ranges(&[], &[]),
+            "[No specific ranges detected — compress any consumed content.]"
+        );
+        let c = cr("m00001", "m00010", 10, 2500);
+        assert_eq!(
+            format_ranges(std::slice::from_ref(&c), &[]),
+            "Compressible ranges (1, oldest first):\n  m00001–m00010  10 msgs  2.5K [tool 60% | text 40%]"
+        );
+        assert_eq!(
+            format_ranges(std::slice::from_ref(&c), &[pr("m00011", "m00012", 2, 800)]),
+            "Compressible ranges (1, oldest first):\n  m00001–m00012  12 msgs  3.3K [2.5K compressible | 800 protected: Compress]"
+        );
+        assert!(
+            format_ranges(std::slice::from_ref(&c), &[pr("m00013", "m00014", 2, 800)])
+                .starts_with("Compressible ranges (2,")
+        );
+        assert_eq!(
+            format_ranges(&[], &[pr("m00011", "m00012", 2, 800)]),
+            "Compressible ranges (1, oldest first):\n  m00011–m00012  2 msgs  800 [PROTECTED: Compress — not compressible]"
+        );
+
+        let one_user = RangeInfo {
+            user_msgs: 1,
+            ..c.clone()
+        };
+        assert!(format_ranges(&[one_user], &[]).ends_with("[tool 60% | text 40%] · 1 user msg"));
+        let two_users = RangeInfo {
+            user_msgs: 2,
+            ..c.clone()
+        };
+        assert!(format_ranges(&[two_users], &[]).ends_with(" · 2 user msgs"));
+        let dangerous = RangeInfo {
+            dangerous: true,
+            ..c.clone()
+        };
+        assert!(
+            format_ranges(&[dangerous], &[])
+                .ends_with("  \u{26a0}\u{fe0f} NOT recommended unless you are certain.")
+        );
+
+        let out = format_ranges(
+            &[cr("m00020", "m00021", 2, 10), cr("m00001", "m00002", 2, 10)],
+            &[],
+        );
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines[1].starts_with("  m00001–m00002"));
+        assert!(lines[2].starts_with("  m00020–m00021"));
+    }
+
+    fn spans(n: usize) -> Vec<BlockSpan> {
+        (1..=n)
+            .map(|i| BlockSpan {
+                block_id: format!("b{i}"),
+                tier: 1,
+                start_ref: "m00001".into(),
+                end_ref: "m00005".into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn format_block_map_cases() {
+        assert_eq!(format_block_map(&[]), "");
+        assert_eq!(
+            format_block_map(&spans(3)),
+            "Active blocks (3): b1(T1)=m00001–m00005 · b2(T1)=m00001–m00005 · b3(T1)=m00001–m00005"
+        );
+        let ten = format_block_map(&spans(10));
+        assert!(
+            ten.starts_with("Active blocks (10): …+2 older · b3(T1)=m00001–m00005 · "),
+            "{ten}"
+        );
+        assert!(ten.ends_with("b10(T1)=m00001–m00005"));
+    }
+
+    #[test]
+    fn format_tier_target_blocks_cases() {
+        assert_eq!(
+            format_tier_target_blocks(&[]),
+            "Target blocks: (none — no tier blocks found)"
+        );
+        let eff: Vec<String> = (0..12).map(|i| format!("id{i}")).collect();
+        let b = CompressionBlock {
+            topic: "auth".into(),
+            compressed_tokens: 2500,
+            summary: "s".repeat(400),
+            effective_message_ids: Some(eff),
+            ..block("b1", 1, true, &[])
+        };
+        assert_eq!(
+            format_tier_target_blocks(&[b]),
+            "Target tier-1 blocks to distill (1):\n  b1  12 msgs  2.5K→100  \"auth\""
+        );
+    }
+
+    #[test]
+    fn render_gentle() {
+        let d = NudgeDecision::default();
+        let (voice, t) = render_nudge_text(&d, &NudgeSections::default());
+        assert_eq!(voice, VOICE_GENTLE);
+        assert!(t.starts_with(DEFAULT_EFFICIENCY_NOTE));
+        assert!(t.ends_with(
+            "💡 Compress all ranges in one call (pass multiple content entries: `content: [{...}, {...}]`)."
+        ));
+        assert!(!t.contains("Active blocks ("));
+
+        let custom = NudgeSections {
+            efficiency_note: Some("CUSTOM".into()),
+            ..NudgeSections::default()
+        };
+        assert!(render_nudge_text(&d, &custom).1.starts_with("CUSTOM\n"));
+        let removed = NudgeSections {
+            efficiency_note: Some(String::new()),
+            ..NudgeSections::default()
+        };
+        assert!(
+            render_nudge_text(&d, &removed)
+                .1
+                .starts_with(COMPRESS_PHILOSOPHY)
+        );
+
+        let with_map = NudgeDecision {
+            active_block_spans: Some(spans(1)),
+            ..NudgeDecision::default()
+        };
+        let (_, t) = render_nudge_text(&with_map, &NudgeSections::default());
+        assert!(t.contains("\n\nActive blocks (1): b1(T1)=m00001–m00005\n"));
+    }
+
+    #[test]
+    fn render_emergency() {
+        let mut d = NudgeDecision::default();
+        d.breakdown.over_limit = true;
+        d.truncated_count = 3;
+        let (voice, t) = render_nudge_text(&d, &NudgeSections::default());
+        assert_eq!(voice, VOICE_EMERGENCY);
+        assert!(t.starts_with(DEFAULT_EMERGENCY_HEADER));
+        assert!(t.contains("3 tool result(s) were mechanically truncated"));
+
+        let mut d = NudgeDecision::default();
+        d.breakdown.emergency = true;
+        let (voice, t) = render_nudge_text(&d, &NudgeSections::default());
+        assert_eq!(voice, VOICE_EMERGENCY);
+        assert!(!t.contains("mechanically truncated"));
+    }
+
+    #[test]
+    fn render_tier_nudges() {
+        let d = NudgeDecision {
+            tier: 2,
+            ..NudgeDecision::default()
+        };
+        let (voice, t) = render_nudge_text(&d, &NudgeSections::default());
+        assert_eq!(voice, VOICE_GENTLE);
+        assert!(t.contains("[TIER 2 DISTILLATION TRIGGER]"));
+        assert!(t.contains(r#"startId: "b1", endId: "b5""#));
+        assert!(t.contains("Target blocks: (none — no tier blocks found)"));
+
+        let targeted = NudgeDecision {
+            tier: 2,
+            tier_target_blocks: Some(vec![
+                block("b2", 1, true, &[]),
+                block("b3", 1, true, &[]),
+                block("b4", 1, true, &[]),
+            ]),
+            ..NudgeDecision::default()
+        };
+        let (_, t) = render_nudge_text(&targeted, &NudgeSections::default());
+        assert!(t.contains(r#"startId: "b2", endId: "b4""#));
+
+        let mut t3 = NudgeDecision {
+            tier: 3,
+            ..NudgeDecision::default()
+        };
+        t3.breakdown.emergency = true;
+        let (voice, t) = render_nudge_text(&t3, &NudgeSections::default());
+        assert_eq!(voice, VOICE_EMERGENCY);
+        assert!(t.contains("[EMERGENCY — TIER 3 CONDENSATION]"));
+    }
+}

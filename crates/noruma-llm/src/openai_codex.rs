@@ -552,4 +552,194 @@ mod tests {
             Some("acct_ok")
         );
     }
+
+    fn core() -> Core {
+        Core {
+            cfg: Config {
+                model: "gpt-x".into(),
+                reasoning_effort: "low".into(),
+                ..Config::default()
+            },
+            client: crate::provider::default_http_client("").unwrap(),
+            limiter: None,
+        }
+    }
+
+    fn jwt(payload: &str, engine: &base64::engine::GeneralPurpose) -> String {
+        let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+        format!("{hdr}.{}.sig", engine.encode(payload))
+    }
+
+    fn auth_jwt(auth: &str) -> String {
+        jwt(
+            &format!(r#"{{"https://api.openai.com/auth":{auth}}}"#),
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        )
+    }
+
+    fn body(req: &CompletionRequest) -> Value {
+        serde_json::from_slice(&build_body(&core(), req).unwrap()).unwrap()
+    }
+
+    fn hdr<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
+        h.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    #[test]
+    fn residency_precedence_and_trim() {
+        assert_eq!(
+            codex_residency_from_jwt(&auth_jwt(r#"{"chatgpt_compute_residency":"  eu "}"#))
+                .as_deref(),
+            Some("eu")
+        );
+        assert_eq!(
+            codex_residency_from_jwt(&auth_jwt(
+                r#"{"chatgpt_compute_residency":"eu","chatgpt_data_residency":"us"}"#
+            ))
+            .as_deref(),
+            Some("eu")
+        );
+        assert_eq!(
+            codex_residency_from_jwt(&auth_jwt(r#"{"chatgpt_data_residency":"us"}"#)).as_deref(),
+            Some("us")
+        );
+        // An empty compute residency shadows the data residency.
+        assert_eq!(
+            codex_residency_from_jwt(&auth_jwt(
+                r#"{"chatgpt_compute_residency":"","chatgpt_data_residency":"us"}"#
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn jwt_payload_decoders_and_empty_id() {
+        let payload = r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct>?~"}}"#;
+        for engine in [
+            &base64::engine::general_purpose::STANDARD,
+            &base64::engine::general_purpose::URL_SAFE,
+        ] {
+            assert_eq!(
+                codex_account_id_from_jwt(&jwt(payload, engine)).as_deref(),
+                Some("acct>?~")
+            );
+        }
+        assert_eq!(
+            codex_account_id_from_jwt(&format!("{}.x", fake_jwt("a"))),
+            None
+        );
+        assert_eq!(codex_account_id_from_jwt("garbage"), None);
+        assert_eq!(
+            codex_account_id_from_jwt(&jwt(
+                "not json",
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            )),
+            None
+        );
+        assert_eq!(codex_account_id_from_jwt(&fake_jwt("")), None);
+    }
+
+    #[test]
+    fn build_body_instruction_fallbacks() {
+        for system in [vec![], vec!["  ".to_owned()]] {
+            let b = body(&CompletionRequest {
+                system,
+                ..Default::default()
+            });
+            assert_eq!(b["instructions"], "You are a helpful coding assistant.");
+        }
+
+        let b = body(&CompletionRequest {
+            system: vec!["  ".into(), "A".into(), "B".into()],
+            ..Default::default()
+        });
+        assert_eq!(b["instructions"], "A");
+        assert_eq!(b["input"][0]["role"], "developer");
+        assert_eq!(b["input"][0]["content"][0]["text"], "B");
+        assert_eq!(b["include"], json!(["reasoning.encrypted_content"]));
+        // Request effort "" falls back to the configured effort.
+        assert_eq!(b["reasoning"], json!({"effort":"low","summary":"auto"}));
+        assert!(b.get("prompt_cache_key").is_none());
+
+        let b = body(&CompletionRequest {
+            thinking: "disabled".into(),
+            reasoning_effort: "high".into(),
+            ..Default::default()
+        });
+        assert!(b.get("reasoning").is_none());
+
+        let b = body(&CompletionRequest {
+            reasoning_effort: "none".into(),
+            ..Default::default()
+        });
+        assert_eq!(b["reasoning"], json!({"effort":"none"}));
+
+        let b = body(&CompletionRequest {
+            tool_choice: Some(ToolChoice::Auto),
+            ..Default::default()
+        });
+        assert!(b.get("tool_choice").is_none());
+        assert!(b.get("tools").is_none());
+    }
+
+    #[test]
+    fn build_headers_filters_and_precedence() {
+        let mut extra = HeaderMap::new();
+        extra.insert(AUTHORIZATION, HeaderValue::from_static("Bearer leaked"));
+        extra.insert(
+            HeaderName::from_static("x-custom"),
+            HeaderValue::from_static("kept"),
+        );
+        let req = CompletionRequest {
+            extra_headers: extra,
+            ..Default::default()
+        };
+        let token = fake_jwt("acct_jwt");
+        let h = build_headers(
+            &core(),
+            &req,
+            &ResolvedKey {
+                token: token.clone(),
+                account_id: Some("acct_key".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            hdr(&h, "authorization"),
+            Some(format!("Bearer {token}").as_str())
+        );
+        assert_eq!(h.get_all("authorization").iter().count(), 1);
+        assert_eq!(hdr(&h, "x-custom"), Some("kept"));
+        assert_eq!(hdr(&h, "chatgpt-account-id"), Some("acct_key"));
+        for name in ["session_id", "conversation_id", "x-client-request-id"] {
+            assert!(
+                h.get(name).is_none(),
+                "{name} must be omitted without a session"
+            );
+        }
+        let ua = format!("noruma/{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(hdr(&h, "user-agent"), Some(ua.as_str()));
+
+        let h = build_headers(
+            &core(),
+            &req,
+            &ResolvedKey {
+                token: "bad\ntoken".into(),
+                ..Default::default()
+            },
+        );
+        assert!(h.get("authorization").is_none());
+        assert!(h.get("chatgpt-account-id").is_none());
+
+        let h = build_headers(
+            &core(),
+            &req,
+            &ResolvedKey {
+                token: auth_jwt(r#"{"chatgpt_account_id":"a","chatgpt_compute_residency":"eu"}"#),
+                ..Default::default()
+            },
+        );
+        assert_eq!(hdr(&h, "chatgpt-account-id"), Some("a"));
+        assert_eq!(hdr(&h, "x-openai-internal-codex-residency"), Some("eu"));
+    }
 }

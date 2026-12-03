@@ -603,3 +603,320 @@ pub(crate) fn withdraw_in(msgs: &[CoreMessage], set: &mut impl IdSet) -> Option<
     }
     nil_if_empty(withdrawn)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prune::render_summary_message;
+    use crate::test_support::{asst, block, call, reasoning, refs_for, result, user};
+    use crate::types::{CompressionBlock, default_config};
+
+    fn ids(v: &[&str]) -> Option<Vec<String>> {
+        Some(v.iter().map(|s| (*s).to_owned()).collect())
+    }
+
+    fn abcd() -> Vec<CoreMessage> {
+        ["a", "b", "c", "d"]
+            .iter()
+            .map(|id| user(id, "x"))
+            .collect()
+    }
+
+    #[test]
+    fn parse_boundary_forms() {
+        let r = parse_boundary("m5").unwrap();
+        assert_eq!(
+            (r.kind.as_str(), r.raw.as_str(), r.num),
+            ("message", "m00005", 5)
+        );
+        let r = parse_boundary("b05").unwrap();
+        assert_eq!((r.kind.as_str(), r.raw.as_str(), r.num), ("block", "b5", 5));
+        let r = parse_boundary("5").unwrap();
+        assert_eq!((r.kind.as_str(), r.raw.as_str()), ("block", "b5"));
+        assert_eq!(parse_boundary("m0"), None);
+        assert_eq!(parse_boundary(""), None);
+        assert_eq!(r.to_string(), "{kind:block raw:b5 num:5}");
+    }
+
+    #[test]
+    fn resolve_swaps_reversed() {
+        let msgs = abcd();
+        let st = refs_for(&msgs);
+        let r = resolve_boundaries("m00003", "m00002", &msgs, &st).unwrap();
+        assert_eq!((r.start_index, r.end_index), (1, 2));
+        assert_eq!(r.message_ids, ids(&["b", "c"]));
+        assert_eq!(r.kind, BOUNDARY_MESSAGE);
+        assert_eq!(r.warnings, None);
+        assert_eq!(r.nested_block_ids, None);
+    }
+
+    #[test]
+    fn resolve_error_kinds() {
+        let msgs = abcd();
+        let mut st = refs_for(&msgs);
+
+        let e = resolve_boundaries("zzz", "m00001", &msgs, &st).unwrap_err();
+        assert_eq!(e.kind, NOT_FOUND_INVALID);
+        assert_eq!(
+            e.msg,
+            "\"zzz\" is neither a message ref (mNNNNN) nor a block id (bN)"
+        );
+        assert_eq!(e.to_string(), e.msg);
+
+        let e = resolve_boundaries("m00099", "m00001", &msgs, &st).unwrap_err();
+        assert_eq!(e.kind, NOT_FOUND_UNKNOWN);
+        assert_eq!(e.msg, "m00099 does not exist in this session");
+
+        let e = resolve_boundaries("b9", "m00001", &msgs, &st).unwrap_err();
+        assert_eq!(e.kind, NOT_FOUND_UNKNOWN);
+        assert_eq!(e.msg, "block b9 does not exist in this session");
+
+        st.message_refs
+            .by_ref
+            .insert("m00005".into(), "gone".into());
+        st.blocks = Some(vec![block("b1", 1, true, &["gone"])]);
+        let e = resolve_boundaries("m00005", "m00001", &msgs, &st).unwrap_err();
+        assert_eq!(e.kind, NOT_FOUND_CONSUMED);
+        assert_eq!(e.msg, "m00005 is already covered by an active block");
+    }
+
+    #[test]
+    fn resolve_snaps_to_absorbing_block() {
+        let b2 = CompressionBlock {
+            direct_block_ids: ids(&["b1"]),
+            ..block("b2", 2, true, &["a"])
+        };
+        let b1 = block("b1", 1, false, &["a"]);
+        let msgs = vec![render_summary_message(&b2), user("x", "x")];
+        let mut st = refs_for(&[user("a", ""), user("x", "")]);
+        st.blocks = Some(vec![b1, b2]);
+        let r = resolve_boundaries("m00001", "m00002", &msgs, &st).unwrap();
+        assert_eq!((r.start_index, r.end_index), (0, 1));
+        assert_eq!(
+            r.warnings,
+            ids(&["Snapped m00001 to block b2, which absorbed it."])
+        );
+        assert_eq!(r.message_ids, ids(&["x"]));
+        assert_eq!(r.nested_block_ids, ids(&["b2"]));
+    }
+
+    #[test]
+    fn resolve_block_kind_and_nesting() {
+        let b1 = block("b1", 1, true, &["b"]);
+        let msgs = vec![user("a", "x"), render_summary_message(&b1), user("c", "x")];
+        let mut st = refs_for(&[user("a", ""), user("b", ""), user("c", "")]);
+        st.blocks = Some(vec![b1]);
+        let r = resolve_boundaries("m00001", "b1", &msgs, &st).unwrap();
+        assert_eq!(r.kind, BOUNDARY_BLOCK);
+        assert_eq!((r.start_index, r.end_index), (0, 1));
+        assert_eq!(r.message_ids, ids(&["a"]));
+        assert_eq!(r.nested_block_ids, ids(&["b1"]));
+    }
+
+    fn block_range(nested: &[&str]) -> ResolvedRange {
+        ResolvedRange {
+            kind: BOUNDARY_BLOCK.into(),
+            nested_block_ids: ids(nested),
+            ..ResolvedRange::default()
+        }
+    }
+
+    #[test]
+    fn decide_tier_cases() {
+        let cfg = default_config(100_000);
+        let st = CompressionState {
+            blocks: Some(vec![
+                block("b1", 1, true, &[]),
+                block("b2", 2, true, &[]),
+                block("b3", 3, true, &[]),
+                block("b4", 1, false, &[]),
+            ]),
+            ..CompressionState::default()
+        };
+
+        let d = decide_tier(&ResolvedRange::default(), &st, &cfg);
+        assert_eq!((d.target_tier, d.output_tier), (1, 1));
+        assert_eq!((d.consumed_block_ids, d.surviving_block_ids), (None, None));
+
+        let d = decide_tier(&block_range(&["b1", "b2"]), &st, &cfg);
+        assert_eq!((d.target_tier, d.output_tier), (1, 2));
+        assert_eq!(d.consumed_block_ids, ids(&["b1"]));
+        assert_eq!(d.surviving_block_ids, ids(&["b2"]));
+
+        let d = decide_tier(&block_range(&["b2"]), &st, &cfg);
+        assert_eq!((d.target_tier, d.output_tier), (2, 3));
+
+        let d = decide_tier(&block_range(&["b3"]), &st, &cfg);
+        assert_eq!((d.target_tier, d.output_tier), (3, 3));
+
+        let d = decide_tier(&block_range(&["b4", "b99"]), &st, &cfg);
+        assert_eq!(d.target_tier, 1);
+        assert_eq!(d.consumed_block_ids, None);
+
+        let mut cfg0 = cfg.clone();
+        cfg0.tiers.max_tier = 0;
+        let d = decide_tier(&block_range(&["b3"]), &st, &cfg0);
+        assert_eq!(d.output_tier, 3);
+
+        let mut cfg2 = cfg.clone();
+        cfg2.tiers.max_tier = 2;
+        let d = decide_tier(&block_range(&["b2"]), &st, &cfg2);
+        assert_eq!((d.target_tier, d.output_tier), (2, 2));
+    }
+
+    #[test]
+    fn is_terminal_rewrite_cases() {
+        let cfg = default_config(100_000);
+        let t = |target| TierDecision {
+            target_tier: target,
+            ..TierDecision::default()
+        };
+        assert!(is_terminal_rewrite(&t(3), 0, &cfg));
+        assert!(!is_terminal_rewrite(&t(3), 1, &cfg));
+        assert!(!is_terminal_rewrite(&t(2), 0, &cfg));
+        let mut cfg2 = cfg.clone();
+        cfg2.tiers.max_tier = 2;
+        assert!(is_terminal_rewrite(&t(2), 0, &cfg2));
+    }
+
+    #[test]
+    fn tool_pairs_widen() {
+        let msgs = vec![
+            user("u", "q"),
+            call("c", "X", "Bash", "{}"),
+            result("r", "X", "Bash", "out"),
+            user("u2", "q"),
+        ];
+        assert_eq!(adjust_boundaries_for_tool_pairs(1, 1, &msgs, 20), (1, 2));
+        assert_eq!(adjust_boundaries_for_tool_pairs(2, 2, &msgs, 20), (1, 2));
+        assert_eq!(adjust_boundaries_for_tool_pairs(2, 1, &msgs, 20), (2, 1));
+        assert_eq!(adjust_boundaries_for_tool_pairs(1, 4, &msgs, 20), (1, 4));
+
+        let compress = vec![
+            user("u", "q"),
+            call("c", "X", "Compress", "{}"),
+            result("r", "X", "Compress", "out"),
+        ];
+        assert_eq!(
+            adjust_boundaries_for_tool_pairs(1, 1, &compress, 20),
+            (1, 1)
+        );
+
+        let many = vec![
+            call("c", "X", "Bash", "{}"),
+            result("r1", "X", "Bash", "1"),
+            result("r2", "X", "Bash", "2"),
+            result("r3", "X", "Bash", "3"),
+        ];
+        assert_eq!(adjust_boundaries_for_tool_pairs(0, 0, &many, 1), (0, 1));
+
+        let gap = vec![
+            call("c", "X", "Bash", "{}"),
+            user("u", "q"),
+            result("r", "X", "Bash", "1"),
+        ];
+        assert_eq!(adjust_boundaries_for_tool_pairs(0, 0, &gap, 20), (0, 0));
+    }
+
+    #[test]
+    fn reasoning_pairs_widen() {
+        let msgs = vec![
+            user("u", "q"),
+            reasoning("r"),
+            asst("a", "t"),
+            user("u2", "q"),
+        ];
+        assert_eq!(adjust_boundaries_for_reasoning_pairs(0, 1, &msgs), (0, 2));
+        assert_eq!(adjust_boundaries_for_reasoning_pairs(2, 2, &msgs), (1, 2));
+        let lone = vec![user("u", "q"), reasoning("r"), user("u2", "q")];
+        assert_eq!(adjust_boundaries_for_reasoning_pairs(1, 1, &lone), (1, 1));
+    }
+
+    #[test]
+    fn apply_pair_adjust_needs_second_pass() {
+        let msgs = vec![
+            reasoning("r"),
+            call("c", "X", "Bash", "{}"),
+            result("res", "X", "Bash", "o"),
+        ];
+        assert_eq!(apply_pair_boundary_adjustments(2, 2, &msgs), (0, 2));
+        assert_eq!(apply_pair_boundary_adjustments(0, 0, &msgs), (0, 2));
+    }
+
+    #[test]
+    fn turn_groups() {
+        let msgs = vec![
+            user("u", "q"),
+            reasoning("r"),
+            call("c", "X", "Bash", "{}"),
+            result("res", "X", "Bash", "o"),
+            asst("a", "t"),
+            user("u2", "q"),
+        ];
+        let g = compute_turn_groups(&msgs).unwrap();
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0].reasoning_idx, Some(vec![1]));
+        assert_eq!(g[0].act_idx, Some(vec![2]));
+        assert_eq!(g[0].result_idx, Some(vec![3]));
+        assert_eq!(
+            g[1],
+            TurnGroup {
+                act_idx: Some(vec![4]),
+                ..TurnGroup::default()
+            }
+        );
+
+        let two = vec![
+            call("ca", "A", "Bash", "{}"),
+            call("cb", "B", "Bash", "{}"),
+            result("ra", "A", "Bash", "o"),
+            result("rb", "B", "Bash", "o"),
+        ];
+        let g = compute_turn_groups(&two).unwrap();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].act_idx, Some(vec![0, 1]));
+        assert_eq!(g[0].result_idx, Some(vec![2, 3]));
+
+        let mismatch = vec![call("c", "X", "Bash", "{}"), result("r", "Y", "Bash", "o")];
+        let g = compute_turn_groups(&mismatch).unwrap();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].result_idx, None);
+
+        assert_eq!(compute_turn_groups(&[user("u", "q")]), None);
+    }
+
+    fn set(v: &[&str]) -> BTreeMap<String, bool> {
+        v.iter().map(|s| ((*s).to_owned(), true)).collect()
+    }
+
+    #[test]
+    fn withdraw_split_turns_cases() {
+        let msgs = vec![
+            reasoning("r0"),
+            call("c", "C", "Bash", "{}"),
+            result("res", "C", "Bash", "o"),
+        ];
+        let (out, withdrawn) = withdraw_split_turns(&msgs, Some(&set(&["r0", "res"])));
+        assert_eq!(out, Some(BTreeMap::new()));
+        assert_eq!(withdrawn, ids(&["r0", "res"]));
+
+        let all = set(&["r0", "c", "res"]);
+        let (out, withdrawn) = withdraw_split_turns(&msgs, Some(&all));
+        assert_eq!(out, Some(all));
+        assert_eq!(withdrawn, None);
+
+        let (_, withdrawn) = withdraw_split_turns(&msgs, Some(&set(&["res"])));
+        assert_eq!(withdrawn, None);
+
+        let text_act = vec![reasoning("r0"), asst("t", "hi")];
+        let (_, withdrawn) = withdraw_split_turns(&text_act, Some(&set(&["r0"])));
+        assert_eq!(withdrawn, None);
+
+        assert_eq!(withdraw_split_turns(&msgs, None), (None, None));
+        let empty = BTreeMap::new();
+        assert_eq!(
+            withdraw_split_turns(&msgs, Some(&empty)),
+            (Some(BTreeMap::new()), None)
+        );
+    }
+}

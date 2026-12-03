@@ -200,3 +200,177 @@ fn merge_limits(target: &mut Vec<UsageLimit>, incoming: &[UsageLimit]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX};
+    use crate::usage::status_from_fraction;
+    use std::path::PathBuf;
+
+    const NOW: i64 = 1_700_000_000_000;
+    const P: &str = PROVIDER_OPENAI_CODEX;
+
+    async fn temp_store(name: &str) -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "noruma-auth-cache-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let store = Store::open(&dir).await.expect("open store");
+        (store, dir)
+    }
+
+    fn limit(id: &str, used: f64, reset: Option<i64>, window: Option<i64>) -> UsageLimit {
+        UsageLimit {
+            id: id.to_owned(),
+            used_fraction: Some(used),
+            resets_at_ms: reset,
+            window_ms: window,
+            status: status_from_fraction(used),
+            ..UsageLimit::default()
+        }
+    }
+
+    fn sample_report() -> UsageReport {
+        UsageReport {
+            provider: P.to_owned(),
+            fetched_at_ms: NOW,
+            limits: vec![limit("a", 0.1, Some(NOW + 1_000), Some(5_000))],
+            metadata: Default::default(),
+        }
+    }
+
+    #[test]
+    fn merge_limits_carries_reset_and_window() {
+        let mut target = vec![limit("a", 0.1, Some(10), Some(20))];
+        merge_limits(&mut target, &[limit("a", 0.95, None, None)]);
+        assert_eq!(target.len(), 1);
+        assert_eq!(target[0].used_fraction, Some(0.95));
+        assert_eq!(target[0].status, LimitStatus::Warning);
+        assert_eq!(target[0].resets_at_ms, Some(10));
+        assert_eq!(target[0].window_ms, Some(20));
+
+        merge_limits(&mut target, &[limit("a", 0.5, Some(99), None)]);
+        assert_eq!(target[0].resets_at_ms, Some(99));
+        assert_eq!(target[0].window_ms, Some(20));
+
+        merge_limits(&mut target, &[limit("b", 0.2, None, None)]);
+        assert_eq!(target.len(), 2);
+        assert_eq!(target[1].id, "b");
+
+        let before = target.clone();
+        merge_limits(&mut target, &[]);
+        assert_eq!(target, before);
+    }
+
+    #[test]
+    fn jitter_stays_in_band() {
+        for _ in 0..1000 {
+            let j = jitter();
+            assert!((0.75..=1.25).contains(&j), "{j}");
+        }
+    }
+
+    #[tokio::test]
+    async fn put_ttl_and_last_good() {
+        let (store, dir) = temp_store("ttl").await;
+        put(&store, P, 1, &sample_report(), NOW).await;
+        assert!(fresh_report(&store, P, 1, NOW + 224_000).await.is_some());
+        assert!(fresh_report(&store, P, 1, NOW + 376_000).await.is_none());
+        assert_eq!(
+            report(&store, P, 1, NOW + 23 * 3_600_000).await,
+            Some(sample_report())
+        );
+        assert!(
+            last_good_report(&store, P, 1, NOW + 25 * 3_600_000)
+                .await
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn invalidate_keeps_last_good_purge_removes_both() {
+        let (store, dir) = temp_store("purge").await;
+        put(&store, P, 1, &sample_report(), NOW).await;
+        invalidate(&store, P, 1).await;
+        assert!(fresh_report(&store, P, 1, NOW).await.is_none());
+        assert!(last_good_report(&store, P, 1, NOW).await.is_some());
+        assert!(report(&store, P, 1, NOW).await.is_some());
+
+        put(&store, P, 1, &sample_report(), NOW).await;
+        purge(&store, P, 1).await;
+        assert!(fresh_report(&store, P, 1, NOW).await.is_none());
+        assert!(last_good_report(&store, P, 1, NOW).await.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn mark_failed_cooldown_per_provider() {
+        let (store, dir) = temp_store("failed").await;
+        mark_failed(&store, PROVIDER_ANTHROPIC, 1, NOW).await;
+        mark_failed(&store, PROVIDER_OPENAI_CODEX, 1, NOW).await;
+        assert!(failed_recently(&store, PROVIDER_ANTHROPIC, 1, NOW + 59_000).await);
+        assert!(!failed_recently(&store, PROVIDER_ANTHROPIC, 1, NOW + 61_000).await);
+        assert!(failed_recently(&store, PROVIDER_OPENAI_CODEX, 1, NOW + 9_000).await);
+        assert!(!failed_recently(&store, PROVIDER_OPENAI_CODEX, 1, NOW + 11_000).await);
+        assert!(!failed_recently(&store, PROVIDER_OPENAI_CODEX, 2, NOW).await);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ingest_headers_throttle_and_exhausted_bypass() {
+        let (store, dir) = temp_store("throttle").await;
+        let used =
+            |r: Option<UsageReport>| r.and_then(|r| r.limit("a").and_then(|l| l.used_fraction));
+
+        ingest_headers(&store, P, 1, &[], NOW).await;
+        assert!(last_good_report(&store, P, 1, NOW).await.is_none());
+
+        ingest_headers(&store, P, 1, &[limit("a", 0.1, None, None)], NOW).await;
+        assert_eq!(used(last_good_report(&store, P, 1, NOW).await), Some(0.1));
+
+        ingest_headers(&store, P, 1, &[limit("a", 0.2, None, None)], NOW + 30_000).await;
+        assert_eq!(used(last_good_report(&store, P, 1, NOW).await), Some(0.1));
+
+        ingest_headers(&store, P, 1, &[limit("a", 1.0, None, None)], NOW + 31_000).await;
+        assert_eq!(used(last_good_report(&store, P, 1, NOW).await), Some(1.0));
+
+        // After the 60s throttle window, a non-exhausted snapshot applies again.
+        ingest_headers(&store, P, 1, &[limit("a", 0.3, None, None)], NOW + 92_000).await;
+        assert_eq!(used(last_good_report(&store, P, 1, NOW).await), Some(0.3));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ingest_headers_preserves_fresh_ttl() {
+        let (store, dir) = temp_store("fresh").await;
+        put(&store, P, 1, &sample_report(), NOW).await;
+        let key = report_key(P, 1);
+        let (_, exp_before) = store.cache_get_with_expiry(&key, NOW).await.unwrap();
+
+        ingest_headers(&store, P, 1, &[limit("a", 0.4, None, None)], NOW - 5).await;
+        let (raw, exp_after) = store.cache_get_with_expiry(&key, NOW).await.unwrap();
+        assert_eq!(exp_after, exp_before);
+        let merged: UsageReport = serde_json::from_str(&raw).unwrap();
+        assert_eq!(merged.fetched_at_ms, NOW);
+        let a = merged.limit("a").unwrap();
+        assert_eq!(a.used_fraction, Some(0.4));
+        assert_eq!(a.resets_at_ms, Some(NOW + 1_000));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ingest_headers_without_cache_creates_header_only_report() {
+        let (store, dir) = temp_store("headeronly").await;
+        ingest_headers(&store, P, 1, &[limit("a", 0.4, None, None)], NOW).await;
+        assert!(fresh_report(&store, P, 1, NOW).await.is_none());
+        let lg = last_good_report(&store, P, 1, NOW).await.unwrap();
+        assert_eq!(lg.metadata["source"], "ratelimit-headers");
+        assert_eq!(lg.provider, P);
+        assert_eq!(lg.fetched_at_ms, NOW);
+        assert_eq!(lg.limits.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

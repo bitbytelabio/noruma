@@ -168,3 +168,93 @@ pub(crate) fn redirect_policy(check: Option<CheckRedirect>) -> reqwest::redirect
         }),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    fn req() -> reqwest::Request {
+        reqwest::Request::new(reqwest::Method::GET, Url::parse("http://x/").unwrap())
+    }
+
+    fn mem(data: &[u8], err: Option<&str>) -> FetchResponse {
+        FetchResponse::from_bytes(200, HeaderMap::new(), data.to_vec(), err.map(str::to_owned))
+    }
+
+    #[tokio::test]
+    async fn mem_read_limited_boundaries() {
+        assert_eq!(
+            mem(b"abcde", Some("e")).read_limited(3).await,
+            (b"abc".to_vec(), None)
+        );
+        assert_eq!(
+            mem(b"abcde", Some("e")).read_limited(5).await,
+            (b"abcde".to_vec(), Some("e".to_owned()))
+        );
+        assert_eq!(
+            mem(b"abcde", Some("e")).read_limited(0).await,
+            (Vec::new(), None)
+        );
+        assert_eq!(
+            mem(b"", Some("e")).read_limited(0).await,
+            (Vec::new(), Some("e".to_owned()))
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_cancelled_ctx_skips_transport() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let client = FetchClient::from_transport(Arc::new(move |_req| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(mem(b"", None)) })
+        }));
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        cancel.cancel();
+        let err = client.execute(&ctx, req()).await.err().unwrap();
+        assert!(!err.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn execute_cancel_during_transport() {
+        let client =
+            FetchClient::from_transport(Arc::new(|_req| Box::pin(futures::future::pending())));
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            cancel.cancel();
+        });
+        let err = client.execute(&ctx, req()).await.err().unwrap();
+        assert!(!err.is_empty());
+    }
+
+    #[tokio::test]
+    async fn execute_passthrough() {
+        let ok = FetchClient::from_transport(Arc::new(|_req| {
+            Box::pin(async {
+                Ok(FetchResponse::from_bytes(
+                    204,
+                    HeaderMap::new(),
+                    vec![],
+                    None,
+                ))
+            })
+        }));
+        let resp = ok.execute(&Ctx::background(), req()).await.ok().unwrap();
+        assert_eq!(resp.status_code, 204);
+
+        let bad =
+            FetchClient::from_transport(Arc::new(|_req| Box::pin(async { Err("boom".into()) })));
+        assert_eq!(
+            bad.execute(&Ctx::background(), req())
+                .await
+                .err()
+                .as_deref(),
+            Some("boom")
+        );
+    }
+}

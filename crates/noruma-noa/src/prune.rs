@@ -515,3 +515,435 @@ pub(crate) fn emergency_truncate_node() -> Box<dyn PipelineNode> {
         },
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{asst, block, call, reasoning, refs_for, result, user};
+    use crate::types::default_config;
+
+    fn ids(msgs: &[CoreMessage]) -> Vec<&str> {
+        msgs.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    fn run_prune(msgs: Vec<CoreMessage>, blocks: Vec<CompressionBlock>) -> Vec<CoreMessage> {
+        let mut state = refs_for(&msgs);
+        state.blocks = Some(blocks);
+        let io = NodeIO {
+            messages: Some(msgs),
+            state,
+            ..NodeIO::default()
+        };
+        prune(io, &PipelineContext::default()).messages.unwrap()
+    }
+
+    #[test]
+    fn archive_tag_exact() {
+        let b = CompressionBlock {
+            block_id: "b1".into(),
+            tier: 2,
+            start_ref: "m00001".into(),
+            end_ref: "m00005".into(),
+            archive_path: "/x".into(),
+            ..CompressionBlock::default()
+        };
+        assert_eq!(
+            archive_tag(&b),
+            r#"<noa-archive block="b1" tier="2" range="m00001-m00005" path="/x"/>"#
+        );
+    }
+
+    #[test]
+    fn render_summary_message_shape() {
+        let mut b = CompressionBlock {
+            block_id: "b1".into(),
+            tier: 1,
+            topic: "T".into(),
+            summary: "  S \n".into(),
+            ..CompressionBlock::default()
+        };
+        let tag = archive_tag(&b);
+        let m = render_summary_message(&b);
+        assert_eq!(m.id, "noa_summary_b1");
+        assert_eq!(m.role, ROLE_USER);
+        assert_eq!(m.content_type, CT_TEXT);
+        assert_eq!(
+            m.text,
+            format!("[Compressed conversation section] — T\nS\n\n{tag}")
+        );
+        assert!(is_rendered_summary_message(&m));
+
+        b.topic.clear();
+        b.summary.clear();
+        assert_eq!(
+            render_summary_message(&b).text,
+            format!("[Compressed conversation section]\n\n{tag}")
+        );
+    }
+
+    #[test]
+    fn is_rendered_summary_message_requires_all() {
+        let b = block("b1", 1, true, &[]);
+        let good = render_summary_message(&b);
+        assert!(is_rendered_summary_message(&good));
+        for bad in [
+            CoreMessage {
+                id: "x".into(),
+                ..good.clone()
+            },
+            CoreMessage {
+                role: ROLE_ASSISTANT.into(),
+                ..good.clone()
+            },
+            CoreMessage {
+                content_type: CT_TOOL_RESULT.into(),
+                ..good.clone()
+            },
+            CoreMessage {
+                text: "hello".into(),
+                ..good.clone()
+            },
+        ] {
+            assert!(!is_rendered_summary_message(&bad));
+        }
+    }
+
+    #[test]
+    fn stub_summary_boundary() {
+        assert_eq!(stub_summary(&"x".repeat(200)), None);
+        let s = stub_summary(&"x".repeat(201)).unwrap();
+        assert_eq!(s.chars().count(), 200);
+        assert!(s.ends_with('…'));
+        assert_eq!(&s[..199], "x".repeat(199));
+        let s = stub_summary(&"é".repeat(201)).unwrap();
+        assert_eq!(s.chars().count(), 200);
+    }
+
+    #[test]
+    fn compact_compress_text_cases() {
+        let long = "x".repeat(300);
+        let text =
+            format!(r#"Compress {{"content":[{{"startId":"a","endId":"b","summary":"{long}"}}]}}"#);
+        let out = compact_compress_text(&text);
+        let (prefix, body) = out.split_at(out.find('{').unwrap());
+        assert_eq!(prefix, "Compress ");
+        let v: Value = serde_json::from_str(body).unwrap();
+        let want = format!("{}…", "x".repeat(199));
+        assert_eq!(v["content"][0]["summary"], want.as_str());
+        assert_eq!(v["content"][0]["startId"], "a");
+
+        let inner = serde_json::json!([{"startId":"a","endId":"b","summary": long}]).to_string();
+        let text = serde_json::json!({ "content": inner }).to_string();
+        let out = compact_compress_text(&text);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let s = v["content"].as_str().expect("content stays a string");
+        let arr: Value = serde_json::from_str(s).unwrap();
+        assert_eq!(arr[0]["summary"], want.as_str());
+
+        for same in [
+            r#"{"content":[{"summary":"short"}]}"#,
+            "no braces here",
+            "{not json",
+            r#"{"topic":"x"}"#,
+            r#"{"content":5}"#,
+        ] {
+            assert_eq!(compact_compress_text(same), same);
+        }
+    }
+
+    #[test]
+    fn prune_replaces_covered_range() {
+        let b1 = block("b1", 1, true, &["m2", "m3"]);
+        let out = run_prune(
+            vec![
+                user("u", "q"),
+                asst("m2", "a"),
+                asst("m3", "b"),
+                asst("m4", "c"),
+            ],
+            vec![b1.clone()],
+        );
+        assert_eq!(ids(&out), ["u", "noa_summary_b1", "m4"]);
+        assert_eq!(out[1], render_summary_message(&b1));
+
+        let msgs = vec![user("u", "q"), asst("m2", "a")];
+        let out = run_prune(msgs.clone(), vec![block("b1", 1, true, &[])]);
+        assert_eq!(out, msgs);
+        let out = run_prune(msgs.clone(), vec![block("b1", 1, false, &["m2"])]);
+        assert_eq!(out, msgs);
+    }
+
+    #[test]
+    fn prune_keeps_first_user() {
+        let out = run_prune(
+            vec![user("u", "q"), asst("a", "x")],
+            vec![block("b1", 1, true, &["u", "a"])],
+        );
+        assert_eq!(ids(&out), ["noa_summary_b1", "u"]);
+    }
+
+    #[test]
+    fn prune_reuses_existing_summary_slot() {
+        let b1 = block("b1", 1, true, &["m2", "m3"]);
+        let out = run_prune(
+            vec![user("u", "q"), render_summary_message(&b1), asst("m4", "c")],
+            vec![b1],
+        );
+        assert_eq!(ids(&out), ["u", "noa_summary_b1", "m4"]);
+    }
+
+    #[test]
+    fn prune_orders_ties_numerically() {
+        let out = run_prune(
+            vec![user("u", "q"), asst("x", "a"), asst("y", "b")],
+            vec![block("b10", 1, true, &["x"]), block("b2", 1, true, &["x"])],
+        );
+        assert_eq!(ids(&out), ["u", "noa_summary_b2", "noa_summary_b10", "y"]);
+    }
+
+    #[test]
+    fn prune_strips_orphans() {
+        let pair = || {
+            vec![
+                user("u", "q"),
+                call("c", "X", "Bash", "{}"),
+                result("r", "X", "Bash", "out"),
+                asst("a", "done"),
+            ]
+        };
+        // Covered result: its visible call is dropped.
+        let out = run_prune(pair(), vec![block("b1", 1, true, &["r"])]);
+        assert_eq!(ids(&out), ["u", "noa_summary_b1", "a"]);
+        // Covered call: its visible result is dropped.
+        let out = run_prune(pair(), vec![block("b1", 1, true, &["c"])]);
+        assert_eq!(ids(&out), ["u", "noa_summary_b1", "a"]);
+
+        // Compress calls without a result survive.
+        let out = run_prune(
+            vec![
+                user("u", "q"),
+                asst("a", "x"),
+                call("cc", "Y", "Compress", "{}"),
+            ],
+            vec![block("b1", 1, true, &["a"])],
+        );
+        assert_eq!(ids(&out), ["u", "noa_summary_b1", "cc"]);
+
+        // A trailing reasoning run with no act after it is dropped.
+        let out = run_prune(
+            vec![user("u", "q"), asst("a", "x"), reasoning("r")],
+            vec![block("b1", 1, true, &["a"])],
+        );
+        assert_eq!(ids(&out), ["u", "noa_summary_b1"]);
+
+        // Reasoning stays when an act of its turn stays visible.
+        let out = run_prune(
+            vec![
+                user("u", "q"),
+                reasoning("r"),
+                asst("a1", "x"),
+                asst("a2", "y"),
+            ],
+            vec![block("b1", 1, true, &["r", "a1"])],
+        );
+        assert_eq!(ids(&out), ["u", "noa_summary_b1", "r", "a2"]);
+
+        // A covered Compress call whose result is visible keeps both.
+        let out = run_prune(
+            vec![
+                user("u", "q"),
+                call("cc", "C", "Compress", "{}"),
+                result("cr", "C", "Compress", "ok"),
+                asst("a", "x"),
+            ],
+            vec![block("b1", 1, true, &["cc", "a"])],
+        );
+        assert_eq!(ids(&out), ["u", "noa_summary_b1", "cc", "cr"]);
+    }
+
+    #[test]
+    fn sync_blocks_liveness() {
+        let msgs = vec![user("a", "x"), user("b", "y")];
+        let mut state = refs_for(&msgs);
+        state
+            .message_refs
+            .by_raw
+            .insert("p".into(), BLOCKED_REF.into());
+        state.token_snapshot.insert("m00001".into(), 1);
+        state.token_snapshot.insert("m00009".into(), 9);
+        state.token_snapshot.insert(BLOCKED_REF.into(), 3);
+        state.blocks = Some(vec![
+            block("b1", 1, true, &["gone"]),
+            block("b2", 1, true, &["a"]),
+            CompressionBlock {
+                direct_block_ids: Some(vec!["b2".into()]),
+                ..block("b3", 2, false, &["b"])
+            },
+        ]);
+        let io = NodeIO {
+            messages: Some(msgs),
+            state,
+            ..NodeIO::default()
+        };
+        let out = sync_blocks(io, &PipelineContext::default()).state;
+        let active: Vec<bool> = out.blocks().iter().map(|b| b.active).collect();
+        assert_eq!(active, [false, false, true]);
+        assert_eq!(out.token_snapshot.keys().collect::<Vec<_>>(), ["m00001"]);
+    }
+
+    #[test]
+    fn hide_compress_calls_cases() {
+        let long = "x".repeat(300);
+        let args = format!(r#"{{"content":[{{"startId":"a","endId":"b","summary":"{long}"}}]}}"#);
+        let msgs = vec![
+            call("c1", "C1", "Compress", &args),
+            result("r1", "C1", "Compress", "ok"),
+            call("c0", "C0", "Compress", "{}"),
+            result("r0", "C0", "Compress", "ok"),
+            call("o1", "O1", "Compress", "{}"),
+            result("ro1", "O1", "Compress", "ok"),
+            call("o2", "O2", "Compress", "{}"),
+            call("o3", "O3", "Compress", "{}"),
+        ];
+        let state = crate::types::CompressionState {
+            blocks: Some(vec![
+                CompressionBlock {
+                    compress_call_id: "C1".into(),
+                    ..block("b1", 1, true, &[])
+                },
+                CompressionBlock {
+                    compress_call_id: "C0".into(),
+                    ..block("b0", 1, false, &[])
+                },
+            ]),
+            ..crate::types::CompressionState::default()
+        };
+        let io = NodeIO {
+            messages: Some(msgs),
+            state,
+            ..NodeIO::default()
+        };
+        let out = hide_compress_calls(io, &PipelineContext::default())
+            .messages
+            .unwrap();
+        assert_eq!(ids(&out), ["c1", "r1", "o2", "o3"]);
+        let v: Value = serde_json::from_str(&out[0].text).unwrap();
+        assert_eq!(
+            v["content"][0]["summary"],
+            format!("{}…", "x".repeat(199)).as_str()
+        );
+    }
+
+    fn big_cfg() -> Config {
+        let mut cfg = default_config(10_000);
+        cfg.preserve_recent_messages = 0;
+        cfg
+    }
+
+    #[test]
+    fn truncate_gating() {
+        let msgs = vec![result("r", "X", "Bash", &"x".repeat(8000)), user("u", "q")];
+        let cfg = big_cfg();
+
+        let r = truncate_large_tool_outputs(Some(&msgs), 9000, &cfg, None);
+        assert_eq!(
+            (r.messages.as_deref(), r.truncated_count),
+            (Some(&msgs[..]), 0)
+        );
+
+        let mut no_limit = cfg.clone();
+        no_limit.model_context_limit = 0;
+        let r = truncate_large_tool_outputs(Some(&msgs), 99_999, &no_limit, None);
+        assert_eq!(r.truncated_count, 0);
+        let mut no_thr = cfg.clone();
+        no_thr.truncate.threshold = 0.0;
+        let r = truncate_large_tool_outputs(Some(&msgs), 99_999, &no_thr, None);
+        assert_eq!(r.truncated_count, 0);
+
+        let r = truncate_large_tool_outputs(None, 10_000, &cfg, None);
+        assert_eq!(r.messages, None);
+
+        let marked = vec![result(
+            "r",
+            "X",
+            "Bash",
+            &format!("{}{TRUNCATION_MARKER}", "x".repeat(8000)),
+        )];
+        let r = truncate_large_tool_outputs(Some(&marked), 10_000, &cfg, None);
+        assert_eq!(r.truncated_count, 0);
+
+        let mut keep_tail = cfg.clone();
+        keep_tail.preserve_recent_messages = 2;
+        let r = truncate_large_tool_outputs(Some(&msgs), 10_000, &keep_tail, None);
+        assert_eq!(r.truncated_count, 0);
+
+        let small = vec![result("r", "X", "Bash", &"x".repeat(3000))];
+        let r = truncate_large_tool_outputs(Some(&small), 10_000, &cfg, None);
+        assert_eq!(r.truncated_count, 0);
+
+        let huge: TokenCountFn = std::sync::Arc::new(|_| 5000);
+        let short = vec![result("r", "X", "Bash", &"x".repeat(4000))];
+        let r = truncate_large_tool_outputs(Some(&short), 10_000, &cfg, Some(&huge));
+        assert_eq!(r.truncated_count, 0);
+        assert_eq!(r.messages.as_deref(), Some(&short[..]));
+    }
+
+    #[test]
+    fn truncate_cuts_largest_first_until_target() {
+        let cfg = big_cfg();
+        let y = "y".repeat(12_000);
+        let msgs = vec![
+            result("r1", "A", "Bash", &"x".repeat(8000)),
+            result("r2", "B", "Bash", &y),
+            user("u", "q"),
+        ];
+        let r = truncate_large_tool_outputs(Some(&msgs), 10_000, &cfg, None);
+        assert_eq!(r.truncated_count, 1);
+        let out = r.messages.unwrap();
+        assert_eq!(out[0], msgs[0]);
+        let replaced = &out[1].text;
+        assert_eq!(*replaced, truncate_body(&y, 3000));
+        assert_eq!(
+            r.saved_tokens,
+            3000 - crate::tokenize::default_count_tokens(replaced)
+        );
+    }
+
+    #[test]
+    fn truncate_body_shape() {
+        let s = format!("{}{}{}", "h".repeat(2000), "m".repeat(10), "t".repeat(2000));
+        assert_eq!(
+            truncate_body(&s, 42),
+            format!(
+                "{}\n\n...[truncated for context space — original ~42 tokens]...\n\n{}",
+                "h".repeat(2000),
+                "t".repeat(2000)
+            )
+        );
+    }
+
+    #[test]
+    fn emergency_truncate_node_gating() {
+        let node = emergency_truncate_node();
+        let io = NodeIO::default();
+        let ctx = |limit, tc| PipelineContext {
+            config: Config {
+                model_context_limit: limit,
+                ..big_cfg()
+            },
+            token_count: tc,
+            count_tokens: None,
+        };
+        assert!(!node.enabled(&io, &ctx(0, 1_000_000)));
+        assert!(!node.enabled(&io, &ctx(10_000, 9499)));
+        assert!(node.enabled(&io, &ctx(10_000, 9500)));
+
+        let io = NodeIO {
+            messages: Some(vec![result("r", "X", "Bash", &"x".repeat(8000))]),
+            ..NodeIO::default()
+        };
+        let out = node.run(io, &ctx(10_000, 10_000));
+        assert_eq!(out.truncated_count, 1);
+        assert!(out.messages.unwrap()[0].text.contains(TRUNCATION_MARKER));
+    }
+}

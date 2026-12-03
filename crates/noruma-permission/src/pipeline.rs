@@ -178,3 +178,157 @@ fn match_rule(rules: &[String], tool_name: &str) -> bool {
         r == "*" || r == tool_name || r.find('(').is_some_and(|i| i > 0 && &r[..i] == tool_name)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn req(tool: &str, read_only: bool, mode: &str) -> Request {
+        Request {
+            tool_name: tool.to_owned(),
+            is_read_only: read_only,
+            ctx: Context {
+                mode: mode.to_owned(),
+                ..Context::default()
+            },
+            ..Request::default()
+        }
+    }
+
+    fn flag_callback(flag: &Arc<AtomicBool>, reply: Decision) -> CanUseTool {
+        let flag = Arc::clone(flag);
+        Arc::new(move |_: &str, _: &RawValue, _: &Context| {
+            flag.store(true, Ordering::SeqCst);
+            reply.clone()
+        })
+    }
+
+    fn rules(rs: &[&str]) -> Vec<String> {
+        rs.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn tool_hard_deny_preserves_its_message_and_beats_bypass() {
+        let mut r = req("Bash", false, mode::BYPASS);
+        r.tool_decision = denied("nope");
+        assert_eq!(evaluate(&r), denied("nope"));
+    }
+
+    #[test]
+    fn disallowed_message_is_policy_text() {
+        let mut r = req("Bash", false, mode::DEFAULT);
+        r.ctx.disallowed = rules(&["Bash"]);
+        assert_eq!(
+            evaluate(&r),
+            denied("denied: tool 'Bash' is disallowed by policy")
+        );
+        let mut r = req("Anything", true, mode::BYPASS);
+        r.ctx.disallowed = rules(&["*"]);
+        assert_eq!(evaluate(&r).behavior, DENY);
+    }
+
+    #[test]
+    fn match_rule_forms() {
+        assert!(match_rule(&rules(&[" Bash "]), "Bash"));
+        assert!(match_rule(&rules(&["Bash(git:*)"]), "Bash"));
+        assert!(!match_rule(&rules(&["(Bash)"]), "Bash"));
+        assert!(!match_rule(&rules(&["BashOutput"]), "Bash"));
+        assert!(match_rule(&rules(&["Bash(x"]), "Bash"));
+        assert!(!match_rule(&[], "Bash"));
+    }
+
+    #[test]
+    fn plan_mode_denial_messages() {
+        let mut r = req("Bash", false, mode::PLAN);
+        r.tool_decision = allowed();
+        assert_eq!(
+            evaluate(&r),
+            denied("denied: plan mode permits read-only tools only")
+        );
+        assert_eq!(evaluate(&req("Read", true, mode::PLAN)), allowed());
+    }
+
+    #[test]
+    fn unknown_mode_acts_like_default() {
+        for m in ["weird", ""] {
+            assert_eq!(
+                evaluate(&req("Bash", false, m)),
+                denied("denied: no approval handler configured for 'Bash'")
+            );
+        }
+    }
+
+    #[test]
+    fn dont_ask_and_auto_modes_never_call_callback() {
+        let called = Arc::new(AtomicBool::new(false));
+        let mut r = req("X", false, mode::DONT_ASK);
+        r.ask = Some(flag_callback(&called, allowed()));
+        assert_eq!(
+            evaluate(&r),
+            denied("denied: 'X' requires approval but mode is dontAsk")
+        );
+        r.ctx.mode = mode::AUTO.to_owned();
+        assert_eq!(
+            evaluate(&r),
+            denied("denied: 'X' not permitted by rules in auto mode")
+        );
+        assert!(!called.load(Ordering::SeqCst));
+    }
+
+    // Note: `mode::DONT_ASK`'s doc says only rules and read-only allow, yet a tool's own allow
+    // verdict (stage 3) is honoured before the dontAsk denial (stage 4). This pins the code.
+    #[test]
+    fn tool_allow_verdict_is_honored_before_prompt() {
+        for m in [mode::DEFAULT, mode::DONT_ASK, mode::AUTO] {
+            let called = Arc::new(AtomicBool::new(false));
+            let mut r = req("Bash", false, m);
+            r.tool_decision = allowed();
+            r.ask = Some(flag_callback(&called, denied("cb")));
+            assert_eq!(evaluate(&r), allowed(), "mode {m}");
+            assert!(!called.load(Ordering::SeqCst), "mode {m}");
+        }
+    }
+
+    #[test]
+    fn callback_empty_behavior_is_denied_and_input_defaults_to_empty_object() {
+        let seen = Arc::new(Mutex::new(String::new()));
+        let s = Arc::clone(&seen);
+        let mut r = req("Bash", false, mode::DEFAULT);
+        r.ask = Some(Arc::new(move |_: &str, raw: &RawValue, _: &Context| {
+            *s.lock().expect("test lock") = raw.get().to_owned();
+            Decision::default()
+        }));
+        assert_eq!(evaluate(&r), denied("denied by approval callback"));
+        assert_eq!(*seen.lock().expect("test lock"), "{}");
+
+        let flag = Arc::new(AtomicBool::new(false));
+        r.ask = Some(flag_callback(&flag, ask_user("x")));
+        assert_eq!(evaluate(&r), ask_user("x"));
+    }
+
+    #[test]
+    fn accept_edits_only_edit_tools() {
+        for t in ["Write", "Edit", "NotebookEdit"] {
+            assert_eq!(evaluate(&req(t, false, mode::ACCEPT_EDITS)), allowed());
+        }
+        assert_eq!(
+            evaluate(&req("Bash", false, mode::ACCEPT_EDITS)),
+            denied("denied: no approval handler configured for 'Bash'")
+        );
+    }
+
+    #[test]
+    fn decision_serde_pascal_case() {
+        let v: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&denied("m")).unwrap()).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["Behavior", "Message", "Suggestions", "UpdatedInput"]);
+        assert_eq!(v["Behavior"], "deny");
+        assert_eq!(v["Message"], "m");
+        let d: Decision = serde_json::from_str("{}").unwrap();
+        assert_eq!(d, Decision::default());
+    }
+}

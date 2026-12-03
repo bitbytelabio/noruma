@@ -443,7 +443,7 @@ fn parse_llm_extraction(
 fn extract_json_object(s: &str) -> Option<&str> {
     let start = s.find('{')?;
     let end = s.rfind('}')?;
-    (end >= start).then_some(&s[start..=end])
+    (end >= start).then(|| &s[start..=end])
 }
 
 /// Deterministic heuristic extraction (zero LLM dependency) that populates facts, preferences,
@@ -583,5 +583,277 @@ pub async fn judge_candidate_relevance(
                 .eq_ignore_ascii_case("relevant")
         }),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{capturing_cb, llm_cb, mem_cfg};
+
+    fn parse(raw: &str) -> Option<ExtractedBundle> {
+        parse_llm_extraction(raw, "bank", "wm_src", 42)
+    }
+
+    fn host_client(cb: LlmCallback) -> LlmClient {
+        let cfg = NemoConfig {
+            llm_mode: LlmMode::Host,
+            ..mem_cfg()
+        };
+        LlmClient::from_config(&cfg, None, Some(cb))
+    }
+
+    #[test]
+    fn json_slice_extraction() {
+        assert_eq!(
+            extract_json_object("```json\n{\"a\":1}\n```"),
+            Some("{\"a\":1}")
+        );
+        assert_eq!(
+            extract_json_object("Here you go: {\"a\":{\"b\":2}} done."),
+            Some("{\"a\":{\"b\":2}}")
+        );
+        assert_eq!(extract_json_object("} {"), None);
+        assert_eq!(extract_json_object("no braces"), None);
+        assert_eq!(extract_json_object("{bad"), None);
+        assert!(parse("```json\n{\"facts\":[{\"content\":\"x\"}]}\n```").is_some());
+        assert!(parse("Sure! {\"facts\":[]} hope it helps").is_some());
+    }
+
+    #[test]
+    fn llm_bundle_defaults_and_clamps() {
+        let b = parse(
+            r#"{
+              "facts": [{"content": "c"}, {"content": "hi", "confidence": 1.7}, {"content": "lo", "confidence": -0.2}],
+              "triples": [{"subject": "A", "object": "B"}],
+              "preferences": [{"key": "k", "value": "v"}],
+              "instructions": [{"rule": "r"}],
+              "kg": [{"entity": "E"}]
+            }"#,
+        )
+        .expect("bundle");
+        let f = &b.facts[0];
+        assert_eq!(f.content, "c");
+        assert_eq!(f.category, "fact");
+        assert!((f.confidence - 0.8).abs() < 1e-9);
+        assert_eq!(f.bank, "bank");
+        assert_eq!(f.source_memory_id, "wm_src");
+        assert_eq!(f.created_at, 42);
+        assert!(f.id.starts_with("fact_"));
+        assert!((b.facts[1].confidence - 1.0).abs() < 1e-9);
+        assert!(b.facts[2].confidence.abs() < 1e-9);
+        assert!((b.triples[0].confidence - 0.75).abs() < 1e-9);
+        assert!((b.preferences[0].confidence - 0.8).abs() < 1e-9);
+        assert!((b.instructions[0].confidence - 0.8).abs() < 1e-9);
+        assert_eq!(b.instructions[0].scope, "project");
+        assert_eq!(b.kg[0].entity_type, "entity");
+        assert_eq!(b.kg[0].relation, "related_to");
+    }
+
+    #[test]
+    fn llm_bundle_skips_blank_rows() {
+        let b = parse(
+            r#"{
+              "facts": [{"subject": "Bob", "predicate": "likes"}, {}, {"content": "  "}],
+              "triples": [{"subject": "A"}, {"object": "B"}],
+              "preferences": [{"key": "k"}, {"value": "v"}],
+              "instructions": [{"rule": " "}],
+              "timelines": [{"event_time": "2025"}],
+              "kg": [{"entity": " ", "target": "x"}]
+            }"#,
+        )
+        .expect("bundle");
+        assert_eq!(b.facts.len(), 1);
+        assert_eq!(b.facts[0].content, "Bob likes");
+        assert!(b.triples.is_empty());
+        assert!(b.preferences.is_empty());
+        assert!(b.instructions.is_empty());
+        assert!(b.timelines.is_empty());
+        assert!(b.kg.is_empty());
+    }
+
+    #[test]
+    fn llm_entities_filtered() {
+        let b = parse(
+            r#"{"entities": ["The", " ", "Tôi", "Redis"], "locations": [" ", " Hanoi "], "time_scope": " 2025 "}"#,
+        )
+        .expect("bundle");
+        assert_eq!(b.entities, vec!["Redis".to_owned()]);
+        assert_eq!(b.locations, vec!["Hanoi".to_owned()]);
+        assert_eq!(b.time_scope, "2025");
+    }
+
+    #[test]
+    fn llm_wrong_shape_is_none() {
+        assert!(parse(r#"{"facts":"oops"}"#).is_none());
+        assert_eq!(parse("{}"), Some(ExtractedBundle::default()));
+    }
+
+    #[test]
+    fn heuristic_pref_date_triples() {
+        let b = extract_heuristic(
+            "bank",
+            "wm_1",
+            "I prefer tabs over spaces for Rust code. Deploy happens on 2025-03-14 in Hanoi.",
+            7,
+        );
+        assert_eq!(b.entities, vec!["Rust", "Deploy", "Hanoi"]);
+        assert_eq!(b.facts.len(), 2);
+        for f in &b.facts {
+            assert_eq!(f.subject, "Rust");
+            assert_eq!(f.predicate, "notes");
+            assert!((f.confidence - 0.7).abs() < 1e-9);
+            assert_eq!(f.created_at, 7);
+        }
+        assert_eq!(b.preferences.len(), 1);
+        assert_eq!(b.preferences[0].value, "tabs over spaces for Rust code");
+        assert!((b.preferences[0].confidence - 0.75).abs() < 1e-9);
+        assert_eq!(b.time_scope, "2025-03-14");
+        assert_eq!(b.timelines.len(), 1);
+        assert_eq!(
+            b.timelines[0].description,
+            "Deploy happens on 2025-03-14 in Hanoi"
+        );
+        assert_eq!(b.triples.len(), 2);
+        assert!(
+            b.triples
+                .iter()
+                .all(|t| t.subject == "Rust" && t.predicate == "co_occurs_with")
+        );
+        assert_eq!(b.kg.len(), 2);
+        assert!(b.instructions.is_empty());
+    }
+
+    #[test]
+    fn heuristic_instruction_keeps_keyword() {
+        let b = extract_heuristic("bank", "wm_1", "Always use cargo fmt", 0);
+        assert_eq!(b.instructions.len(), 1);
+        assert_eq!(b.instructions[0].rule, "Always use cargo fmt");
+        assert_eq!(b.instructions[0].scope, "project");
+        assert_eq!(b.preferences.len(), 1);
+        assert_eq!(b.preferences[0].value, "cargo fmt");
+    }
+
+    #[test]
+    fn heuristic_edges() {
+        for input in ["", "short"] {
+            let b = extract_heuristic("bank", "wm", input, 0);
+            assert!(b.facts.is_empty(), "{input:?}");
+            assert!(b.triples.is_empty(), "{input:?}");
+        }
+        let many = (0..10)
+            .map(|i| format!("sentence number {i} is long enough"))
+            .collect::<Vec<_>>()
+            .join(". ");
+        assert_eq!(extract_heuristic("bank", "wm", &many, 0).facts.len(), 8);
+        let b = extract_heuristic("bank", "wm", "all lowercase words here only", 0);
+        assert!(b.entities.is_empty());
+        assert_eq!(b.facts[0].subject, "project");
+    }
+
+    #[tokio::test]
+    async fn extract_structured_prompt_and_fallback() {
+        let ctx = Ctx::background();
+        let (cb, seen) = capturing_cb(Ok(
+            r#"{"facts":[{"content":"from llm","predicate":"p"}]}"#.to_owned()
+        ));
+        let llm = host_client(cb);
+        let b = extract_structured(
+            &ctx,
+            &llm,
+            Some("X {text} Y {lang}"),
+            "bank",
+            "wm",
+            "body",
+            0,
+        )
+        .await;
+        assert_eq!(seen.lock().unwrap().as_slice(), ["X body Y auto"]);
+        assert_eq!(b.facts[0].content, "from llm");
+
+        let content = "Redis cache tuning notes for later";
+        for reply in [Err("down".to_owned()), Ok("not json".to_owned())] {
+            let llm = host_client(llm_cb(move |_| reply.clone()));
+            let b = extract_structured(&ctx, &llm, None, "bank", "wm", content, 0).await;
+            assert_eq!(b.facts.len(), 1);
+            assert!(b.facts[0].id.starts_with("fact_"));
+            assert_eq!(b.facts[0].predicate, "notes");
+        }
+    }
+
+    #[tokio::test]
+    async fn judge_first_word() {
+        let ctx = Ctx::background();
+        for (reply, want) in [
+            (Ok("relevant"), true),
+            (Ok("Relevant."), true),
+            (Ok("relevant, because it matches"), true),
+            (Ok("irrelevant"), false),
+            (Ok("uncertain"), false),
+            (Ok("not relevant"), false),
+            (Ok(""), false),
+            (Err("boom"), false),
+        ] {
+            let reply = reply.map(str::to_owned).map_err(str::to_owned);
+            let label = format!("{reply:?}");
+            let llm = host_client(llm_cb(move |_| reply.clone()));
+            assert_eq!(
+                judge_candidate_relevance(&ctx, &llm, "q", "c").await,
+                want,
+                "{label}"
+            );
+        }
+        let none =
+            LlmClient::from_config(&mem_cfg(), None, Some(llm_cb(|_| Ok("relevant".into()))));
+        assert!(!judge_candidate_relevance(&ctx, &none, "q", "c").await);
+    }
+
+    #[tokio::test]
+    async fn llm_client_availability_and_errors() {
+        let ctx = Ctx::background();
+        assert!(!LlmClient::default().is_available());
+
+        let none = LlmClient::from_config(&mem_cfg(), None, None);
+        assert!(!none.is_available());
+        assert_eq!(
+            none.complete(&ctx, "p".into(), 1, 0.0).await,
+            Err("nemo llm_mode is none".to_owned())
+        );
+
+        let host_cfg = NemoConfig {
+            llm_mode: LlmMode::Host,
+            ..mem_cfg()
+        };
+        let host = LlmClient::from_config(&host_cfg, None, None);
+        assert!(!host.is_available());
+        assert_eq!(
+            host.complete(&ctx, "p".into(), 1, 0.0).await,
+            Err("no host LLM provider configured".to_owned())
+        );
+
+        let remote = |base: Option<&str>, model: Option<&str>| {
+            let cfg = NemoConfig {
+                llm_mode: LlmMode::Remote,
+                llm_base_url: base.map(str::to_owned),
+                llm_model: model.map(str::to_owned),
+                ..mem_cfg()
+            };
+            LlmClient::from_config(&cfg, None, None)
+        };
+        assert!(remote(Some("http://x"), Some("m")).is_available());
+        assert!(!remote(Some("http://x"), None).is_available());
+        assert!(!remote(None, Some("m")).is_available());
+        assert_eq!(
+            remote(None, Some("m"))
+                .complete(&ctx, "p".into(), 1, 0.0)
+                .await,
+            Err("remote llm requires llm_base_url".to_owned())
+        );
+        assert_eq!(
+            remote(Some("http://x"), None)
+                .complete(&ctx, "p".into(), 1, 0.0)
+                .await,
+            Err("remote llm requires llm_model".to_owned())
+        );
     }
 }

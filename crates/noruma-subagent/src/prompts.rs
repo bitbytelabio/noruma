@@ -131,3 +131,177 @@ pub(crate) fn child_system_prompt(tree: &AgentTree, c: &ChildPrompt<'_>) -> Vec<
     out.push(p);
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use futures::StreamExt as _;
+    use futures::future::BoxFuture;
+    use noruma_llm::Provider;
+    use noruma_llm::context::{BoxStream, Ctx, Error, errorf};
+    use noruma_llm::provider::Completion;
+    use noruma_llm::types::{CompletionRequest, StreamEvent};
+
+    use super::super::definition::Spawns;
+    use super::super::options::{IsolationOptions, SubagentOptions};
+    use super::super::runtime::{ChildFactory, ChildSession, ChildSpec};
+    use super::*;
+
+    struct Refuse;
+
+    impl ChildFactory for Refuse {
+        fn create<'a>(
+            &'a self,
+            _: &'a Ctx,
+            _: ChildSpec,
+        ) -> BoxFuture<'a, Result<Box<dyn ChildSession>, String>> {
+            Box::pin(async { Err("refused".to_owned()) })
+        }
+    }
+
+    struct NoModel;
+
+    impl Provider for NoModel {
+        fn stream(&self, _: &Ctx, _: CompletionRequest) -> BoxStream<StreamEvent> {
+            futures::stream::empty().boxed()
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _: &'a Ctx,
+            _: CompletionRequest,
+        ) -> BoxFuture<'a, Result<Completion, Error>> {
+            Box::pin(async { Err(errorf("unused")) })
+        }
+    }
+
+    fn def(name: &str, tools: &[&str]) -> AgentDefinition {
+        AgentDefinition {
+            name: name.into(),
+            description: format!("{name} desc"),
+            system_prompt: format!("{name} role"),
+            tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+            ..AgentDefinition::default()
+        }
+    }
+
+    fn setup(opts: SubagentOptions, spawns: Spawns, background: bool) -> String {
+        let (tree, _) = AgentTree::new(
+            SubagentOptions {
+                agents: vec![def("scout", &["Read"]), def("doer", &[])],
+                ..opts
+            },
+            Path::new(""),
+            "s",
+        );
+        let sa = Subagents::new(
+            &tree,
+            Arc::new(Refuse),
+            0,
+            "main",
+            spawns,
+            Arc::new(|| "default".to_owned()),
+            background,
+        );
+        agent_prompt(&sa, &tree)
+    }
+
+    #[test]
+    fn agent_prompt_lists_only_spawnable_agents_and_flags_read_only() {
+        let p = setup(
+            SubagentOptions::default(),
+            Spawns::Only(vec!["scout".into()]),
+            false,
+        );
+        assert!(p.contains("- `scout` (read-only): scout desc"), "{p}");
+        assert!(!p.contains("`doer`"), "{p}");
+        assert!(p.contains("omit only for the default (`none`)"), "{p}");
+
+        let p = setup(SubagentOptions::default(), Spawns::All, false);
+        assert!(p.contains("- `doer`: doer desc"), "{p}");
+    }
+
+    #[test]
+    fn agent_prompt_conditional_sections() {
+        let p = setup(SubagentOptions::default(), Spawns::All, false);
+        assert!(!p.contains("run_in_background"), "{p}");
+        assert!(!p.contains("`isolated`"), "{p}");
+        assert!(!p.contains("`model`"), "{p}");
+
+        let p = setup(SubagentOptions::default(), Spawns::All, true);
+        assert!(p.contains("- `run_in_background`:"), "{p}");
+
+        let iso = |apply| SubagentOptions {
+            isolation: Some(IsolationOptions {
+                apply,
+                ..IsolationOptions::default()
+            }),
+            ..SubagentOptions::default()
+        };
+        assert!(setup(iso(false), Spawns::All, false).contains("saved as a patch file"));
+        assert!(setup(iso(true), Spawns::All, false).contains("applied to your working tree"));
+
+        let mut models: HashMap<String, Arc<dyn Provider>> = HashMap::new();
+        models.insert("b".into(), Arc::new(NoModel));
+        models.insert("a".into(), Arc::new(NoModel));
+        let p = setup(
+            SubagentOptions {
+                models,
+                ..SubagentOptions::default()
+            },
+            Spawns::All,
+            false,
+        );
+        assert!(p.contains("- `model`: one of a, b;"), "{p}");
+    }
+
+    #[test]
+    fn child_system_prompt_sections() {
+        let (tree, _) = AgentTree::new(
+            SubagentOptions {
+                child_system_prompt: vec!["pre1".into(), "pre2".into()],
+                ..SubagentOptions::default()
+            },
+            Path::new(""),
+            "s",
+        );
+        let d = def("scout", &[]);
+        let base = ChildPrompt {
+            def: &d,
+            context: "  ",
+            id: "scout-1",
+            owner: "main",
+            worktree: None,
+            schema: None,
+        };
+        let out = child_system_prompt(&tree, &base);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[..2], ["pre1", "pre2"]);
+        let last = &out[2];
+        assert!(last.starts_with("⁂ Role\nscout role\n\n⁂ Coop\n"), "{last}");
+        assert!(!last.contains("⁂ Context"));
+        assert!(!last.contains("worktree"));
+        assert!(last.contains("Your final message is your result"));
+        assert!(last.contains("You are subagent `scout-1`"));
+
+        let schema: Schema = serde_json::from_str(r#"{"type":"object"}"#).unwrap();
+        let wt = Path::new("/wt");
+        let out = child_system_prompt(
+            &tree,
+            &ChildPrompt {
+                context: "  ctx  ",
+                worktree: Some(wt),
+                schema: Some(&schema),
+                ..base
+            },
+        );
+        let last = &out[2];
+        assert!(last.contains("⁂ Context\nctx\n\n⁂ Coop"), "{last}");
+        assert!(last.contains("isolated git worktree at `/wt`"), "{last}");
+        assert!(last.contains("```json\n"), "{last}");
+        assert!(last.contains("SubmitResult"), "{last}");
+        assert!(!last.contains("Your final message is your result"));
+    }
+}

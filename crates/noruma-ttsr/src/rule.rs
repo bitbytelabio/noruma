@@ -157,3 +157,92 @@ impl Settings {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_demotes_global_always_and_floors_gap() {
+        let s = Settings {
+            repeat_mode: RepeatMode::Always,
+            repeat_gap: 0,
+            ..Settings::default()
+        }
+        .normalized();
+        assert_eq!(s.repeat_mode, RepeatMode::Once);
+        assert_eq!(s.repeat_gap, 1);
+
+        let gap = Settings {
+            repeat_mode: RepeatMode::AfterGap,
+            repeat_gap: 5,
+            ..Settings::default()
+        };
+        assert_eq!(gap.clone().normalized(), gap);
+        assert_eq!(Settings::default().normalized(), Settings::default());
+    }
+
+    #[test]
+    fn settings_default_values() {
+        let s = Settings::default();
+        assert!(s.enabled);
+        assert_eq!(s.context_mode, ContextMode::Discard);
+        assert_eq!(s.interrupt_mode, InterruptMode::Always);
+        assert_eq!(s.repeat_mode, RepeatMode::Once);
+        assert_eq!(s.repeat_gap, 10);
+        assert!(s.builtin_rules);
+        assert!(s.disabled_rules.is_empty());
+    }
+
+    #[test]
+    fn settings_deserialize_partial_uses_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"repeat_gap":3}"#).unwrap();
+        assert_eq!(
+            s,
+            Settings {
+                repeat_gap: 3,
+                ..Settings::default()
+            }
+        );
+        let s: Settings = serde_json::from_str(
+            r#"{"interrupt_mode":"prose-only","repeat_mode":"after-gap","context_mode":"keep"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.interrupt_mode, InterruptMode::ProseOnly);
+        assert_eq!(s.repeat_mode, RepeatMode::AfterGap);
+        assert_eq!(s.context_mode, ContextMode::Keep);
+        assert!(serde_json::from_str::<Settings>(r#"{"interrupt_mode":"ProseOnly"}"#).is_err());
+    }
+
+    #[test]
+    fn provider_precedence_ordering() {
+        use RuleProviderKind::*;
+        let order = [
+            Native,
+            Agents,
+            Cursor,
+            Windsurf,
+            Cline,
+            Github,
+            BuiltinDefaults,
+        ];
+        assert!(order.windows(2).all(|w| w[0] > w[1]));
+        assert_eq!(RuleProviderKind::default(), Native);
+        assert_eq!(Native as i32, 100);
+    }
+
+    #[test]
+    fn rule_ttsr_constructor_shape() {
+        let mut r = Rule::ttsr("n", "c", "body");
+        assert_eq!(r.name, "n");
+        assert_eq!(r.condition, Some(vec!["c".to_owned()]));
+        assert_eq!(r.content, "body");
+        assert_eq!(r.source.provider, RuleProviderKind::Native);
+        assert_eq!(r.source.scope, "explicit");
+        assert_eq!(r.path, PathBuf::new());
+        assert_eq!(r.enabled, None);
+        assert!(!r.is_builtin());
+        r.source.provider = RuleProviderKind::BuiltinDefaults;
+        assert!(r.is_builtin());
+    }
+}

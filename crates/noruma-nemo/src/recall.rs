@@ -318,3 +318,190 @@ pub(crate) async fn run_standard_recall(
     }
     Ok(hits)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{ep, wm};
+    use crate::types::Veracity;
+
+    const NOW: i64 = 1_700_000_000_000;
+    const WEEK_MS: i64 = 7 * 24 * 3_600_000;
+
+    fn cfg() -> NemoConfig {
+        NemoConfig {
+            read_env: false,
+            ..NemoConfig::default()
+        }
+    }
+
+    fn data(working: Vec<WorkingMemoryRow>, episodic: Vec<EpisodicMemoryRow>) -> BankRecallData {
+        BankRecallData {
+            working,
+            episodic,
+            embeddings: HashMap::new(),
+            fts_working: HashMap::new(),
+            fts_episodic: HashMap::new(),
+        }
+    }
+
+    fn rank(d: &BankRecallData, query: &str, qv: Option<&[f32]>) -> Vec<RecallHit> {
+        rank_standard_hybrid(d, &cfg(), &WeightsConfig::default(), query, qv, NOW, 0)
+    }
+
+    fn row(id: &str, content: &str, importance: f64, created_at: i64) -> WorkingMemoryRow {
+        WorkingMemoryRow {
+            importance,
+            ..wm(id, "b", content, created_at)
+        }
+    }
+
+    fn key(bank: &str, limit: usize, time_bucket: i64) -> RecallCacheKey {
+        RecallCacheKey {
+            bank: bank.to_owned(),
+            query: "q".to_owned(),
+            limit,
+            channel: None,
+            include_facts: true,
+            include_invalidated: false,
+            polyphonic: false,
+            content_preview_chars: 0,
+            time_bucket,
+        }
+    }
+
+    fn hit(id: &str) -> RecallHit {
+        RecallHit {
+            id: id.to_owned(),
+            ..RecallHit::default()
+        }
+    }
+
+    #[test]
+    fn clip_preview_boundaries() {
+        assert_eq!(clip_preview("héllo", 3), ("hél…".to_owned(), true, 5));
+        assert_eq!(clip_preview("héllo", 5), ("héllo".to_owned(), false, 5));
+        assert_eq!(clip_preview("héllo", 0), ("héllo".to_owned(), false, 5));
+    }
+
+    #[test]
+    fn recency_score_half_life() {
+        assert!((recency_score(NOW, NOW) - 1.0).abs() < 1e-9);
+        assert!((recency_score(NOW - WEEK_MS, NOW) - 0.5).abs() < 1e-9);
+        assert!((recency_score(NOW + 10_000, NOW) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn normalize_score_map_ratio_and_dupes() {
+        let m = normalize_score_map(vec![
+            ("a".into(), 4.0),
+            ("b".into(), 2.0),
+            ("a".into(), 1.0),
+        ]);
+        assert!((m["a"] - 1.0).abs() < 1e-9);
+        assert!((m["b"] - 0.5).abs() < 1e-9);
+        let z = normalize_score_map(vec![("a".into(), 0.0), ("b".into(), 0.0)]);
+        assert!(z.values().all(|v| *v == 0.0));
+        assert_eq!(z.len(), 2);
+    }
+
+    #[test]
+    fn hybrid_exact_score_no_dense() {
+        let mut d = data(vec![row("w1", "redis cache", 0.8, NOW)], vec![]);
+        let hits = rank(&d, "redis", None);
+        assert_eq!(hits.len(), 1);
+        assert!((hits[0].score - 0.725).abs() < 1e-9, "{}", hits[0].score);
+        assert_eq!(hits[0].store_kind, StoreKind::Working);
+        assert_eq!(hits[0].tier, None);
+
+        d.embeddings
+            .insert((StoreKind::Working, "w1".into()), vec![1.0, 0.0]);
+        let hits = rank(&d, "redis", Some(&[1.0, 0.0]));
+        // 0.35·1 + 0.30·1 + 0.15·0 + 0.10·1 + 0.10·0.8
+        assert!((hits[0].score - 0.83).abs() < 1e-9, "{}", hits[0].score);
+    }
+
+    #[test]
+    fn hybrid_filters_and_weights() {
+        let mut false_row = row("wf", "redis lies", 0.8, NOW);
+        false_row.veracity = Veracity::False;
+        let d = data(
+            vec![false_row, row("wn", "banana", 0.8, NOW)],
+            vec![EpisodicMemoryRow {
+                importance: 0.8,
+                ..ep("e2", "b", "redis cache", 2, NOW)
+            }],
+        );
+        let hits = rank(&d, "redis", None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "e2");
+        assert!((hits[0].score - 0.725 * 0.85).abs() < 1e-9);
+
+        // Empty query admits every non-False row.
+        let ids: Vec<String> = rank(&d, "", None).into_iter().map(|h| h.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"wn".to_owned()) && ids.contains(&"e2".to_owned()));
+
+        // Dense-only relevance: cosine exactly 0.25 is kept, just below is dropped.
+        let mut dense = data(vec![row("wd", "banana", 0.5, NOW)], vec![]);
+        dense.embeddings.insert((StoreKind::Working, "wd".into()), {
+            let mut v = vec![0.0f32; 16];
+            v[0] = 1.0;
+            v
+        });
+        assert_eq!(rank(&dense, "redis", Some(&[1.0f32; 16])).len(), 1);
+        assert!(rank(&dense, "redis", Some(&[1.0f32; 17])).is_empty());
+    }
+
+    #[test]
+    fn hybrid_episodic_uses_summary() {
+        let e = EpisodicMemoryRow {
+            summary: "redis summary".into(),
+            ..ep("e1", "b", "other long content", 1, NOW)
+        };
+        let hits = rank(&data(vec![], vec![e]), "redis", None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].content, "redis summary");
+        assert_eq!(hits[0].full_length, "redis summary".len());
+        assert_eq!(hits[0].tier, Some(1));
+    }
+
+    #[test]
+    fn hybrid_tie_order() {
+        // Future timestamps clamp recency to 1.0, so all scores tie.
+        let d = data(
+            vec![
+                row("b", "redis", 0.5, NOW + 10),
+                row("a", "redis", 0.5, NOW + 10),
+                row("c", "redis", 0.5, NOW + 20),
+            ],
+            vec![],
+        );
+        let ids: Vec<String> = rank(&d, "redis", None).into_iter().map(|h| h.id).collect();
+        assert_eq!(ids, ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn recall_cache_semantics() {
+        let cache = EnhancedRecallCache::default();
+        cache.put(key("a", 8, 1), vec![hit("x")]);
+        cache.put(key("b", 8, 1), vec![hit("y")]);
+        assert_eq!(cache.get(&key("a", 8, 1)).unwrap()[0].id, "x");
+        assert!(cache.get(&key("a", 9, 1)).is_none());
+        assert!(cache.get(&key("a", 8, 2)).is_none());
+
+        cache.invalidate_bank("a");
+        assert!(cache.get(&key("a", 8, 1)).is_none());
+        assert!(cache.get(&key("b", 8, 1)).is_some());
+
+        cache.clear_all();
+        assert!(cache.get(&key("b", 8, 1)).is_none());
+
+        for i in 0..=ENHANCED_CACHE_CAP {
+            cache.put(key("c", i, 0), vec![]);
+        }
+        assert!(cache.get(&key("c", 0, 0)).is_none());
+        assert!(cache.get(&key("c", 1, 0)).is_some());
+        assert!(cache.get(&key("c", ENHANCED_CACHE_CAP, 0)).is_some());
+    }
+}

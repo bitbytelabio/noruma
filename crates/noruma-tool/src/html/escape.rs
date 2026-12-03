@@ -197,3 +197,64 @@ pub(super) fn unescape(b: Vec<u8>, attribute: bool) -> Vec<u8> {
 pub(super) fn lower(b: &mut [u8]) {
     b.make_ascii_lowercase();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn un(s: &str, attr: bool) -> String {
+        String::from_utf8(unescape(s.as_bytes().to_vec(), attr)).unwrap()
+    }
+
+    #[test]
+    fn named_entities() {
+        assert_eq!(un("a&lt;b&amp;c", false), "a<b&c");
+        assert_eq!(un("&bogus;", false), "&bogus;");
+        assert_eq!(un("&NotEqualTilde;", false), "\u{2242}\u{338}");
+    }
+
+    #[test]
+    fn numeric_forms() {
+        for s in ["&#65;", "&#x41;", "&#X41;"] {
+            assert_eq!(un(s, false), "A", "{s}");
+        }
+        assert_eq!(un("&#128;", false), "€");
+        for s in ["&#0;", "&#xD800;", "&#x110000;"] {
+            assert_eq!(un(s, false), "\u{FFFD}", "{s}");
+        }
+    }
+
+    #[test]
+    fn incomplete_refs_pass_through() {
+        for s in ["&#;", "&#xg", "&", "a&"] {
+            assert_eq!(un(s, false), s);
+        }
+    }
+
+    #[test]
+    fn quirk_empty_hex_digits() {
+        assert_eq!(un("&#x;", false), "\u{FFFD}");
+    }
+
+    #[test]
+    fn semicolonless_prefix() {
+        assert_eq!(un("&amp", false), "&");
+        assert_eq!(un("&notit;", false), "¬it;");
+        assert_eq!(un("&notit;", true), "&notit;");
+    }
+
+    #[test]
+    fn attr_equals_rule() {
+        assert_eq!(un("&amp=1", true), "&amp=1");
+        assert_eq!(un("&amp=1", false), "&=1");
+        assert_eq!(un("&amp;=1", true), "&=1");
+    }
+
+    #[test]
+    fn no_ampersand_fast_path_and_lower() {
+        assert_eq!(un("plain text", false), "plain text");
+        let mut b = b"AbC-\xc3\x89".to_vec();
+        lower(&mut b);
+        assert_eq!(b, b"abc-\xc3\x89");
+    }
+}

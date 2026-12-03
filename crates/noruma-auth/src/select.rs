@@ -385,3 +385,15 @@ impl Pool {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fxhash_str_is_stable_and_order_sensitive() {
+        assert_eq!(fxhash_str(""), 0);
+        assert_eq!(fxhash_str("a"), 97u64.wrapping_mul(0x517c_c1b7_2722_0a95));
+        assert_ne!(fxhash_str("ab"), fxhash_str("ba"));
+    }
+}

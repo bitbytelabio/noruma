@@ -648,3 +648,234 @@ fn parse_reset(raw: &str) -> Option<i64> {
         Some(n * 1000)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const NOW: i64 = 1_700_000_000_000;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> http::HeaderMap {
+        let mut h = http::HeaderMap::new();
+        for (name, value) in pairs {
+            h.insert(*name, value.parse().unwrap());
+        }
+        h
+    }
+
+    fn gate() -> Value {
+        json!({"utilization": 10.0})
+    }
+
+    fn extra(body: Value) -> Option<UsageLimit> {
+        parse_body(&body, NOW).and_then(|r| r.limit(ID_EXTRA).cloned())
+    }
+
+    fn usd(minor: i64) -> Value {
+        json!({"amount_minor": minor, "exponent": 2, "currency": "USD"})
+    }
+
+    fn spend(spend: Value) -> Option<UsageLimit> {
+        extra(json!({"five_hour": gate(), "spend": spend}))
+    }
+
+    fn legacy(extra_usage: Value) -> Option<UsageLimit> {
+        extra(json!({"five_hour": gate(), "extra_usage": extra_usage}))
+    }
+
+    #[test]
+    fn retry_delay_baseline_and_retry_after() {
+        assert_eq!(retry_delay_ms(0, None), 500);
+        assert_eq!(retry_delay_ms(2, None), 2000);
+        assert_eq!(retry_delay_ms(0, Some("3")), 3000);
+        assert_eq!(retry_delay_ms(0, Some("0.1")), 500);
+        for raw in ["-5", "inf", "NaN", "garbage", "", "  "] {
+            assert_eq!(retry_delay_ms(0, Some(raw)), 500, "{raw:?}");
+        }
+        assert_eq!(
+            retry_delay_ms(1, Some("Tue, 14 Nov 2023 22:13:20 GMT")),
+            1000
+        );
+    }
+
+    #[test]
+    fn parse_reset_units() {
+        assert_eq!(parse_reset("0"), None);
+        assert_eq!(parse_reset("-1"), None);
+        assert_eq!(parse_reset("abc"), None);
+        assert_eq!(parse_reset("1999999999"), Some(1_999_999_999_000));
+        assert_eq!(parse_reset("1000000000001"), Some(1_000_000_000_001));
+        assert_eq!(parse_reset("1000000000000"), Some(1_000_000_000_000_000));
+    }
+
+    #[test]
+    fn header_utilization_validation() {
+        const U: &str = "anthropic-ratelimit-unified-5h-utilization";
+        const R: &str = "anthropic-ratelimit-unified-5h-reset";
+        for raw in ["abc", "NaN"] {
+            assert!(ingest_headers(&headers(&[(U, raw)])).is_none(), "{raw}");
+        }
+        assert!(ingest_headers(&headers(&[(R, "1999999999")])).is_none());
+        assert!(ingest_headers(&http::HeaderMap::new()).is_none());
+
+        let l = &ingest_headers(&headers(&[(U, "1.7")])).unwrap()[0];
+        assert_eq!(l.used_fraction, Some(1.0));
+        assert_eq!(l.status, LimitStatus::Exhausted);
+
+        let l = &ingest_headers(&headers(&[(U, "-0.2")])).unwrap()[0];
+        assert_eq!(l.used_fraction, Some(0.0));
+
+        let l = &ingest_headers(&headers(&[(U, " 0.5 "), (R, "bad")])).unwrap()[0];
+        assert_eq!(l.id, ID_FIVE_HOUR);
+        assert_eq!(l.used_fraction, Some(0.5));
+        assert_eq!(l.resets_at_ms, None);
+    }
+
+    #[test]
+    fn body_clamps_and_rejects() {
+        let r = parse_body(
+            &json!({"five_hour": {"utilization": 150.0}, "seven_day": {"utilization": -5.0}}),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(r.limit(ID_FIVE_HOUR).unwrap().used_fraction, Some(1.0));
+        assert_eq!(r.limit(ID_SEVEN_DAY).unwrap().used_fraction, Some(0.0));
+
+        assert!(parse_body(&json!([]), NOW).is_none());
+        assert!(parse_body(&json!({}), NOW).is_none());
+        assert!(parse_body(&json!({"five_hour": {}}), NOW).is_none());
+
+        let r = parse_body(
+            &json!({"five_hour": {"utilization": 10.0, "resets_at": "not a date"}}),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(r.limit(ID_FIVE_HOUR).unwrap().resets_at_ms, None);
+
+        let null_gates = json!({"five_hour": null, "seven_day": null, "limits": []});
+        assert!(parse_body(&null_gates, NOW).is_none());
+
+        let with_spend = json!({
+            "five_hour": null,
+            "seven_day": null,
+            "limits": [],
+            "spend": {"enabled": true, "used": usd(100), "limit": usd(1000)},
+        });
+        let r = parse_body(&with_spend, NOW).unwrap();
+        assert_eq!(r.metadata["inactiveSharedGates"], json!(["5h", "7d"]));
+        assert!(r.limit(ID_EXTRA).is_some());
+    }
+
+    #[test]
+    fn limits_array_precedence_and_dedupe() {
+        let body = json!({
+            "five_hour": {"utilization": 10.0},
+            "seven_day_opus": {"utilization": 70.0},
+            "limits": [
+                {"kind": "session", "percent": 90.0},
+                {"kind": "weekly_scoped", "percent": 40.0, "scope": {"model": {"display_name": "Opus"}}},
+                {"kind": "weekly_scoped", "percent": 50.0, "scope": {"model": {"display_name": "opus"}}},
+                {"kind": "weekly_scoped", "percent": 60.0, "scope": {"model": {"display_name": "  "}}},
+                {"kind": "weekly_scoped", "percent": 60.0, "scope": {"model": {}}},
+            ],
+        });
+        let r = parse_body(&body, NOW).unwrap();
+        assert_eq!(r.limit(ID_FIVE_HOUR).unwrap().used_fraction, Some(0.1));
+        let opus: Vec<_> = r
+            .limits
+            .iter()
+            .filter(|l| l.id == "anthropic:7d:opus")
+            .collect();
+        assert_eq!(opus.len(), 1);
+        assert!((opus[0].used_fraction.unwrap() - 0.4).abs() < 1e-9);
+        assert_eq!(opus[0].label, "Claude 7 Day (Opus)");
+        assert_eq!(r.limits.len(), 2);
+    }
+
+    #[test]
+    fn spend_rejections() {
+        let ok = spend(json!({"enabled": true, "used": usd(2500), "limit": usd(5000)})).unwrap();
+        assert_eq!(ok.used_fraction, Some(0.5));
+        assert_eq!(ok.status, LimitStatus::Ok);
+        assert_eq!(ok.unit, LimitUnit::Usd);
+
+        let rejected = [
+            json!({"enabled": true, "used": usd(2500), "limit": {"amount_minor": 0}}),
+            json!({"enabled": true, "used": usd(2500), "limit": {"amount_minor": 0, "exponent": 2, "currency": "USD"}}),
+            json!({"enabled": true, "used": {"amount_minor": 2500, "exponent": 2, "currency": "EUR"}, "limit": usd(5000)}),
+            json!({"enabled": true, "used": {"amount_minor": 2500, "exponent": 2}, "limit": usd(5000)}),
+            json!({"enabled": true, "used": usd(-1), "limit": usd(5000)}),
+            json!({"enabled": true, "used": {"amount_minor": 2500, "exponent": 13, "currency": "USD"}, "limit": usd(5000)}),
+            json!({"used": usd(2500), "limit": usd(5000)}),
+            json!({"enabled": true, "used": usd(2500)}),
+        ];
+        for s in rejected {
+            assert!(spend(s.clone()).is_none(), "{s}");
+        }
+
+        let unlimited = spend(json!({"enabled": true, "used": usd(2500), "limit": null})).unwrap();
+        assert_eq!(unlimited.used_fraction, None);
+        assert_eq!(unlimited.status, LimitStatus::Ok);
+
+        let warn = spend(json!({"enabled": true, "used": usd(4500), "limit": usd(5000)})).unwrap();
+        assert!((warn.used_fraction.unwrap() - 0.9).abs() < 1e-9);
+        assert_eq!(warn.status, LimitStatus::Warning);
+    }
+
+    #[test]
+    fn legacy_extra_edges() {
+        let l = legacy(json!({"is_enabled": true, "used_credits": 250, "monthly_limit": 1000}))
+            .unwrap();
+        assert!((l.used_fraction.unwrap() - 0.25).abs() < 1e-9);
+
+        let usd_ok = legacy(
+            json!({"is_enabled": true, "used_credits": 250, "monthly_limit": 1000, "currency": "usd"}),
+        );
+        assert!(usd_ok.is_some());
+        let eur = legacy(
+            json!({"is_enabled": true, "used_credits": 250, "monthly_limit": 1000, "currency": "EUR"}),
+        );
+        assert!(eur.is_none());
+
+        let null_limit =
+            legacy(json!({"is_enabled": true, "used_credits": 250, "monthly_limit": null}))
+                .unwrap();
+        assert_eq!(null_limit.used_fraction, None);
+
+        assert!(
+            legacy(json!({"is_enabled": true, "used_credits": 250, "monthly_limit": 0})).is_none()
+        );
+        assert!(
+            legacy(json!({"is_enabled": true, "used_credits": 2.5, "monthly_limit": 1000}))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn covers_shared_gates_variants() {
+        let gate = |wid: &str, shared: bool| UsageLimit {
+            scope: LimitScope {
+                shared,
+                window_id: wid.to_owned(),
+                tier: None,
+            },
+            ..UsageLimit::default()
+        };
+        let mut r = UsageReport {
+            limits: vec![gate("5h", true)],
+            ..UsageReport::default()
+        };
+        assert!(!covers_shared_gates(&r));
+        r.metadata
+            .insert("inactiveSharedGates".to_owned(), json!(["7d"]));
+        assert!(covers_shared_gates(&r));
+
+        let r = UsageReport {
+            limits: vec![gate("5h", true), gate("7d", false)],
+            ..UsageReport::default()
+        };
+        assert!(!covers_shared_gates(&r));
+        assert!(!covers_shared_gates(&UsageReport::default()));
+    }
+}

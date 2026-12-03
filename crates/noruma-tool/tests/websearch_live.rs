@@ -42,7 +42,10 @@ async fn live_ddgs() {
 #[tokio::test]
 #[ignore = "hits paid APIs"]
 async fn live_deepseek() {
-    probe("deepseek", "DEEPSEEK_API_KEY", |c, k| c.deepseek_api_key = k).await;
+    probe("deepseek", "DEEPSEEK_API_KEY", |c, k| {
+        c.deepseek_api_key = k
+    })
+    .await;
 }
 
 #[tokio::test]

@@ -297,3 +297,313 @@ pub fn active_block_spans(state: &CompressionState) -> Vec<BlockSpan> {
     out.sort_by_key(|s| ref_to_index(&s.start_ref).unwrap_or(0));
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prune::render_summary_message;
+    use crate::test_support::{asst, block, call, refs_for, result, user};
+    use crate::types::{CompressionBlock, default_config};
+
+    fn cfg(msgs: i64, tokens: i64) -> Config {
+        let mut c = default_config(200_000);
+        c.preserve_recent_messages = msgs;
+        c.preserve_recent_tokens = tokens;
+        c
+    }
+
+    fn keys(m: &BTreeMap<String, bool>) -> Vec<&str> {
+        m.keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn protected_refs_tail() {
+        let msgs = vec![
+            user("u", "q"),
+            asst("a2", "x"),
+            asst("a3", "x"),
+            asst("a4", "x"),
+            asst("a5", "x"),
+        ];
+        let st = refs_for(&msgs);
+        let p = compute_protected_refs(&msgs, &st, &cfg(2, 0));
+        assert_eq!(keys(&p), ["m00001", "m00004", "m00005"]);
+        assert!(compute_protected_refs(&msgs, &st, &cfg(0, 0)).is_empty());
+    }
+
+    #[test]
+    fn protected_refs_token_budget() {
+        let text = "x".repeat(200);
+        let msgs: Vec<CoreMessage> = (1..=5).map(|i| asst(&format!("a{i}"), &text)).collect();
+        let st = refs_for(&msgs);
+        let p = compute_protected_refs(&msgs, &st, &cfg(0, 100));
+        assert_eq!(keys(&p), ["m00004", "m00005"]);
+        let p = compute_protected_refs(&msgs, &st, &cfg(0, 50));
+        assert_eq!(keys(&p), ["m00005"]);
+        let p = compute_protected_refs(&msgs, &st, &cfg(0, 60));
+        assert_eq!(keys(&p), ["m00004", "m00005"]);
+    }
+
+    #[test]
+    fn protected_refs_skips() {
+        let summary = render_summary_message(&block("b9", 1, true, &[]));
+        let msgs = vec![
+            user("u", "q"),
+            asst("a", "x"),
+            asst("c", "covered"),
+            summary,
+            asst("p", "blocked"),
+            asst("n", "no ref"),
+            result("r", "X", "Bash", "out"),
+        ];
+        let mut st = refs_for(&msgs[..5]);
+        st.message_refs.by_raw.insert("r".into(), "m00007".into());
+        st.message_refs
+            .by_raw
+            .insert("p".into(), BLOCKED_REF.into());
+        st.blocks = Some(vec![block("b1", 1, true, &["c"])]);
+        let p = compute_protected_refs(&msgs, &st, &cfg(1, 0));
+        assert_eq!(keys(&p), ["m00001", "m00002"]);
+        assert!(compute_protected_refs(&msgs, &st, &cfg(0, 0)).is_empty());
+    }
+
+    fn ranges(msgs: &[CoreMessage], st: &CompressionState) -> Vec<RangeInfo> {
+        build_compressible_ranges(msgs, st, &cfg(0, 0), &BTreeMap::new(), None)
+            .0
+            .unwrap_or_default()
+    }
+
+    fn span(r: &RangeInfo) -> (&str, &str, i64) {
+        (r.start_ref.as_str(), r.end_ref.as_str(), r.count)
+    }
+
+    #[test]
+    fn compressible_ranges_split() {
+        let msgs = vec![
+            asst("a1", "x"),
+            asst("a2", "x"),
+            asst("a3", "x"),
+            user("u", "x"),
+            asst("a5", "x"),
+        ];
+        let rs = ranges(&msgs, &refs_for(&msgs));
+        assert_eq!(rs.len(), 2);
+        assert_eq!(span(&rs[0]), ("m00001", "m00003", 3));
+        assert_eq!(span(&rs[1]), ("m00004", "m00005", 2));
+        assert_eq!(rs[1].user_msgs, 1);
+        assert_eq!(rs[0].chars, 3);
+        assert_eq!(rs[0].tokens, 3);
+
+        let msgs = vec![
+            asst("a1", "x"),
+            asst("a2", "x"),
+            user("u", "x"),
+            asst("a4", "x"),
+        ];
+        let rs = ranges(&msgs, &refs_for(&msgs));
+        assert_eq!(rs.len(), 1);
+        assert_eq!(span(&rs[0]), ("m00001", "m00004", 4));
+        assert_eq!(rs[0].user_msgs, 1);
+
+        let msgs = vec![asst("a1", "x"), asst("c", "x"), asst("a3", "x")];
+        let mut st = refs_for(&msgs);
+        st.blocks = Some(vec![block("b1", 1, true, &["c"])]);
+        let rs = ranges(&msgs, &st);
+        assert_eq!(rs.len(), 2);
+        assert_eq!(span(&rs[0]), ("m00001", "m00001", 1));
+        assert_eq!(span(&rs[1]), ("m00003", "m00003", 1));
+
+        let soft: BTreeMap<String, bool> = [("m00002".to_owned(), true)].into();
+        let rs = build_compressible_ranges(&msgs, &refs_for(&msgs), &cfg(0, 0), &soft, None)
+            .0
+            .unwrap();
+        assert_eq!(rs.len(), 2);
+        assert_eq!(span(&rs[1]), ("m00003", "m00003", 1));
+    }
+
+    #[test]
+    fn compressible_tool_pct() {
+        let pct = |tools: usize, total: usize| {
+            let msgs: Vec<CoreMessage> = (0..total)
+                .map(|i| {
+                    let id = format!("m{i}");
+                    if i < tools {
+                        call(&id, &format!("c{i}"), "Bash", "{}")
+                    } else {
+                        asst(&id, "x")
+                    }
+                })
+                .collect();
+            let rs = ranges(&msgs, &refs_for(&msgs));
+            assert_eq!(rs.len(), 1);
+            (rs[0].tool_pct, rs[0].text_pct)
+        };
+        assert_eq!(pct(2, 4), (50, 50));
+        assert_eq!(pct(1, 3), (33, 67));
+        assert_eq!(pct(1, 8), (13, 87));
+    }
+
+    #[test]
+    fn protected_runs() {
+        let mut c = cfg(0, 0);
+        c.protected_tools = Some(vec!["Custom".into()]);
+        let msgs = vec![
+            asst("a", "x"),
+            call("cc", "C1", "Compress", "{}"),
+            result("cr", "C1", "Compress", "ok"),
+            call("cx", "X", "Custom", "{}"),
+            call("cc2", "C2", "Compress", "{}"),
+            asst("b", "y"),
+        ];
+        let (rs, runs) =
+            build_compressible_ranges(&msgs, &refs_for(&msgs), &c, &BTreeMap::new(), None);
+        let runs = runs.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            (
+                runs[0].start_ref.as_str(),
+                runs[0].end_ref.as_str(),
+                runs[0].count
+            ),
+            ("m00002", "m00005", 4)
+        );
+        assert_eq!(
+            runs[0].tools,
+            Some(vec!["Compress".to_owned(), "Custom".to_owned()])
+        );
+        assert_eq!(rs.unwrap().len(), 2);
+
+        // The call has no ref (skipped); its paired result with no tool name is protected.
+        let msgs = vec![
+            asst("a", "x"),
+            call("cc", "C1", "Compress", "{}"),
+            asst("b", "y"),
+            result("cr", "C1", "", "ok"),
+        ];
+        let mut st = refs_for(&[msgs[0].clone(), msgs[2].clone(), msgs[3].clone()]);
+        st.message_refs.by_raw.remove("cc");
+        let (_, runs) = build_compressible_ranges(&msgs, &st, &c, &BTreeMap::new(), None);
+        let runs = runs.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            (
+                runs[0].start_ref.as_str(),
+                runs[0].count,
+                runs[0].tools.clone()
+            ),
+            ("m00003", 1, None)
+        );
+    }
+
+    fn ri(start: &str, end: &str, count: i64, chars: i64, tool_pct: i64) -> RangeInfo {
+        RangeInfo {
+            start_ref: start.into(),
+            end_ref: end.into(),
+            count,
+            chars,
+            tokens: chars / 4,
+            tool_pct,
+            text_pct: 100 - tool_pct,
+            ..RangeInfo::default()
+        }
+    }
+
+    #[test]
+    fn merge_ranges() {
+        assert_eq!(merge_ranges_to_threshold(None, 5000), None);
+        assert_eq!(merge_ranges_to_threshold(Some(&[]), 5000), Some(vec![]));
+        let list = vec![
+            ri("m00001", "m00002", 2, 3000, 100),
+            ri("m00003", "m00004", 2, 3000, 0),
+            ri("m00005", "m00006", 2, 3000, 0),
+        ];
+        assert_eq!(
+            merge_ranges_to_threshold(Some(&list), 0),
+            Some(list.clone())
+        );
+
+        let out = merge_ranges_to_threshold(Some(&list), 5000).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            (
+                out[0].start_ref.as_str(),
+                out[0].end_ref.as_str(),
+                out[0].count
+            ),
+            ("m00001", "m00004", 4)
+        );
+        assert_eq!((out[0].chars, out[0].tokens), (6000, 1500));
+        assert_eq!((out[0].tool_pct, out[0].text_pct), (50, 50));
+        assert_eq!(out[1], list[2]);
+
+        let list = vec![
+            ri("m00001", "m00002", 2, 6000, 0),
+            ri("m00003", "m00004", 2, 3000, 0),
+        ];
+        let out = merge_ranges_to_threshold(Some(&list), 5000).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].end_ref, "m00002");
+    }
+
+    #[test]
+    fn viable_ranges_threshold() {
+        let rs = [
+            RangeInfo {
+                tokens: 199,
+                ..RangeInfo::default()
+            },
+            RangeInfo {
+                tokens: 200,
+                ..RangeInfo::default()
+            },
+        ];
+        let v = viable_ranges(&rs);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].tokens, 200);
+    }
+
+    #[test]
+    fn build_recommendation_end_to_end() {
+        let text = "x".repeat(4000);
+        let msgs: Vec<CoreMessage> = (1..=6).map(|i| asst(&format!("a{i}"), &text)).collect();
+        let mut c = cfg(2, 0);
+        c.compress.min_compress_range = 5000;
+        let rec = build_recommendation(&msgs, &refs_for(&msgs), &c, None);
+        assert!(!rec.nothing_to_compress);
+        assert_eq!(rec.protected_ranges, None);
+        let rs = rec.compressible_ranges.unwrap();
+        assert_eq!(rs.len(), 1);
+        let r = &rs[0];
+        assert_eq!(span(r), ("m00001", "m00004", 4));
+        assert_eq!(
+            (r.tokens, r.chars, r.tool_pct, r.text_pct),
+            (4000, 16000, 0, 100)
+        );
+
+        let tiny: Vec<CoreMessage> = (1..=6).map(|i| asst(&format!("a{i}"), "x")).collect();
+        let rec = build_recommendation(&tiny, &refs_for(&tiny), &c, None);
+        assert!(rec.nothing_to_compress);
+        assert_eq!(rec.compressible_ranges, Some(vec![]));
+    }
+
+    #[test]
+    fn active_block_spans_sorted() {
+        let b = |id: &str, active: bool, start: &str| CompressionBlock {
+            start_ref: start.into(),
+            end_ref: start.into(),
+            ..block(id, 1, active, &[])
+        };
+        let st = CompressionState {
+            blocks: Some(vec![
+                b("b1", true, "m00009"),
+                b("b2", false, "m00001"),
+                b("b3", true, "m00003"),
+                b("b4", true, "junk"),
+            ]),
+            ..CompressionState::default()
+        };
+        let spans = active_block_spans(&st);
+        let order: Vec<&str> = spans.iter().map(|s| s.block_id.as_str()).collect();
+        assert_eq!(order, ["b4", "b3", "b1"]);
+    }
+}

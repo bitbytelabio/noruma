@@ -521,3 +521,131 @@ pub struct BankSnapshot {
     pub scratchpad: Vec<ScratchpadEntry>,
     pub annotations: Vec<AnnotationRow>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_VERACITY: [Veracity; 8] = [
+        Veracity::True,
+        Veracity::LikelyTrue,
+        Veracity::False,
+        Veracity::Stated,
+        Veracity::Unknown,
+        Veracity::Inferred,
+        Veracity::Imported,
+        Veracity::Tool,
+    ];
+
+    fn doc() -> MemoryDocument {
+        MemoryDocument {
+            id: "wm_1".into(),
+            bank: "b".into(),
+            store_kind: StoreKind::Working,
+            content: "body".into(),
+            source: "user".into(),
+            channel: "default".into(),
+            veracity: Veracity::Stated,
+            importance: 0.9,
+            tier: None,
+            created_at: 1,
+            updated_at: 2,
+            valid_until: None,
+            superseded_by: None,
+            metadata: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn veracity_parse_round_trip() {
+        for v in ALL_VERACITY {
+            assert_eq!(Veracity::parse(v.as_str()), v);
+        }
+        assert_eq!(Veracity::parse(" STATED "), Veracity::Stated);
+        assert_eq!(Veracity::parse("garbage"), Veracity::Unknown);
+    }
+
+    #[test]
+    fn veracity_weights() {
+        let w = WeightsConfig {
+            stated: 0.11,
+            unknown: 0.22,
+            inferred: 0.33,
+            imported: 0.44,
+            tool: 0.55,
+            tier1: 0.0,
+            tier2: 0.0,
+            tier3: 0.0,
+        };
+        assert_eq!(Veracity::True.weight(&w), 1.0);
+        assert_eq!(Veracity::LikelyTrue.weight(&w), 1.0);
+        assert_eq!(Veracity::False.weight(&w), 0.0);
+        assert_eq!(Veracity::Stated.weight(&w), 0.11);
+        assert_eq!(Veracity::Unknown.weight(&w), 0.22);
+        assert_eq!(Veracity::Inferred.weight(&w), 0.33);
+        assert_eq!(Veracity::Imported.weight(&w), 0.44);
+        assert_eq!(Veracity::Tool.weight(&w), 0.55);
+    }
+
+    #[test]
+    fn store_kind_parse() {
+        assert_eq!(StoreKind::parse("facts"), Some(StoreKind::Fact));
+        assert_eq!(StoreKind::parse("fact"), Some(StoreKind::Fact));
+        assert_eq!(StoreKind::parse("Working"), Some(StoreKind::Working));
+        assert_eq!(StoreKind::parse(" episodic "), Some(StoreKind::Episodic));
+        assert_eq!(StoreKind::parse("bogus"), None);
+        for k in [StoreKind::Working, StoreKind::Episodic, StoreKind::Fact] {
+            assert_eq!(StoreKind::parse(k.as_str()), Some(k));
+        }
+    }
+
+    #[test]
+    fn render_markdown_exact() {
+        assert_eq!(
+            doc().render_markdown(),
+            "---\nid: wm_1\nbank: b\nstore: working\nsource: user\nveracity: stated\nimportance: 0.90\n---\n\nbody"
+        );
+        let full = MemoryDocument {
+            tier: Some(2),
+            valid_until: Some(5),
+            superseded_by: Some("wm_2".into()),
+            ..doc()
+        };
+        assert_eq!(
+            full.render_markdown(),
+            "---\nid: wm_1\nbank: b\nstore: working\nsource: user\nveracity: stated\nimportance: 0.90\ntier: 2\nvalid_until: 5\nsuperseded_by: wm_2\n---\n\nbody"
+        );
+    }
+
+    #[test]
+    fn serde_names() {
+        let s = |v: serde_json::Value| v.to_string();
+        assert_eq!(s(serde_json::json!(EditOp::Forget)), "\"forget\"");
+        assert_eq!(
+            s(serde_json::json!(EditStatus::NotEditable)),
+            "\"not_editable\""
+        );
+        assert_eq!(
+            s(serde_json::json!(Veracity::LikelyTrue)),
+            "\"likely_true\""
+        );
+        assert_eq!(s(serde_json::json!(StoreKind::Episodic)), "\"episodic\"");
+    }
+
+    #[test]
+    fn defaults() {
+        let r = RememberOptions::default();
+        assert_eq!(r.source, "session");
+        assert_eq!(r.channel, "default");
+        assert_eq!(r.memory_type, "note");
+        assert!((r.importance - 0.5).abs() < 1e-9);
+        assert_eq!(r.veracity, Veracity::Unknown);
+        assert!(r.extract_facts);
+        assert_eq!(r.bank, None);
+        let q = RecallOptions::default();
+        assert_eq!(q.limit, 8);
+        assert!(q.include_facts);
+        assert!(!q.include_invalidated);
+        assert_eq!(q.query_embedding, None);
+    }
+}

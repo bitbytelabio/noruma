@@ -421,3 +421,267 @@ fn repair_tail(path: &Path) -> io::Result<()> {
         f.set_len(start)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transcript::{TYPE_FORK, new_session_id};
+    use noruma_llm::types::{ROLE_ASSISTANT, text_block, user_text};
+
+    /// Temp dir removed on drop.
+    struct Tmp(PathBuf);
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tmp() -> Tmp {
+        Tmp(std::env::temp_dir().join(format!(
+            "noruma-transcript-{}-{}",
+            std::process::id(),
+            new_session_id()
+        )))
+    }
+
+    fn rec(uuid: &str, typ: &str, msg: Option<Message>) -> Record {
+        Record {
+            uuid: uuid.to_owned(),
+            session_id: "s".to_owned(),
+            timestamp: "2023-11-14T22:13:20Z".to_owned(),
+            r#type: typ.to_owned(),
+            message: msg,
+            ..Record::default()
+        }
+    }
+
+    fn line(r: &Record) -> String {
+        serde_json::to_string(r).unwrap()
+    }
+
+    fn write(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn uuids(recs: &[Record]) -> Vec<&str> {
+        recs.iter().map(|r| r.uuid.as_str()).collect()
+    }
+
+    fn assistant(s: &str) -> Message {
+        Message::new(ROLE_ASSISTANT, vec![text_block(s)])
+    }
+
+    #[test]
+    fn append_empty_slice_creates_nothing() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = t.0.join("sub").join("x.jsonl");
+        store.append(&path, &[]).unwrap();
+        assert!(!t.0.exists());
+    }
+
+    #[test]
+    fn load_skips_blank_lines_and_strips_crlf() {
+        let t = tmp();
+        let path = t.0.join("s.jsonl");
+        let (a, b) = (rec("u1", TYPE_MESSAGE, None), rec("u2", TYPE_MESSAGE, None));
+        write(&path, &format!("{}\r\n\r\n\n{}\n", line(&a), line(&b)));
+        let recs = JsonlStore::new(&t.0).load(&path).unwrap();
+        assert_eq!(uuids(&recs), ["u1", "u2"]);
+    }
+
+    #[test]
+    fn torn_line_with_newline_is_corrupt_not_torn() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = t.0.join("s.jsonl");
+        let ok = line(&rec("u1", TYPE_MESSAGE, None));
+        write(&path, &format!("{ok}\nbad\n"));
+        let err = store.load(&path).unwrap_err();
+        assert!(err.records.is_empty());
+        assert!(
+            err.to_string().contains("transcript: corrupt line:"),
+            "{err}"
+        );
+
+        write(&path, &format!("{ok}\nbad"));
+        assert_eq!(uuids(&store.load(&path).unwrap()), ["u1"]);
+    }
+
+    #[test]
+    fn repair_tail_spans_chunk_boundary() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = t.0.join("s.jsonl");
+        let garbage = "x".repeat(TAIL_CHUNK + 4096);
+        write(
+            &path,
+            &format!("{}\n{garbage}", line(&rec("u1", TYPE_MESSAGE, None))),
+        );
+        store
+            .append(&path, &[rec("u2", TYPE_MESSAGE, None)])
+            .unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(!content.contains("xxx"));
+        assert_eq!(content.lines().count(), 2);
+        assert_eq!(uuids(&store.load(&path).unwrap()), ["u1", "u2"]);
+
+        // A decodable final line ending in `\r` is completed, not cut.
+        write(
+            &path,
+            &format!("{}\r", line(&rec("u3", TYPE_MESSAGE, None))),
+        );
+        repair_tail(&path).unwrap();
+        assert!(fs::read_to_string(&path).unwrap().ends_with("\r\n"));
+        assert_eq!(uuids(&store.load(&path).unwrap()), ["u3"]);
+    }
+
+    #[test]
+    fn repair_tail_on_empty_file_and_missing_parent_ok() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = t.0.join("s.jsonl");
+        write(&path, "");
+        store
+            .append(&path, &[rec("u1", TYPE_MESSAGE, None)])
+            .unwrap();
+        assert_eq!(uuids(&store.load(&path).unwrap()), ["u1"]);
+
+        let deep = t.0.join("a").join("b").join("c.jsonl");
+        store
+            .append(&deep, &[rec("u2", TYPE_MESSAGE, None)])
+            .unwrap();
+        assert_eq!(uuids(&store.load(&deep).unwrap()), ["u2"]);
+    }
+
+    #[test]
+    fn agent_ids_filters_and_sorts() {
+        let t = tmp();
+        let sub = t.0.join("s").join("subagents");
+        for f in [
+            "agent-b.jsonl",
+            "agent-a.jsonl",
+            "agent-.jsonl",
+            "notes.txt",
+            "agent-c.txt",
+            "other.jsonl",
+        ] {
+            write(&sub.join(f), "");
+        }
+        let store = JsonlStore::new(&t.0);
+        assert_eq!(store.agent_ids("s").unwrap(), ["a", "b"]);
+        assert!(store.agent_ids("missing").unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_skips_non_jsonl_dirs_empty_and_corrupt_chains() {
+        let t = tmp();
+        let ok = line(&rec("u1", TYPE_MESSAGE, Some(user_text("hi"))));
+        write(&t.0.join("x.txt"), &format!("{ok}\n"));
+        fs::create_dir_all(t.0.join("d.jsonl")).unwrap();
+        write(&t.0.join("e.jsonl"), "");
+        write(&t.0.join("c.jsonl"), "bad\n");
+        write(&t.0.join("ok.jsonl"), &format!("{ok}\n"));
+        let list = JsonlStore::new(&t.0).list(0).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].session_id, "ok");
+        assert_eq!(list[0].preview, "hi");
+        assert_eq!(list[0].records, 1);
+    }
+
+    #[test]
+    fn scan_tail_resets_at_each_boundary_and_preview_is_first_user_text() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = t.0.join("s.jsonl");
+        let mut first = rec("u1", TYPE_MESSAGE, Some(user_text("  hello  ")));
+        first.timestamp = "2023-11-14T22:13:19Z".to_owned();
+        let last = rec("u5", TYPE_MESSAGE, Some(user_text("tail")));
+        let recs = [
+            first,
+            rec("u2", TYPE_BOUNDARY, None),
+            rec("u3", TYPE_MESSAGE, Some(assistant("a"))),
+            rec("u4", TYPE_BOUNDARY, None),
+            last.clone(),
+        ];
+        store.append(&path, &recs).unwrap();
+        let s = store.scan(&path, true, true).unwrap();
+        assert_eq!(s.records, 5);
+        assert_eq!(s.preview, "hello");
+        assert_eq!(s.tail, format!("{}\n", line(&last)).into_bytes());
+        assert_eq!(s.last_uuid, "u5");
+        assert_eq!(s.first_ts, "2023-11-14T22:13:19Z");
+        assert_eq!(s.last_ts, "2023-11-14T22:13:20Z");
+
+        let long = t.0.join("long.jsonl");
+        store
+            .append(
+                &long,
+                &[
+                    rec("a1", TYPE_MESSAGE, Some(assistant("first"))),
+                    rec("a2", TYPE_MESSAGE, Some(user_text("é".repeat(300)))),
+                ],
+            )
+            .unwrap();
+        let s = store.scan(&long, false, true).unwrap();
+        assert_eq!(s.preview, "é".repeat(200));
+        assert!(s.tail.is_empty());
+    }
+
+    #[test]
+    fn ts_ms_invalid_is_zero() {
+        assert_eq!(ts_ms("garbage"), 0);
+        assert_eq!(ts_ms(""), 0);
+        assert_eq!(ts_ms("2023-11-14T22:13:20Z"), 1_700_000_000_000);
+        assert_eq!(ts_ms("2023-11-14T22:13:20.5+00:00"), 1_700_000_000_500);
+
+        let t = tmp();
+        let mut r = rec("u1", TYPE_MESSAGE, None);
+        r.timestamp = "garbage".to_owned();
+        write(&t.0.join("g.jsonl"), &format!("{}\n", line(&r)));
+        let list = JsonlStore::new(&t.0).list(0).unwrap();
+        assert_eq!(list[0].created_at_ms, 0);
+        assert_eq!(list[0].updated_at_ms, 0);
+    }
+
+    #[test]
+    fn scan_parent_session_takes_latest_fork_marker() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = t.0.join("s.jsonl");
+        let mut a = rec("f1", TYPE_FORK, None);
+        a.parent_session = "a".to_owned();
+        let mut b = rec("f2", TYPE_FORK, None);
+        b.parent_session = "b".to_owned();
+        store
+            .append(&path, &[a, rec("m", TYPE_MESSAGE, None), b])
+            .unwrap();
+        assert_eq!(store.scan(&path, false, false).unwrap().parent_session, "b");
+    }
+
+    #[test]
+    fn resume_skips_records_without_message() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let mut ttsr = rec("u3", TYPE_TTSR_INJECTION, None);
+        ttsr.injected_rules = vec!["r".to_owned()];
+        store
+            .append(
+                &store.main_path("sid"),
+                &[
+                    rec("u1", TYPE_MESSAGE, Some(user_text("old"))),
+                    rec("u2", TYPE_BOUNDARY, None),
+                    ttsr,
+                    rec("u4", TYPE_MESSAGE, Some(user_text("new"))),
+                ],
+            )
+            .unwrap();
+        let r = store.resume("sid").unwrap();
+        let texts: Vec<String> = r.messages.iter().map(Message::text).collect();
+        assert_eq!(texts, ["new"]);
+        assert_eq!(r.injected_rules, ["r"]);
+        assert_eq!(r.last_uuid, "u4");
+    }
+}

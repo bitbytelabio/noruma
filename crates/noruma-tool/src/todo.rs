@@ -126,3 +126,80 @@ pub fn render_todo_reminder(todos: &[Todo]) -> String {
     }
     b.trim_end_matches('\n').to_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use noruma_llm::context::Ctx;
+
+    use super::*;
+
+    fn todo(content: &str, status: &str) -> Todo {
+        Todo {
+            content: content.into(),
+            status: status.into(),
+        }
+    }
+
+    fn raw(s: &str) -> Box<RawValue> {
+        RawValue::from_string(s.to_owned()).unwrap()
+    }
+
+    #[test]
+    fn decode_todos_cases() {
+        assert_eq!(decode_todos(b"null").unwrap(), Vec::<Todo>::new());
+        assert_eq!(
+            decode_todos(br#"[{"content":"a"}]"#).unwrap(),
+            vec![todo("a", "")]
+        );
+        assert!(decode_todos(b"{").is_err());
+        assert!(decode_todos(b"[1]").is_err());
+    }
+
+    #[test]
+    fn render_reminder() {
+        assert_eq!(render_todo_reminder(&[]), "");
+        assert_eq!(
+            render_todo_reminder(&[todo("a", TODO_PENDING), todo("b", TODO_COMPLETED)]),
+            "1. [pending] a\n2. [completed] b"
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_replaces_whole_list() {
+        let store = TodoStore::new();
+        let t = store.tool();
+        let ctx = Ctx::background();
+        let r = t
+            .call(
+                &ctx,
+                &raw(r#"{"todos":[{"content":"a","status":"pending"}]}"#),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r.flatten(),
+            "Todos have been modified successfully. Keep the todo list current and continue with the tasks."
+        );
+        assert_eq!(store.list(), vec![todo("a", "pending")]);
+        t.call(&ctx, &raw(r#"{"todos":[]}"#), None).await.unwrap();
+        assert!(store.list().is_empty());
+        assert!(!t.is_read_only(&raw("{}")));
+    }
+
+    #[tokio::test]
+    async fn bad_input_keeps_store() {
+        let store = TodoStore::new();
+        let t = store.tool();
+        let ctx = Ctx::background();
+        t.call(
+            &ctx,
+            &raw(r#"{"todos":[{"content":"a","status":"pending"}]}"#),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(t.call(&ctx, &raw(r#"{"todos":5}"#), None).await.is_err());
+        assert_eq!(store.list(), vec![todo("a", "pending")]);
+    }
+}

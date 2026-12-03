@@ -153,3 +153,149 @@ pub fn run_prune_only(
     );
     (io.messages, io.state)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prune::render_summary_message;
+    use crate::test_support::{asst, block, call, result, user};
+    use crate::types::{BLOCKED_REF, CompressionBlock, TRUNCATION_MARKER, default_config};
+
+    fn turn(
+        messages: Vec<CoreMessage>,
+        state: CompressionState,
+        token_count: i64,
+    ) -> ProcessTurnResult {
+        process_turn(ProcessTurnInput {
+            messages,
+            state,
+            config: default_config(100_000),
+            token_count,
+            count_tokens: None,
+        })
+    }
+
+    fn ids(msgs: &[CoreMessage]) -> Vec<&str> {
+        msgs.iter().map(|m| m.id.as_str()).collect()
+    }
+
+    #[test]
+    fn empty_turn() {
+        let r = turn(vec![], CompressionState::default(), 0);
+        assert_eq!(r.messages, None);
+        assert_eq!(r.nudge, None);
+        assert!(r.state.message_refs.by_raw.is_empty());
+        assert!(r.state.message_refs.by_ref.is_empty());
+        assert_eq!(r.truncated_count, 0);
+        assert_eq!(r.state.next_block_id, 1);
+    }
+
+    #[test]
+    fn refs_continue_after_highest() {
+        let mut st = CompressionState::default();
+        st.message_refs.by_raw.insert("x".into(), "m00007".into());
+        st.message_refs.by_ref.insert("m00007".into(), "x".into());
+        let msgs = vec![
+            user("a", "q"),
+            asst("b", "r"),
+            user("", "no id"),
+            user(NUDGE_MESSAGE_ID, "nudge"),
+            render_summary_message(&block("b1", 1, true, &[])),
+            call("cc", "C", "Compress", "{}"),
+        ];
+        let r = turn(msgs.clone(), st, 0);
+        let refs = &r.state.message_refs;
+        assert_eq!(refs.by_raw.get("a").map(String::as_str), Some("m00008"));
+        assert_eq!(refs.by_raw.get("b").map(String::as_str), Some("m00009"));
+        assert_eq!(refs.by_raw.get("cc").map(String::as_str), Some(BLOCKED_REF));
+        assert!(!refs.by_raw.contains_key(""));
+        assert!(!refs.by_raw.contains_key(NUDGE_MESSAGE_ID));
+        assert!(!refs.by_raw.contains_key("noa_summary_b1"));
+        assert_eq!(refs.by_raw.len(), 4);
+
+        let again = turn(msgs, r.state.clone(), 0);
+        assert_eq!(again.state.message_refs, r.state.message_refs);
+    }
+
+    #[test]
+    fn process_turn_stamps_baseline() {
+        let r = turn(vec![user("a", "q")], CompressionState::default(), 500);
+        assert_eq!(r.state.nudge.last_per_message_nudge_tokens, 500);
+        assert_eq!(r.nudge, None);
+    }
+
+    fn pruned_fixture() -> (Vec<CoreMessage>, CompressionState) {
+        let body = "x".repeat(400);
+        let msgs = vec![
+            user("u", "q"),
+            asst("m2", &body),
+            asst("m3", &body),
+            asst("m4", "tail"),
+        ];
+        let st = CompressionState {
+            blocks: Some(vec![CompressionBlock {
+                summary: "short summary".into(),
+                ..block("b1", 1, true, &["m2", "m3"])
+            }]),
+            ..CompressionState::default()
+        };
+        (msgs, st)
+    }
+
+    #[test]
+    fn process_turn_prunes_active_block() {
+        let (msgs, st) = pruned_fixture();
+        let r = turn(msgs, st, 0);
+        assert_eq!(ids(&r.messages.unwrap()), ["u", "noa_summary_b1", "m4"]);
+    }
+
+    #[test]
+    fn process_turn_emergency() {
+        let mut cfg = default_config(10_000);
+        cfg.preserve_recent_messages = 0;
+        let r = process_turn(ProcessTurnInput {
+            messages: vec![user("u", "q"), result("r", "X", "Bash", &"x".repeat(8000))],
+            state: CompressionState::default(),
+            config: cfg,
+            token_count: 9_500,
+            count_tokens: None,
+        });
+        assert!(r.truncated_count > 0);
+        assert!(r.messages.unwrap()[1].text.contains(TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn projected_token_count_uses_pruned_view() {
+        let (msgs, st) = pruned_fixture();
+        let before = st.clone();
+        let len: TokenCountFn = std::sync::Arc::new(|s| s.len() as i64);
+        let got = projected_token_count(&msgs, &st, &default_config(100_000), Some(&len));
+        let summary = render_summary_message(&st.blocks()[0]);
+        assert_eq!(
+            got,
+            (msgs[0].text.len() + summary.text.len() + msgs[3].text.len()) as i64
+        );
+        assert_eq!(st, before);
+    }
+
+    #[test]
+    fn run_prune_only_cases() {
+        let cfg = default_config(100_000);
+        let (out, st) = run_prune_only(&[], CompressionState::default(), &cfg);
+        assert_eq!(out, None);
+        assert_eq!(st.next_block_id, 1);
+
+        let mut small = default_config(1_000);
+        small.preserve_recent_messages = 0;
+        let big = vec![user("u", "q"), result("r", "X", "Bash", &"x".repeat(8000))];
+        let (out, st) = run_prune_only(&big, CompressionState::default(), &small);
+        assert_eq!(out, Some(big));
+        assert_eq!(st.message_refs.by_raw.len(), 2);
+        assert_eq!(st.nudge.last_per_message_nudge_tokens, 0);
+
+        let (msgs, st) = pruned_fixture();
+        let (out, st) = run_prune_only(&msgs, st, &cfg);
+        assert_eq!(ids(&out.unwrap()), ["u", "noa_summary_b1", "m4"]);
+        assert_eq!(st.message_refs.by_raw.len(), 4);
+    }
+}

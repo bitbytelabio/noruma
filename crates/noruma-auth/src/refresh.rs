@@ -315,3 +315,86 @@ impl Refresher {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kind(msg: &str) -> RefreshFailureKind {
+        classify_refresh_error(msg)
+    }
+
+    #[test]
+    fn account_on_hold_wins_over_definitive() {
+        assert_eq!(
+            kind("invalid_grant account_on_hold"),
+            RefreshFailureKind::Transient
+        );
+    }
+
+    #[test]
+    fn definitive_patterns() {
+        for msg in [
+            "HTTP 400: invalid_grant",
+            "invalid_token",
+            "unauthorized_client",
+            "token revoked",
+            "refresh_token has expired",
+            "Refresh token expired",
+        ] {
+            assert_eq!(kind(msg), RefreshFailureKind::Definitive, "{msg}");
+        }
+        assert_eq!(kind("revoked_x"), RefreshFailureKind::Other);
+    }
+
+    #[test]
+    fn transient_patterns() {
+        for msg in [
+            "timeout",
+            "ECONNRESET",
+            "HTTP 429: x",
+            "HTTP 503",
+            "HTTP 408",
+            "too many requests",
+            "rate limit",
+            "temporarily unavailable",
+        ] {
+            assert_eq!(kind(msg), RefreshFailureKind::Transient, "{msg}");
+        }
+    }
+
+    #[test]
+    fn definitive_beats_transient_but_401_loses_to_transient() {
+        assert_eq!(
+            kind("invalid_grant timeout"),
+            RefreshFailureKind::Definitive
+        );
+        assert_eq!(
+            kind("HTTP 401: unauthorized"),
+            RefreshFailureKind::Definitive
+        );
+        assert_eq!(
+            kind("HTTP 401 network error"),
+            RefreshFailureKind::Transient
+        );
+    }
+
+    #[test]
+    fn other_when_unrecognised() {
+        assert_eq!(kind("HTTP 400: bad request"), RefreshFailureKind::Other);
+        assert_eq!(kind(""), RefreshFailureKind::Other);
+        assert_eq!(kind("HTTP 4010"), RefreshFailureKind::Other);
+    }
+
+    #[test]
+    fn needs_refresh_boundary() {
+        let now = 1_000_000;
+        let cred = |expires| OAuthCredential {
+            expires,
+            ..Default::default()
+        };
+        assert!(Refresher::needs_refresh(&cred(now + 60_000), now));
+        assert!(!Refresher::needs_refresh(&cred(now + 60_001), now));
+        assert!(Refresher::needs_refresh(&cred(0), now));
+    }
+}

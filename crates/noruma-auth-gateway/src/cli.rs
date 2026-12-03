@@ -597,3 +597,165 @@ fn format_resets_in(resets_at_ms: Option<i64>, now_ms: i64) -> String {
         format!("{rem_secs}s")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("noruma-auth-gateway").chain(args.iter().copied()))
+    }
+
+    fn err_kind(args: &[&str]) -> ErrorKind {
+        parse(args).unwrap_err().kind()
+    }
+
+    #[test]
+    fn format_resets_in_buckets() {
+        let f = |at: Option<i64>| format_resets_in(at, 0);
+        assert_eq!(f(None), "-");
+        assert_eq!(f(Some(0)), "now");
+        assert_eq!(f(Some(-5_000)), "now");
+        assert_eq!(f(Some(999)), "now");
+        assert_eq!(f(Some(45_000)), "45s");
+        assert_eq!(f(Some(59_999)), "59s");
+        assert_eq!(f(Some(90_000)), "1m");
+        assert_eq!(f(Some(3_600_000)), "1h 0m");
+        assert_eq!(f(Some(3_660_000)), "1h 1m");
+        assert_eq!(f(Some(86_400_000)), "1d 0h");
+        assert_eq!(f(Some(86_400_000 + 7_200_000)), "1d 2h");
+        assert_eq!(format_resets_in(Some(1_045_000), 1_000_000), "45s");
+    }
+
+    #[test]
+    fn serve_defaults_and_conflicts() {
+        let Command::Serve(s) = parse(&["serve"]).unwrap().command else {
+            panic!("expected serve");
+        };
+        assert_eq!(s.bind, "127.0.0.1:4000");
+        assert!(!s.no_auth);
+        assert!(s.clients.is_none());
+        assert!(!s.trust_proxy_headers);
+
+        assert_eq!(
+            err_kind(&["serve", "--no-auth", "--clients", "c.json"]),
+            ErrorKind::ArgumentConflict
+        );
+
+        let Command::Serve(s) = parse(&["serve", "--bind", "0.0.0.0:1", "--trust-proxy-headers"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected serve");
+        };
+        assert_eq!(s.bind, "0.0.0.0:1");
+        assert!(s.trust_proxy_headers);
+    }
+
+    #[test]
+    fn provider_arg_value_names() {
+        let Command::Login(l) = parse(&["login", "openai-codex", "--device"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected login");
+        };
+        assert!(matches!(l.provider, ProviderArg::OpenaiCodex));
+        assert!(l.device);
+
+        let Command::Login(l) = parse(&["login", "anthropic"]).unwrap().command else {
+            panic!("expected login");
+        };
+        assert!(matches!(l.provider, ProviderArg::Anthropic));
+        assert!(!l.device);
+
+        assert_eq!(
+            err_kind(&["login", "openai_codex"]),
+            ErrorKind::InvalidValue
+        );
+        assert_eq!(err_kind(&["login", "foo"]), ErrorKind::InvalidValue);
+        assert_eq!(err_kind(&["login"]), ErrorKind::MissingRequiredArgument);
+
+        assert_eq!(ProviderArg::Anthropic.as_str(), PROVIDER_ANTHROPIC);
+        assert_eq!(ProviderArg::OpenaiCodex.as_str(), PROVIDER_OPENAI_CODEX);
+    }
+
+    #[test]
+    fn global_db_args_parse_before_and_after_subcommand() {
+        let cli = parse(&["--db-backend", "postgres", "--db-url", "u", "accounts"]).unwrap();
+        assert!(matches!(cli.command, Command::Accounts(_)));
+        let o = cli.db.to_overlay();
+        assert_eq!(o.backend, Some(DbBackend::Postgres));
+        assert_eq!(o.url.as_deref(), Some("u"));
+        assert!(o.path.is_none());
+        assert!(o.schema.is_none());
+        assert!(o.host.is_none());
+        assert!(o.password.is_none());
+        assert!(o.max_connections.is_none());
+
+        let cli = parse(&[
+            "accounts",
+            "--db-backend",
+            "sqlite",
+            "--db-schema",
+            "s",
+            "--db-path",
+            "p",
+        ])
+        .unwrap();
+        let o = cli.db.to_overlay();
+        assert_eq!(o.backend, Some(DbBackend::Sqlite));
+        assert_eq!(o.schema.as_deref(), Some("s"));
+        assert_eq!(o.path.as_deref(), Some(Path::new("p")));
+        assert!(o.url.is_none());
+
+        assert!(parse(&["--db-backend", "mysql", "accounts"]).is_err());
+    }
+
+    #[test]
+    fn subcommand_flags() {
+        let Command::Usage(u) = parse(&["usage", "--refresh", "--json", "--provider", "anthropic"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected usage");
+        };
+        assert!(u.refresh && u.json);
+        assert!(matches!(u.provider, Some(ProviderArg::Anthropic)));
+
+        let Command::Check(c) = parse(&["check", "--strict"]).unwrap().command else {
+            panic!("expected check");
+        };
+        assert!(c.strict && !c.json);
+
+        let Command::Token(t) = parse(&["token", "--regenerate", "--json"]).unwrap().command else {
+            panic!("expected token");
+        };
+        assert!(t.regenerate && t.json);
+
+        let Command::Clients(c) = parse(&["clients", "hash", "tok"]).unwrap().command else {
+            panic!("expected clients");
+        };
+        let ClientsCommand::Hash { token } = c.command;
+        assert_eq!(token, "tok");
+
+        let Command::Logout(l) = parse(&["logout", "anthropic", "a@b.c"]).unwrap().command else {
+            panic!("expected logout");
+        };
+        assert!(matches!(l.provider, ProviderArg::Anthropic));
+        assert_eq!(l.target, "a@b.c");
+
+        let Command::ImportOmp(i) = parse(&["import-omp", "--db", "/x"]).unwrap().command else {
+            panic!("expected import-omp");
+        };
+        assert_eq!(i.db.as_deref(), Some(Path::new("/x")));
+
+        assert!(matches!(
+            parse(&["status", "--json"]).unwrap().command,
+            Command::Status(StatusArgs { json: true })
+        ));
+        assert_eq!(err_kind(&["bogus"]), ErrorKind::InvalidSubcommand);
+    }
+}

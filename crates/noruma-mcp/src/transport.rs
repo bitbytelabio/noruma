@@ -418,3 +418,311 @@ pub(crate) fn to_subscription_event(method: &str, params: Value) -> Subscription
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use serde_json::json;
+    use tokio::sync::{mpsc::error::TryRecvError, oneshot::error::TryRecvError as OneshotEmpty};
+
+    use super::*;
+    use crate::protocol::{CacheScope, ReadResourceResult, ToolDef};
+
+    fn router() -> (Arc<ResponseCache>, Arc<NotificationRouter>) {
+        let cache = Arc::new(ResponseCache::new(true));
+        (Arc::clone(&cache), NotificationRouter::new(cache))
+    }
+
+    fn sub_meta(id: Value) -> Value {
+        json!({ meta_key::SUBSCRIPTION_ID: id })
+    }
+
+    #[test]
+    fn parse_frame_classifies() {
+        match parse_frame(br#"{"id":1,"result":{"a":1}}"#).unwrap() {
+            IncomingFrame::Response(r) => {
+                assert_eq!(r.id, RequestId::Int(1));
+                assert_eq!(r.result.unwrap().get(), r#"{"a":1}"#);
+                assert!(r.error.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_frame(br#"{"id":"x","error":{"code":-32601,"message":"nope"}}"#).unwrap() {
+            IncomingFrame::Response(r) => {
+                assert_eq!(r.id, RequestId::Str("x".into()));
+                let e = r.error.unwrap();
+                assert_eq!((e.code, e.message.as_str()), (-32601, "nope"));
+                assert!(r.result.is_none());
+            }
+            other => panic!("{other:?}"),
+        }
+        for frame in [
+            &br#"{"method":"n"}"#[..],
+            br#"{"method":"n","params":null}"#,
+        ] {
+            match parse_frame(frame).unwrap() {
+                IncomingFrame::Notification { method, params } => {
+                    assert_eq!(method, "n");
+                    assert_eq!(params, json!({}));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        match parse_frame(br#"{"method":"ping","id":7}"#).unwrap() {
+            IncomingFrame::ServerRequest { id, method } => {
+                assert_eq!(id, RequestId::Int(7));
+                assert_eq!(method, "ping");
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_frame(br#"{"result":{}}"#).unwrap() {
+            IncomingFrame::Response(r) => assert_eq!(r.id, RequestId::Int(0)),
+            other => panic!("{other:?}"),
+        }
+        match parse_frame(br#"{"id":"7","result":1}"#).unwrap() {
+            IncomingFrame::Response(r) => assert_eq!(r.id, RequestId::Str("7".into())),
+            other => panic!("{other:?}"),
+        }
+        assert!(parse_frame(b"{").is_err());
+        assert!(parse_frame(b"\"x\"").is_err());
+    }
+
+    #[test]
+    fn attach_progress_token_shapes() {
+        let tok = ProgressToken::Str("t".into());
+        let mut p = Value::Null;
+        attach_progress_token(&mut p, &tok);
+        assert_eq!(p, json!({"_meta":{"progressToken":"t"}}));
+
+        let mut p = json!({"a":1,"_meta":{"k":2}});
+        attach_progress_token(&mut p, &tok);
+        assert_eq!(p, json!({"a":1,"_meta":{"k":2,"progressToken":"t"}}));
+
+        let mut p = json!({"_meta":"bad"});
+        attach_progress_token(&mut p, &tok);
+        assert_eq!(p, json!({"_meta":{"progressToken":"t"}}));
+
+        let mut p = json!([1, 2]);
+        attach_progress_token(&mut p, &ProgressToken::Int(3));
+        assert_eq!(p, json!({"_meta":{"progressToken":3}}));
+    }
+
+    #[test]
+    fn progress_routing_and_guard_drop() {
+        let (_cache, r) = router();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&calls);
+        let (tok1, guard1) = r.alloc_progress(Arc::new(move |p| sink.lock().unwrap().push(p)));
+        let (tok2, _guard2) = r.alloc_progress(Arc::new(|_| {}));
+        assert_eq!(tok1, ProgressToken::Str("noruma-p-1".into()));
+        assert_eq!(tok2, ProgressToken::Str("noruma-p-2".into()));
+
+        r.dispatch_notification(
+            "notifications/progress",
+            json!({"progressToken":"noruma-p-1","progress":0.5,"total":1.0,"message":"m"}),
+        );
+        {
+            let got = calls.lock().unwrap();
+            assert_eq!(got.len(), 1);
+            assert!((got[0].progress - 0.5).abs() < 1e-9);
+            assert_eq!(got[0].message.as_deref(), Some("m"));
+        }
+
+        // Int token does not match the string token; missing `progress` is ignored.
+        r.dispatch_notification(
+            "notifications/progress",
+            json!({"progressToken":1,"progress":0.7}),
+        );
+        r.dispatch_notification(
+            "notifications/progress",
+            json!({"progressToken":"noruma-p-1"}),
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        drop(guard1);
+        r.dispatch_notification(
+            "notifications/progress",
+            json!({"progressToken":"noruma-p-1","progress":1.0}),
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn list_changed_invalidates_cache() {
+        let (cache, r) = router();
+        cache.put_tools(
+            vec![ToolDef {
+                name: "t".into(),
+                ..Default::default()
+            }],
+            60_000,
+            CacheScope::Public,
+        );
+        r.dispatch_notification("notifications/tools/list_changed", json!({}));
+        assert!(cache.get_tools().is_none());
+
+        for uri in ["file:///a", "file:///b"] {
+            cache.put_resource_read(
+                uri,
+                ReadResourceResult::default(),
+                60_000,
+                CacheScope::Public,
+            );
+        }
+        r.dispatch_notification(
+            "notifications/resources/updated",
+            json!({"uri":"file:///a"}),
+        );
+        assert!(cache.get_resource_read("file:///a").is_none());
+        assert!(cache.get_resource_read("file:///b").is_some());
+    }
+
+    #[test]
+    fn ack_filter_and_missing_id() {
+        let (_cache, r) = router();
+        let (mut ack, _ev) = r.register_subscription(RequestId::Int(5));
+        r.dispatch_notification(
+            "notifications/subscriptions/acknowledged",
+            json!({"_meta": sub_meta(json!(5)), "notifications":{"toolsListChanged":true}}),
+        );
+        let f = ack.try_recv().unwrap().unwrap();
+        assert_eq!(f.tools_list_changed, Some(true));
+
+        let (mut ack, _ev) = r.register_subscription(RequestId::Int(6));
+        r.dispatch_notification(
+            "notifications/subscriptions/acknowledged",
+            json!({"_meta": sub_meta(json!(6))}),
+        );
+        assert_eq!(
+            ack.try_recv().unwrap().unwrap(),
+            SubscriptionFilter::default()
+        );
+
+        let (mut ack, _ev) = r.register_subscription(RequestId::Int(7));
+        r.dispatch_notification(
+            "notifications/subscriptions/acknowledged",
+            json!({"notifications":{"toolsListChanged":true}}),
+        );
+        assert!(matches!(ack.try_recv(), Err(OneshotEmpty::Empty)));
+    }
+
+    #[test]
+    fn tagged_events_to_variants() {
+        let (_cache, r) = router();
+        let (_ack, mut ev) = r.register_subscription(RequestId::Str("s".into()));
+        let meta = sub_meta(json!("s"));
+        r.dispatch_notification(
+            "notifications/resources/updated",
+            json!({"uri":"file:///x","_meta": meta}),
+        );
+        r.dispatch_notification(
+            "notifications/message",
+            json!({"level":"info","_meta": meta}),
+        );
+        r.dispatch_notification("notifications/custom", json!({"_meta": meta}));
+        r.dispatch_notification("notifications/custom", json!({}));
+
+        assert!(matches!(
+            ev.try_recv().unwrap().unwrap(),
+            SubscriptionEvent::ResourceUpdated { uri } if uri == "file:///x"
+        ));
+        assert!(matches!(
+            ev.try_recv().unwrap().unwrap(),
+            SubscriptionEvent::LoggingMessage(p) if p["level"] == "info"
+        ));
+        assert!(matches!(
+            ev.try_recv().unwrap().unwrap(),
+            SubscriptionEvent::Other { method, .. } if method == "notifications/custom"
+        ));
+        assert!(matches!(ev.try_recv(), Err(TryRecvError::Empty)));
+
+        assert!(matches!(
+            to_subscription_event("notifications/resources/updated", json!({})),
+            SubscriptionEvent::ResourceUpdated { uri } if uri.is_empty()
+        ));
+        assert!(matches!(
+            to_subscription_event("notifications/tasks", json!({"taskId":5})),
+            SubscriptionEvent::Other { method, .. } if method == "notifications/tasks"
+        ));
+        assert!(matches!(
+            to_subscription_event("notifications/tools/list_changed", json!({})),
+            SubscriptionEvent::ToolsListChanged
+        ));
+    }
+
+    #[test]
+    fn tasks_fan_out() {
+        let (_cache, r) = router();
+        let mut watcher = r.register_task_watcher("t1");
+        let (_ack, mut ev) = r.register_subscription(RequestId::Int(5));
+        r.dispatch_notification(
+            "notifications/tasks",
+            json!({"taskId":"t1","_meta": sub_meta(json!(5))}),
+        );
+        assert_eq!(watcher.try_recv().unwrap().task_id, "t1");
+        assert!(matches!(
+            ev.try_recv().unwrap().unwrap(),
+            SubscriptionEvent::TaskUpdated(t) if t.task_id == "t1"
+        ));
+    }
+
+    #[test]
+    fn cancel_and_close_all() {
+        let (_cache, r) = router();
+        let (mut ack, mut ev) = r.register_subscription(RequestId::Int(5));
+        r.dispatch_notification("notifications/cancelled", json!({"requestId":5}));
+        assert_eq!(
+            ack.try_recv().unwrap().unwrap_err().to_string(),
+            "mcp: subscription closed before acknowledgement"
+        );
+        assert!(matches!(ev.try_recv(), Err(TryRecvError::Disconnected)));
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let (_tok, _guard) = r.alloc_progress(Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        let (mut ack, mut ev) = r.register_subscription(RequestId::Int(6));
+        r.close_all("bye");
+        assert_eq!(ack.try_recv().unwrap().unwrap_err().to_string(), "bye");
+        assert!(matches!(ev.try_recv(), Err(TryRecvError::Disconnected)));
+        r.dispatch_notification(
+            "notifications/progress",
+            json!({"progressToken":"noruma-p-1","progress":1.0}),
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // Before acknowledgement the ack channel errors.
+        let (mut ack, _ev) = r.register_subscription(RequestId::Int(7));
+        r.fail_subscription(&RequestId::Int(7), errorf("early"));
+        assert_eq!(ack.try_recv().unwrap().unwrap_err().to_string(), "early");
+
+        // After acknowledgement the error lands on the event stream.
+        let (mut ack, mut ev) = r.register_subscription(RequestId::Int(8));
+        r.dispatch_notification(
+            "notifications/subscriptions/acknowledged",
+            json!({"_meta": sub_meta(json!(8))}),
+        );
+        assert!(ack.try_recv().unwrap().is_ok());
+        r.fail_subscription(&RequestId::Int(8), errorf("late"));
+        assert_eq!(ev.try_recv().unwrap().unwrap_err().to_string(), "late");
+    }
+
+    #[test]
+    fn extract_subscription_id_forms() {
+        assert_eq!(
+            extract_subscription_id(&json!({"_meta": sub_meta(json!(3))})),
+            Some(RequestId::Int(3))
+        );
+        assert_eq!(
+            extract_subscription_id(&json!({"_meta": sub_meta(json!("s"))})),
+            Some(RequestId::Str("s".into()))
+        );
+        assert_eq!(extract_subscription_id(&json!({})), None);
+        assert_eq!(
+            extract_subscription_id(&json!({"_meta": sub_meta(json!(true))})),
+            None
+        );
+    }
+}

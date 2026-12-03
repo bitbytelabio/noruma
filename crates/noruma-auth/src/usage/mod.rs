@@ -153,3 +153,81 @@ pub fn label_from_window(seconds: i64) -> String {
     let minutes = (seconds + 59) / 60;
     format!("{minutes}m")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shared(id: &str, used: Option<f64>, is_shared: bool) -> UsageLimit {
+        UsageLimit {
+            id: id.to_owned(),
+            scope: LimitScope {
+                shared: is_shared,
+                ..LimitScope::default()
+            },
+            used_fraction: used,
+            ..UsageLimit::default()
+        }
+    }
+
+    #[test]
+    fn slugify_edges() {
+        assert_eq!(slugify(""), "");
+        assert_eq!(slugify("---"), "");
+        assert_eq!(slugify("!!"), "");
+        assert_eq!(slugify("Café"), "caf");
+        assert_eq!(slugify("a  b"), "a-b");
+        assert_eq!(slugify("--A"), "a");
+    }
+
+    #[test]
+    fn label_from_window_boundaries() {
+        assert_eq!(label_from_window(0), "window");
+        assert_eq!(label_from_window(-5), "window");
+        assert_eq!(label_from_window(59), "1m");
+        assert_eq!(label_from_window(61), "2m");
+        assert_eq!(label_from_window(3540), "1h");
+        assert_eq!(label_from_window(3539), "59m");
+        assert_eq!(label_from_window(7200), "2h");
+        assert_eq!(label_from_window(86_000), "1d");
+        assert_eq!(label_from_window(87_001), "1451m");
+    }
+
+    #[test]
+    fn status_from_fraction_nan_and_edges() {
+        assert_eq!(status_from_fraction(f64::NAN), LimitStatus::Ok);
+        assert_eq!(status_from_fraction(0.899_999_9), LimitStatus::Ok);
+        assert_eq!(status_from_fraction(0.9), LimitStatus::Warning);
+        assert_eq!(status_from_fraction(1.0), LimitStatus::Exhausted);
+    }
+
+    #[test]
+    fn most_used_shared_ignores_unshared_and_treats_none_as_zero() {
+        let report = UsageReport {
+            limits: vec![
+                shared("tier", Some(0.99), false),
+                shared("none", None, true),
+                shared("low", Some(0.1), true),
+            ],
+            ..UsageReport::default()
+        };
+        assert_eq!(
+            report.most_used_shared().map(|l| l.id.as_str()),
+            Some("low")
+        );
+        assert!(UsageReport::default().most_used_shared().is_none());
+    }
+
+    #[test]
+    fn limit_scope_serde_camel_case() {
+        let scope = LimitScope {
+            shared: true,
+            window_id: "5h".to_owned(),
+            tier: None,
+        };
+        let v = serde_json::to_value(&scope).unwrap();
+        assert_eq!(v, serde_json::json!({"shared": true, "windowId": "5h"}));
+        let parsed: UsageReport = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, UsageReport::default());
+    }
+}

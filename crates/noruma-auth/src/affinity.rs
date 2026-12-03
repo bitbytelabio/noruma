@@ -253,3 +253,153 @@ impl Drop for Lease {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const T: i64 = 1_700_000_000_000;
+
+    async fn temp_store(name: &str) -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "noruma-auth-affinity-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let store = Store::open(&dir).await.expect("open store");
+        (store, dir)
+    }
+
+    fn keys(set: Option<Arc<HashSet<String>>>) -> Option<Vec<String>> {
+        set.map(|s| {
+            let mut v: Vec<String> = s.iter().cloned().collect();
+            v.sort();
+            v
+        })
+    }
+
+    async fn stored_pin(store: &Store, provider: &str, session: &str) -> Option<Pin> {
+        let raw = store
+            .cache_get(&format!("session:sticky:{provider}:{session}"), T)
+            .await?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    #[test]
+    fn allowed_longest_prefix_wins_and_provider_scoped() {
+        let aff = Arc::new(Affinity::new());
+        let _short = aff.restrict("p", "s", vec!["short".to_owned()]);
+        let _long = aff.restrict("p", "sess-1", vec!["long".to_owned()]);
+        assert_eq!(
+            keys(aff.allowed("p", "sess-1x")),
+            Some(vec!["long".to_owned()])
+        );
+        assert_eq!(keys(aff.allowed("p", "sx")), Some(vec!["short".to_owned()]));
+        assert_eq!(keys(aff.allowed("q", "sess-1x")), None);
+        assert_eq!(keys(aff.allowed("p", "other")), None);
+    }
+
+    #[test]
+    fn lease_drop_and_release_lift_restriction() {
+        let aff = Arc::new(Affinity::new());
+        let lease = aff.restrict("p", "s", vec!["k".to_owned()]);
+        assert!(aff.allowed("p", "s").is_some());
+        drop(lease);
+        assert!(aff.allowed("p", "s").is_none());
+
+        let lease = aff.restrict("p", "s", vec!["k".to_owned()]);
+        assert!(aff.allowed("p", "s").is_some());
+        lease.release();
+        assert!(aff.allowed("p", "s").is_none());
+    }
+
+    #[test]
+    fn empty_prefix_matches_every_session() {
+        let aff = Arc::new(Affinity::new());
+        let _lease = aff.restrict("p", "", vec!["k".to_owned()]);
+        assert_eq!(
+            keys(aff.allowed("p", "anything")),
+            Some(vec!["k".to_owned()])
+        );
+        assert_eq!(keys(aff.allowed("p", "")), Some(vec!["k".to_owned()]));
+    }
+
+    #[tokio::test]
+    async fn set_pin_empty_session_is_noop() {
+        let (store, dir) = temp_store("empty").await;
+        let aff = Affinity::new();
+        aff.set_pin(&store, "p", "", 7, T).await;
+        assert_eq!(aff.pinned_info(&store, "p", "", T).await, None);
+        assert_eq!(stored_pin(&store, "p", "").await, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn set_pin_throttles_same_credential_rewrites() {
+        let (store, dir) = temp_store("throttle").await;
+        let aff = Affinity::new();
+        aff.set_pin(&store, "p", "s", 7, T).await;
+        aff.set_pin(&store, "p", "s", 7, T + 30_000).await;
+        assert_eq!(stored_pin(&store, "p", "s").await.unwrap().last_used_ms, T);
+        assert_eq!(
+            aff.pinned_info(&store, "p", "s", T).await,
+            Some(Pin {
+                credential_id: 7,
+                last_used_ms: T + 30_000
+            })
+        );
+
+        aff.set_pin(&store, "p", "s", 7, T + 61_000).await;
+        assert_eq!(
+            stored_pin(&store, "p", "s").await.unwrap().last_used_ms,
+            T + 61_000
+        );
+
+        aff.set_pin(&store, "p", "s", 8, T + 62_000).await;
+        assert_eq!(
+            stored_pin(&store, "p", "s").await,
+            Some(Pin {
+                credential_id: 8,
+                last_used_ms: T + 62_000
+            })
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn clear_memory_falls_back_to_store() {
+        let (store, dir) = temp_store("memory").await;
+        let aff = Affinity::new();
+        aff.set_pin(&store, "p", "s", 7, T).await;
+        aff.set_pin(&store, "p", "s", 7, T + 1_000).await;
+        aff.clear_memory();
+        assert_eq!(
+            aff.pinned_info(&store, "p", "s", T + 2_000).await,
+            Some(Pin {
+                credential_id: 7,
+                last_used_ms: T
+            })
+        );
+        assert_eq!(aff.pinned(&store, "p", "s", T + 2_000).await, Some(7));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn clear_pin_removes_both() {
+        let (store, dir) = temp_store("clear").await;
+        let aff = Affinity::new();
+        aff.set_pin(&store, "p", "s", 7, T).await;
+        aff.clear_pin(&store, "p", "s").await;
+        assert_eq!(aff.pinned_info(&store, "p", "s", T).await, None);
+        assert_eq!(stored_pin(&store, "p", "s").await, None);
+
+        // The written-throttle entry is gone too, so re-pinning persists immediately.
+        aff.set_pin(&store, "p", "s", 7, T + 1_000).await;
+        assert_eq!(
+            stored_pin(&store, "p", "s").await.unwrap().last_used_ms,
+            T + 1_000
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

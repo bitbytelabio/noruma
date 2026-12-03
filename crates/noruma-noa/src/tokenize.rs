@@ -51,3 +51,26 @@ fn ceil_div(n: i64, d: i64) -> i64 {
     }
     (n + d - 1) / d
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_count_tokens_cjk_and_other() {
+        assert_eq!(default_count_tokens(""), 0);
+        assert_eq!(default_count_tokens("日本語"), 3);
+        assert_eq!(default_count_tokens("abcde"), 2);
+        assert_eq!(default_count_tokens("日abcde"), 3);
+        assert_eq!(default_count_tokens("한글"), 2);
+        assert_eq!(default_count_tokens("カな"), 2);
+        assert_eq!(default_count_tokens("éééé"), 1);
+    }
+
+    #[test]
+    fn estimate_tokens_fast_ceil() {
+        assert_eq!(estimate_tokens_fast("abcde"), 2);
+        assert_eq!(estimate_tokens_fast(""), 0);
+        assert_eq!(estimate_tokens_fast("日本語"), 1);
+    }
+}

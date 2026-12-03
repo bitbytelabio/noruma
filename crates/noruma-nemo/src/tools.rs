@@ -456,3 +456,198 @@ pub fn read_memory_tool(state: Arc<NemoSessionState>) -> Tool {
         raw_input: false,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{NemoConfig, Scoping};
+    use crate::test_support::{mem_cfg, mem_nemo};
+    use noruma_tool::tool::ToolResult;
+
+    fn raw(s: &str) -> Box<RawValue> {
+        RawValue::from_string(s.to_owned()).expect("valid json")
+    }
+
+    async fn session(cfg: NemoConfig) -> Arc<NemoSessionState> {
+        Arc::new(NemoSessionState::new(
+            mem_nemo(cfg).await,
+            Some("/tmp/noruma-nemo-tools-test".into()),
+        ))
+    }
+
+    async fn call(tool: &Tool, input: &str) -> ToolResult {
+        tool.call(&Ctx::background(), &raw(input), None)
+            .await
+            .expect("tool call")
+    }
+
+    #[test]
+    fn retain_global_scope_detection() {
+        assert!(retain_has_global_scope(&raw(
+            r#"{"items":[{"content":"a"},{"content":"b","scope":" Global "}]}"#
+        )));
+        assert!(!retain_has_global_scope(&raw(
+            r#"{"items":[{"content":"a","scope":"project"}]}"#
+        )));
+        assert!(!retain_has_global_scope(&raw(
+            r#"{"items":[{"content":"a"}]}"#
+        )));
+        assert!(!retain_has_global_scope(&raw(r#"{"items":"nope"}"#)));
+    }
+
+    #[tokio::test]
+    async fn recall_empty_query_and_no_hits() {
+        let tool = recall_tool(session(mem_cfg()).await);
+        let r = call(&tool, r#"{"query":"  "}"#).await;
+        assert!(r.is_error);
+        assert_eq!(r.flatten(), "Error: query is required");
+        let r = call(&tool, r#"{"query":"redis"}"#).await;
+        assert!(!r.is_error);
+        assert_eq!(r.flatten(), "No relevant memories found.");
+    }
+
+    #[tokio::test]
+    async fn retain_validation_errors() {
+        let tool = retain_tool(session(mem_cfg()).await);
+        for (input, want) in [
+            (
+                r#"{"items":[]}"#,
+                "Error: items must contain at least one entry",
+            ),
+            (
+                r#"{"items":[{"content":"  "}]}"#,
+                "Error: each item requires non-empty content",
+            ),
+        ] {
+            let r = call(&tool, input).await;
+            assert!(r.is_error);
+            assert_eq!(r.flatten(), want);
+        }
+        let r = call(&tool, r#"{"items":[{"content":"x","scope":"team"}]}"#).await;
+        assert!(r.is_error);
+        assert!(
+            r.flatten()
+                .starts_with("Error: invalid memory scope \"team\""),
+            "{}",
+            r.flatten()
+        );
+    }
+
+    #[tokio::test]
+    async fn retain_global_under_per_project_errors() {
+        let st = session(NemoConfig {
+            scoping: Scoping::PerProject,
+            ..mem_cfg()
+        })
+        .await;
+        let r = call(
+            &retain_tool(st),
+            r#"{"items":[{"content":"x","scope":"global"}]}"#,
+        )
+        .await;
+        assert!(r.is_error);
+        assert!(
+            r.flatten()
+                .starts_with("Error retaining memory: Global memory scope is unavailable"),
+            "{}",
+            r.flatten()
+        );
+    }
+
+    #[tokio::test]
+    async fn retain_context_appended_and_stored() {
+        let st = session(mem_cfg()).await;
+        let r = call(
+            &retain_tool(Arc::clone(&st)),
+            r#"{"items":[{"content":" x ","context":" c "}]}"#,
+        )
+        .await;
+        assert!(!r.is_error, "{}", r.flatten());
+        let out = r.flatten();
+        let rest = out
+            .strip_prefix("Retained 1 memory item(s): ")
+            .expect("summary prefix");
+        let id = rest.strip_suffix(" (bank: default)").expect("bank suffix");
+        assert!(id.starts_with("wm_"), "{id}");
+        st.nemo().flush_extractions().await;
+        let row = st
+            .nemo()
+            .beam()
+            .store()
+            .get_working("default", id)
+            .await
+            .unwrap()
+            .expect("stored row");
+        assert_eq!(row.content, "x\nContext: c");
+        assert_eq!(row.veracity, Veracity::Tool);
+        assert_eq!(row.source, "coding-agent-retain");
+    }
+
+    #[tokio::test]
+    async fn memory_edit_invalid_op_and_not_found() {
+        let st = session(mem_cfg()).await;
+        let tool = memory_edit_tool(Arc::clone(&st));
+        let r = call(&tool, r#"{"op":"nuke","id":"x"}"#).await;
+        assert!(r.is_error);
+        assert_eq!(
+            r.flatten(),
+            "Error: invalid op \"nuke\" (expected update, forget, or invalidate)"
+        );
+        let r = call(&tool, r#"{"op":"forget","id":"wm_missing"}"#).await;
+        assert!(r.is_error);
+        assert_eq!(
+            r.flatten(),
+            "[not_found] Nemo memory wm_missing not found in scoped banks."
+        );
+
+        let id = st
+            .nemo()
+            .remember(
+                &Ctx::background(),
+                "old body",
+                RememberOptions {
+                    extract_facts: false,
+                    ..RememberOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        let r = call(
+            &tool,
+            &format!(r#"{{"op":"UPDATE","id":"{id}","content":"new body"}}"#),
+        )
+        .await;
+        assert!(!r.is_error, "{}", r.flatten());
+        assert_eq!(
+            r.flatten(),
+            "[updated] Updated working memory in bank default."
+        );
+    }
+
+    #[tokio::test]
+    async fn read_memory_unknown_and_markdown() {
+        let st = session(mem_cfg()).await;
+        let tool = read_memory_tool(Arc::clone(&st));
+        let r = call(&tool, r#"{"uri":"memory://wm_nope"}"#).await;
+        assert!(r.is_error);
+        assert!(r.flatten().starts_with("Error: "), "{}", r.flatten());
+
+        let id = st
+            .nemo()
+            .remember(
+                &Ctx::background(),
+                "full body",
+                RememberOptions {
+                    extract_facts: false,
+                    ..RememberOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        let r = call(&tool, &format!(r#"{{"uri":"memory://{id}"}}"#)).await;
+        assert!(!r.is_error);
+        let md = r.flatten();
+        assert!(md.starts_with(&format!("---\nid: {id}\n")), "{md}");
+        assert!(md.ends_with("---\n\nfull body"));
+    }
+}

@@ -186,3 +186,99 @@ fn hdr<'a>(headers: &'a http::HeaderMap, name: &str) -> Option<&'a str> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_700_000_000_000;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> http::HeaderMap {
+        let mut h = http::HeaderMap::new();
+        for (name, value) in pairs {
+            h.insert(*name, value.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn retry_after_ms_empty_and_non_positive_are_none() {
+        assert_eq!(retry_after_ms(&http::HeaderMap::new(), NOW), None);
+        for v in ["0", "-3", "abc", "   "] {
+            assert_eq!(
+                retry_after_ms(&headers(&[("retry-after", v)]), NOW),
+                None,
+                "{v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_after_seconds_fractional_ceil() {
+        assert_eq!(
+            retry_after_ms(&headers(&[("retry-after", "1.2")]), NOW),
+            Some(1200)
+        );
+        assert_eq!(
+            retry_after_ms(&headers(&[("retry-after", "0.0004")]), NOW),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn retry_after_http_date() {
+        // NOW is 2023-11-14T22:13:20Z.
+        let future = headers(&[("retry-after", "Tue, 14 Nov 2023 22:14:50 GMT")]);
+        assert_eq!(retry_after_ms(&future, NOW), Some(90_000));
+        let past = headers(&[("retry-after", "Tue, 14 Nov 2023 22:00:00 GMT")]);
+        assert_eq!(retry_after_ms(&past, NOW), None);
+    }
+
+    #[test]
+    fn retry_after_ms_header_and_max_across_headers() {
+        assert_eq!(
+            retry_after_ms(&headers(&[("retry-after-ms", "250.2")]), NOW),
+            Some(251)
+        );
+        let both = headers(&[("retry-after", "3"), ("retry-after-ms", "250")]);
+        assert_eq!(retry_after_ms(&both, NOW), Some(3000));
+    }
+
+    #[test]
+    fn x_ratelimit_reset_ms_epoch_vs_relative() {
+        let epoch = (NOW + 5_000).to_string();
+        assert_eq!(
+            retry_after_ms(&headers(&[("x-ratelimit-reset-ms", &epoch)]), NOW),
+            Some(5_000)
+        );
+        assert_eq!(
+            retry_after_ms(&headers(&[("x-ratelimit-reset-ms", "750")]), NOW),
+            Some(750)
+        );
+    }
+
+    #[test]
+    fn x_ratelimit_reset_units() {
+        let h = |v: &str| retry_after_ms(&headers(&[("x-ratelimit-reset", v)]), NOW);
+        assert_eq!(h("1700000100"), Some(100_000));
+        assert_eq!(h("45"), Some(45_000));
+        assert_eq!(h("45.2"), Some(45_200));
+        assert_eq!(h("2023-11-14T22:13:30Z"), Some(10_000));
+        assert_eq!(h("1699999000"), None);
+    }
+
+    #[test]
+    fn usage_limit_regex() {
+        for body in [
+            "Usage_Limit_Reached",
+            "rate_limit_exceeded",
+            "Quota exceeded",
+            "limit_reached",
+        ] {
+            assert!(USAGE_LIMIT_RE.is_match(body), "{body}");
+        }
+        for body in ["rate limit", "overloaded"] {
+            assert!(!USAGE_LIMIT_RE.is_match(body), "{body}");
+        }
+    }
+}

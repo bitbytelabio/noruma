@@ -941,3 +941,386 @@ impl BeamMemory {
         Ok(count)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::embeddings::HashedBowEmbedder;
+    use crate::test_support::{ep, mem_cfg, mem_nemo, wm};
+    use crate::types::{EpisodicMemoryRow, ExtractedBundle, FactRow};
+
+    fn quiet(opts: RememberOptions) -> RememberOptions {
+        RememberOptions {
+            extract_facts: false,
+            ..opts
+        }
+    }
+
+    fn edit(op: EditOp, id: &str) -> EditRequest {
+        EditRequest {
+            op,
+            id: id.to_owned(),
+            content: None,
+            importance: None,
+            replacement_id: None,
+        }
+    }
+
+    fn banks() -> Vec<String> {
+        vec!["default".to_owned()]
+    }
+
+    #[tokio::test]
+    async fn remember_validation() {
+        let ctx = Ctx::background();
+        let nemo = mem_nemo(mem_cfg()).await;
+        let beam = nemo.beam();
+        assert_eq!(
+            beam.remember(&ctx, "  \n ", quiet(RememberOptions::default()))
+                .await,
+            Err("memory content is empty after sanitization".to_owned())
+        );
+
+        let id = beam
+            .remember(
+                &ctx,
+                "  key sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456 here  ",
+                quiet(RememberOptions {
+                    bank: Some("  ".into()),
+                    importance: 7.0,
+                    created_at_ms: Some(123),
+                    ..RememberOptions::default()
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(id.starts_with("wm_"));
+        let row = beam
+            .store()
+            .get_working("default", &id)
+            .await
+            .unwrap()
+            .expect("row");
+        assert_eq!(row.content, "key [REDACTED] here");
+        assert!((row.importance - 1.0).abs() < 1e-9);
+        assert_eq!(row.created_at, 123);
+        assert_eq!(row.updated_at, 123);
+    }
+
+    #[tokio::test]
+    async fn remember_batch_fail_fast() {
+        let ctx = Ctx::background();
+        let nemo = mem_nemo(mem_cfg()).await;
+        let beam = nemo.beam();
+        let items = ["ok one", "  ", "ok two"]
+            .into_iter()
+            .map(|c| (c.to_owned(), quiet(RememberOptions::default())))
+            .collect();
+        assert!(beam.remember_batch(&ctx, items).await.is_err());
+        assert_eq!(
+            beam.store()
+                .list_working("default", true, None)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_validation() {
+        let ctx = Ctx::background();
+        let nemo = mem_nemo(mem_cfg()).await;
+        let beam = nemo.beam();
+        assert_eq!(
+            beam.edit_in_banks(&ctx, &banks(), edit(EditOp::Forget, "  "))
+                .await,
+            Err("memory_edit: id is required".to_owned())
+        );
+        assert_eq!(
+            beam.edit_in_banks(&ctx, &banks(), edit(EditOp::Update, "wm_x"))
+                .await,
+            Err(
+                "memory_edit: update requires at least one of \"content\" or \"importance\""
+                    .to_owned()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_importance_clamped_and_invalidate() {
+        let ctx = Ctx::background();
+        let nemo = mem_nemo(mem_cfg()).await;
+        let beam = nemo.beam();
+        let id = beam
+            .remember(
+                &ctx,
+                "redis cache tuning",
+                quiet(RememberOptions::default()),
+            )
+            .await
+            .unwrap();
+        let res = beam
+            .edit_in_banks(
+                &ctx,
+                &banks(),
+                EditRequest {
+                    importance: Some(1.7),
+                    ..edit(EditOp::Update, &id)
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status, EditStatus::Updated);
+        let doc = beam.read_uri(&id, &banks()).await.unwrap();
+        assert!((doc.importance - 1.0).abs() < 1e-9);
+
+        let res = beam
+            .edit_in_banks(
+                &ctx,
+                &banks(),
+                EditRequest {
+                    replacement_id: Some("wm_new".into()),
+                    ..edit(EditOp::Invalidate, &id)
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status, EditStatus::Invalidated);
+        assert_eq!(res.store_kind, Some(StoreKind::Working));
+        let doc = beam.read_uri(&id, &banks()).await.unwrap();
+        assert_eq!(doc.superseded_by.as_deref(), Some("wm_new"));
+        assert!(doc.valid_until.is_some());
+
+        let hits = beam
+            .recall(&ctx, "redis", RecallOptions::default())
+            .await
+            .unwrap();
+        assert!(hits.iter().all(|h| h.id != id));
+        let hits = beam
+            .recall(
+                &ctx,
+                "redis",
+                RecallOptions {
+                    include_invalidated: true,
+                    ..RecallOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(hits.iter().any(|h| h.id == id));
+    }
+
+    #[tokio::test]
+    async fn edit_episodic_rules() {
+        let ctx = Ctx::background();
+        let nemo = mem_nemo(mem_cfg()).await;
+        let beam = nemo.beam();
+        beam.store()
+            .insert_episodic(&ep("ep_1", "default", "x", 1, 1))
+            .await
+            .unwrap();
+
+        for op in [EditOp::Update, EditOp::Forget] {
+            let res = beam
+                .edit_in_banks(
+                    &ctx,
+                    &banks(),
+                    EditRequest {
+                        content: Some("y".into()),
+                        ..edit(op, "ep_1")
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status, EditStatus::NotFound);
+            assert_eq!(res.bank.as_deref(), Some("default"));
+            assert_eq!(res.store_kind, Some(StoreKind::Episodic));
+            assert!(
+                res.message.contains("only supports invalidate"),
+                "{}",
+                res.message
+            );
+        }
+        let res = beam
+            .edit_in_banks(&ctx, &banks(), edit(EditOp::Invalidate, "ep_1"))
+            .await
+            .unwrap();
+        assert_eq!(res.status, EditStatus::Invalidated);
+
+        let res = beam
+            .edit_in_banks(
+                &ctx,
+                &["other".to_owned()],
+                edit(EditOp::Invalidate, "ep_1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status, EditStatus::NotFound);
+        assert_eq!(res.bank, None);
+        assert_eq!(res.message, "Nemo memory ep_1 not found in scoped banks.");
+    }
+
+    #[tokio::test]
+    async fn read_uri_errors() {
+        let nemo = mem_nemo(mem_cfg()).await;
+        let beam = nemo.beam();
+        beam.store()
+            .insert_working(&wm("wm_1", "default", "body", 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            beam.read_uri("memory://", &banks()).await,
+            Err("memory URI is empty".to_owned())
+        );
+        for uri in ["memory://a/b/c/d", "memory://default/working/"] {
+            let err = beam.read_uri(uri, &banks()).await.unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "invalid memory URI {uri:?} (expected memory://<id> or memory://<bank>/<store>/<id>)"
+                )
+            );
+        }
+        assert_eq!(
+            beam.read_uri("memory://default/bogus/x", &banks()).await,
+            Err("unknown memory store \"bogus\" (expected working, episodic, or fact)".to_owned())
+        );
+        let err = beam
+            .read_uri("memory://other/working/wm_1", &banks())
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("not found in the calling session's scoped bank"),
+            "{err}"
+        );
+        let doc = beam
+            .read_uri("  memory://default/working/wm_1  ", &banks())
+            .await
+            .unwrap();
+        assert_eq!(doc.content, "body");
+        assert_eq!(beam.read_uri(" wm_1 ", &banks()).await.unwrap().id, "wm_1");
+    }
+
+    #[tokio::test]
+    async fn read_uri_episodic_and_fact_docs() {
+        let nemo = mem_nemo(mem_cfg()).await;
+        let beam = nemo.beam();
+        let store = beam.store();
+        store
+            .insert_episodic(&EpisodicMemoryRow {
+                summary: "sum".into(),
+                ..ep("ep_s", "default", "raw", 2, 1)
+            })
+            .await
+            .unwrap();
+        store
+            .insert_episodic(&ep("ep_r", "default", "raw only", 1, 1))
+            .await
+            .unwrap();
+        store
+            .insert_extracted_bundle(
+                "default",
+                &ExtractedBundle {
+                    facts: vec![FactRow {
+                        id: "fact_1".into(),
+                        bank: "default".into(),
+                        source_memory_id: "wm_src".into(),
+                        subject: "s".into(),
+                        predicate: "p".into(),
+                        object: "o".into(),
+                        content: "s p o".into(),
+                        category: "preference".into(),
+                        confidence: 0.7,
+                        created_at: 9,
+                    }],
+                    ..ExtractedBundle::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let d = beam.read_uri("memory://ep_s", &banks()).await.unwrap();
+        assert_eq!(d.content, "sum\n\n---\nSource details:\nraw");
+        assert_eq!(d.tier, Some(2));
+        assert_eq!(d.store_kind, StoreKind::Episodic);
+        assert_eq!(
+            beam.read_uri("ep_r", &banks()).await.unwrap().content,
+            "raw only"
+        );
+
+        let f = beam
+            .read_uri("memory://default/facts/fact_1", &banks())
+            .await
+            .unwrap();
+        assert_eq!(f.store_kind, StoreKind::Fact);
+        assert_eq!(f.source, "fact:wm_src");
+        assert_eq!(f.channel, "preference");
+        assert_eq!(f.veracity, Veracity::Inferred);
+        assert!((f.importance - 0.7).abs() < 1e-9);
+        assert_eq!(f.updated_at, 9);
+        assert_eq!(
+            f.metadata,
+            serde_json::json!({
+                "source_memory_id": "wm_src",
+                "subject": "s",
+                "predicate": "p",
+                "object": "o",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn enhanced_cache_invalidated_on_write() {
+        let ctx = Ctx::background();
+        let nemo = mem_nemo(NemoConfig {
+            enhanced_recall: true,
+            ..mem_cfg()
+        })
+        .await;
+        let beam = nemo.beam();
+        let now = now_ms();
+        let opts = || RecallOptions {
+            now_ms: Some(now),
+            ..RecallOptions::default()
+        };
+        beam.remember(&ctx, "foo one", quiet(RememberOptions::default()))
+            .await
+            .unwrap();
+        assert_eq!(beam.recall(&ctx, "foo", opts()).await.unwrap().len(), 1);
+        beam.remember(&ctx, "foo two", quiet(RememberOptions::default()))
+            .await
+            .unwrap();
+        assert_eq!(beam.recall(&ctx, "foo", opts()).await.unwrap().len(), 2);
+
+        // A write that bypasses `remember` does not invalidate: the cached result is served.
+        beam.store()
+            .insert_working(&wm("wm_direct", "default", "foo three", now))
+            .await
+            .unwrap();
+        assert_eq!(beam.recall(&ctx, "foo", opts()).await.unwrap().len(), 2);
+        let bypass = RecallOptions {
+            query_embedding: Some(None),
+            ..opts()
+        };
+        assert_eq!(beam.recall(&ctx, "foo", bypass).await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn embedder_resolution() {
+        let store = mem_nemo(mem_cfg()).await.beam().store().clone();
+        let bow = || -> Option<Arc<dyn Embedder>> { Some(Arc::new(HashedBowEmbedder)) };
+
+        let off = BeamMemory::from_store(store.clone(), mem_cfg(), bow(), None, None).unwrap();
+        assert!(off.embedder().is_none());
+        assert_eq!(off.active_embedding_model(), "none");
+
+        let on_cfg = NemoConfig {
+            no_embeddings: false,
+            ..mem_cfg()
+        };
+        let on = BeamMemory::from_store(store, on_cfg, bow(), None, None).unwrap();
+        assert!(on.embedder().is_some());
+        assert_eq!(on.active_embedding_model(), "hashed-bow-256");
+    }
+}

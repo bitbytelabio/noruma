@@ -378,4 +378,120 @@ mod tests {
             .map(|e| e.to_string());
         assert_eq!(e.as_deref(), Some("openai-responses: stream error"));
     }
+
+    fn core() -> Core {
+        Core {
+            cfg: crate::provider::Config {
+                model: "m".into(),
+                ..Default::default()
+            },
+            client: crate::provider::default_http_client("").unwrap(),
+            limiter: None,
+        }
+    }
+
+    fn parse(js: &str) -> Completion {
+        parse_response(js.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn parse_response_edges() {
+        let c = parse(r#"{"output":null}"#);
+        assert!(c.message.content.is_none());
+        assert_eq!(c.stop_reason, "end_turn");
+
+        let call = r#"{"type":"function_call","call_id":"c","name":"n","arguments":"{\"a\":1}"}"#;
+        let c = parse(&format!(r#"{{"output":[{call}]}}"#));
+        let blocks = c.message.content.unwrap();
+        assert_eq!(blocks[0].r#type, BLOCK_TOOL_USE);
+        assert_eq!((blocks[0].id.as_str(), blocks[0].name.as_str()), ("c", "n"));
+        assert_eq!(blocks[0].input.as_ref().unwrap().get(), r#"{"a":1}"#);
+        assert_eq!(c.stop_reason, "tool_use");
+
+        let c = parse(&format!(
+            r#"{{"output":[{call}],"incomplete_details":{{"reason":"max_output_tokens"}}}}"#
+        ));
+        assert_eq!(c.stop_reason, "max_tokens");
+
+        let c = parse(
+            r#"{"output":[{"type":"reasoning","summary":[{"text":"a"},{"text":"b"}],"content":[{"type":"reasoning_text","text":"c"},{"type":"other","text":"z"}]}]}"#,
+        );
+        let blocks = c.message.content.unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].r#type, BLOCK_THINKING);
+        assert_eq!(blocks[0].thinking, "abc");
+
+        let c = parse(
+            r#"{"output":[{"type":"message","content":[{"type":"output_text","text":""},{"type":"refusal","text":"r"},{"type":"output_text","text":"ok"}]}]}"#,
+        );
+        let blocks = c.message.content.unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text, "ok");
+        assert_eq!(c.stop_reason, "end_turn");
+
+        assert_eq!(
+            parse_response(br#"{"error":{"message":"bad"}}"#)
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("openai-responses: bad")
+        );
+        let err = parse_response(b"{").err().unwrap().to_string();
+        assert!(
+            err.starts_with("openai-responses: decode response:"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn build_body_omissions() {
+        let req = CompletionRequest {
+            thinking: "disabled".into(),
+            reasoning_effort: "high".into(),
+            ..Default::default()
+        };
+        for stream in [true, false] {
+            let b: Value =
+                serde_json::from_slice(&build_body(&core(), &req, stream).unwrap()).unwrap();
+            assert!(b.get("max_output_tokens").is_none());
+            assert!(b.get("instructions").is_none());
+            assert!(b.get("reasoning").is_none());
+            assert_eq!(b["stream"], stream);
+            assert_eq!(b["store"], false);
+        }
+        let req = CompletionRequest {
+            max_tokens: 9,
+            system: vec!["S".into()],
+            reasoning_effort: "high".into(),
+            ..Default::default()
+        };
+        let b: Value = serde_json::from_slice(&build_body(&core(), &req, true).unwrap()).unwrap();
+        assert_eq!(b["max_output_tokens"], 9);
+        assert_eq!(b["instructions"], "S");
+        assert_eq!(b["reasoning"], serde_json::json!({"effort":"high"}));
+    }
+
+    #[test]
+    fn build_headers_overrides() {
+        let mut extra = HeaderMap::new();
+        extra.insert(AUTHORIZATION, HeaderValue::from_static("Bearer old"));
+        extra.insert("x-custom", HeaderValue::from_static("kept"));
+        let req = CompletionRequest {
+            extra_headers: extra,
+            ..Default::default()
+        };
+        let h = build_headers(
+            &req,
+            &ResolvedKey {
+                token: "tok".into(),
+                ..Default::default()
+            },
+            "application/json",
+        );
+        let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
+        assert_eq!(get("authorization"), Some("Bearer tok"));
+        assert_eq!(get("accept"), Some("application/json"));
+        assert_eq!(get("content-type"), Some("application/json"));
+        assert_eq!(get("x-custom"), Some("kept"));
+    }
 }

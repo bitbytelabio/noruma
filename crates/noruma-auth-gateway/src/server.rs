@@ -566,3 +566,126 @@ fn apply_attribution_headers(headers: &mut HeaderMap, request_id: &str, model_id
         headers.insert(HeaderName::from_static("x-litellm-model-id"), v);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &'static [u8])]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for &(name, val) in pairs {
+            h.append(name, HeaderValue::from_bytes(val).unwrap());
+        }
+        h
+    }
+
+    fn token(pairs: &[(&'static str, &'static [u8])]) -> Option<String> {
+        extract_bearer_or_api_key(&headers(pairs))
+    }
+
+    #[test]
+    fn bearer_extraction_edge_cases() {
+        assert_eq!(
+            token(&[("authorization", b"Bearer abc")]).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            token(&[("authorization", b"bearer   abc  ")]).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            token(&[("authorization", b"Bearer\ttok")]).as_deref(),
+            Some("tok")
+        );
+        assert_eq!(
+            token(&[("authorization", b"Bearer a")]).as_deref(),
+            Some("a")
+        );
+        for bad in [&b"Bearer"[..], b"Bearer ", b"Bearerabc", b"Basic abc"] {
+            assert_eq!(token(&[("authorization", bad)]), None, "{bad:?}");
+        }
+
+        assert_eq!(
+            token(&[("authorization", b"Basic x"), ("x-api-key", b" k ")]).as_deref(),
+            Some("k")
+        );
+        assert_eq!(
+            token(&[("authorization", b"Bearer "), ("x-api-key", b"k")]).as_deref(),
+            Some("k")
+        );
+        assert_eq!(
+            token(&[("authorization", b"Bearer b"), ("x-api-key", b"k")]).as_deref(),
+            Some("b")
+        );
+        assert_eq!(token(&[("x-api-key", b"   ")]), None);
+        assert_eq!(token(&[("x-api-key", b"")]), None);
+        assert_eq!(token(&[("authorization", b"Bearer \xff")]), None);
+        assert_eq!(token(&[]), None);
+    }
+
+    #[test]
+    fn attribution_headers_set_three_names() {
+        let mut h = HeaderMap::new();
+        apply_attribution_headers(&mut h, "rid", "m");
+        assert_eq!(h.get("x-request-id").unwrap(), "rid");
+        assert_eq!(h.get("request-id").unwrap(), "rid");
+        assert_eq!(h.get("x-litellm-model-id").unwrap(), "m");
+
+        let mut h = HeaderMap::new();
+        apply_attribution_headers(&mut h, "rid", "bad\nid");
+        assert_eq!(h.get("x-request-id").unwrap(), "rid");
+        assert_eq!(h.get("request-id").unwrap(), "rid");
+        assert!(h.get("x-litellm-model-id").is_none());
+    }
+
+    #[test]
+    fn cors_headers_exact() {
+        let mut h = HeaderMap::new();
+        h.insert(
+            "access-control-allow-origin",
+            HeaderValue::from_static("https://evil"),
+        );
+        apply_cors_headers(&mut h);
+        let origins: Vec<_> = h.get_all("access-control-allow-origin").iter().collect();
+        assert_eq!(origins, ["*"]);
+        assert_eq!(
+            h.get("access-control-allow-methods").unwrap(),
+            "GET, POST, OPTIONS"
+        );
+        assert_eq!(h.get("access-control-max-age").unwrap(), "86400");
+        let allow = h
+            .get("access-control-allow-headers")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(allow.contains("x-api-key"));
+        assert!(allow.contains("anthropic-beta"));
+        let expose = h
+            .get("access-control-expose-headers")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(expose.contains("x-request-id"));
+    }
+
+    #[tokio::test]
+    async fn json_response_headers() {
+        let resp = json_response(StatusCode::FORBIDDEN, json!({"error": "x"}));
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert_eq!(
+            resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error": "x"})
+        );
+    }
+}

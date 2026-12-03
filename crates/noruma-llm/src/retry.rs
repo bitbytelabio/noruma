@@ -274,6 +274,59 @@ mod tests {
         assert!(is_retryable_status(429) && !is_retryable_status(200) && !is_retryable_status(501));
     }
 
+    #[test]
+    fn credential_failure_classification() {
+        for (status, body, want) in [
+            (401, "", true),
+            (403, "", true),
+            (429, "", true),
+            (400, "Usage_Limit reached", true),
+            (400, "bad request", false),
+            (500, "rate_limit", false),
+            (200, "", false),
+        ] {
+            assert_eq!(
+                is_credential_failure(status, body),
+                want,
+                "{status} {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_only_for_auth() {
+        for (status, body, want) in [
+            (401, "", true),
+            (403, "OAuth token has been revoked", true),
+            (403, "token_expired", true),
+            (403, "forbidden", false),
+            (429, "", false),
+            (400, "usage_limit", false),
+        ] {
+            assert_eq!(should_try_refresh(status, body), want, "{status} {body:?}");
+        }
+    }
+
+    #[test]
+    fn retryable_set() {
+        for code in [408, 429, 500, 502, 503, 504] {
+            assert!(is_retryable_status(code), "{code} should be retryable");
+        }
+        for code in [400, 501, 505] {
+            assert!(!is_retryable_status(code), "{code} should not be retryable");
+        }
+    }
+
+    #[tokio::test]
+    async fn backoff_edges() {
+        assert_eq!(exp_backoff(-1), Duration::ZERO);
+        assert!(backoff_sleep(&Ctx::background(), Duration::ZERO).await);
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        cancel.cancel();
+        assert!(!backoff_sleep(&ctx, Duration::ZERO).await);
+        assert!(!backoff_sleep(&ctx, Duration::from_secs(60)).await);
+    }
+
     struct Scripted {
         replies: Mutex<Vec<(u16, String)>>,
         calls: AtomicUsize,

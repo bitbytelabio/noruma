@@ -2,15 +2,16 @@
 //! prompt-cache-preserving `RefusedCaptureTool`, `manage_skill`, and `learn`.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use noruma_autolearn::{
     AUTOLEARN_CAPTURE_REFUSED, AutoLearnController, AutoLearnSettings, CaptureExecutor,
     CaptureSnapshot, LiveAutoLearnSettings, ManagedSkillStore, TurnEndSignal,
     build_capture_registry, learn_tool, manage_skill_tool,
 };
-use noruma_harness::event::{REASON_ABORTED_STREAMING, REASON_COMPLETED};
+use noruma_harness::event::{REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS, REASON_COMPLETED};
 use noruma_harness::query::QueryDeps;
 use noruma_llm::context::Ctx;
 use noruma_memory::{LocalBackend, LocalBackendOptions, MemoryBackend, Store as LocalStore};
@@ -332,4 +333,193 @@ async fn manage_skill_and_learn_enforce_shadow_refresh_and_backend_first_order()
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const BOUND: Duration = Duration::from_secs(10);
+
+fn ok_signal() -> TurnEndSignal {
+    TurnEndSignal {
+        terminal_reason: REASON_COMPLETED.into(),
+        ..TurnEndSignal::default()
+    }
+}
+
+fn eligible_settings(min_tool_calls: usize) -> LiveAutoLearnSettings {
+    LiveAutoLearnSettings::new(AutoLearnSettings {
+        enabled: true,
+        auto_continue: true,
+        min_tool_calls,
+        ..Default::default()
+    })
+}
+
+/// Executor that records the `max_turns` it was given and optionally blocks run #`block_run`
+/// (0-based) until `release` is notified, announcing entry on `entered`.
+struct Recorder {
+    turns: Arc<Mutex<Vec<i64>>>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+fn recording_executor(block_run: Option<usize>, fail: bool) -> (CaptureExecutor, Recorder) {
+    let rec = Recorder {
+        turns: Arc::new(Mutex::new(Vec::new())),
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+    };
+    let (turns, entered, release) = (
+        Arc::clone(&rec.turns),
+        Arc::clone(&rec.entered),
+        Arc::clone(&rec.release),
+    );
+    let exec: CaptureExecutor = Arc::new(move |_ctx, _snap, max_turns| {
+        let (turns, entered, release) = (
+            Arc::clone(&turns),
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        );
+        Box::pin(async move {
+            let n = {
+                let mut g = turns.lock().unwrap();
+                g.push(max_turns);
+                g.len() - 1
+            };
+            if block_run == Some(n) {
+                entered.notify_one();
+                release.notified().await;
+            }
+            if fail { Err("boom".into()) } else { Ok(()) }
+        })
+    });
+    (exec, rec)
+}
+
+fn turn(ctrl: &Arc<AutoLearnController>, tool_results: usize) -> bool {
+    ctrl.on_turn_start(false);
+    for _ in 0..tool_results {
+        ctrl.on_tool_result();
+    }
+    ctrl.on_turn_end(&ok_signal(), empty_snapshot)
+}
+
+async fn flush(ctrl: &AutoLearnController) {
+    tokio::time::timeout(BOUND, ctrl.flush())
+        .await
+        .expect("flush must not hang");
+}
+
+#[tokio::test]
+async fn min_tool_calls_boundary() {
+    let (exec, rec) = recording_executor(None, false);
+    let live = eligible_settings(3);
+    let ctrl = AutoLearnController::with_executor(live.clone(), exec);
+    assert!(!turn(&ctrl, 2));
+    assert!(turn(&ctrl, 3), "exactly min_tool_calls fires (>=)");
+    flush(&ctrl).await;
+    assert_eq!(rec.turns.lock().unwrap().len(), 1);
+
+    live.set_min_tool_calls(0);
+    assert!(
+        turn(&ctrl, 0),
+        "min_tool_calls 0 fires without tool results"
+    );
+    flush(&ctrl).await;
+    assert_eq!(rec.turns.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn cancel_prevents_new_captures_and_drops_pending() {
+    let (exec, rec) = recording_executor(None, false);
+    let ctrl = AutoLearnController::with_executor(eligible_settings(1), exec);
+    ctrl.cancel();
+    assert!(!turn(&ctrl, 5));
+    flush(&ctrl).await;
+    assert!(rec.turns.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cancel_while_in_flight_clears_pending_and_flush_returns() {
+    let (exec, rec) = recording_executor(Some(0), false);
+    let ctrl = AutoLearnController::with_executor(eligible_settings(1), exec);
+    assert!(turn(&ctrl, 1));
+    tokio::time::timeout(BOUND, rec.entered.notified())
+        .await
+        .expect("capture #1 started");
+    assert!(
+        turn(&ctrl, 1),
+        "second eligible turn is coalesced as pending"
+    );
+    ctrl.cancel();
+    rec.release.notify_one();
+    flush(&ctrl).await;
+    assert_eq!(rec.turns.lock().unwrap().len(), 1, "pending rerun dropped");
+}
+
+#[tokio::test]
+async fn executor_error_does_not_stick_in_flight() {
+    let (exec, rec) = recording_executor(None, true);
+    let ctrl = AutoLearnController::with_executor(eligible_settings(1), exec);
+    assert!(turn(&ctrl, 1));
+    flush(&ctrl).await;
+    assert!(turn(&ctrl, 1));
+    flush(&ctrl).await;
+    assert_eq!(rec.turns.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn max_capture_turns_read_live_per_run() {
+    let (exec, rec) = recording_executor(Some(0), false);
+    let live = eligible_settings(1);
+    live.update(|s| s.max_capture_turns = 7);
+    let ctrl = AutoLearnController::with_executor(live.clone(), exec);
+    assert!(turn(&ctrl, 1));
+    tokio::time::timeout(BOUND, rec.entered.notified())
+        .await
+        .expect("capture #1 started");
+    // A live 0 falls back to the value captured when the loop started.
+    live.update(|s| s.max_capture_turns = 0);
+    assert!(turn(&ctrl, 1));
+    rec.release.notify_one();
+    flush(&ctrl).await;
+    // A live positive value is read at the start of every run.
+    live.update(|s| s.max_capture_turns = 9);
+    assert!(turn(&ctrl, 1));
+    flush(&ctrl).await;
+    assert_eq!(*rec.turns.lock().unwrap(), [7, 7, 9]);
+}
+
+#[test]
+fn on_turn_end_without_runtime_returns_false() {
+    let (exec, rec) = recording_executor(None, false);
+    let ctrl = AutoLearnController::with_executor(eligible_settings(1), exec);
+    assert!(!turn(&ctrl, 1));
+    assert!(!turn(&ctrl, 1), "in_flight was cleared, not left stuck");
+    assert!(rec.turns.lock().unwrap().is_empty());
+    futures::executor::block_on(ctrl.flush());
+}
+
+#[tokio::test]
+async fn reset_turn_clears_counters() {
+    let (exec, rec) = recording_executor(None, false);
+    let ctrl = AutoLearnController::with_executor(eligible_settings(1), exec);
+    ctrl.on_turn_start(false);
+    for _ in 0..5 {
+        ctrl.on_tool_result();
+    }
+    ctrl.reset_turn();
+    assert!(!ctrl.on_turn_end(&ok_signal(), empty_snapshot));
+    flush(&ctrl).await;
+    assert!(rec.turns.lock().unwrap().is_empty());
+}
+
+#[test]
+fn turn_end_signal_is_aborted() {
+    let sig = |r: &str| TurnEndSignal {
+        terminal_reason: r.into(),
+        ..TurnEndSignal::default()
+    };
+    assert!(sig(REASON_ABORTED_STREAMING).is_aborted());
+    assert!(sig(REASON_ABORTED_TOOLS).is_aborted());
+    assert!(!sig(REASON_COMPLETED).is_aborted());
+    assert!(!sig("").is_aborted());
 }

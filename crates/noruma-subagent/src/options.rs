@@ -124,3 +124,29 @@ impl SubagentOptions {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn option_zero_values_resolve_to_defaults() {
+        let o = SubagentOptions::default();
+        assert_eq!(o.max_depth(), 2);
+        assert_eq!(o.max_concurrency(), 8);
+        assert_eq!(o.max_result_chars(), 20_000);
+        assert_eq!(o.max_idle_agents(), 16);
+
+        let o = SubagentOptions {
+            max_depth: 5,
+            max_concurrency: 3,
+            max_result_chars: 100,
+            max_idle_agents: 1,
+            ..SubagentOptions::default()
+        };
+        assert_eq!(o.max_depth(), 5);
+        assert_eq!(o.max_concurrency(), 3);
+        assert_eq!(o.max_result_chars(), 100);
+        assert_eq!(o.max_idle_agents(), 1);
+    }
+}

@@ -194,3 +194,280 @@ impl ChildSession for SessionChild {
         let _ = self.0.close();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use noruma_compaction::compaction::Config;
+    use noruma_harness::Compactor;
+    use noruma_llm::types::Message;
+    use noruma_subagent::{AgentDefinition, SubagentOptions};
+    use noruma_tool::deferred::UnlockSet;
+    use noruma_ttsr::{Settings as TtsrSettings, TtsrManager};
+
+    use super::*;
+    use crate::agentcore::{AutoLearnOptions, MemoryOptions, PlanOptions, TtsrOptions};
+
+    struct NoopCompactor;
+
+    impl Compactor for NoopCompactor {
+        fn pre<'a>(
+            &'a self,
+            _: &'a Ctx,
+            msgs: Vec<Message>,
+            _: i64,
+        ) -> BoxFuture<'a, Vec<Message>> {
+            Box::pin(async move { msgs })
+        }
+        fn reactive<'a>(
+            &'a self,
+            _: &'a Ctx,
+            msgs: Vec<Message>,
+        ) -> BoxFuture<'a, (Vec<Message>, bool)> {
+            Box::pin(async move { (msgs, false) })
+        }
+        fn is_overflow(&self, _: &(dyn std::error::Error + 'static)) -> bool {
+            false
+        }
+    }
+
+    fn factory(base: Options, background: bool) -> SessionFactory {
+        SessionFactory {
+            base,
+            skills: None,
+            tree: Weak::new(),
+            background,
+        }
+    }
+
+    fn tree(opts: SubagentOptions) -> Arc<AgentTree> {
+        AgentTree::new(opts, Path::new(""), "s").0
+    }
+
+    fn spec(def: AgentDefinition) -> ChildSpec {
+        ChildSpec {
+            agent_id: "scout-1".into(),
+            definition: def,
+            system_prompt: vec!["role".into()],
+            provider: None,
+            reasoning_effort: String::new(),
+            working_dir: None,
+            permission_mode: "bypassPermissions".into(),
+            max_turns: 0,
+            max_duration: None,
+            depth: 1,
+            inbox: Inbox::new(),
+            submit: None,
+            transcript_session_id: "root".into(),
+        }
+    }
+
+    fn def(name: &str, tools: &[&str]) -> AgentDefinition {
+        AgentDefinition {
+            name: name.into(),
+            tools: tools.iter().map(|t| (*t).to_owned()).collect(),
+            ..AgentDefinition::default()
+        }
+    }
+
+    #[test]
+    fn child_options_strips_host_interactive_features() {
+        let base = Options {
+            system_prompt: vec!["host".into()],
+            append_system_prompt: vec!["extra".into()],
+            dynamic_boundary: 2,
+            plan: Some(PlanOptions::default()),
+            ask_user: Some(Arc::new(|_, _| Box::pin(async { Default::default() }))),
+            memory: Some(MemoryOptions::default()),
+            autolearn: Some(AutoLearnOptions::default()),
+            skills_discovery: Some(Default::default()),
+            unlock_set: Some(UnlockSet::new(&["x"])),
+            token_budget: 9,
+            permission_mode: "plan".into(),
+            ..Options::default()
+        };
+        let o = child_options(
+            &factory(base, true),
+            &spec(def("scout", &[])),
+            &tree(SubagentOptions::default()),
+        );
+        assert!(o.plan.is_none());
+        assert!(o.ask_user.is_none());
+        assert!(o.memory.is_none());
+        assert!(o.autolearn.is_none());
+        assert!(o.skills_discovery.is_none());
+        assert!(o.unlock_set.is_none());
+        assert!(o.skills.is_none());
+        assert_eq!(o.token_budget, 0);
+        assert!(o.append_system_prompt.is_empty());
+        assert_eq!(o.dynamic_boundary, 0);
+        assert_eq!(o.system_prompt, ["role"]);
+        assert_eq!(o.permission_mode, "bypassPermissions");
+    }
+
+    #[test]
+    fn child_options_session_id_and_working_dir() {
+        let base = Options {
+            working_dir: "/base".into(),
+            reasoning_effort: "low".into(),
+            ..Options::default()
+        };
+        let f = factory(base, true);
+        let t = tree(SubagentOptions::default());
+        let mut s = spec(def("scout", &[]));
+        let o = child_options(&f, &s, &t);
+        assert_eq!(o.session_id, "root.scout-1");
+        assert_eq!(o.working_dir, "/base");
+        assert_eq!(
+            o.reasoning_effort, "low",
+            "empty spec effort keeps the base"
+        );
+
+        s.working_dir = Some("/wt".into());
+        s.reasoning_effort = "high".into();
+        let o = child_options(&f, &s, &t);
+        assert_eq!(o.working_dir, "/wt");
+        assert_eq!(o.reasoning_effort, "high");
+    }
+
+    #[test]
+    fn child_options_limits() {
+        let base = Options {
+            max_turns: 10,
+            max_duration: Some(Duration::from_secs(5)),
+            ..Options::default()
+        };
+        let f = factory(base, true);
+        let t = tree(SubagentOptions::default());
+        let mut s = spec(def("scout", &[]));
+        let o = child_options(&f, &s, &t);
+        assert_eq!(o.max_turns, 10);
+        assert_eq!(o.max_duration, Some(Duration::from_secs(5)));
+
+        s.max_turns = 3;
+        s.max_duration = Some(Duration::from_secs(1));
+        let o = child_options(&f, &s, &t);
+        assert_eq!(o.max_turns, 3);
+        assert_eq!(o.max_duration, Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn child_options_background_flag() {
+        let t = tree(SubagentOptions::default());
+        let s = spec(def("scout", &[]));
+        for (disabled, background, want) in [
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+            (true, false, true),
+        ] {
+            let base = Options {
+                disable_background_tasks: disabled,
+                ..Options::default()
+            };
+            let o = child_options(&factory(base, background), &s, &t);
+            assert_eq!(
+                o.disable_background_tasks, want,
+                "disabled={disabled} background={background}"
+            );
+        }
+    }
+
+    #[test]
+    fn child_options_allowlist_intersection_uses_normalized_names() {
+        let t = tree(SubagentOptions::default());
+        let narrowing = Options {
+            tool_allowlist: Some(vec!["read".into(), "web_fetch".into()]),
+            ..Options::default()
+        };
+        let f = factory(narrowing, true);
+        let o = child_options(&f, &spec(def("d", &["Read", "WebFetch", "Bash"])), &t);
+        assert_eq!(
+            o.tool_allowlist,
+            Some(vec!["Read".to_owned(), "WebFetch".to_owned()])
+        );
+        let o = child_options(&f, &spec(def("d", &["Bash"])), &t);
+        assert_eq!(o.tool_allowlist, Some(Vec::new()));
+        let o = child_options(&f, &spec(def("d", &[])), &t);
+        assert_eq!(
+            o.tool_allowlist,
+            Some(vec!["read".to_owned(), "web_fetch".to_owned()]),
+            "a definition without tools keeps the base allowlist"
+        );
+
+        let open = factory(Options::default(), true);
+        assert_eq!(
+            child_options(&open, &spec(def("d", &[])), &t).tool_allowlist,
+            None
+        );
+        assert_eq!(
+            child_options(&open, &spec(def("d", &["Bash"])), &t).tool_allowlist,
+            Some(vec!["Bash".to_owned()])
+        );
+    }
+
+    #[test]
+    fn child_options_todos_and_ttsr() {
+        let t = tree(SubagentOptions::default());
+        let s = spec(def("scout", &[]));
+        let todos = TodoStore::new();
+        let base = Options {
+            todos: Some(Arc::clone(&todos)),
+            ttsr: Some(TtsrOptions {
+                manager: Some(Arc::new(TtsrManager::new(TtsrSettings::default()))),
+                agent_name: "main".into(),
+                ..TtsrOptions::default()
+            }),
+            ..Options::default()
+        };
+        let o = child_options(&factory(base, true), &s, &t);
+        let child_todos = o.todos.expect("fresh todo store");
+        assert!(!Arc::ptr_eq(&child_todos, &todos));
+        let ttsr = o.ttsr.expect("ttsr options kept");
+        assert!(ttsr.manager.is_none());
+        assert_eq!(ttsr.agent_name, "scout");
+
+        let o = child_options(&factory(Options::default(), true), &s, &t);
+        assert!(o.todos.is_none());
+        assert!(o.ttsr.is_none());
+    }
+
+    #[test]
+    fn child_options_compactor_selection() {
+        let s = spec(def("scout", &[]));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        let with_child = tree(SubagentOptions {
+            child_compactor: Some(Arc::new(move |id: &str, depth: usize| {
+                seen_c.lock().unwrap().push((id.to_owned(), depth));
+                Arc::new(NoopCompactor) as Arc<dyn Compactor>
+            })),
+            ..SubagentOptions::default()
+        });
+        let host = Options {
+            compactor: Some(Arc::new(NoopCompactor)),
+            compaction: Some(Config::default()),
+            ..Options::default()
+        };
+        let o = child_options(&factory(host.clone(), true), &s, &with_child);
+        assert!(o.compactor.is_some());
+        assert!(o.compaction.is_none());
+        assert_eq!(*seen.lock().unwrap(), [("scout-1".to_owned(), 1)]);
+
+        let plain = tree(SubagentOptions::default());
+        let host_no_cfg = Options {
+            compaction: None,
+            ..host
+        };
+        let o = child_options(&factory(host_no_cfg, true), &s, &plain);
+        assert!(o.compactor.is_none());
+        assert_eq!(o.compaction, Some(Config::default()));
+
+        let o = child_options(&factory(Options::default(), true), &s, &plain);
+        assert!(o.compactor.is_none());
+        assert!(o.compaction.is_none());
+    }
+}

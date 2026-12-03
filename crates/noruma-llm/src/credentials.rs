@@ -129,3 +129,75 @@ pub(crate) fn sha256_hex(input: &[u8]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use super::*;
+
+    fn tmp_home() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "noruma-llm-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ))
+    }
+
+    fn assert_uuid(id: &str) {
+        assert_eq!(id.len(), 36, "{id}");
+        assert_eq!(id.matches('-').count(), 4, "{id}");
+    }
+
+    #[test]
+    fn oauth_token_detection() {
+        assert!(is_anthropic_oauth_token("sk-ant-oat01-x"));
+        assert!(!is_anthropic_oauth_token("sk-ant-api03-x"));
+        assert!(is_anthropic_oauth_token("Bearer sk-ant-oat"));
+    }
+
+    #[test]
+    fn sha256_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn install_id_created_then_stable() {
+        let home = tmp_home();
+        let id = load_or_create_install_id(home.clone());
+        assert_uuid(&id);
+        let path = home.join("install-id");
+        assert_eq!(fs::read_to_string(&path).unwrap(), id);
+        assert_eq!(load_or_create_install_id(home.clone()), id);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&home).unwrap().mode() & 0o777, 0o700);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn install_id_reads_trimmed_existing() {
+        let home = tmp_home();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("install-id"), "  abc\n").unwrap();
+        assert_eq!(load_or_create_install_id(home.clone()), "abc");
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn install_id_blank_file_not_overwritten() {
+        let home = tmp_home();
+        fs::create_dir_all(&home).unwrap();
+        let path = home.join("install-id");
+        fs::write(&path, "  \n").unwrap();
+        assert_uuid(&load_or_create_install_id(home.clone()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "  \n");
+        fs::remove_dir_all(&home).unwrap();
+    }
+}

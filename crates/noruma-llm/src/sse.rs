@@ -126,4 +126,61 @@ mod tests {
             "partial final line is dropped at EOF"
         );
     }
+
+    fn body_bytes(parts: &[&'static [u8]]) -> Body {
+        let chunks: Vec<Result<Bytes, Error>> =
+            parts.iter().map(|p| Ok(Bytes::from_static(p))).collect();
+        stream::iter(chunks).boxed()
+    }
+
+    fn pair(event: &str, data: &str) -> (String, String) {
+        (event.to_owned(), data.to_owned())
+    }
+
+    #[tokio::test]
+    async fn crlf_blank_separator() {
+        assert_eq!(
+            frames(&["data: a\r\n\r\ndata: b\r\n\r\n"]).await,
+            vec![pair("", "a"), pair("", "b")]
+        );
+    }
+
+    #[tokio::test]
+    async fn space_stripping() {
+        assert_eq!(frames(&["data:x\n\n"]).await, vec![pair("", "x")]);
+        assert_eq!(frames(&["data:  two\n\n"]).await, vec![pair("", " two")]);
+    }
+
+    #[tokio::test]
+    async fn event_only_and_empty_data_frames() {
+        assert_eq!(frames(&["event: ping\n\n"]).await, vec![pair("ping", "")]);
+        assert_eq!(frames(&["data:\n\n"]).await, vec![pair("", "")]);
+    }
+
+    #[tokio::test]
+    async fn event_does_not_leak_between_frames() {
+        assert_eq!(
+            frames(&["event: a\ndata: 1\n\ndata: 2\n\n"]).await,
+            vec![pair("a", "1"), pair("", "2")]
+        );
+    }
+
+    #[tokio::test]
+    async fn utf8_split_across_chunks() {
+        let mut s = SseScanner::new(body_bytes(&[b"data: \xC3", b"\xA9\n\n"]));
+        let f = s.next().await.unwrap().unwrap();
+        assert_eq!(f.data, "\u{e9}");
+        assert!(s.next().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_error_propagates() {
+        let chunks: Vec<Result<Bytes, Error>> = vec![
+            Ok(Bytes::from_static(b"data: a\n")),
+            Err(crate::context::errorf("boom")),
+        ];
+        let mut s = SseScanner::new(stream::iter(chunks).boxed());
+        let err = s.next().await.unwrap_err();
+        assert!(err.to_string().contains("boom"), "{err}");
+    }
 }

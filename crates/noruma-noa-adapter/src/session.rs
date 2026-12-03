@@ -467,3 +467,186 @@ pub fn rebuild_from_history(msgs: &[Message], o: Options) -> Result<Session, Err
     }
     Ok(sess)
 }
+
+#[cfg(test)]
+mod tests {
+    use noruma_llm::types::{ContentBlock, empty_raw_json, text_block, user_text};
+
+    use super::*;
+
+    const NOWHERE: &str = "/nonexistent/noa-x";
+
+    fn opts(config: Option<Config>, limit: i64) -> Options {
+        Options {
+            archive_base_dir: NOWHERE.into(),
+            session_id: "s".into(),
+            config,
+            model_context_limit: limit,
+            ..Options::default()
+        }
+    }
+
+    fn sess() -> Session {
+        new_session(opts(Some(default_config(20_000)), 0)).expect("session")
+    }
+
+    fn call(name: &str) -> Message {
+        Message::new(
+            ROLE_ASSISTANT,
+            vec![ContentBlock {
+                r#type: BLOCK_TOOL_USE.into(),
+                id: "c".into(),
+                name: name.into(),
+                input: Some(empty_raw_json()),
+                ..ContentBlock::default()
+            }],
+        )
+    }
+
+    fn result(body: &str) -> Message {
+        Message::new(
+            ROLE_USER,
+            vec![ContentBlock {
+                r#type: BLOCK_TOOL_RESULT.into(),
+                tool_use_id: "c".into(),
+                content: vec![text_block(body)],
+                ..ContentBlock::default()
+            }],
+        )
+    }
+
+    #[test]
+    fn new_session_requires_dir() {
+        let err = new_session(Options::default()).expect_err("no archive dir");
+        assert_eq!(err, ErrNoArchiveDir);
+        assert!(
+            err.to_string()
+                .starts_with("noaadapter: ArchiveBaseDir is required — ")
+        );
+    }
+
+    #[test]
+    fn context_limit_defaults() {
+        let limit = |o| {
+            new_session(o)
+                .expect("session")
+                .config()
+                .model_context_limit
+        };
+        assert_eq!(limit(opts(Some(default_config(0)), 0)), 200_000);
+        assert_eq!(limit(opts(None, 50_000)), 50_000);
+        assert_eq!(limit(opts(None, 0)), 200_000);
+    }
+
+    #[test]
+    fn config_warnings_prefixed() {
+        let got = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&got);
+        let mut cfg = default_config(20_000);
+        cfg.tiers.tier3_trigger = 1;
+        let o = Options {
+            on_warn: Some(Arc::new(move |m: &str| {
+                sink.lock().expect("warn sink").push(m.to_owned());
+            })),
+            ..opts(Some(cfg), 0)
+        };
+        new_session(o).expect("session");
+        let got = got.lock().expect("warn sink");
+        assert!(
+            got.iter()
+                .any(|w| w == "noa: config: Tiers.Tier3Trigger (1) must exceed Tier2Trigger (5)"),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn nudge_allowed_ladder() {
+        let s = sess();
+        let floor = nudge_growth_floor(s.config());
+        let mut inner = s.lock();
+        inner.attempts = 2;
+        assert!(s.nudge_allowed(&mut inner, 0));
+        inner.attempts = 3;
+        inner.suppressed_at_tokens = 10_000;
+        assert!(!s.nudge_allowed(&mut inner, 10_000 + floor - 1));
+        assert_eq!(inner.attempts, 3);
+        assert!(s.nudge_allowed(&mut inner, 10_000 + floor));
+        assert_eq!((inner.attempts, inner.suppressed_at_tokens), (0, 0));
+    }
+
+    #[test]
+    fn note_failed_attempt_suppresses_at_max() {
+        let s = sess();
+        let mut inner = s.lock();
+        inner.last_token_count = 777;
+        s.note_failed_attempt(&mut inner);
+        s.note_failed_attempt(&mut inner);
+        assert_eq!((inner.attempts, inner.suppressed_at_tokens), (2, 0));
+        s.note_failed_attempt(&mut inner);
+        assert_eq!((inner.attempts, inner.suppressed_at_tokens), (3, 777));
+    }
+
+    #[test]
+    fn note_prior_turn_outcome() {
+        let s = sess();
+        let mut inner = s.lock();
+        inner.attempts = 2;
+        inner.suppressed_at_tokens = 5;
+        inner.nudged_last_turn = true;
+        s.note_prior_turn_outcome(&mut inner, &[]);
+        assert_eq!(
+            (
+                inner.attempts,
+                inner.suppressed_at_tokens,
+                inner.nudged_last_turn
+            ),
+            (2, 5, true)
+        );
+
+        s.note_prior_turn_outcome(&mut inner, &[user_text("next")]);
+        assert_eq!(
+            (
+                inner.attempts,
+                inner.suppressed_at_tokens,
+                inner.nudged_last_turn
+            ),
+            (0, 0, false)
+        );
+
+        inner.nudged_last_turn = true;
+        s.note_prior_turn_outcome(&mut inner, &[call("Read"), result("out")]);
+        assert_eq!((inner.attempts, inner.nudged_last_turn), (1, false));
+
+        inner.nudged_last_turn = true;
+        s.note_prior_turn_outcome(&mut inner, &[call(COMPRESS_TOOL_NAME), result("panel")]);
+        assert_eq!(inner.attempts, 1, "a Compress call is not a failure");
+    }
+
+    #[test]
+    fn materialize_paths() {
+        let msgs = vec![user_text("a"), call("Read"), result("b")];
+        let (back, err) = materialize(msgs.clone(), Options::default()).expect_err("no dir");
+        assert_eq!(err, ErrNoArchiveDir);
+        assert_eq!(back, msgs);
+        assert_eq!(materialize(msgs.clone(), opts(None, 0)).expect("ok"), msgs);
+    }
+
+    #[test]
+    fn view_does_not_mutate_input_and_bounds_copy() {
+        let body = "compressible tool output. ".repeat(400);
+        let mut msgs = vec![user_text("the task")];
+        for _ in 0..6 {
+            msgs.push(call("Bash"));
+            msgs.push(result(&body));
+        }
+        for _ in 0..6 {
+            msgs.push(user_text("recent. ".repeat(300)));
+        }
+        let before = msgs.clone();
+        let s = sess();
+        let out = s.view(&msgs);
+        assert_eq!(msgs, before);
+        assert!(estimate_messages(&before) > 14_000);
+        assert!(estimate_messages(&out) <= 14_000);
+    }
+}

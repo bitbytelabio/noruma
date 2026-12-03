@@ -261,3 +261,214 @@ fn pick_cluster_veracity(group: &[&WorkingMemoryRow]) -> Veracity {
         Veracity::Inferred
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{capturing_cb, ep, llm_cb, mem_cfg, mem_store, wm};
+
+    const NOW: i64 = 1_700_000_000_000;
+
+    fn host_llm(cb: crate::extraction::LlmCallback) -> LlmClient {
+        let cfg = NemoConfig {
+            llm_mode: crate::config::LlmMode::Host,
+            ..mem_cfg()
+        };
+        LlmClient::from_config(&cfg, None, Some(cb))
+    }
+
+    async fn run(store: &NemoStore, cfg: &NemoConfig, bank: &str, force: bool) -> SleepReport {
+        consolidate_bank(
+            &Ctx::background(),
+            store,
+            cfg,
+            &LlmClient::default(),
+            None,
+            bank,
+            force,
+            Some(NOW),
+        )
+        .await
+        .expect("consolidate")
+    }
+
+    #[test]
+    fn veracity_priority() {
+        let row = |v: Veracity| WorkingMemoryRow {
+            veracity: v,
+            ..WorkingMemoryRow::default()
+        };
+        let pick = |vs: &[Veracity]| {
+            let rows: Vec<WorkingMemoryRow> = vs.iter().map(|v| row(*v)).collect();
+            let refs: Vec<&WorkingMemoryRow> = rows.iter().collect();
+            pick_cluster_veracity(&refs)
+        };
+        use Veracity::*;
+        assert_eq!(pick(&[Tool, Imported, True, Stated]), Stated);
+        assert_eq!(pick(&[Tool, Imported, True]), True);
+        assert_eq!(pick(&[Tool, Imported]), Imported);
+        assert_eq!(pick(&[Tool, Unknown]), Tool);
+        assert_eq!(pick(&[LikelyTrue, Unknown, False]), Inferred);
+        assert_eq!(pick(&[]), Inferred);
+    }
+
+    #[tokio::test]
+    async fn summary_fallback_join_and_cap() {
+        let ctx = Ctx::background();
+        let llm = LlmClient::default();
+        assert_eq!(
+            summarize_cluster(&ctx, &llm, None, "- a\n- b\n\n- c", "src", 3).await,
+            "a | b | c"
+        );
+        let long = format!("- {}", "é".repeat(700));
+        let out = summarize_cluster(&ctx, &llm, None, &long, "src", 1).await;
+        assert_eq!(out.chars().count(), 600);
+    }
+
+    #[tokio::test]
+    async fn summary_llm_trim_and_placeholders() {
+        let ctx = Ctx::background();
+        let llm = host_llm(llm_cb(|_| Ok("  sum  ".into())));
+        assert_eq!(
+            summarize_cluster(&ctx, &llm, None, "- a", "src", 1).await,
+            "sum"
+        );
+
+        for reply in [Err("down".to_owned()), Ok("   ".to_owned())] {
+            let llm = host_llm(llm_cb(move |_| reply.clone()));
+            assert_eq!(
+                summarize_cluster(&ctx, &llm, None, "- a\n- b", "src", 2).await,
+                "a | b"
+            );
+        }
+
+        let (cb, seen) = capturing_cb(Ok("ok".into()));
+        let llm = host_llm(cb);
+        summarize_cluster(
+            &ctx,
+            &llm,
+            Some("{memories}|{source}|{memory_count}"),
+            "- a",
+            "src",
+            1,
+        )
+        .await;
+        assert_eq!(seen.lock().unwrap().as_slice(), ["- a|src|1"]);
+    }
+
+    #[tokio::test]
+    async fn consolidate_empty_bank() {
+        let store = mem_store().await;
+        let report = run(&store, &mem_cfg(), "empty", false).await;
+        assert_eq!(
+            report,
+            SleepReport {
+                bank: "empty".into(),
+                ..SleepReport::default()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn consolidate_force_vs_age_gate() {
+        let cfg = mem_cfg(); // TTL 24h -> 12h age gate.
+        let store = mem_store().await;
+        store
+            .insert_working(&wm("young", "b", "young redis note", NOW - MS_PER_HOUR))
+            .await
+            .unwrap();
+        assert_eq!(run(&store, &cfg, "b", false).await.promoted_working, 0);
+        assert_eq!(run(&store, &cfg, "b", true).await.promoted_working, 1);
+
+        let store = mem_store().await;
+        store
+            .insert_working(&wm("edge", "b", "edge redis note", NOW - 12 * MS_PER_HOUR))
+            .await
+            .unwrap();
+        assert_eq!(run(&store, &cfg, "b", false).await.promoted_working, 1);
+
+        let short = NemoConfig {
+            working_memory_ttl_hours: 1,
+            ..mem_cfg()
+        };
+        let store = mem_store().await;
+        store
+            .insert_working(&wm("hour", "b", "hour old redis note", NOW - MS_PER_HOUR))
+            .await
+            .unwrap();
+        assert_eq!(run(&store, &short, "b", false).await.promoted_working, 1);
+    }
+
+    #[tokio::test]
+    async fn consolidate_episodic_fields_and_idempotence() {
+        let cfg = mem_cfg();
+        let store = mem_store().await;
+        for id in ["w1", "w2"] {
+            store
+                .insert_working(&WorkingMemoryRow {
+                    importance: 0.1,
+                    ..wm(
+                        id,
+                        "b",
+                        "Redis cache tuning notes for the deploy",
+                        NOW - 13 * MS_PER_HOUR,
+                    )
+                })
+                .await
+                .unwrap();
+        }
+        let first = run(&store, &cfg, "b", false).await;
+        assert_eq!(first.promoted_working, 2);
+        assert_eq!(first.created_episodic, 1);
+        let eps = store.list_episodic("b", false, None).await.unwrap();
+        assert_eq!(eps.len(), 1);
+        assert!((eps[0].importance - 0.5).abs() < 1e-9);
+        assert_eq!(eps[0].source_ids, vec!["w1".to_owned(), "w2".to_owned()]);
+        assert_eq!(eps[0].metadata["cluster_size"], 2);
+        assert_eq!(eps[0].tier, 1);
+        assert_eq!(eps[0].veracity, Veracity::Stated);
+
+        let second = run(&store, &cfg, "b", false).await;
+        assert_eq!(second.promoted_working, 0);
+        assert_eq!(second.consolidated_facts, 0);
+
+        let store = mem_store().await;
+        store
+            .insert_working(&WorkingMemoryRow {
+                importance: 0.9,
+                ..wm("w3", "b", "Important note", NOW - 13 * MS_PER_HOUR)
+            })
+            .await
+            .unwrap();
+        run(&store, &cfg, "b", false).await;
+        let eps = store.list_episodic("b", false, None).await.unwrap();
+        assert!((eps[0].importance - 0.9).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn consolidate_ages_tiers() {
+        let store = mem_store().await;
+        let day = 24 * MS_PER_HOUR;
+        for (id, age) in [
+            ("e8", 8 * day),
+            ("e31", 31 * day),
+            ("e7", 7 * day),
+            ("e1", day),
+        ] {
+            store
+                .insert_episodic(&ep(id, "b", "x", 1, NOW - age))
+                .await
+                .unwrap();
+        }
+        let report = run(&store, &mem_cfg(), "b", false).await;
+        assert_eq!(report.aged_episodic, 3);
+        let tier = |id: &'static str| {
+            let store = store.clone();
+            async move { store.get_episodic("b", id).await.unwrap().unwrap().tier }
+        };
+        assert_eq!(tier("e8").await, 2);
+        assert_eq!(tier("e31").await, 3);
+        assert_eq!(tier("e7").await, 2);
+        assert_eq!(tier("e1").await, 1);
+    }
+}

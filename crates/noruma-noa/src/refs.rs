@@ -302,3 +302,244 @@ pub(crate) fn atoi_lossy(s: &str) -> i64 {
         Err(_) => 0,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{CT_TEXT, ROLE_USER};
+
+    fn msg(id: &str) -> CoreMessage {
+        CoreMessage {
+            id: id.into(),
+            role: ROLE_USER.into(),
+            content_type: CT_TEXT.into(),
+            text: "x".into(),
+            ..CoreMessage::default()
+        }
+    }
+
+    fn tool_msg(tool: &str) -> CoreMessage {
+        CoreMessage {
+            tool_name: tool.into(),
+            ..msg("t")
+        }
+    }
+
+    #[test]
+    fn index_to_ref_bounds() {
+        assert_eq!(index_to_ref(0), "");
+        assert_eq!(index_to_ref(100_000), "");
+        assert_eq!(index_to_ref(1), "m00001");
+        assert_eq!(index_to_ref(99_999), "m99999");
+    }
+
+    #[test]
+    fn ref_to_index_lenient() {
+        assert_eq!(ref_to_index("M00042"), Some(42));
+        assert_eq!(ref_to_index(" m1 "), Some(1));
+        for bad in ["m00000", "m100000", "m123456", "x1", "m", ""] {
+            assert_eq!(ref_to_index(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_block_id_forms() {
+        for ok in ["b5", "B005", "5", "b5(T2)", "b5(t2)", " b5 "] {
+            assert_eq!(parse_block_id(ok).as_deref(), Some("b5"), "{ok}");
+        }
+        for bad in ["0", "b0", "", "-3", "b1234567890", "x5"] {
+            assert_eq!(parse_block_id(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn assign_refs_semantics() {
+        let msgs = vec![msg("a"), msg(""), msg("b"), msg("a"), msg("p"), msg("s")];
+        let protect = |m: &CoreMessage| m.id == "p";
+        let skip = |m: &CoreMessage| m.id == "s";
+        let res = assign_refs(
+            &msgs,
+            AssignRefsOptions {
+                is_protected: Some(&protect),
+                should_skip: Some(&skip),
+                ..AssignRefsOptions::default()
+            },
+        );
+        assert_eq!(res.newly_assigned, 2);
+        assert_eq!(res.next_index, 3);
+        assert_eq!(ref_for_raw(&res.map, "a"), Some("m00001"));
+        assert_eq!(ref_for_raw(&res.map, "b"), Some("m00002"));
+        assert_eq!(ref_for_raw(&res.map, "p"), Some(BLOCKED_REF));
+        assert_eq!(raw_for_ref(&res.map, BLOCKED_REF), None);
+        assert_eq!(ref_for_raw(&res.map, "s"), None);
+        assert_eq!(ref_for_raw(&res.map, ""), None);
+        assert_eq!(res.map.by_ref.len(), 2);
+
+        // Existing mappings are kept; a second pass assigns nothing.
+        let again = assign_refs(
+            &msgs,
+            AssignRefsOptions {
+                existing: res.map.clone(),
+                next_index: res.next_index,
+                is_protected: Some(&protect),
+                should_skip: Some(&skip),
+            },
+        );
+        assert_eq!(again.newly_assigned, 0);
+        assert_eq!(again.map, res.map);
+    }
+
+    #[test]
+    fn assign_refs_preloaded_and_stale() {
+        let mut existing = MessageRefMap::default();
+        existing.by_ref.insert("m00001".into(), "a".into());
+        existing.by_raw.insert("a".into(), "m00001".into());
+        let res = assign_refs(
+            &[msg("a"), msg("b")],
+            AssignRefsOptions {
+                existing,
+                next_index: 0,
+                ..AssignRefsOptions::default()
+            },
+        );
+        assert_eq!(ref_for_raw(&res.map, "b"), Some("m00002"));
+        assert_eq!(res.newly_assigned, 1);
+        assert_eq!(res.next_index, 3);
+
+        let mut existing = MessageRefMap::default();
+        existing.by_ref.insert("m00003".into(), "gone".into());
+        let res = assign_refs(
+            &[msg("a"), msg("b"), msg("c")],
+            AssignRefsOptions {
+                existing,
+                next_index: 2,
+                ..AssignRefsOptions::default()
+            },
+        );
+        assert_eq!(ref_for_raw(&res.map, "a"), Some("m00002"));
+        assert_eq!(ref_for_raw(&res.map, "b"), Some("m00004"));
+        assert_eq!(ref_for_raw(&res.map, "c"), Some("m00005"));
+        assert_eq!(res.next_index, 6);
+    }
+
+    #[test]
+    fn highest_used_and_block_alloc() {
+        let mut m = MessageRefMap::default();
+        m.by_raw.insert("p".into(), BLOCKED_REF.into());
+        m.by_raw.insert("j".into(), "junk".into());
+        m.by_raw.insert("a".into(), "m00004".into());
+        m.by_raw.insert("b".into(), "m00002".into());
+        assert_eq!(highest_used_index(&m), 4);
+        assert_eq!(highest_used_index(&MessageRefMap::default()), 0);
+
+        let mut s = CompressionState::default();
+        assert_eq!(allocate_block_id(&mut s), "b1");
+        assert_eq!(s.next_block_id, 2);
+        s.next_block_id = 5;
+        assert_eq!(allocate_block_id(&mut s), "b5");
+        assert_eq!(s.next_block_id, 6);
+    }
+
+    #[test]
+    fn summary_ids() {
+        assert_eq!(summary_message_id("b3"), "noa_summary_b3");
+        assert_eq!(block_id_from_summary_id("noa_summary_b3"), Some("b3"));
+        assert_eq!(block_id_from_summary_id("b3"), None);
+    }
+
+    #[test]
+    fn clone_state_normalizes() {
+        let s = CompressionState::default();
+        assert_eq!(clone_state(&s).blocks, Some(vec![]));
+
+        let s = CompressionState {
+            blocks: Some(vec![
+                CompressionBlock {
+                    block_id: "b1".into(),
+                    active: true,
+                    direct_message_ids: Some(vec![]),
+                    effective_message_ids: Some(vec!["a".into(), "b".into()]),
+                    ..CompressionBlock::default()
+                },
+                CompressionBlock {
+                    block_id: "b2".into(),
+                    active: false,
+                    direct_message_ids: Some(vec!["a".into()]),
+                    effective_message_ids: Some(vec!["c".into()]),
+                    ..CompressionBlock::default()
+                },
+            ]),
+            ..CompressionState::default()
+        };
+        let c = clone_state(&s);
+        let bs = c.blocks();
+        assert_eq!(bs[0].direct_message_ids, None);
+        assert_eq!(bs[1].direct_message_ids, Some(vec!["a".to_owned()]));
+        assert_eq!(
+            bs[0].effective_message_ids,
+            s.blocks()[0].effective_message_ids
+        );
+
+        let covered = covered_message_ids(&s);
+        assert_eq!(covered.keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(active_blocks(&s).len(), 1);
+        assert_eq!(find_block(&s, "b2").map(|b| b.active), Some(false));
+        assert!(find_block(&s, "b9").is_none());
+    }
+
+    #[test]
+    fn match_tool_pattern_cases() {
+        assert!(match_tool_pattern("mcp__*", "MCP__x"));
+        assert!(match_tool_pattern("*", "Any"));
+        assert!(!match_tool_pattern("", "x"));
+        assert!(!match_tool_pattern("x", ""));
+        assert!(!match_tool_pattern("Bash", "bashful"));
+        assert!(match_tool_pattern("Bash*", "bash"));
+        assert!(match_tool_pattern("bash", "BASH"));
+    }
+
+    #[test]
+    fn is_message_protected_cases() {
+        let mut cfg = crate::types::default_config(200_000);
+        assert!(!is_message_protected(&msg("a"), &cfg));
+        assert!(is_message_protected(&tool_msg("Compress"), &cfg));
+        assert!(!is_message_protected(&tool_msg("MCP__a"), &cfg));
+        cfg.protected_tools = Some(vec!["mcp__*".into()]);
+        assert!(is_message_protected(&tool_msg("MCP__a"), &cfg));
+        assert!(!is_message_protected(&tool_msg("Bash"), &cfg));
+    }
+
+    #[test]
+    fn protected_pairing() {
+        let cfg = crate::types::default_config(200_000);
+        let call = CoreMessage {
+            tool_call_id: "c1".into(),
+            ..tool_msg("Compress")
+        };
+        let result = CoreMessage {
+            tool_call_id: "c1".into(),
+            ..msg("r")
+        };
+        let msgs = [call, result.clone()];
+        let ids = collect_protected_tool_call_ids(&msgs, &cfg);
+        assert!(ids.contains("c1"));
+        assert!(!is_message_protected(&result, &cfg));
+        assert!(is_message_protected_with_pairing(&result, &cfg, &ids));
+    }
+
+    #[test]
+    fn is_never_preserve_recent_tool_cases() {
+        assert!(is_never_preserve_recent_tool(&tool_msg("read")));
+        assert!(is_never_preserve_recent_tool(&tool_msg("BASH")));
+        assert!(!is_never_preserve_recent_tool(&tool_msg("Edit")));
+        assert!(!is_never_preserve_recent_tool(&tool_msg("")));
+    }
+
+    #[test]
+    fn atoi_lossy_cases() {
+        assert_eq!(atoi_lossy("12"), 12);
+        assert_eq!(atoi_lossy("x"), 0);
+        assert_eq!(atoi_lossy("99999999999999999999"), i64::MAX);
+        assert_eq!(atoi_lossy("-99999999999999999999"), i64::MIN);
+    }
+}

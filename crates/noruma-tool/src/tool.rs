@@ -269,3 +269,123 @@ pub fn allow_read_only() -> Option<PermissionsFn> {
         permission::allowed()
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use noruma_llm::types::BLOCK_IMAGE;
+
+    use super::*;
+
+    fn raw(s: &str) -> Box<RawValue> {
+        RawValue::from_string(s.to_owned()).unwrap()
+    }
+
+    fn spec(name: &str) -> Spec {
+        Spec {
+            name: name.into(),
+            description: String::new(),
+            prompt: String::new(),
+            schema: None,
+            read_only: None,
+            concurrent: None,
+            permissions: None,
+            run: run_fn(|_, _, _| Box::pin(async { Ok(text("x")) })),
+            raw_input: false,
+        }
+    }
+
+    #[test]
+    fn decode_accepts_pascal_and_camel() {
+        let r = ToolResult::decode(br#"{"Content":[{"type":"text","text":"a"}],"IsError":true}"#)
+            .unwrap();
+        assert_eq!(r.content.len(), 1);
+        assert_eq!(r.content[0].text, "a");
+        assert!(r.is_error);
+        let r = ToolResult::decode(br#"{"content":[{"type":"text","text":"b"}],"is_error":true}"#)
+            .unwrap();
+        assert_eq!(r.flatten(), "b");
+        assert!(r.is_error);
+        assert_eq!(
+            ToolResult::decode(br#"{"content":null}"#).unwrap(),
+            ToolResult::default()
+        );
+        assert_eq!(ToolResult::decode(b"{}").unwrap(), ToolResult::default());
+        for bad in [&b"{"[..], b"\"x\"", b"{\"IsError\":1}"] {
+            assert!(!ToolResult::decode(bad).unwrap_err().is_empty());
+        }
+    }
+
+    #[test]
+    fn flatten_skips_non_text() {
+        let r = ToolResult {
+            content: vec![
+                text_block("a"),
+                ContentBlock {
+                    r#type: BLOCK_IMAGE.into(),
+                    text: "ignored".into(),
+                    ..ContentBlock::default()
+                },
+                text_block("b"),
+            ],
+            ..ToolResult::default()
+        };
+        assert_eq!(r.flatten(), "ab");
+    }
+
+    #[test]
+    fn serialize_omits_empty_vecs() {
+        assert_eq!(
+            serde_json::to_string(&ToolResult::default()).unwrap(),
+            r#"{"Content":null,"IsError":false,"Extra":null}"#
+        );
+        let v = serde_json::to_value(errorf("x")).unwrap();
+        assert_eq!(v["IsError"], true);
+        assert!(v["Content"].is_array());
+        assert!(v["Extra"].is_null());
+    }
+
+    #[test]
+    fn build_defaults_fail_closed() {
+        let t = build(spec("NAME"));
+        let input = raw("{}");
+        assert!(!t.is_read_only(&input));
+        assert!(!t.is_concurrency_safe(&input));
+        assert!(!t.accepts_raw_input());
+        let d = t.check_permissions(&Ctx::background(), &input, &PermissionContext::default());
+        assert_eq!(d.behavior, permission::ASK);
+        assert_eq!(d.message, "approve NAME?");
+    }
+
+    #[test]
+    fn predicate_helpers() {
+        let input = raw("{}");
+        assert!(!constant(false).unwrap()(&input));
+        assert!(constant(true).unwrap()(&input));
+        assert!(always().unwrap()(&input));
+        let d =
+            allow_read_only().unwrap()(&Ctx::background(), &input, &PermissionContext::default());
+        assert_eq!(d.behavior, permission::allowed().behavior);
+        assert_eq!(d.behavior, permission::ALLOW);
+    }
+
+    #[test]
+    fn progress_only_with_emit() {
+        progress(None, "x");
+        progress(Some(&ToolContext::default()), "x");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let tc = ToolContext {
+            emit: Some(Arc::new(move |p| sink.lock().unwrap().push(p))),
+            ..ToolContext::default()
+        };
+        progress(Some(&tc), "m");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![ProgressInfo {
+                message: "m".into()
+            }]
+        );
+    }
+}

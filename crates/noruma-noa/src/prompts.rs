@@ -431,3 +431,58 @@ pub fn compress_tool_schema() -> Value {
         ("required", Value::Array(vec![text("content")])),
     ])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_system_prompt_sections() {
+        assert_eq!(
+            build_system_prompt(&Sections::default()),
+            format!(
+                "noa context management\n\n{SECTION_NOA_TAGS}\n\n{SECTION_SUMMARIES_IN_CONTEXT}\n\n{SECTION_ARCHIVE}"
+            )
+        );
+        let no_archive = Sections {
+            archive: Some(String::new()),
+            ..Sections::default()
+        };
+        assert_eq!(
+            build_system_prompt(&no_archive),
+            format!(
+                "noa context management\n\n{SECTION_NOA_TAGS}\n\n{SECTION_SUMMARIES_IN_CONTEXT}"
+            )
+        );
+        let none = Sections {
+            noa_tags: Some(String::new()),
+            summaries_in_context: Some(String::new()),
+            archive: Some(String::new()),
+        };
+        assert_eq!(build_system_prompt(&none), "noa context management");
+        let replaced = Sections {
+            noa_tags: Some("X".into()),
+            summaries_in_context: Some(String::new()),
+            archive: Some(String::new()),
+        };
+        assert_eq!(
+            build_system_prompt(&replaced),
+            "noa context management\n\nX"
+        );
+    }
+
+    #[test]
+    fn compress_tool_schema_shape() {
+        let s = compress_tool_schema();
+        assert_eq!(s["type"], "object");
+        assert_eq!(s["required"], serde_json::json!(["content"]));
+        let mut props: Vec<&String> = s["properties"].as_object().unwrap().keys().collect();
+        props.sort();
+        assert_eq!(props, ["content", "summaryMaxChars", "topic"]);
+        assert_eq!(
+            s["properties"]["content"]["items"]["required"],
+            serde_json::json!(["startId", "endId", "summary"])
+        );
+        assert_eq!(s["properties"]["summaryMaxChars"]["type"], "number");
+    }
+}

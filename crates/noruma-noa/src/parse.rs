@@ -386,3 +386,201 @@ fn int_field(m: &Obj, key: &str) -> Option<i64> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ranges(r: &CompressParseResult) -> &[CompressRange] {
+        r.ranges.as_deref().unwrap_or(&[])
+    }
+
+    #[test]
+    fn empty_and_null() {
+        for raw in ["", "  ", "null"] {
+            let r = parse_compress_args(raw);
+            assert_eq!(r.diagnostics.kind, PARSE_EMPTY_INPUT, "{raw:?}");
+            assert!(!r.diagnostics.ok);
+            assert_eq!(r.ranges, None);
+            assert_eq!(r.diagnostics.length, raw.len() as i64);
+        }
+    }
+
+    #[test]
+    fn valid_inherits_top_level() {
+        let raw = r#"{"topic":"T","summaryMaxChars":500,"content":[{"startId":"m00001","endId":"m00005","summary":"S"},{"startId":"a","endId":"b","summary":"S2","topic":"own","summaryMaxChars":7.9}]}"#;
+        let r = parse_compress_args(raw);
+        let d = &r.diagnostics;
+        assert_eq!(d.kind, PARSE_OK);
+        assert!(d.ok);
+        assert_eq!(
+            d.keys,
+            Some(vec![
+                "content".to_owned(),
+                "summaryMaxChars".to_owned(),
+                "topic".to_owned()
+            ])
+        );
+        assert_eq!(r.top_level_topic, "T");
+        assert_eq!(r.summary_max_chars, Some(500));
+        let rs = ranges(&r);
+        assert_eq!(rs.len(), 2);
+        assert_eq!(rs[0].start_ref, "m00001");
+        assert_eq!(rs[0].end_ref, "m00005");
+        assert_eq!(rs[0].summary, "S");
+        assert_eq!(rs[0].topic, "T");
+        assert_eq!(rs[0].summary_max_chars, Some(500));
+        assert_eq!(rs[1].topic, "own");
+        assert_eq!(rs[1].summary_max_chars, Some(7));
+    }
+
+    #[test]
+    fn aliases() {
+        let r = parse_compress_args(r#"{"content":[{"messageId":" m00003 ","summary":" x "}]}"#);
+        let rs = ranges(&r);
+        assert_eq!(rs.len(), 1);
+        assert_eq!(rs[0].start_ref, "m00003");
+        assert_eq!(rs[0].end_ref, "m00003");
+        assert_eq!(rs[0].summary, "x");
+
+        let r = parse_compress_args(
+            r#"{"content":[{"startRef":"m00001","endRef":"m00002","summary":"s"}]}"#,
+        );
+        let rs = ranges(&r);
+        assert_eq!(
+            (rs[0].start_ref.as_str(), rs[0].end_ref.as_str()),
+            ("m00001", "m00002")
+        );
+    }
+
+    #[test]
+    fn fence_and_double_encoded() {
+        let obj = r#"{"content":[{"startId":"a","endId":"b","summary":"s"}]}"#;
+        let fenced = format!("```json\n{obj}\n```");
+        let r = parse_compress_args(&fenced);
+        assert!(r.diagnostics.ok, "{:?}", r.diagnostics);
+        assert_eq!(ranges(&r).len(), 1);
+
+        let encoded = serde_json::to_string(obj).unwrap();
+        let r = parse_compress_args(&encoded);
+        assert!(r.diagnostics.ok, "{:?}", r.diagnostics);
+        assert_eq!(ranges(&r)[0].summary, "s");
+    }
+
+    #[test]
+    fn trailing_commas_keep_string_commas() {
+        let r =
+            parse_compress_args(r#"{"content":[{"startId":"a","endId":"b","summary":"x, ]",},],}"#);
+        assert!(r.diagnostics.ok, "{:?}", r.diagnostics);
+        assert_eq!(ranges(&r)[0].summary, "x, ]");
+
+        let r = parse_compress_args(
+            "{\"content\":[{\"startId\":\"a\",\"endId\":\"b\",\"summary\":\"line1\nline2\"}]}",
+        );
+        assert!(r.diagnostics.ok, "{:?}", r.diagnostics);
+        assert_eq!(ranges(&r)[0].summary, "line1\nline2");
+    }
+
+    #[test]
+    fn content_as_string() {
+        let inner = r#"[{"startId":"a","endId":"b","summary":"s"}]"#;
+        let raw = serde_json::json!({ "content": inner }).to_string();
+        let r = parse_compress_args(&raw);
+        assert!(r.diagnostics.ok);
+        assert!(!r.diagnostics.tail_repaired && !r.diagnostics.salvaged);
+        assert_eq!(ranges(&r).len(), 1);
+
+        let inner = r#"[{"startId":"a","endId":"b","summary":"s"]"#;
+        let raw = serde_json::json!({ "content": inner }).to_string();
+        let r = parse_compress_args(&raw);
+        assert!(r.diagnostics.ok);
+        assert!(r.diagnostics.tail_repaired);
+        assert_eq!(ranges(&r).len(), 1);
+
+        let inner = r#"[{"startId":"a","endId":"b","summary":"s"}, {"startId":"#;
+        let raw = serde_json::json!({ "content": inner }).to_string();
+        let r = parse_compress_args(&raw);
+        assert!(r.diagnostics.ok);
+        assert!(r.diagnostics.salvaged);
+        assert_eq!(ranges(&r).len(), 1);
+    }
+
+    #[test]
+    fn content_errors() {
+        let r = parse_compress_args(r#"{"topic":"x"}"#);
+        assert_eq!(r.diagnostics.kind, PARSE_MISSING_CONTENT);
+        assert_eq!(r.diagnostics.keys, Some(vec!["topic".to_owned()]));
+        assert!(!r.diagnostics.ok);
+
+        for raw in [r#"{"content":5}"#, r#"{"content":"garbage"}"#] {
+            let r = parse_compress_args(raw);
+            assert_eq!(r.diagnostics.kind, PARSE_CONTENT_NOT_LIST, "{raw}");
+            assert!(!r.diagnostics.ok);
+        }
+
+        let r = parse_compress_args(r#"{"content":[]}"#);
+        assert_eq!(r.diagnostics.kind, PARSE_OK);
+        assert!(r.diagnostics.ok);
+        assert_eq!(r.ranges, None);
+        assert_eq!(r.diagnostics.invalid_items, 0);
+    }
+
+    #[test]
+    fn invalid_entries() {
+        let r = parse_compress_args(r#"{"content":[{"startId":"a"}]}"#);
+        assert_eq!(r.diagnostics.kind, PARSE_NO_VALID_RANGES);
+        assert_eq!(r.diagnostics.invalid_items, 1);
+        assert_eq!(
+            r.diagnostics.invalid_reasons,
+            Some(vec!["missing endId, missing summary".to_owned()])
+        );
+        assert!(!r.diagnostics.ok);
+
+        let r = parse_compress_args(
+            r#"{"content":[{"startId":"a"},{"startId":"a","endId":"b","summary":"s"},7]}"#,
+        );
+        assert!(r.diagnostics.ok);
+        assert_eq!(r.diagnostics.kind, PARSE_OK);
+        assert_eq!(ranges(&r).len(), 1);
+        assert_eq!(r.diagnostics.invalid_items, 1);
+    }
+
+    #[test]
+    fn truncated_salvage() {
+        let raw = r#"{"content":[{"startId":"m00001","endId":"m00002","summary":"done {x}"},{"startId":"m00003","endId":"m00004","summ"#;
+        let r = parse_compress_args(raw);
+        assert_eq!(r.diagnostics.kind, PARSE_TRUNCATED);
+        assert!(r.diagnostics.salvaged);
+        assert!(r.diagnostics.ok);
+        assert_eq!(ranges(&r).len(), 1);
+        assert_eq!(ranges(&r)[0].summary, "done {x}");
+
+        for raw in [r#"{"content":[{"startId":"#, "[1,2]"] {
+            let r = parse_compress_args(raw);
+            assert_eq!(r.diagnostics.kind, PARSE_MALFORMED_JSON, "{raw}");
+            assert!(!r.diagnostics.ok);
+        }
+    }
+
+    #[test]
+    fn raw_prefix_is_char_boundary() {
+        let raw = "日".repeat(300);
+        let r = parse_compress_args(&raw);
+        assert_eq!(r.diagnostics.raw_prefix.len(), 798);
+        assert_eq!(r.diagnostics.length, 900);
+        assert_eq!(cut_prefix("abc", 800), "abc");
+    }
+
+    #[test]
+    fn lenient_helpers() {
+        assert_eq!(strip_trailing_commas(r#"[1, 2 , ]"#), "[1, 2  ]");
+        assert_eq!(strip_trailing_commas(r#"{"a":",}"}"#), r#"{"a":",}"}"#);
+        assert_eq!(
+            escape_raw_newlines_in_strings("{\"a\":\"x\ny\t\"}\n"),
+            "{\"a\":\"x\\ny\\t\"}\n"
+        );
+        assert_eq!(strip_fence("```\nabc\n```"), "abc");
+        assert_eq!(strip_fence("abc"), "abc");
+        assert_eq!(tail_repair("[1]"), None);
+    }
+}

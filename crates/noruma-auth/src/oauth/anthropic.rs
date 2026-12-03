@@ -253,3 +253,50 @@ pub async fn refresh(
     }
     Ok(updated)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_empty_trims_and_filters() {
+        assert_eq!(non_empty(Some("  a ".to_owned())), Some("a".to_owned()));
+        assert_eq!(non_empty(Some("  ".to_owned())), None);
+        assert_eq!(non_empty(None), None);
+    }
+
+    #[test]
+    fn token_response_tolerates_partial_payloads() {
+        let t: TokenResponse = serde_json::from_str(r#"{"access_token":"a"}"#).unwrap();
+        assert_eq!(t.access_token, "a");
+        assert_eq!(t.refresh_token, None);
+        assert_eq!(t.expires_in, None);
+        assert!(t.account.is_none());
+        assert!(t.organization.is_none());
+
+        let t: TokenResponse = serde_json::from_str(
+            r#"{"account":{"email_address":"e","uuid":"u"},"organization":{"uuid":"o","name":"n"}}"#,
+        )
+        .unwrap();
+        assert_eq!(t.access_token, "");
+        let account = t.account.unwrap();
+        assert_eq!(account.email_address.as_deref(), Some("e"));
+        assert_eq!(account.uuid.as_deref(), Some("u"));
+        let org = t.organization.unwrap();
+        assert_eq!(org.uuid.as_deref(), Some("o"));
+        assert_eq!(org.name.as_deref(), Some("n"));
+    }
+
+    #[test]
+    fn bootstrap_email_alias() {
+        let b: BootstrapResponse =
+            serde_json::from_str(r#"{"oauth_account":{"email_address":"x"}}"#).unwrap();
+        let account = b.oauth_account.unwrap();
+        assert_eq!(account.account_email.as_deref(), Some("x"));
+        assert_eq!(account.account_uuid, None);
+
+        let b: BootstrapResponse =
+            serde_json::from_str(r#"{"oauth_account":{"account_email":"y"}}"#).unwrap();
+        assert_eq!(b.oauth_account.unwrap().account_email.as_deref(), Some("y"));
+    }
+}

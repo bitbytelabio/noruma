@@ -135,3 +135,219 @@ pub fn capture_passthrough_headers(headers: &HeaderMap) -> HeaderMap {
 pub fn now_unix_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
+
+/// Stream-building and SSE-parsing helpers shared by the codec unit tests.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use axum::body::Body;
+    use futures::StreamExt as _;
+    use noruma_llm::context::{BoxStream, Error};
+    use noruma_llm::types::{StreamEvent, Usage, se};
+
+    /// One parsed SSE frame: optional `event:` name and the raw `data:` payload.
+    pub(crate) struct Frame {
+        pub event: Option<String>,
+        pub data: String,
+    }
+
+    impl Frame {
+        pub fn json(&self) -> serde_json::Value {
+            serde_json::from_str(&self.data).unwrap_or_else(|e| panic!("{e}: {}", self.data))
+        }
+    }
+
+    pub(crate) fn ev(t: &'static str, text: &str) -> StreamEvent {
+        StreamEvent::text(t, text)
+    }
+
+    pub(crate) fn start(input_tokens: i64, cache_read_tokens: i64) -> StreamEvent {
+        StreamEvent {
+            usage: Usage {
+                input_tokens,
+                cache_read_tokens,
+                ..Usage::default()
+            },
+            ..StreamEvent::of(se::MESSAGE_START)
+        }
+    }
+
+    pub(crate) fn delta(stop_reason: &str, output_tokens: i64) -> StreamEvent {
+        StreamEvent {
+            stop_reason: stop_reason.to_owned(),
+            usage: Usage {
+                output_tokens,
+                ..Usage::default()
+            },
+            ..StreamEvent::of(se::MESSAGE_DELTA)
+        }
+    }
+
+    pub(crate) fn tool_start(index: i64, id: &str, name: &str) -> StreamEvent {
+        StreamEvent {
+            tool_index: index,
+            tool_id: id.to_owned(),
+            tool_name: name.to_owned(),
+            ..StreamEvent::of(se::TOOL_USE_START)
+        }
+    }
+
+    pub(crate) fn tool_input(index: i64, json: &str) -> StreamEvent {
+        StreamEvent {
+            tool_index: index,
+            ..StreamEvent::text(se::TOOL_INPUT_JSON, json)
+        }
+    }
+
+    pub(crate) fn fail(msg: &str) -> Result<StreamEvent, Error> {
+        Err(Box::<dyn std::error::Error + Send + Sync>::from(
+            msg.to_owned(),
+        ))
+    }
+
+    pub(crate) fn stream_of(items: Vec<Result<StreamEvent, Error>>) -> BoxStream<StreamEvent> {
+        futures::stream::iter(items).boxed()
+    }
+
+    pub(crate) fn ok_stream(events: Vec<StreamEvent>) -> BoxStream<StreamEvent> {
+        stream_of(events.into_iter().map(Ok).collect())
+    }
+
+    /// Collects a finished SSE body and splits it into frames (comments are skipped).
+    pub(crate) async fn frames(body: Body) -> Vec<Frame> {
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.ends_with("\n\n"), "unterminated SSE body: {text:?}");
+        text.split("\n\n")
+            .filter(|chunk| !chunk.is_empty() && !chunk.starts_with(':'))
+            .map(|chunk| {
+                let mut event = None;
+                let mut data = String::new();
+                for line in chunk.lines() {
+                    if let Some(e) = line.strip_prefix("event: ") {
+                        event = Some(e.to_owned());
+                    } else if let Some(d) = line.strip_prefix("data: ") {
+                        d.clone_into(&mut data);
+                    } else {
+                        panic!("unexpected SSE line {line:?}");
+                    }
+                }
+                Frame { event, data }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use noruma_llm::context::{Ctx, CtxError};
+
+    use super::*;
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn decode_data_uri_valid() {
+        assert_eq!(
+            decode_data_uri("data:image/png;base64,AAAA"),
+            Some(("image/png".to_owned(), "AAAA".to_owned()))
+        );
+        assert_eq!(
+            decode_data_uri("data: image/png ;base64, AAAA "),
+            Some(("image/png".to_owned(), "AAAA".to_owned()))
+        );
+    }
+
+    #[test]
+    fn decode_data_uri_rejects_malformed() {
+        for uri in [
+            "http://x",
+            "data:image/png,AAAA",
+            "data:;base64,AAAA",
+            "data:image/png;base64,  ",
+            "data:image/png;base64",
+        ] {
+            assert_eq!(decode_data_uri(uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn image_source_from_url_data_vs_url() {
+        assert_eq!(
+            image_source_from_url("data:image/png;base64,AAAA"),
+            Some(json!({"type":"base64","media_type":"image/png","data":"AAAA"}))
+        );
+        assert_eq!(
+            image_source_from_url(" https://x/a.png "),
+            Some(json!({"type":"url","url":"https://x/a.png"}))
+        );
+        assert_eq!(image_source_from_url(""), None);
+        assert_eq!(image_source_from_url("   "), None);
+        assert_eq!(
+            image_source_from_url("data:image/png,AAAA"),
+            Some(json!({"type":"url","url":"data:image/png,AAAA"}))
+        );
+    }
+
+    #[test]
+    fn wire_call_id_strips_item_suffix() {
+        assert_eq!(wire_call_id("call_1|fc_9"), "call_1");
+        assert_eq!(wire_call_id("call_1"), "call_1");
+        assert_eq!(wire_call_id("|x"), "");
+        assert_eq!(wire_call_id("a|b|c"), "a");
+    }
+
+    #[test]
+    fn passthrough_headers_allowlist() {
+        let mut h = HeaderMap::new();
+        h.append("anthropic-beta", HeaderValue::from_static("b1"));
+        h.append(
+            HeaderName::from_bytes(b"X-Stainless-Lang").unwrap(),
+            HeaderValue::from_static("rs"),
+        );
+        h.append("openai-project", HeaderValue::from_static("p"));
+        h.append("authorization", HeaderValue::from_static("x"));
+        h.append("x-api-key", HeaderValue::from_static("k"));
+        h.append("anthropic-version", HeaderValue::from_static(""));
+        h.append("anthropic-beta", HeaderValue::from_static("b2"));
+
+        let out = capture_passthrough_headers(&h);
+        let betas: Vec<_> = out.get_all("anthropic-beta").iter().collect();
+        assert_eq!(betas, ["b1", "b2"]);
+        assert_eq!(out.get("x-stainless-lang").unwrap(), "rs");
+        assert_eq!(out.get("openai-project").unwrap(), "p");
+        assert!(out.get("authorization").is_none());
+        assert!(out.get("x-api-key").is_none());
+        assert!(out.get("anthropic-version").is_none());
+        assert_eq!(out.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn openai_error_response_envelope() {
+        let resp = openai_error_response(429, "rate_limit_error", "slow down");
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert_eq!(
+            body_json(resp).await,
+            json!({"error":{"message":"slow down","type":"rate_limit_error"}})
+        );
+
+        let resp = openai_error_response(9999, "t", "m");
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn stream_drop_guard_cancels_on_drop() {
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        assert_eq!(ctx.err(), None);
+        drop(StreamDropGuard::new(cancel, None));
+        assert_eq!(ctx.err(), Some(CtxError::Canceled));
+    }
+}

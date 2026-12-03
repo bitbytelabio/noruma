@@ -297,3 +297,169 @@ pub fn new_execute_extra_tool(reg: Weak<Registry>, unlock: Option<Arc<UnlockSet>
         raw_input: false,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use noruma_llm::context::Ctx;
+
+    use super::*;
+
+    fn raw(s: &str) -> Box<RawValue> {
+        RawValue::from_string(s.to_owned()).unwrap()
+    }
+
+    /// Tool whose result echoes the raw input it received.
+    fn tool(name: &str, desc: &str, schema: Option<super::super::schema::Schema>) -> Tool {
+        build(Spec {
+            name: name.into(),
+            description: desc.into(),
+            prompt: String::new(),
+            schema,
+            read_only: None,
+            concurrent: None,
+            permissions: None,
+            run: run_fn(|_, input, _| {
+                let got = input.get().to_owned();
+                Box::pin(async move { Ok(text(got)) })
+            }),
+            raw_input: false,
+        })
+    }
+
+    fn registry() -> Arc<Registry> {
+        let needs_q = map([("type", s("object")), ("required", any_strings(&["q"]))]);
+        Arc::new(Registry::new([
+            tool("mcp__srv__echo", "Echo text back", None),
+            tool("mcp__srv__ping", "Check the server", None),
+            tool("Other", "Not deferred", None),
+            tool("Strict", "Needs q", Some(needs_q)),
+        ]))
+    }
+
+    fn deferred() -> Vec<String> {
+        vec!["mcp__srv__ping".into(), "mcp__srv__echo".into()]
+    }
+
+    async fn call(t: &Tool, input: &str) -> ToolResult {
+        t.call(&Ctx::background(), &raw(input), None).await.unwrap()
+    }
+
+    #[test]
+    fn unlock_set_dedups_sorted() {
+        let u = UnlockSet::new(&["b", "a"]);
+        u.add(&["a", "c"]);
+        assert_eq!(u.list(), vec!["a", "b", "c"]);
+        assert!(u.has("c"));
+        assert!(!u.has("z"));
+    }
+
+    #[test]
+    fn render_block() {
+        assert_eq!(render_deferred_tools_block(&[] as &[&str]), "");
+        let b = render_deferred_tools_block(&["zeta", "alpha"]);
+        assert!(
+            b.starts_with(
+                "<available-deferred-tools>\nalpha\nzeta\n</available-deferred-tools>\nIMPORTANT:"
+            ),
+            "{b}"
+        );
+        assert!(b.contains(SEARCH_EXTRA_TOOLS_NAME));
+        assert!(b.contains(EXECUTE_EXTRA_TOOL_NAME));
+    }
+
+    #[tokio::test]
+    async fn search_select_resolves_suffix_and_dedups() {
+        let reg = registry();
+        let t = new_search_extra_tools(Arc::downgrade(&reg), &deferred());
+
+        let r = call(&t, r#"{"query":"select:echo"}"#).await;
+        assert!(!r.is_error);
+        let out = r.flatten();
+        assert!(out.starts_with("Found 1 deferred tool(s)."), "{out}");
+        assert!(out.contains("## mcp__srv__echo"));
+        assert!(!out.contains("mcp__srv__ping"));
+
+        let out = call(&t, r#"{"query":"select:echo,mcp__srv__echo"}"#)
+            .await
+            .flatten();
+        assert!(out.starts_with("Found 1 deferred tool(s)."), "{out}");
+
+        let r = call(&t, r#"{"query":"select:Other"}"#).await;
+        assert!(!r.is_error);
+        assert_eq!(
+            r.flatten(),
+            "No matching deferred tools for query: select:Other"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_keywords_and_empty() {
+        let reg = registry();
+        let t = new_search_extra_tools(Arc::downgrade(&reg), &deferred());
+
+        let out = call(&t, r#"{"query":"srv PING"}"#).await.flatten();
+        assert!(out.starts_with("Found 1 deferred tool(s)."), "{out}");
+        assert!(out.contains("## mcp__srv__ping"));
+        assert!(!out.contains("mcp__srv__echo"));
+
+        for input in [r#"{"query":"  "}"#, "{}"] {
+            let r = call(&t, input).await;
+            assert!(r.is_error);
+            assert_eq!(r.flatten(), "Error: query is required");
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_error_order() {
+        let reg = registry();
+        let unlock = UnlockSet::new(&["Strict"]);
+        let t = new_execute_extra_tool(Arc::downgrade(&reg), Some(unlock));
+
+        let cases = [
+            (r#"{"tool_name":""}"#, "Error: tool_name is required"),
+            (r#"{"tool_name":"nope"}"#, "Error: unknown tool nope"),
+            (
+                r#"{"tool_name":"Other"}"#,
+                "Error: tool Other is not unlocked in this session — load the skill that provides it first.",
+            ),
+            (
+                r#"{"tool_name":"Strict","params":{}}"#,
+                "Error: invalid params for Strict: input: missing required property \"q\"",
+            ),
+        ];
+        for (input, want) in cases {
+            let r = call(&t, input).await;
+            assert!(r.is_error, "{input}");
+            assert_eq!(r.flatten(), want, "{input}");
+        }
+
+        let r = call(&t, r#"{"tool_name":5}"#).await;
+        assert!(r.is_error);
+        assert!(r.flatten().starts_with("Error: "));
+    }
+
+    #[tokio::test]
+    async fn execute_forwards_params() {
+        let reg = registry();
+        let unlock = UnlockSet::new(&["Strict", "Other"]);
+        let t = new_execute_extra_tool(Arc::downgrade(&reg), Some(unlock));
+
+        let r = call(&t, r#"{"tool_name":"Strict","params":{"q":"x"}}"#).await;
+        assert!(!r.is_error);
+        assert_eq!(r.flatten(), r#"{"q":"x"}"#);
+
+        for input in [
+            r#"{"tool_name":"Other"}"#,
+            r#"{"tool_name":"Other","params":null}"#,
+        ] {
+            let r = call(&t, input).await;
+            assert!(!r.is_error, "{input}");
+            assert_eq!(r.flatten(), "{}", "{input}");
+        }
+
+        // Without an unlock set every registered tool is callable.
+        let open = new_execute_extra_tool(Arc::downgrade(&reg), None);
+        let r = call(&open, r#"{"tool_name":"Other","params":{"a":1}}"#).await;
+        assert_eq!(r.flatten(), r#"{"a":1}"#);
+    }
+}

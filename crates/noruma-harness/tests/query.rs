@@ -597,3 +597,285 @@ async fn held_stop_ends_with_timeout_at_the_deadline() {
     assert_eq!(terminal(&evs).reason.as_ref(), "timeout");
     mgr.cleanup();
 }
+
+// ---- Streaming tool executor: concurrency, FIFO exclusivity, ordering, interrupts. ----
+
+const BOUND: Duration = Duration::from_secs(10);
+
+fn exec_tool(
+    name: &str,
+    safe: bool,
+    run: impl for<'a> Fn(&'a Ctx, Option<&'a ToolContext>) -> BoxFuture<'a, Result<ToolResult, Error>>
+    + Send
+    + Sync
+    + 'static,
+) -> tool::Tool {
+    tool::build(Spec {
+        name: name.into(),
+        description: String::new(),
+        prompt: String::new(),
+        schema: object_schema(),
+        read_only: None,
+        concurrent: Some(Arc::new(move |_: &RawValue| safe)),
+        permissions: None,
+        run: run_fn(move |ctx, _, tc| run(ctx, tc)),
+        raw_input: false,
+    })
+}
+
+/// One model turn calling `tools` as `(id, name)` in order, then a final text turn.
+fn multi_tool_model(calls: &[(&str, &str)]) -> CallModelFn {
+    let mut first = Vec::new();
+    for (id, name) in calls {
+        first.push(tool_start(id, name));
+        first.push(ev(se::TOOL_INPUT_JSON, "{}"));
+    }
+    first.push(stop("tool_use", 0));
+    scripted(
+        vec![first, vec![ev(se::TEXT_DELTA, "done"), stop("end_turn", 0)]],
+        Arc::new(AtomicUsize::new(0)),
+    )
+}
+
+fn tool_input(tools: Vec<tool::Tool>, max_concurrency: i64) -> QueryInput {
+    QueryInput {
+        messages: vec![user_text("go")],
+        tools: Some(Arc::new(Registry::new(tools))),
+        permission_mode: permission::mode::BYPASS.into(),
+        max_concurrency,
+        ..QueryInput::default()
+    }
+}
+
+async fn run_bounded(ctx: &Ctx, input: QueryInput, model: CallModelFn) -> Vec<Event> {
+    let deps = QueryDeps {
+        call_model: Some(model),
+        ..QueryDeps::default()
+    };
+    let fut = async {
+        let mut out = Vec::new();
+        let mut stream = query(ctx, input, deps);
+        while let Some(item) = stream.next().await {
+            out.push(item.unwrap_or_default());
+        }
+        out
+    };
+    tokio::time::timeout(BOUND, fut)
+        .await
+        .expect("query must finish within the bound")
+}
+
+fn result_ids(evs: &[Event]) -> Vec<String> {
+    evs.iter()
+        .filter_map(|e| e.tool_result.as_ref())
+        .map(|b| b.tool_use_id.clone())
+        .collect()
+}
+
+fn terminal_result_ids(t: &Terminal) -> Vec<String> {
+    t.messages
+        .iter()
+        .flat_map(|m| m.blocks().iter())
+        .filter(|b| b.r#type == noruma_llm::types::BLOCK_TOOL_RESULT)
+        .map(|b| b.tool_use_id.clone())
+        .collect()
+}
+
+/// Tracks the number of tools running at once and its high-water mark.
+#[derive(Default)]
+struct Gauge {
+    now: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl Gauge {
+    fn enter(&self) {
+        let n = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(n, Ordering::SeqCst);
+    }
+    fn leave(&self) {
+        self.now.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_safe_tools_overlap() {
+    let gauge = Arc::new(Gauge::default());
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let mk = |name: &str| {
+        let (g, b) = (Arc::clone(&gauge), Arc::clone(&barrier));
+        exec_tool(name, true, move |_, _| {
+            let (g, b) = (Arc::clone(&g), Arc::clone(&b));
+            Box::pin(async move {
+                g.enter();
+                // Bounded rendezvous: a serialized executor times out here instead of hanging.
+                let _ = tokio::time::timeout(BOUND, b.wait()).await;
+                g.leave();
+                Ok(text("ok"))
+            })
+        })
+    };
+    let evs = run_bounded(
+        &Ctx::background(),
+        tool_input(vec![mk("A"), mk("B")], 0),
+        multi_tool_model(&[("c1", "A"), ("c2", "B")]),
+    )
+    .await;
+    assert_eq!(terminal(&evs).reason, REASON_COMPLETED);
+    assert_eq!(gauge.peak.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsafe_tool_waits_for_earlier_and_blocks_later() {
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mk = |name: &'static str, safe: bool| {
+        let log = Arc::clone(&log);
+        exec_tool(name, safe, move |_, _| {
+            let log = Arc::clone(&log);
+            Box::pin(async move {
+                log.lock().unwrap().push(format!("{name} start"));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                log.lock().unwrap().push(format!("{name} end"));
+                Ok(text(name))
+            })
+        })
+    };
+    let evs = run_bounded(
+        &Ctx::background(),
+        tool_input(vec![mk("A", true), mk("B", false), mk("C", true)], 0),
+        multi_tool_model(&[("c1", "A"), ("c2", "B"), ("c3", "C")]),
+    )
+    .await;
+    assert_eq!(terminal(&evs).reason, REASON_COMPLETED);
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["A start", "A end", "B start", "B end", "C start", "C end"]
+    );
+    assert_eq!(result_ids(&evs), ["c1", "c2", "c3"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn results_are_recorded_in_call_order_even_if_later_finishes_first() {
+    let second_done = Arc::new(Notify::new());
+    let slow = {
+        let done = Arc::clone(&second_done);
+        exec_tool("Slow", true, move |_, _| {
+            let done = Arc::clone(&done);
+            Box::pin(async move {
+                let _ = tokio::time::timeout(BOUND, done.notified()).await;
+                Ok(text("slow"))
+            })
+        })
+    };
+    let fast = {
+        let done = Arc::clone(&second_done);
+        exec_tool("Fast", true, move |_, _| {
+            let done = Arc::clone(&done);
+            Box::pin(async move {
+                done.notify_one();
+                Ok(text("fast"))
+            })
+        })
+    };
+    let evs = run_bounded(
+        &Ctx::background(),
+        tool_input(vec![slow, fast], 0),
+        multi_tool_model(&[("c1", "Slow"), ("c2", "Fast")]),
+    )
+    .await;
+    let t = terminal(&evs);
+    assert_eq!(t.reason, REASON_COMPLETED);
+    assert_eq!(terminal_result_ids(t), ["c1", "c2"]);
+    let mut streamed = result_ids(&evs);
+    streamed.sort();
+    assert_eq!(
+        streamed,
+        ["c1", "c2"],
+        "every result is streamed exactly once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn max_concurrency_one_serializes_safe_tools() {
+    let gauge = Arc::new(Gauge::default());
+    let mk = |name: &str| {
+        let g = Arc::clone(&gauge);
+        exec_tool(name, true, move |_, _| {
+            let g = Arc::clone(&g);
+            Box::pin(async move {
+                g.enter();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                g.leave();
+                Ok(text("ok"))
+            })
+        })
+    };
+    let evs = run_bounded(
+        &Ctx::background(),
+        tool_input(vec![mk("A"), mk("B"), mk("C")], 1),
+        multi_tool_model(&[("c1", "A"), ("c2", "B"), ("c3", "C")]),
+    )
+    .await;
+    assert_eq!(terminal(&evs).reason, REASON_COMPLETED);
+    assert_eq!(gauge.peak.load(Ordering::SeqCst), 1);
+    assert_eq!(terminal_result_ids(terminal(&evs)), ["c1", "c2", "c3"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_mid_tools_yields_interrupted_results() {
+    let (ctx, cancel) = Ctx::background().with_cancel();
+    let blocker = exec_tool("Block", true, move |_, _| {
+        let cancel = cancel.clone();
+        Box::pin(async move {
+            cancel.cancel();
+            // Never finishes on its own; the executor must synthesize its result.
+            futures::future::pending::<()>().await;
+            Ok(text("unreachable"))
+        })
+    });
+    let queued = exec_tool("Mut", false, |_, _| Box::pin(async { Ok(text("ran")) }));
+    let evs = run_bounded(
+        &ctx,
+        tool_input(vec![blocker, queued], 0),
+        multi_tool_model(&[("c1", "Block"), ("c2", "Mut")]),
+    )
+    .await;
+    assert_eq!(
+        terminal(&evs).reason,
+        noruma_harness::event::REASON_ABORTED_TOOLS
+    );
+    let results: Vec<&noruma_llm::types::ContentBlock> =
+        evs.iter().filter_map(|e| e.tool_result.as_ref()).collect();
+    assert_eq!(results.len(), 2);
+    for r in results {
+        assert!(r.is_error, "{}", r.tool_use_id);
+        assert_eq!(r.content[0].text, "tool execution interrupted");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_emit_surfaces_as_progress_event() {
+    let t = exec_tool("Prog", false, |_, tc| {
+        Box::pin(async move {
+            tool::progress(tc, "working");
+            Ok(text("ok"))
+        })
+    });
+    let evs = run_bounded(
+        &Ctx::background(),
+        tool_input(vec![t], 0),
+        multi_tool_model(&[("c1", "Prog")]),
+    )
+    .await;
+    let kinds: Vec<&str> = evs.iter().map(|e| e.kind.as_ref()).collect();
+    let prog = kinds
+        .iter()
+        .position(|k| *k == noruma_harness::event::KIND_PROGRESS)
+        .expect("progress event");
+    let res = kinds
+        .iter()
+        .position(|k| *k == KIND_TOOL_RESULT)
+        .expect("tool result");
+    assert!(prog < res, "{kinds:?}");
+    assert_eq!(evs[prog].text, "working");
+}

@@ -613,3 +613,122 @@ pub(crate) fn round_half_up(f: f64) -> i64 {
 pub(crate) fn rune_len(s: &str) -> i64 {
     s.chars().count() as i64
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_default_is_clean() {
+        assert_eq!(validate_config(&default_config(200_000)), None);
+    }
+
+    #[test]
+    fn validate_zero_config_lists_each_rule() {
+        let w = validate_config(&Config::default()).expect("warnings");
+        assert_eq!(w.len(), 7, "{w:?}");
+        assert_eq!(w[0], "ModelContextLimit must be positive, got 0");
+        for want in [
+            "Truncate.Threshold must be in (0, 1], got 0",
+            "Tiers.Tier2Trigger must be >= 1, got 0",
+            "Tiers.Tier3Trigger (0) must exceed Tier2Trigger (0)",
+            "Tiers.MaxTier must be 2 or 3, got 0 — the tier rule prompts only cover up to 3",
+            "Compress.MinSummaryLength (0) must be below MaxSummaryLength (0)",
+            "MaxCompressAttempts must be >= 1, got 0",
+        ] {
+            assert!(w.iter().any(|s| s == want), "missing {want:?} in {w:?}");
+        }
+    }
+
+    #[test]
+    fn validate_ordering_rules() {
+        let mut c = default_config(200_000);
+        c.nudge.min_context_limit_pct = 0.8;
+        assert_eq!(
+            validate_config(&c).unwrap(),
+            vec!["Nudge.MinContextLimitPct (0.8) must not exceed MaxContextLimitPct (0.75)"]
+        );
+
+        let mut c = default_config(200_000);
+        c.tiers.max_tier = 4;
+        let w = validate_config(&c).unwrap();
+        assert_eq!(w.len(), 1);
+        assert!(w[0].starts_with("Tiers.MaxTier must be 2 or 3, got 4 — "));
+
+        let mut c = default_config(200_000);
+        c.nudge.min_pressure_benefit_tokens = Some(-1);
+        assert_eq!(
+            validate_config(&c).unwrap(),
+            vec!["Nudge.MinPressureBenefitTokens must be >= 0, got -1"]
+        );
+
+        let mut c = default_config(200_000);
+        c.compress.min_summary_length = 100;
+        c.compress.max_summary_length = 100;
+        assert_eq!(
+            validate_config(&c).unwrap(),
+            vec!["Compress.MinSummaryLength (100) must be below MaxSummaryLength (100)"]
+        );
+
+        let mut c = default_config(200_000);
+        c.nudge.max_context_limit_pct = 0.96;
+        assert_eq!(
+            validate_config(&c).unwrap(),
+            vec!["Nudge.MaxContextLimitPct (0.96) must not exceed EmergencyThresholdPct (0.95)"]
+        );
+    }
+
+    #[test]
+    fn min_pressure_benefit_floor() {
+        assert_eq!(default_config(200_000).min_pressure_benefit(), 5000);
+        assert_eq!(default_config(1_000_000).min_pressure_benefit(), 10_000);
+        let mut c = default_config(1_000_000);
+        c.nudge.min_pressure_benefit_tokens = Some(0);
+        assert_eq!(c.min_pressure_benefit(), 0);
+    }
+
+    #[test]
+    fn state_serde_pascal_case_round_trip() {
+        let mut st = CompressionState::default();
+        st.nudge.last_shown_by_tier.insert(2, 100);
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(json.contains("\"Blocks\":null"), "{json}");
+        assert!(json.contains("\"LastShownByTier\":{\"2\":100}"), "{json}");
+        let back: CompressionState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, st);
+
+        st.blocks = Some(vec![CompressionBlock {
+            block_id: "b1".into(),
+            direct_message_ids: Some(vec![]),
+            ..CompressionBlock::default()
+        }]);
+        let json = serde_json::to_string(&st).unwrap();
+        assert!(json.contains("\"DirectMessageIDs\":[]"), "{json}");
+        assert!(json.contains("\"EffectiveMessageIDs\":null"), "{json}");
+        let back: CompressionState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, st);
+
+        let empty: CompressionState = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, CompressionState::default());
+    }
+
+    #[test]
+    fn initial_state() {
+        let st = create_initial_state("s", "/a");
+        assert_eq!(st.next_block_id, 1);
+        assert_eq!(st.blocks, None);
+        assert_eq!(st.session_id, "s");
+        assert_eq!(st.archive_root, "/a");
+    }
+
+    #[test]
+    fn numeric_and_slice_helpers() {
+        assert_eq!(round_half_up(2.5), 3);
+        assert_eq!(round_half_up(-2.5), -3);
+        assert_eq!(round_half_up(2.49), 2);
+        assert_eq!(rune_len("é日"), 2);
+        assert_eq!(copy_slice::<i32>(&None), None);
+        assert_eq!(copy_slice::<i32>(&Some(vec![])), None);
+        assert_eq!(copy_slice(&Some(vec![1, 2])), Some(vec![1, 2]));
+    }
+}

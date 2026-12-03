@@ -266,3 +266,66 @@ pub fn enable_with_session(
     opts.dynamic_boundary = (opts.system_prompt.len() + opts.append_system_prompt.len()) as i64;
     Ok(sess)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn diag(kind: &str) -> CompressParseDiagnostics {
+        CompressParseDiagnostics {
+            kind: kind.into(),
+            ..CompressParseDiagnostics::default()
+        }
+    }
+
+    #[test]
+    fn format_parse_error_heads_per_kind() {
+        let shape = r#"Expected shape: { "content": [{ "startId": "m00012", "endId": "m00045", "summary": "..." }] }"#;
+        for (kind, head) in [
+            (PARSE_EMPTY_INPUT, "Compress received no arguments."),
+            (
+                PARSE_MISSING_CONTENT,
+                "Compress arguments have no `content` field.",
+            ),
+            (
+                PARSE_CONTENT_NOT_LIST,
+                "Compress `content` is neither an array of ranges nor a JSON-encoded one.",
+            ),
+            (
+                PARSE_NO_VALID_RANGES,
+                "No usable ranges: every entry was missing startId, endId or summary.",
+            ),
+            (
+                PARSE_TRUNCATED,
+                "The arguments were cut off mid-object and could not be salvaged.",
+            ),
+            (
+                "malformed-json",
+                "Compress arguments could not be parsed as JSON.",
+            ),
+        ] {
+            assert_eq!(format_parse_error(&diag(kind)), format!("{head} {shape}"));
+        }
+    }
+
+    #[test]
+    fn format_parse_error_dropped_entries_and_prefix() {
+        let one = CompressParseDiagnostics {
+            invalid_items: 1,
+            invalid_reasons: Some(vec!["missing endId".into()]),
+            ..diag(PARSE_NO_VALID_RANGES)
+        };
+        assert!(format_parse_error(&one).ends_with("\n1 entry was dropped: missing endId"));
+        let two = CompressParseDiagnostics {
+            invalid_items: 2,
+            invalid_reasons: Some(vec!["a".into(), "b".into()]),
+            raw_prefix: "{\"content\"".into(),
+            ..diag(PARSE_NO_VALID_RANGES)
+        };
+        assert!(
+            format_parse_error(&two).ends_with(
+                "\n2 entries were dropped: a; b\nReceived (first 10 chars): {\"content\""
+            )
+        );
+    }
+}

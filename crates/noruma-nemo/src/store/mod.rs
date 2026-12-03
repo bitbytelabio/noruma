@@ -724,3 +724,18 @@ impl NemoStore {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_helpers_fall_back() {
+        assert_eq!(parse_json_or_empty("not json"), serde_json::json!({}));
+        assert_eq!(parse_json_or_empty("[1]"), serde_json::json!([1]));
+        assert!(parse_string_vec("garbage").is_empty());
+        assert_eq!(parse_string_vec(r#"["a"]"#), vec!["a".to_owned()]);
+        assert!(parse_f32_vec(r#"["x"]"#).is_empty());
+        assert_eq!(parse_f32_vec("[1.5,2]"), vec![1.5f32, 2.0]);
+    }
+}

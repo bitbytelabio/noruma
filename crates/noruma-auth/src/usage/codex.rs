@@ -564,3 +564,255 @@ pub(crate) fn header_report_metadata() -> Map<String, Value> {
     m.insert("source".to_owned(), json!("ratelimit-headers"));
     m
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_700_000_000_000;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> http::HeaderMap {
+        let mut h = http::HeaderMap::new();
+        for (name, value) in pairs {
+            h.insert(*name, value.parse().unwrap());
+        }
+        h
+    }
+
+    fn cap(spend: Value) -> Option<ParsedSpendCap> {
+        parse_spend_cap(&json!({"spend_control": spend}), NOW)
+    }
+
+    fn cap_fraction(ind: Value) -> Option<f64> {
+        cap(json!({"individual_limit": ind})).and_then(|c| c.used_fraction)
+    }
+
+    #[test]
+    fn resolve_reset_units_and_fallbacks() {
+        assert_eq!(
+            resolve_reset(Some(1_700_000_000), None, NOW),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(
+            resolve_reset(Some(1_700_000_000_001), None, NOW),
+            Some(1_700_000_000_001)
+        );
+        assert_eq!(resolve_reset(Some(0), Some(5), NOW), Some(NOW + 5000));
+        assert_eq!(resolve_reset(None, Some(-1), NOW), None);
+        assert_eq!(resolve_reset(None, None, NOW), None);
+    }
+
+    #[test]
+    fn number_accepts_numeric_strings() {
+        assert_eq!(number(Some(&json!("12.5"))), Some(12.5));
+        assert_eq!(number(Some(&json!(" 3 "))), Some(3.0));
+        assert_eq!(number(Some(&json!(7))), Some(7.0));
+        assert_eq!(number(Some(&json!("x"))), None);
+        assert_eq!(number(Some(&json!(true))), None);
+        assert_eq!(number(Some(&Value::Null)), None);
+        assert_eq!(number(None), None);
+    }
+
+    #[test]
+    fn additional_slug_rules() {
+        assert_eq!(additional_slug(Some("GPT-5.3-Codex-Spark"), None), "spark");
+        assert_eq!(additional_slug(None, Some("codex_bengalfox")), "spark");
+        assert_eq!(additional_slug(Some("Foo Bar"), Some("codex_baz")), "baz");
+        assert_eq!(
+            additional_slug(None, Some("codex-other_thing")),
+            "other-thing"
+        );
+        assert_eq!(additional_slug(None, None), "extra");
+        assert_eq!(additional_slug(None, Some("___")), "extra");
+    }
+
+    #[test]
+    fn display_name() {
+        assert_eq!(additional_display_name("spark", Some("whatever")), "Spark");
+        assert_eq!(additional_display_name("baz", Some("   ")), "baz");
+        assert_eq!(additional_display_name("baz", None), "baz");
+        assert_eq!(
+            additional_display_name("baz", Some("  Baz Limit ")),
+            "Baz Limit"
+        );
+    }
+
+    #[test]
+    fn spend_cap_fraction_precedence() {
+        assert_eq!(
+            cap_fraction(json!({"used": 5, "limit": 10, "used_percent": 90})),
+            Some(0.5)
+        );
+        assert_eq!(
+            cap_fraction(json!({"used": 5, "limit": 0, "used_percent": 90})),
+            Some(0.9)
+        );
+        assert_eq!(cap_fraction(json!({"remaining": 0})), Some(1.0));
+        assert_eq!(cap_fraction(json!({"remaining": 5})), None);
+        assert!(cap(json!({"individual_limit": {"remaining": 5}})).is_some());
+        assert_eq!(cap_fraction(json!({"used": "2", "limit": "8"})), Some(0.25));
+        assert_eq!(cap_fraction(json!({"used": 20, "limit": 10})), Some(1.0));
+        assert!(cap(json!({"individual_limit": {}})).is_none());
+        assert!(cap(json!({"reached": true})).is_none());
+    }
+
+    #[test]
+    fn credit_overage_gates() {
+        let credits = json!({"credits": {"has_credits": true}});
+        assert!(has_plan_credit_overage(&credits, Some(true), None));
+        assert!(!has_plan_credit_overage(&credits, Some(false), None));
+        assert!(!has_plan_credit_overage(&credits, None, None));
+        assert!(has_plan_credit_overage(
+            &json!({"credits": {"unlimited": true}}),
+            Some(true),
+            None
+        ));
+        assert!(!has_plan_credit_overage(
+            &json!({"credits": {"unlimited": false, "has_credits": false}}),
+            Some(true),
+            None
+        ));
+        assert!(!has_plan_credit_overage(&json!({}), Some(true), None));
+        assert!(!has_plan_credit_overage(
+            &json!({"credits": {"has_credits": true, "overage_limit_reached": true}}),
+            Some(true),
+            None
+        ));
+        assert!(!has_plan_credit_overage(
+            &json!({"credits": {"has_credits": true}, "spend_control": {"reached": true}}),
+            Some(true),
+            None
+        ));
+
+        let spent_unknown = ParsedSpendCap {
+            used_fraction: Some(1.0),
+            reached: None,
+            resets_at_ms: None,
+        };
+        assert!(!has_plan_credit_overage(
+            &credits,
+            Some(true),
+            Some(&spent_unknown)
+        ));
+        let spent_not_reached = ParsedSpendCap {
+            used_fraction: Some(1.0),
+            reached: Some(false),
+            resets_at_ms: None,
+        };
+        assert!(has_plan_credit_overage(
+            &credits,
+            Some(true),
+            Some(&spent_not_reached)
+        ));
+    }
+
+    #[test]
+    fn parse_body_edges() {
+        assert!(parse_body(&json!({}), NOW).is_none());
+        assert!(parse_body(&json!({"rate_limit": {}}), NOW).is_none());
+
+        let r = parse_body(
+            &json!({"rate_limit": {"allowed": true, "limit_reached": false}}),
+            NOW,
+        )
+        .unwrap();
+        assert!(r.limits.is_empty());
+        assert_eq!(
+            r.metadata["meterStates"]["chat"],
+            json!({"allowed": true, "limitReached": false})
+        );
+
+        let r = parse_body(
+            &json!({"spend_control": {"reached": true, "individual_limit": {"used": 5, "limit": 10}}}),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(r.metadata["allowed"], json!(false));
+        assert_eq!(r.metadata["limitReached"], json!(true));
+        assert_eq!(
+            r.limit(ID_SPEND_CAP).unwrap().status,
+            LimitStatus::Exhausted
+        );
+
+        let r = parse_body(
+            &json!({"rate_limit": {
+                "allowed": true,
+                "limit_reached": false,
+                "primary_window": null,
+                "secondary_window": {"window_minutes": 300},
+            }}),
+            NOW,
+        )
+        .unwrap();
+        assert!(r.limits.is_empty());
+
+        let r = parse_body(
+            &json!({"rate_limit": {
+                "primary_window": {"usedFraction": 0.5, "window_minutes": 300},
+                "secondary_window": {"used_percent": 250},
+            }}),
+            NOW,
+        )
+        .unwrap();
+        let p = r.limit(ID_PRIMARY).unwrap();
+        assert_eq!(p.used_fraction, Some(0.5));
+        assert_eq!(p.window_ms, Some(18_000_000));
+        assert_eq!(p.scope.window_id, "5h");
+        assert_eq!(r.limit(ID_SECONDARY).unwrap().used_fraction, Some(1.0));
+
+        let r = parse_body(
+            &json!({"additional_rate_limits": [
+                5,
+                {"limit_name": "no rate limit"},
+                {
+                    "limit_name": "Foo Limit",
+                    "metered_feature": "codex_foo",
+                    "rate_limit": {"primary_window": {"used_percent": 10, "window_minutes": 300}},
+                },
+            ]}),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(r.limits.len(), 1);
+        let l = &r.limits[0];
+        assert_eq!(l.id, "openai-codex:foo:primary");
+        assert_eq!(l.label, "5h (Foo Limit)");
+        assert_eq!(l.scope.tier.as_deref(), Some("foo"));
+    }
+
+    #[test]
+    fn codex_headers_status_and_fallbacks() {
+        const P: &str = "x-codex-primary-used-percent";
+        const W: &str = "x-codex-primary-window-minutes";
+        const R: &str = "x-codex-primary-reset-at";
+        let full = headers(&[(P, "100")]);
+        for (status, expected) in [
+            (Some(429), LimitStatus::Exhausted),
+            (None, LimitStatus::Exhausted),
+            (Some(200), LimitStatus::Warning),
+            (Some(299), LimitStatus::Warning),
+            (Some(300), LimitStatus::Exhausted),
+        ] {
+            assert_eq!(
+                ingest_headers(&full, status).unwrap()[0].status,
+                expected,
+                "{status:?}"
+            );
+        }
+
+        let l = &ingest_headers(&headers(&[(P, "10")]), None).unwrap()[0];
+        assert_eq!(l.label, "primary");
+        assert_eq!(l.window_ms, None);
+
+        let l = &ingest_headers(&headers(&[(P, "10"), (W, "300"), (R, "1700000000")]), None)
+            .unwrap()[0];
+        assert_eq!(l.label, "5h");
+        assert_eq!(l.resets_at_ms, Some(1_700_000_000_000));
+        let l = &ingest_headers(&headers(&[(P, "10"), (R, "1700000000123")]), None).unwrap()[0];
+        assert_eq!(l.resets_at_ms, Some(1_700_000_000_123));
+
+        assert!(ingest_headers(&headers(&[(P, "NaN")]), None).is_none());
+        assert!(ingest_headers(&headers(&[(P, "garbage")]), None).is_none());
+        assert!(ingest_headers(&http::HeaderMap::new(), None).is_none());
+    }
+}

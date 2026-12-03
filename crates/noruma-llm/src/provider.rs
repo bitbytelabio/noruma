@@ -332,4 +332,47 @@ mod tests {
         );
         assert!(e("localhost").is_some());
     }
+
+    #[test]
+    fn join_system_trims_and_joins() {
+        let segs: Vec<String> = ["  a ", "", "  ", "b"].map(String::from).into();
+        assert_eq!(join_system(&segs), "a\n\nb");
+        assert_eq!(join_system(&[]), "");
+    }
+
+    #[test]
+    fn unknown_format_error() {
+        let err = new_provider(Config {
+            format: "bogus".into(),
+            ..Default::default()
+        })
+        .err()
+        .map(|e| e.to_string());
+        assert_eq!(
+            err.as_deref(),
+            Some(
+                "llm: unknown format \"bogus\" (use anthropic, openai, openai-responses, or openai-codex)"
+            )
+        );
+    }
+
+    #[test]
+    fn zero_interval_falls_back_to_ladder() {
+        let c = Config {
+            retry_interval: Some(Duration::ZERO),
+            empty_response_interval: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        assert_eq!(c.retry_delay(2), Duration::from_secs(2));
+        assert_eq!(c.empty_retry_delay(2), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn retries_positive_passthrough() {
+        let c = Config {
+            max_retries: 7,
+            ..Default::default()
+        };
+        assert_eq!(c.retries(), 7);
+    }
 }

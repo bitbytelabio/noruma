@@ -257,3 +257,65 @@ fn is_hex_digit(b: &u8) -> bool {
 fn one_of(v: usize, is: &[usize]) -> bool {
     is.contains(&v)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_color_rgb_forms() {
+        assert_eq!(parse_color("rgb:f/f/f"), Some((255, 255, 255)));
+        assert_eq!(parse_color("rgb:ff/00/80"), Some((255, 0, 128)));
+        assert_eq!(parse_color("rgb:ffff/0000/8000"), Some((255, 0, 128)));
+        assert_eq!(parse_color("RGB:FF/00/00"), Some((255, 0, 0)));
+    }
+
+    #[test]
+    fn parse_color_rejects() {
+        for p in [
+            "rgb:ff/0/00",
+            "rgb:fffff/0/0",
+            "rgb:f/f",
+            "#12345",
+            "",
+            "blue",
+        ] {
+            assert_eq!(parse_color(p), None, "{p}");
+        }
+    }
+
+    #[test]
+    fn parse_color_hash_forms() {
+        assert_eq!(parse_color("#fff"), Some((240, 240, 240)));
+        assert_eq!(parse_color("#ffffff"), Some((255, 255, 255)));
+    }
+
+    #[test]
+    fn str_escape_put_cap_and_args() {
+        let mut s = StrEscape::default();
+        for _ in 0..300 {
+            s.put(i32::from(b'x'));
+        }
+        assert_eq!(s.buf.len(), 256);
+
+        let mut s = StrEscape::default();
+        for c in "4;1;#fff".chars() {
+            s.put(c as i32);
+        }
+        s.parse();
+        assert_eq!(s.arg(1, 9), 1);
+        assert_eq!(s.arg(5, 9), 9);
+        assert_eq!(s.arg(2, 9), 9);
+        assert_eq!(s.arg_string(5, "d"), "d");
+        assert_eq!(s.arg_string(2, "d"), "#fff");
+    }
+
+    #[test]
+    fn osc104_resets_override() {
+        let mut t = Terminal::new(10, 2);
+        t.write(b"\x1b]4;1;#fff\x07\x1b[31mX");
+        assert_eq!(t.cell(0, 0).fg, 15_790_320);
+        t.write(b"\x1b]104;1\x07");
+        assert_eq!(t.cell(0, 0).fg, 1);
+    }
+}

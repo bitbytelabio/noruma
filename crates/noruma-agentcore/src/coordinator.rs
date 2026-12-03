@@ -149,3 +149,137 @@ pub async fn run_parallel(
     });
     join_all(runs).await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn worker_definition_defaults() {
+        let d = CoordinatorConfig::default().worker_definition();
+        assert_eq!(d.name, "worker");
+        assert_eq!(d.system_prompt, DEFAULT_WORKER_PROMPT);
+        assert_eq!(d.spawns, Spawns::None);
+        assert!(d.tools.is_empty());
+        assert_eq!(d.permission_mode, "");
+        assert_eq!(d.max_turns, 0);
+
+        let cfg = CoordinatorConfig {
+            worker_prompt: vec!["a".into(), "b".into()],
+            worker_tools: vec!["Read".into()],
+            permission_mode: mode::PLAN.into(),
+            max_turns: 3,
+            max_parallel: 0,
+        };
+        let d = cfg.worker_definition();
+        assert_eq!(d.system_prompt, "a\n\nb");
+        assert_eq!(d.tools, ["Read"]);
+        assert_eq!(d.permission_mode, mode::PLAN);
+        assert_eq!(d.max_turns, 3);
+    }
+
+    #[test]
+    fn system_segment_lists_tools() {
+        let cfg = CoordinatorConfig::default();
+        let seg = cfg.system_segment(&["Read".into(), "Grep".into()]);
+        assert!(seg.starts_with("# Coordinator mode\n"), "{seg}");
+        assert!(
+            seg.ends_with("Workers have these tools: Read, Grep."),
+            "{seg}"
+        );
+        assert!(cfg.system_segment(&[]).ends_with("tools: ."));
+    }
+
+    fn agent(name: &str, description: &str) -> AgentDefinition {
+        AgentDefinition {
+            name: name.into(),
+            description: description.into(),
+            ..AgentDefinition::default()
+        }
+    }
+
+    #[test]
+    fn apply_replaces_existing_worker_case_insensitively_and_keeps_others() {
+        let mut opts = Options {
+            subagents: Some(SubagentOptions {
+                agents: vec![agent("Worker", "old"), agent("other", "o")],
+                ..SubagentOptions::default()
+            }),
+            tools: Some(Vec::new()),
+            ..Options::default()
+        };
+        CoordinatorConfig::default().apply(&mut opts);
+        let sa = opts.subagents.expect("subagents");
+        let names: Vec<&str> = sa.agents.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["other", "worker"]);
+        assert_ne!(sa.agents[1].description, "old");
+        assert_eq!(sa.default_agent, "worker");
+    }
+
+    #[test]
+    fn apply_uses_configured_worker_tools_for_segment_else_session_tools() {
+        let mut opts = Options::default();
+        CoordinatorConfig {
+            worker_tools: vec!["Read".into()],
+            ..CoordinatorConfig::default()
+        }
+        .apply(&mut opts);
+        assert!(opts.append_system_prompt[0].ends_with("tools: Read."));
+
+        let mut opts = Options {
+            tools: Some(Vec::new()),
+            ..Options::default()
+        };
+        CoordinatorConfig::default().apply(&mut opts);
+        assert!(opts.append_system_prompt[0].ends_with("tools: ."));
+
+        let mut opts = Options::default();
+        CoordinatorConfig::default().apply(&mut opts);
+        let seg = &opts.append_system_prompt[0];
+        let list = seg
+            .rsplit_once("tools: ")
+            .and_then(|(_, l)| l.strip_suffix('.'))
+            .expect("tool list");
+        let names: Vec<&str> = list.split(", ").collect();
+        assert!(!list.is_empty());
+        assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len());
+    }
+
+    #[test]
+    fn apply_appends_without_clobbering_existing_system_prompt() {
+        let mut opts = Options {
+            append_system_prompt: vec!["x".into()],
+            tools: Some(Vec::new()),
+            ..Options::default()
+        };
+        let cfg = CoordinatorConfig::default();
+        cfg.apply(&mut opts);
+        assert_eq!(
+            opts.append_system_prompt,
+            ["x".to_owned(), cfg.system_segment(&[])]
+        );
+    }
+
+    #[test]
+    fn max_parallel_zero_is_four() {
+        assert_eq!(CoordinatorConfig::default().max_parallel(), 4);
+        let cfg = CoordinatorConfig {
+            max_parallel: 7,
+            ..CoordinatorConfig::default()
+        };
+        assert_eq!(cfg.max_parallel(), 7);
+    }
+
+    #[tokio::test]
+    async fn run_parallel_empty_tasks_returns_empty() {
+        let out = run_parallel(
+            &Ctx::background(),
+            &Options::default(),
+            &CoordinatorConfig::default(),
+            Vec::new(),
+        )
+        .await;
+        assert!(out.is_empty());
+    }
+}

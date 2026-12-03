@@ -37,3 +37,32 @@ impl Pkce {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_verifier_challenge_and_state() {
+        let p = Pkce::generate().unwrap();
+        assert_eq!(p.verifier.len(), 128);
+        assert!(
+            p.verifier
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        );
+        let expected = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(p.verifier.as_bytes()));
+        assert_eq!(p.challenge, expected);
+        assert_eq!(p.state.len(), 32);
+        assert!(
+            p.state
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+
+        let q = Pkce::generate().unwrap();
+        assert_ne!(p.verifier, q.verifier);
+        assert_ne!(p.state, q.state);
+    }
+}

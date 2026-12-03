@@ -383,3 +383,373 @@ pub fn learn_tool(
         raw_input: false,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use noruma_llm::context::BoxFuture;
+    use noruma_llm::types::Message;
+    use noruma_memory::{LearnedLessonOutcome, LocalBackend, LocalBackendOptions, Store};
+    use noruma_skill::{Skill, SkillProviderKind, SkillSourceMeta};
+    use noruma_tool::tool::{Tool, ToolResult};
+
+    fn mk_temp(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "noruma-autolearn-{}-tools-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).expect("create temp dir");
+        p
+    }
+
+    fn raw(s: &str) -> Box<RawValue> {
+        RawValue::from_string(s.to_owned()).unwrap()
+    }
+
+    async fn call(t: &Tool, input: &str) -> Result<ToolResult, Error> {
+        t.call(&Ctx::background(), &raw(input), None).await
+    }
+
+    /// Nemo-like backend: project-scoped learn needs no write approval, global scope supported.
+    #[derive(Default)]
+    struct StubBackend {
+        saved: Mutex<Vec<LearnedLessonRequest>>,
+    }
+
+    impl MemoryBackend for StubBackend {
+        fn kind(&self) -> &'static str {
+            "nemo"
+        }
+
+        fn supports_global_scope(&self) -> bool {
+            true
+        }
+
+        fn before_agent_start<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            _history: &'a [Message],
+            _user_input: &'a str,
+            _is_first_turn: bool,
+        ) -> BoxFuture<'a, Result<Option<String>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn save_learned_lesson<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            req: LearnedLessonRequest,
+        ) -> BoxFuture<'a, Result<LearnedLessonOutcome, String>> {
+            self.saved.lock().unwrap().push(req);
+            Box::pin(async {
+                Ok(LearnedLessonOutcome {
+                    summary: "SUM".into(),
+                    ..LearnedLessonOutcome::default()
+                })
+            })
+        }
+    }
+
+    fn local_backend(dir: &std::path::Path) -> Arc<dyn MemoryBackend> {
+        Arc::new(LocalBackend::new(
+            Arc::new(Store::new(dir.join("mem"))),
+            LocalBackendOptions::default(),
+        ))
+    }
+
+    fn authored_registry(dir: &std::path::Path, name: &str) -> Arc<SkillRegistry> {
+        Arc::new(SkillRegistry::new([Skill {
+            name: name.into(),
+            description: "user skill".into(),
+            instructions: "do it".into(),
+            source: SkillSourceMeta {
+                provider: SkillProviderKind::Native,
+                scope: "project".into(),
+                path: dir.join(name).join("SKILL.md"),
+            },
+            ..Skill::default()
+        }]))
+    }
+
+    #[tokio::test]
+    async fn manage_skill_input_validation() {
+        let dir = mk_temp("ms-validate");
+        let store = Arc::new(ManagedSkillStore::new(dir.join("managed-skills")));
+        let t = manage_skill_tool(Arc::clone(&store), None, None);
+        for (action, msg) in [
+            (
+                "create",
+                "\"create\" requires both \"description\" and \"body\".",
+            ),
+            (
+                "update",
+                "\"update\" requires both \"description\" and \"body\".",
+            ),
+        ] {
+            let r = call(&t, &format!(r#"{{"action":"{action}","name":"x"}}"#))
+                .await
+                .unwrap();
+            assert!(r.is_error);
+            assert_eq!(r.flatten(), msg);
+        }
+        let r = call(
+            &t,
+            r#"{"action":"CREATE ","name":"x","description":"d","body":"b"}"#,
+        )
+        .await
+        .unwrap();
+        assert!(!r.is_error, "{}", r.flatten());
+        assert!(store.root().join("x/SKILL.md").is_file());
+        let r = call(&t, r#"{"action":"purge","name":"x"}"#).await.unwrap();
+        assert!(r.is_error);
+        assert_eq!(
+            r.flatten(),
+            r#"Invalid action "purge": expected "create", "update", or "delete"."#
+        );
+        assert!(call(&t, r#""create""#).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manage_skill_refresh_failure_still_reports_outcome() {
+        let dir = mk_temp("ms-refresh");
+        let store = Arc::new(ManagedSkillStore::new(dir.join("managed-skills")));
+        let t = manage_skill_tool(
+            Arc::clone(&store),
+            None,
+            Some(Arc::new(|| Err("disk".to_owned()))),
+        );
+        let r = call(
+            &t,
+            r#"{"action":"create","name":"x","description":"d","body":"b"}"#,
+        )
+        .await
+        .unwrap();
+        assert!(r.is_error);
+        assert_eq!(
+            r.flatten(),
+            "Created managed skill \"x\" (managed-skills/x/SKILL.md). However, refreshing active skills failed: disk"
+        );
+        assert!(store.root().join("x/SKILL.md").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manage_skill_permissions_always_ask_and_not_read_only() {
+        let dir = mk_temp("ms-perm");
+        let t = manage_skill_tool(
+            Arc::new(ManagedSkillStore::new(dir.join("managed-skills"))),
+            None,
+            None,
+        );
+        let input = raw(r#"{"action":"delete","name":"x"}"#);
+        let d = t.check_permissions(&Ctx::background(), &input, &PermissionContext::default());
+        assert_eq!(d.behavior, permission::ASK);
+        assert_eq!(d.message, "approve writing managed skill?");
+        assert!(!t.is_read_only(&input));
+        assert!(!t.is_concurrency_safe(&input));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manage_skill_update_and_delete_messages() {
+        let dir = mk_temp("ms-upd");
+        let store = Arc::new(ManagedSkillStore::new(dir.join("managed-skills")));
+        let t = manage_skill_tool(Arc::clone(&store), None, None);
+        let r = call(
+            &t,
+            r#"{"action":"create","name":"x","description":"d","body":"b"}"#,
+        )
+        .await
+        .unwrap();
+        assert!(!r.is_error, "{}", r.flatten());
+        let r = call(
+            &t,
+            r#"{"action":"update","name":"x","description":"d2","body":"b2"}"#,
+        )
+        .await
+        .unwrap();
+        assert!(!r.is_error);
+        assert_eq!(
+            r.flatten(),
+            "Updated managed skill \"x\" (managed-skills/x/SKILL.md)."
+        );
+        let r = call(&t, r#"{"action":"delete","name":"x"}"#).await.unwrap();
+        assert!(!r.is_error);
+        assert_eq!(r.flatten(), "Deleted managed skill \"x\".");
+        assert!(!store.root().join("x").exists());
+
+        let r = call(
+            &t,
+            r#"{"action":"update","name":"x","description":"d","body":"b"}"#,
+        )
+        .await
+        .unwrap();
+        assert!(r.is_error);
+        assert_eq!(
+            r.flatten(),
+            "Managed skill \"x\" does not exist; use action \"create\" instead."
+        );
+        let r = call(&t, r#"{"action":"delete","name":"x"}"#).await.unwrap();
+        assert!(r.is_error);
+        assert_eq!(r.flatten(), "Managed skill \"x\" does not exist.");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn learn_permission_matrix() {
+        let dir = mk_temp("learn-perm");
+        let store = Arc::new(ManagedSkillStore::new(dir.join("managed-skills")));
+        let ctx = Ctx::background();
+        let pc = PermissionContext::default();
+
+        // Local backend: every learn needs write approval.
+        let local = learn_tool(local_backend(&dir), Arc::clone(&store), None, None, None);
+        let input = raw(r#"{"memory":"m"}"#);
+        assert_eq!(
+            local.check_permissions(&ctx, &input, &pc).behavior,
+            permission::ASK
+        );
+        assert!(!local.is_read_only(&input));
+
+        // Nemo-like backend: project memory-only is read-level; global / skill / malformed ask.
+        let stub = Arc::new(StubBackend::default());
+        let backend: Arc<dyn MemoryBackend> = stub.clone();
+        let t = learn_tool(backend, Arc::clone(&store), None, None, None);
+        for (input, ask) in [
+            (r#"{"memory":"m"}"#, false),
+            (r#"{"memory":"m","scope":"project"}"#, false),
+            (r#"{"memory":"m","scope":"bogus"}"#, false),
+            (r#"{"memory":"m","scope":"global"}"#, true),
+            (
+                r#"{"memory":"m","skill":{"action":"create","name":"a","description":"d","body":"b"}}"#,
+                true,
+            ),
+            ("[1]", true),
+        ] {
+            let r = raw(input);
+            let want = if ask {
+                permission::ASK
+            } else {
+                permission::ALLOW
+            };
+            assert_eq!(t.check_permissions(&ctx, &r, &pc).behavior, want, "{input}");
+            assert_eq!(t.is_read_only(&r), !ask, "{input}");
+        }
+
+        // Approval falls back to project for a bad scope, but the call itself rejects it.
+        let r = call(&t, r#"{"memory":"m","scope":"bogus"}"#).await.unwrap();
+        assert!(r.is_error);
+        assert_eq!(
+            r.flatten(),
+            r#"invalid memory scope "bogus" (expected "project" or "global")"#
+        );
+        assert!(stub.saved.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn schema_has_scope(t: &Tool) -> bool {
+        t.input_schema()
+            .and_then(|s| s.get("properties"))
+            .and_then(|p| p.get("scope"))
+            .is_some()
+    }
+
+    #[test]
+    fn learn_schema_scope_only_when_global_supported() {
+        let dir = mk_temp("learn-schema");
+        let store = Arc::new(ManagedSkillStore::new(dir.join("managed-skills")));
+        let local = learn_tool(local_backend(&dir), Arc::clone(&store), None, None, None);
+        assert!(!schema_has_scope(&local));
+        let stub: Arc<dyn MemoryBackend> = Arc::new(StubBackend::default());
+        assert!(schema_has_scope(&learn_tool(stub, store, None, None, None)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn learn_skill_partial_failure_messages() {
+        let dir = mk_temp("learn-partial");
+        let store = Arc::new(ManagedSkillStore::new(dir.join("managed-skills")));
+        let stub = Arc::new(StubBackend::default());
+        let backend: Arc<dyn MemoryBackend> = stub.clone();
+        let t = learn_tool(
+            backend,
+            Arc::clone(&store),
+            Some(authored_registry(&dir, "authored-x")),
+            Some("s1".into()),
+            Some("/proj".into()),
+        );
+
+        let r = call(
+            &t,
+            r#"{"memory":"m1","skill":{"action":"create","name":"Bad Name","description":"d","body":"b"}}"#,
+        )
+        .await
+        .unwrap();
+        assert!(r.is_error);
+        assert_eq!(
+            r.flatten(),
+            r#"SUM, but the managed skill could not be written: Invalid skill name "Bad Name": must match ^[a-z0-9][a-z0-9-]{0,63}$ (kebab-case)."#
+        );
+
+        let r = call(
+            &t,
+            r#"{"memory":"m2","skill":{"action":"create","name":"Authored-X","description":"d","body":"b"}}"#,
+        )
+        .await
+        .unwrap();
+        assert!(r.is_error);
+        assert_eq!(
+            r.flatten(),
+            "SUM, but managed skill \"authored-x\" was not created because an active user-authored skill shadows it."
+        );
+        assert!(!store.root().join("authored-x").exists());
+
+        let r = call(
+            &t,
+            r#"{"memory":"m3","skill":{"action":"delete","name":"x","description":"d","body":"b"}}"#,
+        )
+        .await
+        .unwrap();
+        assert!(r.is_error);
+        assert_eq!(
+            r.flatten(),
+            r#"SUM, but the managed skill could not be written: invalid skill action "delete" (expected "create" or "update")."#
+        );
+
+        let saved = stub.saved.lock().unwrap();
+        let memories: Vec<&str> = saved.iter().map(|r| r.memory.as_str()).collect();
+        assert_eq!(
+            memories,
+            ["m1", "m2", "m3"],
+            "lesson persisted before skill write"
+        );
+        assert_eq!(saved[0].session_id.as_deref(), Some("s1"));
+        assert_eq!(saved[0].cwd.as_deref(), Some("/proj"));
+        drop(saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn learn_without_skill_returns_summary_only() {
+        let dir = mk_temp("learn-plain");
+        let store = Arc::new(ManagedSkillStore::new(dir.join("managed-skills")));
+        let stub = Arc::new(StubBackend::default());
+        let backend: Arc<dyn MemoryBackend> = stub.clone();
+        let t = learn_tool(backend, store, None, None, None);
+        let r = call(&t, r#"{"memory":"m","context":"c","scope":"global"}"#)
+            .await
+            .unwrap();
+        assert!(!r.is_error);
+        assert_eq!(r.flatten(), "SUM");
+        let saved = stub.saved.lock().unwrap();
+        assert_eq!(saved[0].scope, MemoryScope::Global);
+        assert_eq!(saved[0].context.as_deref(), Some("c"));
+        drop(saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -788,3 +788,577 @@ fn map_stop_reason(reason: &str, has_tool_use: bool) -> &'static str {
         _ => "end_turn",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use noruma_llm::context::{Ctx, CtxError, Error};
+
+    use super::super::test_support::{
+        Frame, delta, ev, fail, frames, ok_stream, start, stream_of, tool_input, tool_start,
+    };
+    use super::*;
+
+    fn parse_ok(body: Value) -> ParsedRequest {
+        parse(&body, &HeaderMap::new()).unwrap()
+    }
+
+    fn parse_err(body: Value) -> String {
+        parse(&body, &HeaderMap::new()).unwrap_err()
+    }
+
+    fn completion(blocks: Vec<ContentBlock>, stop_reason: &str) -> Completion {
+        Completion {
+            message: Message::new(ROLE_ASSISTANT, blocks),
+            stop_reason: stop_reason.to_owned(),
+            usage: Usage::default(),
+        }
+    }
+
+    fn tool_use(id: &str, name: &str, input: Option<&str>) -> ContentBlock {
+        ContentBlock {
+            r#type: BLOCK_TOOL_USE.into(),
+            id: id.to_owned(),
+            name: name.to_owned(),
+            input: input.map(raw_json_or_empty),
+            ..Default::default()
+        }
+    }
+
+    async fn run(first: Option<StreamEvent>, rest: Vec<Result<StreamEvent, Error>>) -> Vec<Frame> {
+        let (_ctx, cancel) = Ctx::background().with_cancel();
+        frames(encode_stream(
+            first,
+            stream_of(rest),
+            "m".into(),
+            cancel,
+            None,
+        ))
+        .await
+    }
+
+    fn names(frames: &[Frame]) -> Vec<&str> {
+        frames.iter().map(|f| f.event.as_deref().unwrap()).collect()
+    }
+
+    #[test]
+    fn parse_rejects_bad_bodies() {
+        assert_eq!(parse_err(json!([])), "request body must be a JSON object");
+        assert_eq!(
+            parse_err(json!({"messages": []})),
+            "missing top-level `model` field"
+        );
+        assert_eq!(
+            parse_err(json!({"model": "  ", "messages": []})),
+            "missing top-level `model` field"
+        );
+        assert_eq!(
+            parse_err(json!({"model": "m"})),
+            "missing or invalid `messages` array"
+        );
+        assert_eq!(
+            parse_err(json!({"model": "m", "messages": [{"role": "tool", "content": "x"}]})),
+            "unsupported message role: tool"
+        );
+        assert_eq!(
+            parse_err(json!({"model": "m", "messages": [{"content": "x"}]})),
+            "message missing `role`"
+        );
+        assert_eq!(
+            parse_err(json!({"model": "m", "system": 5, "messages": []})),
+            "`system` must be a string or array of text blocks"
+        );
+    }
+
+    #[test]
+    fn parse_rejects_structured_output() {
+        let e = parse_err(
+            json!({"model": "m", "messages": [], "output_config": {"format": {"type": "json"}}}),
+        );
+        assert!(e.starts_with("structured output"), "{e}");
+        let e = parse_err(json!({"model": "m", "messages": [], "output_format": {}}));
+        assert!(e.starts_with("structured output"), "{e}");
+        let p = parse_ok(json!({"model": " m ", "messages": [], "output_format": null}));
+        assert_eq!(p.model, "m");
+    }
+
+    #[test]
+    fn parse_system_variants() {
+        let p = parse_ok(json!({"model": "m", "system": "S", "messages": []}));
+        assert_eq!(p.req.system, ["S"]);
+
+        let p = parse_ok(json!({
+            "model": "m",
+            "system": [{"type": "text", "text": "a"}, {"text": ""}, {"text": "b"}],
+            "messages": []
+        }));
+        assert_eq!(p.req.system, ["a", "b"]);
+
+        for sys in [json!(""), Value::Null] {
+            let p = parse_ok(json!({"model": "m", "system": sys, "messages": []}));
+            assert!(p.req.system.is_empty());
+        }
+
+        let p = parse_ok(json!({
+            "model": "m",
+            "messages": [{"role": "developer", "content": [{"text": "x"}, {"text": "y"}]}]
+        }));
+        assert_eq!(p.req.system, ["x\ny"]);
+        assert!(p.req.messages.is_empty());
+    }
+
+    #[test]
+    fn parse_user_blocks() {
+        let source = json!({"type": "base64", "media_type": "image/png", "data": "AA"});
+        let p = parse_ok(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "image", "source": source},
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "oops"},
+                {"type": "weird", "a": 1},
+                {"type": "weird", "pad": "x".repeat(300)}
+            ]}]
+        }));
+        let msg = &p.req.messages[0];
+        assert_eq!(msg.role, ROLE_USER);
+        let b = msg.blocks();
+        assert_eq!(b.len(), 5);
+        assert_eq!(b[0], text_block("hi"));
+        assert_eq!(b[1], image_block(source));
+        assert_eq!(
+            b[2],
+            ContentBlock {
+                r#type: BLOCK_TOOL_RESULT.into(),
+                tool_use_id: "t1".into(),
+                is_error: true,
+                content: vec![text_block("oops")],
+                ..Default::default()
+            }
+        );
+        assert_eq!(b[3].r#type, BLOCK_TEXT);
+        assert!(b[3].text.starts_with("[weird: {"), "{}", b[3].text);
+        assert!(b[3].text.contains(r#""a":1"#));
+        assert!(b[3].text.contains(r#""type":"weird""#));
+        assert_eq!(b[4], text_block("[weird]"));
+
+        let p = parse_ok(json!({"model": "m", "messages": [{"role": "user", "content": "plain"}]}));
+        assert_eq!(p.req.messages[0].blocks(), [text_block("plain")]);
+    }
+
+    #[test]
+    fn parse_assistant_blocks() {
+        let p = parse_ok(json!({
+            "model": "m",
+            "messages": [{"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "hmm", "signature": "sig"},
+                {"type": "redacted_thinking", "data": "ENC"},
+                {"type": "tool_use", "id": "t1", "name": "N", "input": {"a": 1}},
+                {"type": "tool_use", "id": "t2", "name": "M"}
+            ]}]
+        }));
+        let msg = &p.req.messages[0];
+        assert_eq!(msg.role, ROLE_ASSISTANT);
+        let b = msg.blocks();
+        assert_eq!(b.len(), 4);
+        assert_eq!(b[0].r#type, BLOCK_THINKING);
+        assert_eq!(b[0].thinking, "hmm");
+        assert_eq!(b[0].signature, "sig");
+        assert_eq!(b[1].r#type, BLOCK_REDACTED_THINKING);
+        assert_eq!(b[1].data, "ENC");
+        assert_eq!(b[2], tool_use("t1", "N", Some(r#"{"a":1}"#)));
+        // A missing `input` falls back to an empty object.
+        assert_eq!(b[3].input.as_deref().map(|r| r.get()), Some("{}"));
+    }
+
+    #[test]
+    fn parse_tool_choice_thinking_effort_metadata() {
+        let tc = |choice: Value| {
+            parse_ok(json!({"model": "m", "messages": [], "tool_choice": choice}))
+                .req
+                .tool_choice
+        };
+        assert_eq!(tc(json!({"type": "any"})), Some(ToolChoice::Any));
+        assert_eq!(tc(json!({"type": "auto"})), Some(ToolChoice::Auto));
+        assert_eq!(tc(json!({"type": "none"})), Some(ToolChoice::None));
+        assert_eq!(
+            tc(json!({"type": "tool", "name": "X"})),
+            Some(ToolChoice::Tool("X".into()))
+        );
+        assert_eq!(tc(json!({"type": "tool"})), None);
+        assert_eq!(tc(json!({"type": "bogus"})), None);
+
+        let thinking = |kind: &str| {
+            parse_ok(json!({"model": "m", "messages": [], "thinking": {"type": kind}}))
+                .req
+                .thinking
+        };
+        assert_eq!(thinking("adaptive"), "adaptive");
+        assert_eq!(thinking("weird"), "");
+
+        let p = parse_ok(json!({
+            "model": "m",
+            "messages": [],
+            "output_config": {"effort": "high"},
+            "metadata": {"user_id": "u-1"}
+        }));
+        assert_eq!(p.req.reasoning_effort, "high");
+        assert_eq!(p.req.metadata_user_id, "u-1");
+    }
+
+    #[test]
+    fn parse_limits_and_stop() {
+        let max = |v: Value| {
+            parse_ok(json!({"model": "m", "messages": [], "max_tokens": v}))
+                .req
+                .max_tokens
+        };
+        assert_eq!(max(json!(0)), 0);
+        assert_eq!(max(json!(-5)), 0);
+        assert_eq!(max(json!(256)), 256);
+
+        let p = parse_ok(json!({
+            "model": "m",
+            "messages": [],
+            "stop_sequences": ["a", 3, "b"],
+            "top_k": 40,
+            "stream": true,
+            "metadata": {"session_id": "s1"}
+        }));
+        assert_eq!(p.req.stop, ["a", "b"]);
+        assert_eq!(p.req.top_k, Some(40));
+        assert!(p.stream);
+        assert!(!p.include_stream_usage);
+        assert_eq!(p.session_key, "s1");
+    }
+
+    #[test]
+    fn parse_tools_skips_nameless() {
+        let p = parse_ok(json!({
+            "model": "m",
+            "messages": [],
+            "tools": [{"description": "d"}, {"name": "T", "input_schema": {"type": "object"}}]
+        }));
+        assert_eq!(p.req.tools.len(), 1);
+        let t = &p.req.tools[0];
+        assert_eq!(t.name, "T");
+        assert_eq!(t.description, "");
+        assert_eq!(
+            Value::Object(t.input_schema.clone()),
+            json!({"type": "object"})
+        );
+    }
+
+    #[test]
+    fn encode_response_blocks_and_stop_reason() {
+        let comp = completion(
+            vec![
+                text_block("hi"),
+                ContentBlock {
+                    r#type: BLOCK_THINKING.into(),
+                    thinking: "t1".into(),
+                    signature: "s".into(),
+                    ..Default::default()
+                },
+                ContentBlock {
+                    r#type: BLOCK_THINKING.into(),
+                    thinking: "t2".into(),
+                    ..Default::default()
+                },
+                ContentBlock {
+                    r#type: BLOCK_REDACTED_THINKING.into(),
+                    data: "D".into(),
+                    ..Default::default()
+                },
+                tool_use("tu", "N", Some(r#"{"x":1}"#)),
+            ],
+            "end_turn",
+        );
+        let v = encode_response(&comp, "req-model");
+        assert_eq!(v["type"], "message");
+        assert_eq!(v["role"], "assistant");
+        assert_eq!(v["model"], "req-model");
+        let id = v["id"].as_str().unwrap();
+        assert!(id.starts_with("msg_"), "{id}");
+        assert_eq!(id.len(), 28);
+        assert_eq!(v["stop_reason"], "tool_use");
+        let c = v["content"].as_array().unwrap();
+        assert_eq!(c[0], json!({"type": "text", "text": "hi"}));
+        assert_eq!(
+            c[1],
+            json!({"type": "thinking", "thinking": "t1", "signature": "s"})
+        );
+        assert_eq!(c[2], json!({"type": "thinking", "thinking": "t2"}));
+        assert_eq!(c[3], json!({"type": "redacted_thinking", "data": "D"}));
+        assert_eq!(
+            c[4],
+            json!({"type": "tool_use", "id": "tu", "name": "N", "input": {"x": 1}})
+        );
+    }
+
+    #[test]
+    fn encode_response_tool_use_bad_input_defaults_to_empty_object() {
+        let v = encode_response(&completion(vec![tool_use("t", "N", None)], ""), "m");
+        assert_eq!(v["content"][0]["input"], json!({}));
+    }
+
+    #[test]
+    fn encode_response_usage_keys() {
+        let mut comp = completion(vec![text_block("x")], "end_turn");
+        comp.usage = Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            cache_read_tokens: 3,
+            cache_write_tokens: 4,
+        };
+        let v = encode_response(&comp, "m");
+        assert_eq!(
+            v["usage"],
+            json!({
+                "input_tokens": 1,
+                "output_tokens": 2,
+                "cache_read_input_tokens": 3,
+                "cache_creation_input_tokens": 4
+            })
+        );
+        assert_eq!(v["stop_reason"], "end_turn");
+    }
+
+    #[test]
+    fn map_stop_reason_table() {
+        assert_eq!(map_stop_reason("max_tokens", false), "max_tokens");
+        assert_eq!(map_stop_reason("length", false), "max_tokens");
+        assert_eq!(map_stop_reason("tool_use", false), "tool_use");
+        assert_eq!(map_stop_reason("stop_sequence", true), "stop_sequence");
+        assert_eq!(map_stop_reason("end_turn", true), "tool_use");
+        assert_eq!(map_stop_reason("", false), "end_turn");
+        assert_eq!(map_stop_reason("weird", false), "end_turn");
+    }
+
+    #[tokio::test]
+    async fn error_response_shape() {
+        let resp = error_response(400, "invalid_request_error", "m");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            v,
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": "m"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_text_then_tool_use_block_sequence() {
+        let f = run(
+            Some(start(10, 0)),
+            vec![
+                Ok(ev(se::TEXT_DELTA, "hi")),
+                Ok(tool_start(1, "t", "N")),
+                Ok(tool_input(1, r#"{"a":1}"#)),
+                Ok(delta("end_turn", 5)),
+                Ok(StreamEvent::of(se::MESSAGE_STOP)),
+            ],
+        )
+        .await;
+        assert_eq!(
+            names(&f),
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        let start_msg = f[0].json();
+        assert_eq!(start_msg["message"]["model"], "m");
+        assert_eq!(start_msg["message"]["usage"]["input_tokens"], 10);
+        assert_eq!(
+            f[1].json(),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+        );
+        assert_eq!(
+            f[2].json()["delta"],
+            json!({"type": "text_delta", "text": "hi"})
+        );
+        assert_eq!(f[3].json()["index"], 0);
+        assert_eq!(
+            f[4].json(),
+            json!({
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {"type": "tool_use", "id": "t", "name": "N", "input": {}}
+            })
+        );
+        let d = f[5].json();
+        assert_eq!(d["index"], 1);
+        assert_eq!(
+            d["delta"],
+            json!({"type": "input_json_delta", "partial_json": r#"{"a":1}"#})
+        );
+        assert_eq!(f[6].json()["index"], 1);
+        let md = f[7].json();
+        assert_eq!(md["delta"]["stop_reason"], "tool_use");
+        assert_eq!(md["usage"]["input_tokens"], 10);
+        assert_eq!(md["usage"]["output_tokens"], 5);
+        assert_eq!(f[8].json(), json!({"type": "message_stop"}));
+    }
+
+    #[tokio::test]
+    async fn stream_thinking_signature_then_text() {
+        let f = run(
+            None,
+            vec![
+                Ok(ev(se::THINKING_DELTA, "a")),
+                Ok(ev(se::THINKING_SIGNATURE, "SIG")),
+                Ok(ev(se::TEXT_DELTA, "b")),
+            ],
+        )
+        .await;
+        assert_eq!(
+            names(&f),
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        assert_eq!(f[1].json()["content_block"]["type"], "thinking");
+        assert_eq!(
+            f[2].json()["delta"],
+            json!({"type": "thinking_delta", "thinking": "a"})
+        );
+        assert_eq!(
+            f[3].json()["delta"],
+            json!({"type": "signature_delta", "signature": "SIG"})
+        );
+        assert_eq!(f[3].json()["index"], 0);
+        assert_eq!(f[4].json()["index"], 0);
+        assert_eq!(f[5].json()["index"], 1);
+        assert_eq!(f[5].json()["content_block"]["type"], "text");
+        assert_eq!(f[7].json()["index"], 1);
+        assert_eq!(f[8].json()["delta"]["stop_reason"], "end_turn");
+    }
+
+    #[tokio::test]
+    async fn stream_redacted_thinking_opens_and_closes_immediately() {
+        let f = run(
+            None,
+            vec![
+                Ok(ev(se::REDACTED_THINKING, "ENC")),
+                Ok(ev(se::TEXT_DELTA, "x")),
+            ],
+        )
+        .await;
+        assert_eq!(
+            names(&f),
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        assert_eq!(
+            f[1].json()["content_block"],
+            json!({"type": "redacted_thinking", "data": "ENC"})
+        );
+        assert_eq!(f[1].json()["index"], 0);
+        assert_eq!(f[2].json()["index"], 0);
+        assert_eq!(f[3].json()["index"], 1);
+    }
+
+    #[tokio::test]
+    async fn stream_without_message_start_still_emits_message_start() {
+        let f = run(None, Vec::new()).await;
+        assert_eq!(
+            names(&f),
+            ["message_start", "message_delta", "message_stop"]
+        );
+        assert_eq!(f[1].json()["delta"]["stop_reason"], "end_turn");
+    }
+
+    #[tokio::test]
+    async fn stream_error_emits_error_frame_and_no_message_stop() {
+        let f = run(
+            None,
+            vec![Ok(ev(se::TEXT_DELTA, "x")), fail("HTTP 429 rate limited")],
+        )
+        .await;
+        let last = f.last().unwrap();
+        assert_eq!(last.event.as_deref(), Some("error"));
+        let v = last.json();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "rate_limit_error");
+        assert!(v["error"]["message"].as_str().unwrap().contains("429"));
+        assert!(!names(&f).contains(&"message_stop"));
+        assert!(!names(&f).contains(&"message_delta"));
+    }
+
+    #[tokio::test]
+    async fn stream_tool_input_without_matching_index_uses_last_tool() {
+        let f = run(
+            None,
+            vec![
+                Ok(tool_start(1, "t", "N")),
+                Ok(tool_input(99, "{}")),
+                Ok(ev(se::TEXT_DELTA, "")),
+            ],
+        )
+        .await;
+        assert_eq!(
+            names(&f),
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        let d = f[2].json();
+        assert_eq!(d["index"], 0);
+        assert_eq!(d["delta"]["partial_json"], "{}");
+        assert_eq!(f[4].json()["content_block"]["type"], "text");
+        assert_eq!(f[6].json()["delta"]["stop_reason"], "tool_use");
+    }
+
+    #[tokio::test]
+    async fn stream_drop_cancels() {
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        let rest = ok_stream(Vec::new())
+            .chain(futures::stream::pending())
+            .boxed();
+        let body = encode_stream(
+            Some(ev(se::TEXT_DELTA, "x")),
+            rest,
+            "m".into(),
+            cancel,
+            None,
+        );
+        let mut data = body.into_data_stream();
+        assert!(data.next().await.is_some());
+        assert_eq!(ctx.err(), None);
+        drop(data);
+        assert_eq!(ctx.err(), Some(CtxError::Canceled));
+    }
+}

@@ -187,3 +187,224 @@ async fn run_send(
         text(body)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use futures::future::BoxFuture;
+    use noruma_harness::Inbox;
+
+    use super::super::definition::Spawns;
+    use super::super::options::SubagentOptions;
+    use super::super::registry::AgentInfo;
+    use super::super::runtime::{
+        ChildFactory, ChildOutcome, ChildSession, ChildSpec, ToolObserver,
+    };
+    use super::*;
+
+    struct Refuse;
+
+    impl ChildFactory for Refuse {
+        fn create<'a>(
+            &'a self,
+            _: &'a Ctx,
+            _: ChildSpec,
+        ) -> BoxFuture<'a, Result<Box<dyn ChildSession>, String>> {
+            Box::pin(async { Err("refused".to_owned()) })
+        }
+    }
+
+    struct Idle;
+
+    impl ChildSession for Idle {
+        fn run<'a>(
+            &'a mut self,
+            _: &'a Ctx,
+            _: String,
+            _: ToolObserver,
+        ) -> BoxFuture<'a, ChildOutcome> {
+            Box::pin(async { ChildOutcome::default() })
+        }
+
+        fn close(&mut self) {}
+    }
+
+    fn setup(owner: &str, background: bool) -> (Arc<AgentTree>, Tool) {
+        let (tree, _) = AgentTree::new(SubagentOptions::default(), std::path::Path::new(""), "s");
+        let sa = Subagents::new(
+            &tree,
+            Arc::new(Refuse),
+            1,
+            owner,
+            Spawns::None,
+            Arc::new(|| "default".to_owned()),
+            background,
+        );
+        (tree, new_send_message_tool(sa))
+    }
+
+    fn raw(s: &str) -> Box<RawValue> {
+        RawValue::from_string(s.to_owned()).expect("valid JSON")
+    }
+
+    async fn send(tool: &Tool, input: &str) -> ToolResult {
+        tool.call(&Ctx::background(), &raw(input), None)
+            .await
+            .expect("tool call")
+    }
+
+    /// Registers running agent `w`, returning its inbox.
+    fn running(tree: &AgentTree) -> Arc<Inbox> {
+        let inbox = Inbox::new();
+        tree.registry().reserve(
+            Some("w"),
+            AgentInfo::new("scout", "main", 1),
+            Arc::clone(&inbox),
+            None,
+        );
+        inbox
+    }
+
+    fn has_bg_prop(tool: &Tool) -> bool {
+        tool.input_schema().expect("schema")["properties"]
+            .as_object()
+            .expect("properties")
+            .contains_key("run_in_background")
+    }
+
+    #[test]
+    fn schema_hides_run_in_background_without_background_tasks() {
+        assert!(!has_bg_prop(&setup("main", false).1));
+        assert!(has_bg_prop(&setup("main", true).1));
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_inputs() {
+        let (_tree, tool) = setup("main", false);
+        for input in [
+            "{}",
+            r#"{"to":"main","message":"  "}"#,
+            r#"{"to":" ","message":"m"}"#,
+        ] {
+            let r = send(&tool, input).await;
+            assert!(r.is_error);
+            assert_eq!(r.flatten(), "Error: `to` and `message` are required");
+        }
+        let r = send(&tool, r#"{"to":5}"#).await;
+        assert!(
+            r.is_error && r.flatten().starts_with("Error: invalid input:"),
+            "{r:?}"
+        );
+        let r = send(&tool, r#"{"to":"MAIN","message":"hi"}"#).await;
+        assert!(r.is_error);
+        assert_eq!(r.flatten(), "Error: cannot message yourself");
+    }
+
+    #[tokio::test]
+    async fn message_to_main_wraps_and_pushes_to_root_inbox() {
+        let (tree, tool) = setup("scout-1", false);
+        let r = send(&tool, r#"{"to":"Main","message":"hi"}"#).await;
+        assert!(!r.is_error);
+        assert_eq!(r.flatten(), "Delivered to main.");
+        assert_eq!(
+            tree.root_inbox().drain(),
+            ["<message from=\"scout-1\">\nhi\n</message>"]
+        );
+    }
+
+    #[tokio::test]
+    async fn message_to_running_agent_lands_in_its_inbox() {
+        let (tree, tool) = setup("main", false);
+        let inbox = running(&tree);
+        let r = send(&tool, r#"{"to":" w ","message":"steer"}"#).await;
+        assert!(!r.is_error);
+        assert_eq!(
+            r.flatten(),
+            "Delivered to w (running); it sees the message at its next turn boundary."
+        );
+        assert_eq!(
+            inbox.drain(),
+            ["<message from=\"main\">\nsteer\n</message>"]
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_agent_error_lists_known() {
+        let (tree, tool) = setup("main", false);
+        let r = send(&tool, r#"{"to":"ghost","message":"m"}"#).await;
+        assert!(r.is_error);
+        assert_eq!(r.flatten(), "Error: unknown agent \"ghost\"; known: (none)");
+        running(&tree);
+        let r = send(&tool, r#"{"to":"ghost","message":"m"}"#).await;
+        assert_eq!(r.flatten(), "Error: unknown agent \"ghost\"; known: w");
+    }
+
+    #[tokio::test]
+    async fn non_resumable_statuses() {
+        for status in [AgentStatus::Failed, AgentStatus::Done] {
+            let (tree, tool) = setup("main", false);
+            running(&tree);
+            tree.registry()
+                .finish("w", status, &ChildOutcome::default(), None);
+            let r = send(&tool, r#"{"to":"w","message":"m"}"#).await;
+            assert!(r.is_error);
+            assert_eq!(
+                r.flatten(),
+                format!(
+                    "Error: agent \"w\" is {} and cannot be resumed",
+                    status.as_str()
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn run_in_background_requires_background_tasks() {
+        let (_tree, tool) = setup("main", false);
+        let r = send(
+            &tool,
+            r#"{"to":"ghost","message":"m","run_in_background":true}"#,
+        )
+        .await;
+        assert!(r.is_error);
+        assert_eq!(
+            r.flatten(),
+            "Error: run_in_background requires background tasks (disabled for this session)"
+        );
+    }
+
+    #[test]
+    fn read_only_predicate() {
+        let (tree, tool) = setup("scout-1", false);
+        running(&tree);
+        tree.registry().reserve(
+            Some("i"),
+            AgentInfo::new("scout", "main", 1),
+            Inbox::new(),
+            None,
+        );
+        tree.registry().finish(
+            "i",
+            AgentStatus::Idle,
+            &ChildOutcome::default(),
+            Some(Box::new(Idle)),
+        );
+        let ro = |to: &str| tool.is_read_only(&raw(&format!(r#"{{"to":"{to}","message":"m"}}"#)));
+        assert!(ro("main") && ro("MAIN"));
+        assert!(ro("w"));
+        assert!(!ro("i"));
+        assert!(!ro("ghost"));
+        assert!(!tool.is_read_only(&raw("[1]")));
+        drop(tree);
+        assert!(!ro("w"));
+        assert!(ro("main"));
+    }
+
+    #[tokio::test]
+    async fn closed_runtime_error() {
+        let (tree, tool) = setup("main", false);
+        drop(tree);
+        let r = send(&tool, r#"{"to":"main","message":"m"}"#).await;
+        assert!(r.is_error);
+        assert_eq!(r.flatten(), RUNTIME_CLOSED);
+    }
+}

@@ -358,3 +358,178 @@ fn rank_temporal_voice(data: &BankRecallData, query: &str, now: i64) -> Vec<MemK
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
     scored.into_iter().map(|(k, _)| k).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{ep, mem_cfg, mem_nemo, wm};
+    use crate::types::{ExtractedBundle, FactRow, RememberOptions};
+    use noruma_llm::context::Ctx;
+
+    const NOW: i64 = 1_700_000_000_000;
+    const DAY_MS: i64 = 24 * 3_600_000;
+
+    fn data(
+        working: Vec<crate::types::WorkingMemoryRow>,
+        episodic: Vec<crate::types::EpisodicMemoryRow>,
+    ) -> BankRecallData {
+        BankRecallData {
+            working,
+            episodic,
+            embeddings: HashMap::new(),
+            fts_working: HashMap::new(),
+            fts_episodic: HashMap::new(),
+        }
+    }
+
+    fn ids(keys: &[MemKey]) -> Vec<&str> {
+        keys.iter().map(|k| k.id.as_str()).collect()
+    }
+
+    #[test]
+    fn vector_voice_threshold_and_order() {
+        let mut d = data(
+            vec![
+                wm("w1", "b", "x", NOW),
+                wm("w2", "b", "y", NOW),
+                wm("w3", "b", "z", NOW),
+            ],
+            vec![ep("e1", "b", "x", 1, NOW)],
+        );
+        d.embeddings
+            .insert((StoreKind::Working, "w1".into()), vec![1.0, 0.0]);
+        // cos = 1/sqrt(1+24) = 0.2 (dropped)
+        d.embeddings
+            .insert((StoreKind::Working, "w2".into()), vec![1.0, 24f32.sqrt()]);
+        // cos = 0.5 (kept)
+        d.embeddings
+            .insert((StoreKind::Episodic, "e1".into()), vec![1.0, 3f32.sqrt()]);
+        assert!(rank_vector_voice(&d, None).is_empty());
+        let ranked = rank_vector_voice(&d, Some(&[1.0, 0.0]));
+        assert_eq!(ids(&ranked), ["w1", "e1"]);
+        assert_eq!(ranked[1].store_kind, StoreKind::Episodic);
+    }
+
+    #[test]
+    fn temporal_voice_cues() {
+        let d = data(
+            vec![wm("w1", "b", "x", NOW)],
+            vec![ep("e1", "b", "y", 1, NOW)],
+        );
+        assert!(rank_temporal_voice(&d, "redis cache", NOW).is_empty());
+        assert!(rank_temporal_voice(&d, "what did we do lastweek", NOW).is_empty());
+        for q in [
+            "today",
+            "what happened last week",
+            "hôm qua",
+            "Recent changes",
+        ] {
+            assert_eq!(rank_temporal_voice(&d, q, NOW).len(), 2, "{q}");
+        }
+    }
+
+    #[test]
+    fn temporal_date_literal_boost() {
+        let now = NOW + 7 * DAY_MS;
+        let d = data(
+            vec![wm("fresh", "b", "x", now), wm("old", "b", "y", NOW)],
+            vec![],
+        );
+        // `NOW` is 2023-11-14 UTC: date hit adds +1.0 to recency 0.5.
+        let ranked = rank_temporal_voice(&d, "what happened on 2023-11-14", now);
+        assert_eq!(ranked[0].id, "old");
+    }
+
+    async fn two_memories(nemo: &crate::nemo::Nemo, ctx: &Ctx) -> (String, String) {
+        let mut ids = Vec::new();
+        for (content, importance) in [("redis cache one", 0.9), ("redis cache two", 0.1)] {
+            ids.push(
+                nemo.remember(
+                    ctx,
+                    content,
+                    RememberOptions {
+                        importance,
+                        extract_facts: false,
+                        created_at_ms: Some(NOW),
+                        ..RememberOptions::default()
+                    },
+                )
+                .await
+                .expect("remember"),
+            );
+        }
+        (ids.remove(0), ids.remove(0))
+    }
+
+    fn opts(limit: usize, include_facts: bool) -> RecallOptions {
+        RecallOptions {
+            limit,
+            include_facts,
+            now_ms: Some(NOW),
+            ..RecallOptions::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn rrf_score_values() {
+        let ctx = Ctx::background();
+        let cfg = mem_cfg();
+        let nemo = mem_nemo(cfg.clone()).await;
+        let (w1, w2) = two_memories(&nemo, &ctx).await;
+        let store = nemo.beam().store();
+
+        let hits = run_polyphonic_recall(store, &cfg, "default", "redis", None, &opts(8, false))
+            .await
+            .expect("recall");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, w1);
+        assert_eq!(hits[1].id, w2);
+        assert!((hits[0].score - 1.25 / 61.0).abs() < 1e-9);
+        assert!((hits[1].score - 1.25 / 62.0).abs() < 1e-9);
+        assert!(hits.iter().all(|h| h.fact_id.is_none()));
+
+        let one = run_polyphonic_recall(store, &cfg, "default", "redis", None, &opts(1, false))
+            .await
+            .expect("recall");
+        assert_eq!(one.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rrf_fact_voice_attaches_fact_id() {
+        let ctx = Ctx::background();
+        let cfg = mem_cfg();
+        let nemo = mem_nemo(cfg.clone()).await;
+        let (w1, w2) = two_memories(&nemo, &ctx).await;
+        let store = nemo.beam().store();
+        let fact = |id: &str, src: &str| FactRow {
+            id: id.to_owned(),
+            bank: "default".to_owned(),
+            source_memory_id: src.to_owned(),
+            content: "redis is fast".to_owned(),
+            category: "fact".to_owned(),
+            confidence: 0.9,
+            created_at: NOW,
+            ..FactRow::default()
+        };
+        store
+            .insert_extracted_bundle(
+                "default",
+                &ExtractedBundle {
+                    facts: vec![fact("fact_1", &w1), fact("fact_ghost", "wm_ghost")],
+                    ..ExtractedBundle::default()
+                },
+            )
+            .await
+            .expect("insert facts");
+
+        let hits = run_polyphonic_recall(store, &cfg, "default", "redis", None, &opts(8, true))
+            .await
+            .expect("recall");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].id, w1);
+        assert_eq!(hits[0].fact_id.as_deref(), Some("fact_1"));
+        assert!((hits[0].score - (1.25 / 61.0 + 1.0 / 61.0)).abs() < 1e-9);
+        assert_eq!(hits[1].id, w2);
+        assert_eq!(hits[1].fact_id, None);
+    }
+}

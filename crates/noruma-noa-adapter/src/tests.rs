@@ -7,23 +7,33 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures::executor::block_on;
 use noruma_agentcore::Options as AgentOptions;
+use noruma_llm::boundary::{BoundaryMeta, boundary_message};
 use noruma_llm::context::Ctx;
 use noruma_llm::types::{
-    BLOCK_TOOL_RESULT, BLOCK_TOOL_USE, ContentBlock, Message, ROLE_ASSISTANT, ROLE_USER,
-    empty_raw_json, text_block, user_text,
+    BLOCK_IMAGE, BLOCK_REDACTED_THINKING, BLOCK_THINKING, BLOCK_TOOL_RESULT, BLOCK_TOOL_USE,
+    ContentBlock, Message, ROLE_ASSISTANT, ROLE_USER, empty_raw_json, text_block, user_text,
 };
-use noruma_noa::types::BLOCKED_REF;
-use noruma_noa::{active_blocks, default_config};
+use noruma_noa::types::{
+    BLOCKED_REF, CT_REASONING, CT_TEXT, CT_TOOL_CALL, CT_TOOL_RESULT, NUDGE_MESSAGE_ID,
+    ROLE_ASSISTANT as NOA_ASSISTANT, ROLE_TOOL, ROLE_USER as NOA_USER, SUMMARY_ID_PREFIX,
+};
+use noruma_noa::{
+    CompressionState, CoreMessage, NO_RANGES_MESSAGE, active_blocks, default_config,
+    default_count_tokens, format_tokens,
+};
 use noruma_tool::schema::validate_input;
 use noruma_tool::tool::ToolContext;
 use serde_json::value::RawValue;
 
-use super::compactor::run_compress;
+use super::compactor::{Compactor, estimate_messages, run_compress};
 use super::session::{
     Options, Session, estimate_projected_tokens, is_real_user_turn, last_assistant_called_compress,
     new_session,
 };
-use super::{StateStore, enable, enable_with_session, new_file_archiver, project};
+use super::{
+    Origin, ReassembleOptions, Sidecar, StateStore, derive_message_id, enable, enable_with_session,
+    new_file_archiver, project, reassemble,
+};
 
 const SUMMARY: &str = "Explored the authentication design and settled on JWT with refresh tokens. \
     Key files: auth/jwt.go (issue/verify), auth/middleware.go (context injection). \
@@ -85,6 +95,13 @@ fn pressure_msgs() -> Vec<Message> {
         msgs.push(user_text("recent. ".repeat(300)));
     }
     msgs
+}
+
+/// Removes the per-test folder `pressure_session` created (the parent of the archive root).
+fn cleanup(sess: &Session) {
+    if let Some(dir) = std::path::Path::new(sess.archive_root()).parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 fn compress_args(start: &str, end: &str) -> String {
@@ -333,4 +350,484 @@ fn tool_use_unchanged_keeps_input_and_signature() {
         Some(raw)
     );
     assert_eq!(out[1].blocks()[0].thought_signature, "sig");
+}
+
+fn block(t: &str) -> ContentBlock {
+    ContentBlock {
+        r#type: t.into(),
+        ..ContentBlock::default()
+    }
+}
+
+fn thinking(text: &str, sig: &str) -> ContentBlock {
+    ContentBlock {
+        thinking: text.into(),
+        signature: sig.into(),
+        ..block(BLOCK_THINKING)
+    }
+}
+
+fn redacted(data: &str) -> ContentBlock {
+    ContentBlock {
+        data: data.into(),
+        ..block(BLOCK_REDACTED_THINKING)
+    }
+}
+
+fn tool_use_with(id: &str, name: &str, input: &str) -> ContentBlock {
+    ContentBlock {
+        input: Some(RawValue::from_string(input.to_owned()).unwrap()),
+        ..tool_use(id, name)
+    }
+}
+
+fn user_text_core(id: &str, role: &str, text: &str) -> CoreMessage {
+    CoreMessage {
+        id: id.into(),
+        role: role.into(),
+        content_type: CT_TEXT.into(),
+        text: text.into(),
+        ..CoreMessage::default()
+    }
+}
+
+const TAG: &str = "\n<noa-ref id=\"m00001\" tokens=\"3\"/>";
+
+#[test]
+fn project_strips_tags_for_user_and_tool_result_only() {
+    let msgs = vec![
+        user_text(format!("hello{TAG}")),
+        Message::new(
+            ROLE_ASSISTANT,
+            vec![text_block(format!("said{TAG}")), tool_use("t1", "Bash")],
+        ),
+        tool_result("t1", &format!("out{TAG}")),
+    ];
+    let (cores, _) = project(&msgs);
+    let texts: Vec<&str> = cores.iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(texts, ["hello", format!("said{TAG}").as_str(), "{}", "out"]);
+}
+
+#[test]
+fn project_block_kinds() {
+    let mut res = tool_result("t1", "");
+    if let Some(c) = &mut res.content {
+        c[0].content = vec![text_block("x"), text_block(""), text_block("y")];
+        c[0].is_error = true;
+        c.push(ContentBlock {
+            r#type: BLOCK_TOOL_RESULT.into(),
+            tool_use_id: "ghost".into(),
+            content: vec![text_block("z")],
+            ..ContentBlock::default()
+        });
+    }
+    let msgs = vec![
+        Message::new(
+            ROLE_ASSISTANT,
+            vec![
+                thinking("deep", "s"),
+                redacted("D"),
+                text_block("a"),
+                block(BLOCK_IMAGE),
+                tool_use_with("t1", "Bash", r#"{"cmd":"ls"}"#),
+            ],
+        ),
+        res,
+    ];
+    let (cores, sc) = project(&msgs);
+    assert_eq!(cores.len(), 6, "the unknown block type is skipped");
+    assert_eq!(sc.origins.len(), 6);
+    assert!(sc.origins.values().all(|o| o
+        != &Origin {
+            msg_idx: 0,
+            blk_idx: 3
+        }));
+
+    assert_eq!(
+        (
+            cores[0].role.as_str(),
+            cores[0].content_type.as_str(),
+            cores[0].text.as_str()
+        ),
+        (NOA_ASSISTANT, CT_REASONING, "deep")
+    );
+    assert_eq!(
+        sc.signatures.get(&cores[0].id).map(String::as_str),
+        Some("s")
+    );
+    assert_eq!(
+        (cores[1].content_type.as_str(), cores[1].text.as_str()),
+        (CT_REASONING, "D")
+    );
+    assert_eq!(cores[2].text, "a");
+    assert_eq!(
+        (
+            cores[3].content_type.as_str(),
+            cores[3].text.as_str(),
+            cores[3].tool_name.as_str(),
+            cores[3].tool_call_id.as_str()
+        ),
+        (CT_TOOL_CALL, r#"{"cmd":"ls"}"#, "Bash", "t1")
+    );
+    assert_eq!(
+        (
+            cores[4].role.as_str(),
+            cores[4].content_type.as_str(),
+            cores[4].tool_name.as_str(),
+            cores[4].text.as_str()
+        ),
+        (ROLE_TOOL, CT_TOOL_RESULT, "Bash", "x\ny")
+    );
+    assert_eq!(sc.tool_result_is_error.get(&cores[4].id), Some(&true));
+    assert_eq!(cores[5].tool_name, "", "unknown call id has no tool name");
+    assert!(!sc.tool_result_is_error.contains_key(&cores[5].id));
+    assert_eq!(
+        sc.origins[&cores[5].id],
+        Origin {
+            msg_idx: 1,
+            blk_idx: 1
+        }
+    );
+}
+
+#[test]
+fn project_after_boundary() {
+    let msgs = vec![
+        user_text("old"),
+        boundary_message(&BoundaryMeta::default()),
+        user_text("new"),
+    ];
+    let (cores, sc) = project(&msgs);
+    assert_eq!(cores.len(), 1);
+    assert_eq!(cores[0].text, "new");
+    assert_eq!(
+        sc.origins[&cores[0].id],
+        Origin {
+            msg_idx: 0,
+            blk_idx: 0
+        }
+    );
+}
+
+#[test]
+fn duplicate_ids_get_suffix() {
+    let (cores, _) = project(&[user_text("same"), user_text("same")]);
+    let h = derive_message_id(NOA_USER, CT_TEXT, "same", "", "");
+    assert_eq!(cores[0].id, h);
+    assert_eq!(cores[1].id, format!("{h}_1"));
+}
+
+fn conversation() -> Vec<Message> {
+    vec![
+        user_text("go"),
+        Message::new(
+            ROLE_ASSISTANT,
+            vec![
+                thinking("plan", "sig"),
+                text_block("doing"),
+                tool_use_with("t1", "Bash", r#"{"cmd":"ls"}"#),
+            ],
+        ),
+        tool_result("t1", "ok"),
+    ]
+}
+
+#[test]
+fn reassemble_round_trip() {
+    let msgs = conversation();
+    let (cores, sc) = project(&msgs);
+    assert_eq!(
+        reassemble(&cores, &msgs, &sc, ReassembleOptions::default()),
+        msgs
+    );
+}
+
+#[test]
+fn reassemble_synthetic_and_unknown() {
+    let cores = vec![
+        user_text_core(&format!("{SUMMARY_ID_PREFIX}b1"), NOA_USER, "S"),
+        user_text_core(NUDGE_MESSAGE_ID, NOA_USER, "N"),
+        user_text_core("h_unknown_a", NOA_ASSISTANT, "A"),
+        user_text_core("h_unknown_t", ROLE_TOOL, "T"),
+    ];
+    let out = reassemble(
+        &cores,
+        &[],
+        &Sidecar::default(),
+        ReassembleOptions::default(),
+    );
+    let got: Vec<(&str, String)> = out.iter().map(|m| (m.role.as_str(), m.text())).collect();
+    assert_eq!(
+        got,
+        [
+            (ROLE_USER, "S".to_owned()),
+            (ROLE_USER, "N".to_owned()),
+            (ROLE_ASSISTANT, "A".to_owned()),
+            (ROLE_USER, "T".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn reassemble_tagging() {
+    let msgs = vec![
+        user_text("hello"),
+        Message::new(ROLE_ASSISTANT, vec![tool_use("t1", "Bash")]),
+        tool_result("t1", "out"),
+        Message::new(ROLE_ASSISTANT, vec![text_block("done")]),
+        user_text("blocked"),
+        user_text("unreffed"),
+    ];
+    let (mut cores, sc) = project(&msgs);
+    let mut st = CompressionState::default();
+    for (i, r) in [
+        (0, "m00001"),
+        (2, "m00002"),
+        (3, "m00003"),
+        (4, BLOCKED_REF),
+    ] {
+        st.message_refs.by_raw.insert(cores[i].id.clone(), r.into());
+    }
+    fn opts(st: &mut CompressionState) -> ReassembleOptions<'_> {
+        ReassembleOptions {
+            state: Some(st),
+            tag: true,
+        }
+    }
+    let out = reassemble(&cores, &msgs, &sc, opts(&mut st));
+    let tok = |s: &str| format_tokens(default_count_tokens(s));
+    assert_eq!(
+        out[0].text(),
+        format!(
+            "hello\n<noa-ref id=\"m00001\" tokens=\"{}\"/>",
+            tok("hello")
+        )
+    );
+    assert_eq!(
+        out[2].blocks()[0].content[0].text,
+        format!(
+            "out\n<noa-ref id=\"m00002\" tokens=\"{}\" src=\"Bash\"/>",
+            tok("out")
+        )
+    );
+    assert_eq!(out[3].text(), "done", "assistant text is never tagged");
+    assert_eq!(out[4].text(), "blocked");
+    assert_eq!(out[5].text(), "unreffed");
+    let frozen = st.token_snapshot["m00001"];
+    assert_eq!(frozen, default_count_tokens("hello"));
+    assert!(!st.token_snapshot.contains_key("m00003"));
+
+    let longer = "hello there, a much longer edited body for the same ref";
+    cores[0].text = longer.into();
+    let out = reassemble(&cores, &msgs, &sc, opts(&mut st));
+    assert_eq!(
+        out[0].text(),
+        format!(
+            "{longer}\n<noa-ref id=\"m00001\" tokens=\"{}\"/>",
+            format_tokens(frozen)
+        )
+    );
+}
+
+#[test]
+fn reassemble_thinking_and_tool_use_edits() {
+    let mut t2 = tool_use_with("t2", "Read", r#"{"b":1}"#);
+    t2.thought_signature = "ts2".into();
+    let mut t1 = tool_use_with("t1", "Bash", r#"{"a":1}"#);
+    t1.thought_signature = "ts1".into();
+    let msgs = vec![
+        user_text("go"),
+        Message::new(
+            ROLE_ASSISTANT,
+            vec![thinking("orig", "s"), thinking("orig2", ""), t1, t2],
+        ),
+        Message::new(
+            ROLE_USER,
+            vec![
+                tool_result("t1", "r1").blocks()[0].clone(),
+                tool_result("t2", "r2").blocks()[0].clone(),
+            ],
+        ),
+    ];
+    let (mut cores, sc) = project(&msgs);
+    cores[1].text = "changed".into();
+    cores[2].text = "changed2".into();
+    cores[3].text = r#"{"a":2}"#.into();
+    cores[4].text = "not json".into();
+    let out = reassemble(&cores, &msgs, &sc, ReassembleOptions::default());
+    let b = out[1].blocks();
+    assert_eq!(
+        (b[0].thinking.as_str(), b[0].signature.as_str()),
+        ("orig", "s")
+    );
+    assert_eq!(
+        (b[1].thinking.as_str(), b[1].signature.as_str()),
+        ("changed2", "")
+    );
+    assert_eq!(b[2].input.as_deref().map(RawValue::get), Some(r#"{"a":2}"#));
+    assert_eq!(b[2].thought_signature, "");
+    assert_eq!(b[3].input.as_deref().map(RawValue::get), Some(r#"{"b":1}"#));
+    assert_eq!(b[3].thought_signature, "ts2");
+}
+
+#[test]
+fn reassemble_prunes_orphans_and_empties() {
+    let msgs = vec![
+        user_text("go"),
+        Message::new(ROLE_ASSISTANT, vec![tool_use("t1", "Bash")]),
+        tool_result("t1", "out"),
+    ];
+    let (cores, sc) = project(&msgs);
+    let kept: Vec<CoreMessage> = cores
+        .into_iter()
+        .filter(|c| c.content_type != CT_TOOL_CALL)
+        .collect();
+    let out = reassemble(&kept, &msgs, &sc, ReassembleOptions::default());
+    assert_eq!(out, [user_text("go")]);
+
+    let round = |tail: ContentBlock| {
+        let msgs = vec![user_text("go"), Message::new(ROLE_ASSISTANT, vec![tail])];
+        let (cores, sc) = project(&msgs);
+        reassemble(&cores, &msgs, &sc, ReassembleOptions::default()).len()
+    };
+    assert_eq!(round(text_block("")), 1, "empty assistant text is dropped");
+    assert_eq!(
+        round(thinking("t", "s")),
+        2,
+        "thinking-only assistant is kept"
+    );
+    assert_eq!(
+        round(redacted("D")),
+        1,
+        "redacted-only assistant is dropped"
+    );
+}
+
+#[test]
+fn estimate_messages_floors_per_field() {
+    assert_eq!(estimate_messages(&[]), 0);
+    let tiny: Vec<Message> = (0..4).map(|_| user_text("abc")).collect();
+    assert_eq!(estimate_messages(&tiny), 0);
+    let mut res = tool_result("t1", "abcd");
+    if let Some(c) = &mut res.content {
+        c[0].text = "abcdefg".into();
+    }
+    let msgs = vec![
+        Message::new(
+            ROLE_ASSISTANT,
+            vec![
+                thinking("abcdefgh", ""),
+                tool_use_with("t1", "Bash", r#"{"a":12}"#),
+            ],
+        ),
+        res,
+    ];
+    assert_eq!(estimate_messages(&msgs), 2 + 2 + 1 + 1);
+}
+
+#[test]
+fn compress_with_empty_content_is_not_a_failure() {
+    let (sess, msgs) = pressure_session("noranges");
+    sess.view(&msgs);
+    let res = run_compress(&sess, r#"{"content":[]}"#, None);
+    assert!(!res.is_error);
+    assert_eq!(res.content[0].text, NO_RANGES_MESSAGE);
+    assert_eq!(sess.attempts(), 0);
+    cleanup(&sess);
+}
+
+#[test]
+fn salvaged_args_note_the_repair() {
+    let (sess, msgs) = pressure_session("salvaged");
+    sess.view(&msgs);
+    let args = format!(
+        r#"{{"content":[{{"startId":"m00002","endId":"m00008","summary":"{SUMMARY}"}},{{"startId":"m00009","endId":"m00010","summ"#
+    );
+    let res = run_compress(&sess, &args, Some(&tc("salv")));
+    assert!(!res.is_error, "{}", res.content[0].text);
+    assert!(
+        res.content[0].text.ends_with(
+            "note: the arguments were malformed and were repaired before parsing; check the call shape if this recurs."
+        ),
+        "{}",
+        res.content[0].text
+    );
+    cleanup(&sess);
+}
+
+#[test]
+fn repeated_dead_range_is_refused() {
+    let (sess, msgs) = pressure_session("deadrange");
+    sess.view(&msgs);
+    let dead = compress_args("m00090", "m00095");
+    for want in 1..=2 {
+        let r = run_compress(&sess, &dead, None);
+        assert!(!r.content[0].text.contains("has already failed"));
+        assert_eq!(sess.attempts(), want);
+    }
+    let r = run_compress(&sess, &dead, None);
+    assert!(r.is_error);
+    assert!(
+        r.content[0].text.contains("has already failed 2 times"),
+        "{}",
+        r.content[0].text
+    );
+    assert_eq!(sess.attempts(), 3);
+    cleanup(&sess);
+}
+
+#[test]
+fn pre_sync_forwards_only_a_positive_anchor() {
+    let (sess, msgs) = pressure_session("presync");
+    sess.view(&msgs);
+    let (cores, _) = project(&msgs);
+    let est = estimate_projected_tokens(&cores, &sess.state(), sess.config());
+    let comp = Compactor::new(Arc::clone(&sess));
+    assert_eq!(comp.pre_sync(msgs.clone(), 0), msgs);
+    assert_eq!(sess.resolve_for_test(&cores), est);
+    assert_eq!(comp.pre_sync(msgs.clone(), est * 10), msgs);
+    assert_eq!(sess.resolve_for_test(&cores), est * 10);
+    cleanup(&sess);
+}
+
+#[derive(Debug)]
+struct Msg(&'static str);
+
+impl std::fmt::Display for Msg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Msg {}
+
+#[test]
+fn is_overflow_err_classifies() {
+    let (sess, _) = pressure_session("overflow");
+    cleanup(&sess);
+    let comp = Compactor::new(sess);
+    assert!(!comp.is_overflow_err(None));
+    assert!(!comp.is_overflow_err(Some(&Msg("boom"))));
+    assert!(comp.is_overflow_err(Some(&Msg(
+        "prompt is too long: maximum context length is 50000 tokens"
+    ))));
+}
+
+#[test]
+fn reactive_sync_reports_shrink_or_gives_up() {
+    let (sess, msgs) = pressure_session("reactive");
+    let comp = Compactor::new(Arc::clone(&sess));
+    let (out, ok) = comp.reactive_sync(msgs.clone());
+    assert!(ok, "a first reactive pass has no baseline to beat");
+    assert_eq!(out, msgs);
+    cleanup(&sess);
+
+    let (sess, _) = pressure_session("reactive-noshrink");
+    let small = vec![user_text("hi")];
+    sess.view(&small);
+    let comp = Compactor::new(Arc::clone(&sess));
+    let (out, ok) = comp.reactive_sync(small.clone());
+    assert!(!ok, "an unchanged view did not shrink");
+    assert_eq!(out, small);
+    cleanup(&sess);
 }

@@ -158,3 +158,147 @@ pub async fn run_capture_turn(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use noruma_harness::query::CallModelFn;
+    use noruma_llm::types::{StreamEvent, se};
+    use noruma_tool::schema::{map, s};
+    use noruma_tool::tool::{BoolFn, Spec, build, run_fn, text};
+
+    fn stub(name: &str, read_only: bool, raw_input: bool, ran: Option<Arc<AtomicBool>>) -> Tool {
+        let ro: BoolFn = Arc::new(move |_: &RawValue| read_only);
+        build(Spec {
+            name: name.into(),
+            description: format!("{name} description"),
+            prompt: format!("{name} prompt"),
+            schema: Some(map([("type", s("object"))])),
+            read_only: Some(Arc::clone(&ro)),
+            concurrent: Some(ro),
+            permissions: None,
+            run: run_fn(move |_, _, _| {
+                if let Some(r) = &ran {
+                    r.store(true, Ordering::SeqCst);
+                }
+                Box::pin(async { Ok(text("ran")) })
+            }),
+            raw_input,
+        })
+    }
+
+    #[test]
+    fn is_capture_tool_exact_names() {
+        assert!(is_capture_tool("learn"));
+        assert!(is_capture_tool("manage_skill"));
+        for n in ["Learn", "manage-skill", "", "learn "] {
+            assert!(!is_capture_tool(n), "{n:?}");
+        }
+    }
+
+    #[test]
+    fn build_capture_registry_keeps_order_and_names() {
+        let primary = Registry::new([
+            stub("Bash", false, false, None),
+            stub("manage_skill", false, false, None),
+            stub("Read", true, false, None),
+        ]);
+        let capture = build_capture_registry(&primary);
+        let names: Vec<String> = capture.list().iter().map(|t| t.name().to_owned()).collect();
+        assert_eq!(names, ["Bash", "manage_skill", "Read"]);
+    }
+
+    #[tokio::test]
+    async fn refused_wrapper_forwards_metadata() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let inner = stub("Read", true, true, Some(Arc::clone(&ran)));
+        let w = RefusedCaptureTool::wrap(Arc::clone(&inner));
+        let input = RawValue::from_string("{}".into()).unwrap();
+        assert_eq!(w.name(), "Read");
+        assert_eq!(w.description(), "Read description");
+        assert_eq!(w.prompt(), "Read prompt");
+        assert_eq!(w.input_schema(), inner.input_schema());
+        assert!(w.accepts_raw_input());
+        assert!(w.is_read_only(&input));
+        assert!(w.is_concurrency_safe(&input));
+        let res = w.call(&Ctx::background(), &input, None).await.unwrap();
+        assert!(res.is_error);
+        assert_eq!(res.flatten(), AUTOLEARN_CAPTURE_REFUSED);
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    /// Model that requests `Bash` on every turn and records each request's last message.
+    fn endless_bash(calls: Arc<AtomicUsize>, last: Arc<Mutex<Vec<String>>>) -> CallModelFn {
+        Arc::new(move |_ctx, req| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let tail = req.messages.last().map(Message::text).unwrap_or_default();
+            last.lock().unwrap().push(tail);
+            let evs: Vec<Result<StreamEvent, Error>> = vec![
+                Ok(StreamEvent {
+                    tool_id: "c1".into(),
+                    tool_name: "Bash".into(),
+                    ..StreamEvent::of(se::TOOL_USE_START)
+                }),
+                Ok(StreamEvent::text(se::TOOL_INPUT_JSON, "{}")),
+                Ok(StreamEvent {
+                    stop_reason: "tool_use".into(),
+                    ..StreamEvent::of(se::MESSAGE_DELTA)
+                }),
+            ];
+            futures::stream::iter(evs).boxed()
+        })
+    }
+
+    fn snapshot(model: CallModelFn, ran: Arc<AtomicBool>) -> CaptureSnapshot {
+        CaptureSnapshot {
+            provider: None,
+            system: vec!["sys".into()],
+            dynamic_boundary: 0,
+            system_reminder: String::new(),
+            messages: vec![user_text("primary")],
+            primary_registry: Arc::new(Registry::new([stub("Bash", false, false, Some(ran))])),
+            deferred_tools: Vec::new(),
+            max_tokens: 1024,
+            temperature: None,
+            working_dir: String::new(),
+            non_streaming: false,
+            deps: QueryDeps {
+                call_model: Some(model),
+                ..QueryDeps::default()
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn run_capture_turn_caps_turns_and_appends_nudge() {
+        for (max_turns, want_calls) in [(0, 4), (-3, 4), (2, 2)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let last = Arc::new(Mutex::new(Vec::new()));
+            let ran = Arc::new(AtomicBool::new(false));
+            let snap = snapshot(
+                endless_bash(Arc::clone(&calls), Arc::clone(&last)),
+                Arc::clone(&ran),
+            );
+            run_capture_turn(&Ctx::background(), snap, max_turns)
+                .await
+                .expect("capture turn");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                want_calls,
+                "max_turns={max_turns}"
+            );
+            assert_eq!(
+                last.lock().unwrap()[0],
+                AUTOLEARN_NUDGE_AUTOCONTINUE,
+                "first request ends with the auto-continue nudge"
+            );
+            assert!(
+                !ran.load(Ordering::SeqCst),
+                "non-capture tools never execute"
+            );
+        }
+    }
+}

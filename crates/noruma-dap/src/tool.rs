@@ -299,3 +299,133 @@ pub(crate) fn new_debug_tool(m: Arc<DebugManager>) -> Tool {
         raw_input: false,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use noruma_tool::schema::validate_input;
+
+    use super::*;
+
+    fn input(js: &str) -> DebugIn {
+        serde_json::from_str(js).unwrap()
+    }
+
+    #[test]
+    fn permission_detail_variants() {
+        let cases = [
+            (r#"{"action":"launch","program":"/bin/ls"}"#, " /bin/ls"),
+            (r#"{"action":"launch"}"#, ""),
+            (r#"{"action":"attach","pid":42,"port":1}"#, " pid 42"),
+            (r#"{"action":"attach","host":"h","port":1234}"#, " h:1234"),
+            (r#"{"action":"attach","port":1234}"#, " :1234"),
+            (r#"{"action":"attach"}"#, ""),
+            (r#"{"action":"evaluate","expression":"1+1"}"#, " 1+1"),
+            (
+                r#"{"action":"write_memory","memory_reference":"0x10"}"#,
+                " 0x10",
+            ),
+            (r#"{"action":"custom_request","command":"foo"}"#, " foo"),
+            (r#"{"action":"continue","program":"/bin/ls"}"#, ""),
+            (r#"{"action":"launch","program":""}"#, " "),
+        ];
+        for (js, want) in cases {
+            assert_eq!(permission_detail(&input(js)), want, "{js}");
+        }
+    }
+
+    #[test]
+    fn lenient_type_error_fails_closed() {
+        let raw = RawValue::from_string(r#"{"action":"stack_trace","levels":"3"}"#.into()).unwrap();
+        let p = lenient(&raw);
+        assert_eq!(
+            p.action, "",
+            "a type error must decode to the default input"
+        );
+        assert!(!READ_ACTIONS.contains(&p.action.as_str()));
+    }
+
+    #[test]
+    fn action_tables_consistent() {
+        let all: BTreeSet<&str> = ACTIONS.into_iter().collect();
+        assert_eq!(all.len(), ACTIONS.len(), "ACTIONS has duplicates");
+        let read: BTreeSet<&str> = READ_ACTIONS.into_iter().collect();
+        assert_eq!(
+            read.len(),
+            READ_ACTIONS.len(),
+            "READ_ACTIONS has duplicates"
+        );
+        assert!(read.is_subset(&all), "READ_ACTIONS must be valid actions");
+        let mutating: BTreeSet<&str> = all.difference(&read).copied().collect();
+        let want: BTreeSet<&str> = [
+            "launch",
+            "attach",
+            "set_breakpoint",
+            "remove_breakpoint",
+            "set_instruction_breakpoint",
+            "remove_instruction_breakpoint",
+            "data_breakpoint_info",
+            "set_data_breakpoint",
+            "remove_data_breakpoint",
+            "continue",
+            "step_over",
+            "step_in",
+            "step_out",
+            "pause",
+            "evaluate",
+            "write_memory",
+            "custom_request",
+            "terminate",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(mutating, want);
+    }
+
+    #[test]
+    fn schema_matches_input_fields() {
+        let sc = schema();
+        let Some(Value::Object(props)) = sc.get("properties") else {
+            panic!("schema has no properties");
+        };
+        assert_eq!(props.len(), 39);
+        for (key, p) in props {
+            if key == "action" {
+                continue;
+            }
+            let sample = match p["type"].as_str() {
+                Some("string") => Value::from("x"),
+                Some("integer") => Value::from(1),
+                Some("boolean") => Value::Bool(true),
+                Some("array") => Value::Array(Vec::new()),
+                other => panic!("{key}: unexpected type {other:?}"),
+            };
+            let mut obj = serde_json::Map::new();
+            obj.insert(key.clone(), sample);
+            let d: DebugIn = serde_json::from_value(Value::Object(obj)).unwrap();
+            let dbg = format!("{d:?}");
+            assert!(
+                dbg.contains(&format!("{key}: Some(")),
+                "schema property {key} does not map to a DebugIn field: {dbg}"
+            );
+        }
+    }
+
+    #[test]
+    fn schema_validation() {
+        let sc = schema();
+        assert_eq!(
+            validate_input(Some(&sc), r#"{"action":"launch","line":"x"}"#),
+            Err("line: expected integer".into())
+        );
+        assert_eq!(
+            validate_input(Some(&sc), "{}"),
+            Err("input: missing required property \"action\"".into())
+        );
+        assert_eq!(
+            sc["properties"]["access_type"]["enum"],
+            serde_json::json!(["read", "write", "readWrite"])
+        );
+    }
+}

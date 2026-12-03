@@ -15,6 +15,8 @@ pub mod recall;
 pub mod scoping;
 pub mod shmr;
 pub mod store;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod tools;
 pub mod types;
 

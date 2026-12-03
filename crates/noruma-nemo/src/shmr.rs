@@ -190,3 +190,144 @@ pub async fn harmonize_facts(
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{EmbedMode, MockEmbedder};
+
+    fn items(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+            .collect()
+    }
+
+    fn row(id: &str) -> WorkingMemoryRow {
+        WorkingMemoryRow {
+            id: id.to_owned(),
+            content: format!("content {id}"),
+            ..WorkingMemoryRow::default()
+        }
+    }
+
+    fn fact(id: &str, content: &str, confidence: f64) -> FactRow {
+        FactRow {
+            id: id.to_owned(),
+            source_memory_id: format!("src_{id}"),
+            subject: format!("subj_{id}"),
+            predicate: "notes".to_owned(),
+            object: format!("obj_{id}"),
+            content: content.to_owned(),
+            confidence,
+            ..FactRow::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_vectors_reuse_and_order() {
+        let ctx = Ctx::background();
+        let mock = MockEmbedder::new(EmbedMode::Len);
+        let emb: Arc<dyn Embedder> = mock.clone();
+        let pre = HashMap::from([("a".to_owned(), vec![1.0, 0.0]), ("b".to_owned(), vec![])]);
+        let out = resolve_vectors(
+            &ctx,
+            Some(&emb),
+            &pre,
+            &items(&[("a", "x"), ("b", "text b"), ("c", "text cc")]),
+        )
+        .await;
+        assert_eq!(out, vec![vec![1.0, 0.0], vec![6.0], vec![7.0]]);
+        assert_eq!(
+            mock.batches.lock().unwrap().as_slice(),
+            [vec!["text b".to_owned(), "text cc".to_owned()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_vectors_fallbacks() {
+        let ctx = Ctx::background();
+        let input = items(&[("a", "alpha beta"), ("b", "gamma delta")]);
+        let want: Vec<Vec<f32>> = input
+            .iter()
+            .map(|(_, t)| HashedBowEmbedder::embed_text(t))
+            .collect();
+        for mode in [EmbedMode::WrongLength, EmbedMode::Fail] {
+            let emb: Arc<dyn Embedder> = MockEmbedder::new(mode);
+            assert_eq!(
+                resolve_vectors(&ctx, Some(&emb), &HashMap::new(), &input).await,
+                want
+            );
+        }
+        assert_eq!(
+            resolve_vectors(&ctx, None, &HashMap::new(), &input).await,
+            want
+        );
+    }
+
+    #[tokio::test]
+    async fn cluster_threshold_and_empty() {
+        let ctx = Ctx::background();
+        assert!(
+            cluster_working_memories(&ctx, None, &HashMap::new(), &[])
+                .await
+                .is_empty()
+        );
+        let pre = HashMap::from([
+            ("a".to_owned(), vec![1.0, 0.0]),
+            ("b".to_owned(), vec![0.9, 0.1]),
+            ("c".to_owned(), vec![0.0, 1.0]),
+        ]);
+        let clusters =
+            cluster_working_memories(&ctx, None, &pre, &[row("a"), row("b"), row("c")]).await;
+        assert_eq!(clusters, vec![vec![0, 1], vec![2]]);
+    }
+
+    #[test]
+    fn harmony_score() {
+        assert_eq!(compute_harmony_score(&[]), 1.0);
+        assert_eq!(compute_harmony_score(&[vec![1.0, 0.0]]), 1.0);
+        assert!((compute_harmony_score(&[vec![1.0, 2.0], vec![1.0, 2.0]]) - 1.0).abs() < 1e-9);
+        assert!(compute_harmony_score(&[vec![1.0, 0.0], vec![0.0, 1.0]]).abs() < 1e-9);
+        assert!(compute_harmony_score(&[vec![1.0, 0.0], vec![-1.0, 0.0]]).abs() < 1e-9);
+        // Negative pairs clamp to 0 before averaging: (1 + 0 + 0) / 3.
+        let mixed = [vec![1.0, 0.0], vec![1.0, 0.0], vec![-1.0, 0.0]];
+        assert!((compute_harmony_score(&mixed) - 1.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn harmonize_dedupes_and_boosts() {
+        let ctx = Ctx::background();
+        assert!(harmonize_facts(&ctx, None, "b", &[], 5).await.is_empty());
+
+        let facts = [
+            fact("f1", "redis is fast", 0.8),
+            fact("f2", "redis is fast", 0.6),
+            fact("f3", "banana bread recipe", 0.5),
+        ];
+        let out = harmonize_facts(&ctx, None, "b", &facts, 5).await;
+        assert_eq!(out.len(), 2);
+        let merged = &out[0];
+        assert!(merged.id.starts_with("cfact_"));
+        assert_eq!(merged.bank, "b");
+        assert_eq!(merged.support_count, 2);
+        assert!((merged.confidence - 0.75).abs() < 1e-9);
+        assert_eq!(merged.source_memory_id, "src_f1");
+        assert_eq!(merged.subject, "subj_f1");
+        assert_eq!(merged.object, "obj_f1");
+        assert_eq!(merged.content, "redis is fast");
+        assert_eq!(merged.updated_at, 5);
+        assert_eq!(out[1].support_count, 1);
+        assert!((out[1].confidence - 0.5).abs() < 1e-9);
+
+        let capped = harmonize_facts(
+            &ctx,
+            None,
+            "b",
+            &[fact("a", "same text", 0.99), fact("b", "same text", 0.99)],
+            0,
+        )
+        .await;
+        assert!((capped[0].confidence - 1.0).abs() < 1e-9);
+    }
+}

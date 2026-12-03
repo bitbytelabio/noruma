@@ -50,3 +50,18 @@ async fn run_sleep(ctx: &Ctx, input: &RawValue) -> Result<ToolResult, Error> {
         () = ctx.done() => Ok(text("sleep interrupted")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sleep_cancelled_returns_interrupted() {
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        cancel.cancel();
+        let input = RawValue::from_string(r#"{"seconds":0}"#.into()).unwrap();
+        let r = new_sleep().call(&ctx, &input, None).await.unwrap();
+        assert!(!r.is_error);
+        assert_eq!(r.flatten(), "sleep interrupted");
+    }
+}

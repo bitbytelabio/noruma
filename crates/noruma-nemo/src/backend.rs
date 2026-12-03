@@ -555,3 +555,281 @@ fn render_turn_transcript(messages: &[Message]) -> String {
     }
     lines.join("\n\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::NemoConfig;
+    use crate::test_support::{mem_cfg, mem_nemo};
+    use noruma_llm::types::{text_block, user_text};
+
+    fn assistant(s: &str) -> Message {
+        Message::new(ROLE_ASSISTANT, vec![text_block(s)])
+    }
+
+    async fn state(cfg: NemoConfig) -> NemoSessionState {
+        NemoSessionState::new(mem_nemo(cfg).await, None)
+    }
+
+    fn hit(id: &str, content: &str, source: &str, score: f64) -> RecallHit {
+        RecallHit {
+            id: id.into(),
+            content: content.into(),
+            source: source.into(),
+            created_at: 1_700_000_000_000,
+            score,
+            ..RecallHit::default()
+        }
+    }
+
+    #[test]
+    fn render_turn_transcript_filters_and_clips() {
+        let msgs = [
+            user_text("hi"),
+            Message::new("system", vec![text_block("sys")]),
+            Message::new("tool", vec![text_block("tool out")]),
+            user_text("   "),
+            assistant("yo"),
+        ];
+        assert_eq!(render_turn_transcript(&msgs), "user: hi\n\nassistant: yo");
+        let long = render_turn_transcript(&[user_text("é".repeat(2_000))]);
+        assert_eq!(long, format!("user: {}", "é".repeat(1_500)));
+        assert_eq!(render_turn_transcript(&[]), "");
+    }
+
+    #[tokio::test]
+    async fn format_with_ids_exact() {
+        let st = state(mem_cfg()).await;
+        assert_eq!(st.format_scoped_recall_with_ids(&[]), "");
+        let out = st.format_scoped_recall_with_ids(&[
+            hit("wm_1", "a\nb", "user", 0.5),
+            hit("", "c", "", 0.256),
+        ]);
+        assert_eq!(
+            out,
+            "- a b (id: wm_1) [user] (2023-11-14) c:0.50\n- c (id unavailable) (2023-11-14) c:0.26"
+        );
+    }
+
+    #[tokio::test]
+    async fn format_context_budget() {
+        let st = state(mem_cfg()).await;
+        let hits = [
+            hit("wm_1", "first", "user", 0.5),
+            hit("wm_2", "second", "tool", 0.25),
+        ];
+        let l1 = "- first (id: wm_1) [user] c:0.50\n";
+        let l2 = "- second (id: wm_2) [tool] c:0.25\n";
+        assert_eq!(st.format_context_scoped(&[], 100), "");
+        assert_eq!(
+            st.format_context_scoped(&hits, 0),
+            format!("{l1}{l2}").trim_end()
+        );
+        // Budget fits only the first line (tokens * 4 chars).
+        let tokens = (l1.len() + l2.len() - 1) / 4;
+        assert!(tokens * 4 >= l1.len());
+        assert_eq!(st.format_context_scoped(&hits, tokens), l1.trim_end());
+        // First line already overflows: nothing is emitted.
+        assert_eq!(st.format_context_scoped(&hits, 1), "");
+    }
+
+    #[tokio::test]
+    async fn compose_query_turn_window() {
+        let history = [
+            user_text("u1"),
+            assistant("a1"),
+            user_text("u2"),
+            assistant("a2"),
+            user_text("u3"),
+            assistant("a3"),
+            user_text("u4"),
+            assistant("a4"),
+        ];
+        let st = state(NemoConfig {
+            recall_context_turns: 2,
+            ..mem_cfg()
+        })
+        .await;
+        assert_eq!(st.compose_recall_query(&history, "now"), "u3\nu4\nnow");
+        assert_eq!(st.compose_recall_query(&history, "  "), "u3\nu4");
+
+        let st = state(NemoConfig {
+            recall_context_turns: 0,
+            ..mem_cfg()
+        })
+        .await;
+        assert_eq!(st.compose_recall_query(&history, " now "), "now");
+    }
+
+    #[tokio::test]
+    async fn compose_query_char_cap() {
+        let st = state(NemoConfig {
+            recall_max_query_chars: 5,
+            ..mem_cfg()
+        })
+        .await;
+        assert_eq!(st.compose_recall_query(&[], "Hà Nội rất đẹp"), "Hà Nộ");
+        let st = state(NemoConfig {
+            recall_max_query_chars: 0,
+            ..mem_cfg()
+        })
+        .await;
+        assert_eq!(
+            st.compose_recall_query(&[], "Hà Nội rất đẹp"),
+            "Hà Nội rất đẹp"
+        );
+    }
+
+    async fn seed_memory(st: &NemoSessionState) {
+        st.nemo()
+            .remember(
+                &Ctx::background(),
+                "redis cache tuning",
+                RememberOptions {
+                    extract_facts: false,
+                    ..RememberOptions::default()
+                },
+            )
+            .await
+            .expect("remember");
+    }
+
+    #[tokio::test]
+    async fn first_turn_injects_once_until_reset() {
+        let ctx = Ctx::background();
+        let st = state(mem_cfg()).await;
+        seed_memory(&st).await;
+        let first = st
+            .before_agent_start_prompt(&ctx, &[], "redis", true)
+            .await
+            .unwrap()
+            .expect("first turn injects");
+        assert!(first.starts_with("<memories>\n- redis cache tuning (id: wm_"));
+        assert!(first.ends_with("\n</memories>"));
+        assert_eq!(
+            st.before_agent_start_prompt(&ctx, &[], "redis", true)
+                .await
+                .unwrap(),
+            None
+        );
+        st.reset_session();
+        assert!(
+            st.before_agent_start_prompt(&ctx, &[], "redis", true)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let off = state(NemoConfig {
+            auto_recall: false,
+            ..mem_cfg()
+        })
+        .await;
+        seed_memory(&off).await;
+        assert_eq!(
+            off.before_agent_start_prompt(&ctx, &[], "redis", true)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn retain_force_and_gating() {
+        let ctx = Ctx::background();
+        let st = state(NemoConfig {
+            retain_every_n_turns: 4,
+            ..mem_cfg()
+        })
+        .await;
+        assert_eq!(
+            st.retain_completed_turn(&ctx, &[user_text("hi")], false)
+                .await,
+            Ok(None)
+        );
+        assert!(
+            st.retain_completed_turn(&ctx, &[user_text("hi")], true)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        let off = state(NemoConfig {
+            auto_retain: false,
+            retain_every_n_turns: 1,
+            ..mem_cfg()
+        })
+        .await;
+        assert_eq!(
+            off.retain_completed_turn(&ctx, &[user_text("hi")], false)
+                .await,
+            Ok(None)
+        );
+
+        // An empty transcript stores nothing but still resets the counter.
+        let st = state(NemoConfig {
+            retain_every_n_turns: 2,
+            ..mem_cfg()
+        })
+        .await;
+        assert_eq!(
+            st.retain_completed_turn(&ctx, &[user_text("a")], false)
+                .await,
+            Ok(None)
+        );
+        assert_eq!(
+            st.retain_completed_turn(&ctx, &[user_text("  ")], true)
+                .await,
+            Ok(None)
+        );
+        assert_eq!(
+            st.retain_completed_turn(&ctx, &[user_text("b")], false)
+                .await,
+            Ok(None)
+        );
+
+        // An assistant-only batch still counts as one turn.
+        let st = state(NemoConfig {
+            retain_every_n_turns: 2,
+            ..mem_cfg()
+        })
+        .await;
+        assert_eq!(
+            st.retain_completed_turn(&ctx, &[assistant("x")], false)
+                .await,
+            Ok(None)
+        );
+        assert!(
+            st.retain_completed_turn(&ctx, &[assistant("y")], false)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        st.nemo().flush_extractions().await;
+    }
+
+    #[tokio::test]
+    async fn retain_stored_fields() {
+        let ctx = Ctx::background();
+        let st = state(mem_cfg()).await;
+        let id = st
+            .retain_completed_turn(&ctx, &[user_text("hi"), assistant("yo")], true)
+            .await
+            .unwrap()
+            .expect("stored");
+        st.nemo().flush_extractions().await;
+        let row = st
+            .nemo()
+            .beam()
+            .store()
+            .get_working("default", &id)
+            .await
+            .unwrap()
+            .expect("row");
+        assert_eq!(row.source, "auto-retain");
+        assert_eq!(row.channel, "transcript");
+        assert_eq!(row.memory_type, "turn");
+        assert_eq!(row.content, "user: hi\n\nassistant: yo");
+        assert_eq!(row.veracity, Veracity::Unknown);
+    }
+}

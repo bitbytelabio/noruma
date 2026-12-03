@@ -728,4 +728,20 @@ mod tests {
             "host=localhost user=pg password=**** dbname=nemo"
         );
     }
+
+    #[test]
+    fn tier_weight_buckets() {
+        let w = WeightsConfig {
+            tier1: 0.1,
+            tier2: 0.2,
+            tier3: 0.3,
+            ..WeightsConfig::default()
+        };
+        for t in [-4, 0, 1] {
+            assert_eq!(w.tier_weight(t), 0.1, "tier {t}");
+        }
+        assert_eq!(w.tier_weight(2), 0.2);
+        assert_eq!(w.tier_weight(3), 0.3);
+        assert_eq!(w.tier_weight(9), 0.3);
+    }
 }

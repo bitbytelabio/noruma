@@ -167,3 +167,29 @@ impl Pool {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_on_401_always() {
+        assert!(should_refresh_on_failure(Some(401), ""));
+        assert!(should_refresh_on_failure(Some(401), "anything"));
+    }
+
+    #[test]
+    fn refresh_on_403_only_for_token_bodies() {
+        assert!(should_refresh_on_failure(Some(403), "Token REVOKED"));
+        assert!(should_refresh_on_failure(Some(403), "token_expired"));
+        assert!(should_refresh_on_failure(Some(403), "invalid_token"));
+        assert!(!should_refresh_on_failure(Some(403), "forbidden model"));
+    }
+
+    #[test]
+    fn no_refresh_for_429_500_none() {
+        assert!(!should_refresh_on_failure(Some(429), "token_expired"));
+        assert!(!should_refresh_on_failure(Some(500), "invalid_token"));
+        assert!(!should_refresh_on_failure(None, "revoked"));
+    }
+}

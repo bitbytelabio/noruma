@@ -559,3 +559,447 @@ fn build_usage(u: Usage) -> Value {
         "prompt_tokens_details": { "cached_tokens": u.cache_read_tokens },
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use noruma_llm::context::{Ctx, Error};
+
+    use super::super::test_support::{
+        Frame, delta, ev, fail, frames, start, stream_of, tool_input, tool_start,
+    };
+    use super::*;
+
+    fn parse_ok(body: Value) -> ParsedRequest {
+        parse(&body, &HeaderMap::new()).unwrap()
+    }
+
+    fn parse_err(body: Value) -> String {
+        parse(&body, &HeaderMap::new()).unwrap_err()
+    }
+
+    fn msgs(messages: Value) -> Vec<Message> {
+        parse_ok(json!({"model": "m", "messages": messages}))
+            .req
+            .messages
+    }
+
+    fn tool_use(id: &str, name: &str, input: &str) -> ContentBlock {
+        ContentBlock {
+            r#type: BLOCK_TOOL_USE.into(),
+            id: id.to_owned(),
+            name: name.to_owned(),
+            input: Some(raw_json_or_empty(input)),
+            ..Default::default()
+        }
+    }
+
+    fn tool_result(id: &str, text: &str) -> ContentBlock {
+        ContentBlock {
+            r#type: BLOCK_TOOL_RESULT.into(),
+            tool_use_id: id.to_owned(),
+            content: vec![text_block(text)],
+            ..Default::default()
+        }
+    }
+
+    async fn run(
+        first: Option<StreamEvent>,
+        rest: Vec<Result<StreamEvent, Error>>,
+        include_usage: bool,
+    ) -> Vec<Frame> {
+        let (_ctx, cancel) = Ctx::background().with_cancel();
+        let body = encode_stream(
+            first,
+            stream_of(rest),
+            "m".into(),
+            include_usage,
+            cancel,
+            None,
+        );
+        frames(body).await
+    }
+
+    #[test]
+    fn parse_errors() {
+        assert_eq!(
+            parse_err(json!({"messages": []})),
+            "missing top-level `model` field"
+        );
+        assert_eq!(
+            parse_err(json!({"model": "m"})),
+            "missing or invalid `messages` array"
+        );
+        assert_eq!(
+            parse_err(json!({"model": "m", "messages": ["hi"]})),
+            "each entry in `messages` must be an object"
+        );
+        assert_eq!(
+            parse_err(json!({"model": "m", "messages": [{"role": "bogus"}]})),
+            "unsupported message role: bogus"
+        );
+    }
+
+    #[test]
+    fn parse_system_and_developer_join_text_parts() {
+        let p = parse_ok(json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": [
+                    {"type": "text", "text": "a"},
+                    {"type": "image_url"},
+                    {"type": "text", "text": "b"}
+                ]},
+                {"role": "developer", "content": "d"},
+                {"role": "system", "content": ""}
+            ]
+        }));
+        assert_eq!(p.req.system, ["ab", "d"]);
+        assert!(p.req.messages.is_empty());
+    }
+
+    #[test]
+    fn parse_user_parts_image_variants() {
+        let m = msgs(json!([{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}},
+            {"type": "image_url", "image_url": "https://x/y.png"},
+            {"type": "image_url", "image_url": {}},
+            {"type": "text", "text": "t"}
+        ]}]));
+        assert_eq!(
+            m[0].blocks(),
+            [
+                image_block(json!({"type": "base64", "media_type": "image/png", "data": "QQ=="})),
+                image_block(json!({"type": "url", "url": "https://x/y.png"})),
+                text_block("t"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_assistant_with_reasoning_and_tool_calls() {
+        let m = msgs(json!([{
+            "role": "assistant",
+            "reasoning_content": "r",
+            "content": "t",
+            "tool_calls": [
+                {"id": "c1", "function": {"name": "f", "arguments": "{\"a\":1}"}},
+                {"id": "c2"},
+                "junk",
+                {"id": "c3", "function": {"name": "g", "arguments": "not json"}}
+            ]
+        }]));
+        assert_eq!(m[0].role, ROLE_ASSISTANT);
+        assert_eq!(
+            m[0].blocks(),
+            [
+                ContentBlock {
+                    r#type: BLOCK_THINKING.into(),
+                    thinking: "r".into(),
+                    signature: "reasoning_content".into(),
+                    ..Default::default()
+                },
+                text_block("t"),
+                tool_use("c1", "f", r#"{"a":1}"#),
+                tool_use("c3", "g", "{}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_tool_messages_merge_into_single_user_message() {
+        let m = msgs(json!([
+            {"role": "assistant", "tool_calls": [
+                {"id": "c1", "function": {"name": "f"}},
+                {"id": "c2", "function": {"name": "f"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": "r1"},
+            {"role": "function", "tool_call_id": "c2", "content": "r2"},
+            {"role": "tool", "tool_call_id": "c3", "content": ""},
+            {"role": "user", "content": "next"}
+        ]));
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[0].role, ROLE_ASSISTANT);
+        assert_eq!(m[1].role, ROLE_USER);
+        assert_eq!(
+            m[1].blocks(),
+            [
+                tool_result("c1", "r1"),
+                tool_result("c2", "r2"),
+                tool_result("c3", ""),
+            ]
+        );
+        assert_eq!(m[2].blocks(), [text_block("next")]);
+    }
+
+    #[test]
+    fn parse_tool_choice_matrix() {
+        let tc = |choice: Value| {
+            parse_ok(json!({"model": "m", "messages": [], "tool_choice": choice}))
+                .req
+                .tool_choice
+        };
+        assert_eq!(tc(json!("auto")), Some(ToolChoice::Auto));
+        assert_eq!(tc(json!("none")), Some(ToolChoice::None));
+        assert_eq!(tc(json!("required")), Some(ToolChoice::Any));
+        assert_eq!(tc(json!("bogus")), None);
+        assert_eq!(
+            tc(json!({"type": "function", "function": {"name": "f"}})),
+            Some(ToolChoice::Tool("f".into()))
+        );
+        assert_eq!(
+            tc(json!({"type": "tool", "name": "f"})),
+            Some(ToolChoice::Tool("f".into()))
+        );
+        assert_eq!(tc(json!({"type": "function"})), None);
+        assert_eq!(tc(json!(5)), None);
+    }
+
+    #[test]
+    fn parse_max_tokens_precedence() {
+        let p = parse_ok(
+            json!({"model": "m", "messages": [], "max_completion_tokens": 50, "max_tokens": 10}),
+        );
+        assert_eq!(p.req.max_tokens, 50);
+        let p = parse_ok(json!({"model": "m", "messages": [], "max_tokens": 10}));
+        assert_eq!(p.req.max_tokens, 10);
+    }
+
+    #[test]
+    fn parse_stop_effort_stream_usage() {
+        let p = parse_ok(json!({"model": "m", "messages": [], "stop": "x"}));
+        assert_eq!(p.req.stop, ["x"]);
+        let p = parse_ok(json!({"model": "m", "messages": [], "stop": ["a", "b"]}));
+        assert_eq!(p.req.stop, ["a", "b"]);
+
+        let p = parse_ok(json!({"model": "m", "messages": [], "reasoning_effort": "none"}));
+        assert_eq!(p.req.thinking, "disabled");
+        assert_eq!(p.req.reasoning_effort, "");
+        let p = parse_ok(json!({"model": "m", "messages": [], "reasoning_effort": "high"}));
+        assert_eq!(p.req.reasoning_effort, "high");
+        assert_eq!(p.req.thinking, "");
+
+        let p = parse_ok(json!({
+            "model": "m",
+            "messages": [],
+            "stream": true,
+            "stream_options": {"include_usage": true}
+        }));
+        assert!(p.stream);
+        assert!(p.include_stream_usage);
+        let p = parse_ok(json!({"model": "m", "messages": []}));
+        assert!(!p.stream);
+        assert!(!p.include_stream_usage);
+    }
+
+    #[test]
+    fn parse_tools_requires_function_type_and_name() {
+        let p = parse_ok(json!({
+            "model": "m",
+            "messages": [],
+            "tools": [
+                {"type": "web_search", "function": {"name": "x"}},
+                {"type": "function"},
+                {"type": "function", "function": {"description": "nameless"}},
+                {"type": "function", "function": {
+                    "name": "ok", "description": "d", "parameters": {"type": "object"}
+                }}
+            ]
+        }));
+        assert_eq!(p.req.tools.len(), 1);
+        let t = &p.req.tools[0];
+        assert_eq!(t.name, "ok");
+        assert_eq!(t.description, "d");
+        assert_eq!(
+            Value::Object(t.input_schema.clone()),
+            json!({"type": "object"})
+        );
+    }
+
+    #[test]
+    fn encode_response_text_reasoning_tool_calls() {
+        let comp = Completion {
+            message: Message::new(
+                ROLE_ASSISTANT,
+                vec![
+                    ContentBlock {
+                        r#type: BLOCK_THINKING.into(),
+                        thinking: "a".into(),
+                        ..Default::default()
+                    },
+                    ContentBlock {
+                        r#type: BLOCK_REDACTED_THINKING.into(),
+                        data: "b".into(),
+                        ..Default::default()
+                    },
+                    text_block("x"),
+                    text_block("y"),
+                    tool_use("c|item", "n", r#"{"k":1}"#),
+                ],
+            ),
+            stop_reason: "end_turn".into(),
+            usage: Usage {
+                input_tokens: 7,
+                output_tokens: 3,
+                cache_read_tokens: 2,
+                ..Usage::default()
+            },
+        };
+        let v = encode_response(&comp, "req-model");
+        assert!(v["id"].as_str().unwrap().starts_with("chatcmpl-"));
+        assert_eq!(v["object"], "chat.completion");
+        assert_eq!(v["model"], "req-model");
+        let choice = &v["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        let msg = &choice["message"];
+        assert_eq!(msg["role"], "assistant");
+        assert_eq!(msg["content"], "xy");
+        assert_eq!(msg["reasoning_content"], "ab");
+        assert!(msg["refusal"].is_null());
+        assert!(msg.as_object().unwrap().contains_key("refusal"));
+        let call = &msg["tool_calls"][0];
+        assert_eq!(call["id"], "c");
+        assert_eq!(call["type"], "function");
+        assert_eq!(call["function"]["name"], "n");
+        assert_eq!(call["function"]["arguments"], r#"{"k":1}"#);
+        assert_eq!(
+            v["usage"],
+            json!({
+                "prompt_tokens": 7,
+                "completion_tokens": 3,
+                "total_tokens": 10,
+                "prompt_tokens_details": {"cached_tokens": 2}
+            })
+        );
+    }
+
+    #[test]
+    fn encode_response_tool_only_has_null_content_and_no_reasoning() {
+        let comp = Completion {
+            message: Message::new(ROLE_ASSISTANT, vec![tool_use("c", "n", "{}")]),
+            ..Completion::default()
+        };
+        let v = encode_response(&comp, "m");
+        let msg = v["choices"][0]["message"].as_object().unwrap();
+        assert!(msg["content"].is_null());
+        assert!(!msg.contains_key("reasoning_content"));
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+
+        let comp = Completion {
+            message: Message::new(ROLE_ASSISTANT, vec![text_block("hi")]),
+            stop_reason: "end_turn".into(),
+            ..Completion::default()
+        };
+        let v = encode_response(&comp, "m");
+        let msg = v["choices"][0]["message"].as_object().unwrap();
+        assert!(!msg.contains_key("tool_calls"));
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn map_finish_reason_table() {
+        assert_eq!(map_finish_reason("tool_use", false), "tool_calls");
+        assert_eq!(map_finish_reason("", true), "tool_calls");
+        assert_eq!(map_finish_reason("end_turn", true), "tool_calls");
+        assert_eq!(map_finish_reason("stop", true), "tool_calls");
+        assert_eq!(map_finish_reason("max_tokens", true), "length");
+        assert_eq!(map_finish_reason("length", false), "length");
+        assert_eq!(map_finish_reason("end_turn", false), "stop");
+        assert_eq!(map_finish_reason("stop_sequence", true), "stop");
+    }
+
+    #[tokio::test]
+    async fn stream_chunks_text_and_usage() {
+        let events = || {
+            vec![
+                Ok(ev(se::TEXT_DELTA, "a")),
+                Ok(ev(se::TEXT_DELTA, "")),
+                Ok(ev(se::THINKING_DELTA, "r")),
+                Ok(delta("end_turn", 2)),
+                Ok(StreamEvent::of(se::MESSAGE_STOP)),
+            ]
+        };
+        let f = run(Some(start(4, 0)), events(), true).await;
+        assert_eq!(
+            f.len(),
+            6,
+            "{:?}",
+            f.iter().map(|f| &f.data).collect::<Vec<_>>()
+        );
+        assert!(f.iter().all(|f| f.event.is_none()));
+        let role = f[0].json();
+        assert_eq!(role["object"], "chat.completion.chunk");
+        assert_eq!(role["model"], "m");
+        assert_eq!(role["choices"][0]["delta"], json!({"role": "assistant"}));
+        assert!(role["choices"][0]["finish_reason"].is_null());
+        assert!(role.as_object().unwrap()["usage"].is_null());
+        assert!(role.as_object().unwrap().contains_key("usage"));
+        assert_eq!(f[1].json()["choices"][0]["delta"], json!({"content": "a"}));
+        assert_eq!(
+            f[2].json()["choices"][0]["delta"],
+            json!({"reasoning_content": "r"})
+        );
+        let fin = f[3].json();
+        assert_eq!(fin["choices"][0]["delta"], json!({}));
+        assert_eq!(fin["choices"][0]["finish_reason"], "stop");
+        let usage = f[4].json();
+        assert_eq!(usage["choices"], json!([]));
+        assert_eq!(usage["usage"]["prompt_tokens"], 4);
+        assert_eq!(usage["usage"]["completion_tokens"], 2);
+        assert_eq!(usage["id"], role["id"]);
+        assert_eq!(f[5].data, "[DONE]");
+
+        let f = run(Some(start(4, 0)), events(), false).await;
+        assert_eq!(f.len(), 5);
+        for frame in &f[..4] {
+            assert!(!frame.json().as_object().unwrap().contains_key("usage"));
+        }
+        assert_eq!(f[4].data, "[DONE]");
+    }
+
+    #[tokio::test]
+    async fn stream_tool_calls_indexing() {
+        let f = run(
+            None,
+            vec![
+                Ok(tool_start(5, "c1|x", "f")),
+                Ok(tool_input(5, "{\"a\"")),
+                Ok(tool_start(9, "c2", "g")),
+                Ok(tool_input(77, "}")),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(f.len(), 7);
+        let call = |i: usize| f[i].json()["choices"][0]["delta"]["tool_calls"][0].clone();
+        let s0 = call(1);
+        assert_eq!(s0["index"], 0);
+        assert_eq!(s0["id"], "c1");
+        assert_eq!(s0["type"], "function");
+        assert_eq!(s0["function"], json!({"name": "f", "arguments": ""}));
+        assert_eq!(
+            call(2),
+            json!({"index": 0, "function": {"arguments": "{\"a\""}})
+        );
+        let s1 = call(3);
+        assert_eq!(s1["index"], 1);
+        assert_eq!(s1["id"], "c2");
+        assert_eq!(call(4), json!({"index": 1, "function": {"arguments": "}"}}));
+        assert_eq!(f[5].json()["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(f[6].data, "[DONE]");
+    }
+
+    #[tokio::test]
+    async fn stream_error_emits_error_chunk_then_done() {
+        let f = run(None, vec![fail("HTTP 429 rate limited")], true).await;
+        assert_eq!(f.len(), 3);
+        let err = f[1].json();
+        assert_eq!(err["error"]["type"], "rate_limit_error");
+        assert!(err["error"]["message"].as_str().unwrap().contains("429"));
+        assert_eq!(f[2].data, "[DONE]");
+        assert!(
+            f.iter()
+                .filter(|f| f.data != "[DONE]")
+                .all(|f| f.json()["choices"][0]["finish_reason"].is_null())
+        );
+    }
+}

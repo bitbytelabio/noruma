@@ -324,3 +324,110 @@ impl Subagents {
 
 /// Error returned by a tool whose tree is gone.
 pub(crate) const RUNTIME_CLOSED: &str = "Error: the subagent runtime is closed";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def(name: &str, description: &str) -> AgentDefinition {
+        AgentDefinition {
+            name: name.into(),
+            description: description.into(),
+            ..AgentDefinition::default()
+        }
+    }
+
+    fn tree(agents: Vec<AgentDefinition>, default_agent: &str) -> (Arc<AgentTree>, Vec<String>) {
+        AgentTree::new(
+            SubagentOptions {
+                agents,
+                default_agent: default_agent.into(),
+                ..SubagentOptions::default()
+            },
+            Path::new(""),
+            "s",
+        )
+    }
+
+    fn names(t: &AgentTree) -> Vec<&str> {
+        t.definitions().iter().map(|d| d.name.as_str()).collect()
+    }
+
+    #[test]
+    fn host_defs_win_and_invalid_are_skipped_with_warnings() {
+        let (t, warnings) = tree(vec![def("A", "d"), def("main", "d")], "");
+        assert_eq!(names(&t), ["a"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with("subagents: skipping host agent:")
+                && warnings[0].contains("reserved"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn duplicate_host_name_first_wins_silently() {
+        let (t, warnings) = tree(vec![def("x", "first"), def("X", "second")], "");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(t.definitions().len(), 1);
+        assert_eq!(t.definitions()[0].description, "first");
+    }
+
+    #[test]
+    fn definitions_sorted_by_name_and_lookup_case_insensitive() {
+        let (t, _) = tree(vec![def("b", "d"), def("a", "d")], "");
+        assert_eq!(names(&t), ["a", "b"]);
+        assert_eq!(t.definition("B").map(|d| d.name.as_str()), Some("b"));
+        assert!(t.definition("zz").is_none());
+    }
+
+    #[test]
+    fn default_agent_resolution() {
+        assert_eq!(
+            tree(vec![def("only", "d")], "").0.default_agent(),
+            Some("only")
+        );
+        let two = || vec![def("a", "d"), def("b", "d")];
+        assert_eq!(tree(two(), "").0.default_agent(), None);
+        let (t, warnings) = tree(two(), " B ");
+        assert_eq!(t.default_agent(), Some("b"));
+        assert!(warnings.is_empty());
+        let (t, warnings) = tree(two(), "ghost");
+        assert_eq!(t.default_agent(), None);
+        assert_eq!(
+            warnings,
+            ["subagents: unknown default agent \"ghost\"; ignored"]
+        );
+    }
+
+    #[test]
+    fn artifacts_dir_default_uses_session_id() {
+        let with_sid = |sid: &str, dir: PathBuf| {
+            AgentTree::new(
+                SubagentOptions {
+                    artifacts_dir: dir,
+                    ..SubagentOptions::default()
+                },
+                Path::new(""),
+                sid,
+            )
+            .0
+            .artifacts_dir
+            .clone()
+        };
+        assert!(with_sid("sid", PathBuf::new()).ends_with(Path::new("norma").join("sid-agents")));
+        assert!(with_sid("", PathBuf::new()).ends_with(Path::new("norma").join("default-agents")));
+        assert_eq!(
+            with_sid("sid", PathBuf::from("/x/y")),
+            PathBuf::from("/x/y")
+        );
+    }
+
+    #[test]
+    fn set_session_id_round_trip() {
+        let (t, _) = tree(Vec::new(), "");
+        assert_eq!(t.session_id(), "s");
+        t.set_session_id("other");
+        assert_eq!(t.session_id(), "other");
+    }
+}

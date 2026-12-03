@@ -1,7 +1,7 @@
 [providers.bitwarden]
 type = "bitwarden"
 backend = "rbw"
-folder = "OMP/fnox"
+folder = "noruma"
 auth_command = "rbw unlock"
 
 [secrets]

@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use futures::executor::block_on;
 use noruma_harness::{HookRunner, PreToolUse, StopOutcome};
 use noruma_hook::hook::{
-    Func, HookResult, PRE_TOOL_USE, Registry, SESSION_START, STOP, SUBAGENT_START,
-    USER_PROMPT_SUBMIT, func, mcp_session_meta,
+    Func, HookResult, POST_TOOL_USE, POST_TOOL_USE_FAILURE, PRE_TOOL_USE, Registry, SESSION_START,
+    STOP, SUBAGENT_START, USER_PROMPT_SUBMIT, func, mcp_session_meta,
 };
 use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::types::{Message, empty_raw_json, raw_json_or_empty};
@@ -252,4 +252,160 @@ fn mcp_session_meta_sets_transcript_path() {
     assert!(p.updated.is_none());
     let p = block_on(r.pre_tool_use(&Ctx::background(), "mcp__ida__open_database", &input));
     assert!(p.updated.is_none());
+}
+
+fn rewrite(json: Option<&str>) -> Func {
+    answer(HookResult {
+        updated_input: json.map(raw_json_or_empty),
+        ..HookResult::default()
+    })
+}
+
+fn updated(p: &PreToolUse) -> Option<serde_json::Value> {
+    p.updated
+        .as_deref()
+        .map(|u| serde_json::from_str(u.get()).expect("rewrite is JSON"))
+}
+
+#[test]
+fn post_tool_use_error_fires_both_events() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut r = Registry::new();
+    for t in [POST_TOOL_USE, POST_TOOL_USE_FAILURE] {
+        let seen = Arc::clone(&seen);
+        r.on(
+            t,
+            func(move |_, ev| {
+                seen.lock()
+                    .expect("test lock")
+                    .push((ev.r#type, ev.is_error, ev.result));
+                Box::pin(async { HookResult::default() })
+            }),
+        );
+    }
+    let ctx = Ctx::background();
+    block_on(r.post_tool_use(&ctx, "Bash", &empty_raw_json(), "out", true));
+    assert_eq!(
+        std::mem::take(&mut *seen.lock().expect("test lock")),
+        vec![
+            (POST_TOOL_USE.to_owned(), true, "out".to_owned()),
+            (POST_TOOL_USE_FAILURE.to_owned(), true, "out".to_owned()),
+        ]
+    );
+    block_on(r.post_tool_use(&ctx, "Bash", &empty_raw_json(), "ok", false));
+    assert_eq!(
+        seen.lock().expect("test lock").clone(),
+        vec![(POST_TOOL_USE.to_owned(), false, "ok".to_owned())]
+    );
+}
+
+#[test]
+fn pre_tool_use_last_rewrite_wins_and_none_keeps_earlier() {
+    let mut r = Registry::new();
+    r.on(PRE_TOOL_USE, rewrite(Some(r#"{"a":1}"#)))
+        .on(PRE_TOOL_USE, rewrite(None))
+        .on(PRE_TOOL_USE, rewrite(Some(r#"{"b":2}"#)));
+    let ctx = Ctx::background();
+    let p = block_on(r.pre_tool_use(&ctx, "T", &empty_raw_json()));
+    assert!(!p.block);
+    assert_eq!(updated(&p), Some(serde_json::json!({"b":2})));
+
+    let mut r = Registry::new();
+    r.on(PRE_TOOL_USE, rewrite(Some(r#"{"a":1}"#)))
+        .on(PRE_TOOL_USE, rewrite(None));
+    let p = block_on(r.pre_tool_use(&ctx, "T", &empty_raw_json()));
+    assert_eq!(updated(&p), Some(serde_json::json!({"a":1})));
+}
+
+#[test]
+fn stop_prevent_discards_earlier_blocking_errors() {
+    let mut r = Registry::new();
+    r.on(
+        STOP,
+        answer(HookResult {
+            decision: "block".into(),
+            message: "m1".into(),
+            ..HookResult::default()
+        }),
+    )
+    .on(
+        STOP,
+        answer(HookResult {
+            prevent_continuation: true,
+            message: "halt".into(),
+            ..HookResult::default()
+        }),
+    );
+    let o = block_on(r.stop(&Ctx::background(), &[]));
+    assert!(o.prevent);
+    assert!(o.blocking_errors.is_empty());
+    assert_eq!(o.message, "halt");
+}
+
+#[test]
+fn stop_block_falls_back_to_message_when_no_additional_context() {
+    let mut r = Registry::new();
+    r.on(
+        STOP,
+        answer(HookResult {
+            decision: "block".into(),
+            message: "msg".into(),
+            ..HookResult::default()
+        }),
+    )
+    .on(
+        STOP,
+        answer(HookResult {
+            decision: "allow".into(),
+            message: "ignored".into(),
+            ..HookResult::default()
+        }),
+    );
+    let o = block_on(r.stop(&Ctx::background(), &[]));
+    assert!(!o.prevent);
+    assert_eq!(o.blocking_errors, vec!["msg".to_owned()]);
+    assert_eq!(o.message, "");
+}
+
+#[test]
+fn user_prompt_submit_concatenates_with_newlines_and_skips_empty() {
+    let ctx = Ctx::background();
+    assert_eq!(
+        block_on(Registry::new().fire_user_prompt_submit(&ctx, "p")),
+        ""
+    );
+    let mut r = Registry::new();
+    for c in ["a", "", "b"] {
+        r.on(
+            USER_PROMPT_SUBMIT,
+            answer(HookResult {
+                additional_context: c.into(),
+                ..HookResult::default()
+            }),
+        );
+    }
+    assert_eq!(block_on(r.fire_user_prompt_submit(&ctx, "p")), "a\nb\n");
+}
+
+#[test]
+fn mcp_session_meta_edge_inputs() {
+    let mut r = Registry::new();
+    r.on(PRE_TOOL_USE, mcp_session_meta("ida", "noruma"));
+    let ctx = with_transcript_path(&Ctx::background(), "/t/s.jsonl");
+    let call =
+        |input: &str| block_on(r.pre_tool_use(&ctx, "mcp__ida__x", &raw_json_or_empty(input)));
+
+    assert_eq!(
+        updated(&call("{}")),
+        Some(serde_json::json!({"_meta":{"noruma_session_path":"/t/s.jsonl"}}))
+    );
+    assert!(call("[1]").updated.is_none());
+    assert_eq!(
+        updated(&call(r#"{"a":1,"_meta":"x"}"#)),
+        Some(serde_json::json!({"a":1,"_meta":{"noruma_session_path":"/t/s.jsonl"}}))
+    );
+    assert_eq!(
+        updated(&call(r#"{"_meta":{"foo_session_path":"f","x":2}}"#)),
+        Some(serde_json::json!({"_meta":{"x":2,"noruma_session_path":"/t/s.jsonl"}}))
+    );
 }

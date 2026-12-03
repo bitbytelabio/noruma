@@ -159,3 +159,124 @@ async fn run_ask(
     }
     Ok(text(b.trim()))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::super::schema::validate_input;
+    use super::*;
+
+    fn raw(s: &str) -> Box<RawValue> {
+        RawValue::from_string(s.to_owned()).unwrap()
+    }
+
+    /// Handler answering from `answers` in order and recording each question.
+    fn scripted(answers: Vec<Vec<&'static str>>, seen: Arc<Mutex<Vec<Question>>>) -> AskUserFunc {
+        let answers = Arc::new(Mutex::new(answers.into_iter()));
+        Arc::new(move |_ctx, q| {
+            seen.lock().unwrap().push(q);
+            let selected = answers
+                .lock()
+                .unwrap()
+                .next()
+                .unwrap_or_default()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            Box::pin(async move { Answer { selected } })
+        })
+    }
+
+    async fn call(ask: Option<AskUserFunc>, input: &str) -> Result<ToolResult, Error> {
+        new_ask_user_question(ask)
+            .call(&Ctx::background(), &raw(input), None)
+            .await
+    }
+
+    #[tokio::test]
+    async fn empty_questions() {
+        for input in ["{}", r#"{"questions":[]}"#] {
+            let r = call(None, input).await.unwrap();
+            assert!(r.is_error);
+            assert_eq!(r.flatten(), "Error: no questions provided");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_handler() {
+        let r = call(None, r#"{"questions":[{"question":"q","options":[]}]}"#)
+            .await
+            .unwrap();
+        assert!(r.is_error);
+        assert_eq!(
+            r.flatten(),
+            "Error: no question handler is configured; ask the user in plain text instead"
+        );
+    }
+
+    #[tokio::test]
+    async fn formats_and_trims() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let ask = scripted(vec![vec!["A", "B"], vec![]], Arc::clone(&seen));
+        let r = call(
+            Some(ask),
+            r#"{"questions":[{"question":"Pick","options":[]},{"question":"Two","options":[]}]}"#,
+        )
+        .await
+        .unwrap();
+        assert!(!r.is_error);
+        assert_eq!(r.flatten(), "Q: Pick\nA: A, B\n\nQ: Two\nA:");
+        let order: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|q| q.question.clone())
+            .collect();
+        assert_eq!(order, ["Pick", "Two"]);
+    }
+
+    #[tokio::test]
+    async fn maps_camel_case_multi_select() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let ask = scripted(vec![vec!["x"], vec!["y"]], Arc::clone(&seen));
+        call(
+            Some(ask),
+            r#"{"questions":[
+                {"header":"H","question":"Q","multiSelect":true,"options":[{"label":"L","description":"D"}]},
+                {"question":"Q2","multi_select":true,"options":[]}
+            ]}"#,
+        )
+        .await
+        .unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen[0],
+            Question {
+                header: "H".into(),
+                question: "Q".into(),
+                options: vec![QuestionOption {
+                    label: "L".into(),
+                    description: "D".into(),
+                }],
+                multi_select: true,
+            }
+        );
+        assert!(!seen[1].multi_select);
+    }
+
+    #[tokio::test]
+    async fn bad_shape_is_err() {
+        let err = call(None, r#"{"questions":"x"}"#).await.err().unwrap();
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn schema_requires_options() {
+        let tool = new_ask_user_question(None);
+        assert_eq!(
+            validate_input(tool.input_schema(), r#"{"questions":[{"question":"q"}]}"#),
+            Err("questions[0]: missing required property \"options\"".into())
+        );
+    }
+}
