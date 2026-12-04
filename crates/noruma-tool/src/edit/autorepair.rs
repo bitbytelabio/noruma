@@ -359,13 +359,22 @@ pub async fn check(
                 ..w.clone()
             },
         );
+        let tag_header = if env.hashline() {
+            let tag = super::hashline::format::compute_file_hash(&fixed);
+            format!(
+                "\nUpdated header: {}",
+                super::hashline::format::format_hashline_header(&rel, &tag)
+            )
+        } else {
+            String::new()
+        };
         let diff = TextDiff::from_lines(after.as_str(), fixed.as_str())
             .unified_diff()
             .context_radius(3)
             .header(&rel, &rel)
             .to_string();
         notes.push(format!(
-            "Note: {rel} stopped parsing after this edit; an automatic syntax repair was applied on top:\n{}\nReview the repaired region; adjust it if the repair guessed wrong.",
+            "Note: {rel} stopped parsing after this edit; an automatic syntax repair was applied on top:{tag_header}\n{}\nReview the repaired region; adjust it if the repair guessed wrong.",
             diff.trim_end()
         ));
     }

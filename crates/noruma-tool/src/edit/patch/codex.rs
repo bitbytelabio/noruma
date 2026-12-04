@@ -32,7 +32,8 @@ const MOVE_TO_MARKER: &str = "*** Move to: ";
 /// Parse a Codex envelope (optionally wrapped in a `<<EOF` / `<<'EOF'` / `<<"EOF"` heredoc)
 /// into single-file patch inputs.
 pub fn parse_apply_patch(patch_text: &str) -> Result<Vec<PatchInput>, ParseError> {
-    let mut lines: Vec<&str> = trim(patch_text).split('\n').collect();
+    let normalized = patch_text.replace("\r\n", "\n");
+    let mut lines: Vec<&str> = trim(&normalized).split('\n').collect();
 
     // Lenient heredoc strip.
     if lines.len() >= 2
@@ -109,9 +110,9 @@ pub fn parse_apply_patch(patch_text: &str) -> Result<Vec<PatchInput>, ParseError
             let mut rename = None;
             if let Some(target) = remaining
                 .first()
-                .and_then(|l| l.strip_prefix(MOVE_TO_MARKER))
+                .and_then(|l| trim(l).strip_prefix(MOVE_TO_MARKER))
             {
-                rename = Some(target.to_owned());
+                rename = Some(trim(target).to_owned());
                 remaining = &remaining[1..];
                 line_number += 1;
             }
@@ -120,9 +121,10 @@ pub fn parse_apply_patch(patch_text: &str) -> Result<Vec<PatchInput>, ParseError
             let body_len = remaining
                 .iter()
                 .position(|l| {
+                    let t = trim(l);
                     ["*** Add File:", "*** Delete File:", "*** Update File:"]
                         .iter()
-                        .any(|m| l.starts_with(m))
+                        .any(|m| t.starts_with(m))
                 })
                 .unwrap_or(remaining.len());
             let diff_lines = &remaining[..body_len];

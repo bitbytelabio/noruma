@@ -1,5 +1,6 @@
 //! Atomic multi-file commit shared by every edit engine.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::env::EditEnv;
@@ -45,9 +46,9 @@ impl PlannedWrite {
     }
 }
 
-/// Snapshot-store key for a path.
+/// Snapshot-store key for a path (lexically cleaned so `./a` and `x/../a` share snapshots).
 pub fn snap_key(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
+    sys::clean(path).to_string_lossy().into_owned()
 }
 
 /// `path` relative to the working directory when under it, else as given.
@@ -73,21 +74,52 @@ fn write_one(w: &PlannedWrite, text: &str) -> Result<(), String> {
         .map_err(|e| sys::path_error("write", &w.path, &e))
 }
 
-fn restore(w: &PlannedWrite) {
-    match (&w.before, &w.move_from) {
-        (Some(before), None) => {
-            let _ = write_one(w, before);
+fn write_raw(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        sys::mkdir_all(parent, 0o755).map_err(|e| sys::path_error("mkdir", parent, &e))?;
+    }
+    sys::write_file(path, bytes, 0o644).map_err(|e| sys::path_error("write", path, &e))
+}
+
+fn restore_raw(path: &Path, orig: Option<&[u8]>) {
+    match orig {
+        Some(bytes) => {
+            let _ = write_raw(path, bytes);
         }
-        (None, None) => sys::remove(&w.path),
-        // Moves: the source is removed only after every write succeeded, so dropping the
-        // destination restores the original state.
-        (_, Some(_)) => sys::remove(&w.path),
+        None => sys::remove(path),
     }
 }
 
-/// Writes every planned change or none: preflight checks run first, and a failed write rolls
-/// back the files already written. Updates the env's snapshot store for every path touched.
+/// Writes every planned change or none: preflight checks run first, and a failed write or
+/// move-source removal rolls back every modified path to its exact pre-commit bytes. Updates the
+/// env's snapshot store for every path touched.
 pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrite>, String> {
+    let mut seen_dest: HashSet<PathBuf> = HashSet::with_capacity(files.len());
+    let mut written_paths: HashSet<PathBuf> = HashSet::new();
+    let mut removed_paths: HashSet<PathBuf> = HashSet::new();
+    for w in &files {
+        let clean = sys::clean(&w.path);
+        if !seen_dest.insert(clean.clone()) {
+            return Err(format!(
+                "conflicting writes to the same destination {}",
+                w.path.display()
+            ));
+        }
+        if w.after.is_some() {
+            written_paths.insert(clean);
+        } else {
+            removed_paths.insert(clean);
+        }
+        if let Some(src) = &w.move_from {
+            let clean_src = sys::clean(src);
+            if clean_src != sys::clean(&w.path) {
+                removed_paths.insert(clean_src);
+            }
+        }
+    }
+
     for w in &files {
         if let Ok(info) = sys::stat(&w.path)
             && info.is_dir
@@ -98,34 +130,113 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
         while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
             match sys::stat(d) {
                 Ok(info) if info.is_dir => break,
+                Ok(_) if removed_paths.contains(&sys::clean(d)) => {
+                    dir = d.parent();
+                }
                 Ok(_) => return Err(format!("{} is not a directory", d.display())),
                 Err(_) => dir = d.parent(),
             }
         }
     }
-    let mut done: Vec<&PlannedWrite> = Vec::new();
+
+    // Snapshot raw pre-commit bytes for every destination and move source so rollback restores
+    // pre-existing move targets, removes failed creates, and preserves exact bytes.
+    let mut rollback_log: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let mut snapshotted: HashSet<PathBuf> = HashSet::new();
+    let mut snapshot_path = |p: &Path| {
+        let clean = sys::clean(p);
+        if snapshotted.insert(clean.clone()) {
+            let orig = if std::fs::symlink_metadata(p).is_ok() {
+                sys::read_file(p).ok()
+            } else {
+                None
+            };
+            rollback_log.push((clean, orig));
+        }
+    };
     for w in &files {
-        let res = match &w.after {
-            Some(text) => write_one(w, text),
-            None => {
-                std::fs::remove_file(&w.path).map_err(|e| sys::path_error("remove", &w.path, &e))
+        snapshot_path(&w.path);
+        if let Some(src) = &w.move_from {
+            snapshot_path(src);
+        }
+    }
+
+    let rollback = |log: &[(PathBuf, Option<Vec<u8>>)], touched: &HashSet<PathBuf>| {
+        for (p, orig) in log.iter().rev() {
+            if touched.contains(p) {
+                restore_raw(p, orig.as_deref());
             }
-        };
-        if let Err(e) = res {
-            for prev in done.into_iter().rev() {
-                restore(prev);
-            }
+        }
+    };
+
+    let mut touched: HashSet<PathBuf> = HashSet::new();
+    // Phase 1: execute pure deletions first (so replacing a file `f` with `f/child` succeeds).
+    for w in files.iter().filter(|w| w.after.is_none()) {
+        let clean = sys::clean(&w.path);
+        if let Err(e) =
+            std::fs::remove_file(&w.path).map_err(|e| sys::path_error("remove", &w.path, &e))
+        {
+            rollback(&rollback_log, &touched);
             return Err(e);
         }
-        done.push(w);
+        touched.insert(clean);
     }
+
+    // Phase 2: write all creates/updates/moves.
+    let mut removed_move_sources: HashSet<PathBuf> = HashSet::new();
+    for w in files.iter().filter(|w| w.after.is_some()) {
+        // If an ancestor is a move source that is not being overwritten (e.g. Move f -> g + Add
+        // f/child), remove it once its destination has been written.
+        let mut dir = w.path.parent();
+        while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
+            let clean_d = sys::clean(d);
+            if removed_paths.contains(&clean_d)
+                && !written_paths.contains(&clean_d)
+                && !removed_move_sources.contains(&clean_d)
+                && std::fs::symlink_metadata(d).is_ok()
+                && !sys::stat(d).is_ok_and(|info| info.is_dir)
+            {
+                if let Err(e) =
+                    std::fs::remove_file(d).map_err(|e| sys::path_error("remove", d, &e))
+                {
+                    rollback(&rollback_log, &touched);
+                    return Err(e);
+                }
+                touched.insert(clean_d.clone());
+                removed_move_sources.insert(clean_d);
+            }
+            dir = d.parent();
+        }
+        let text = w.after.as_deref().expect("filtered to Some");
+        if let Err(e) = write_one(w, text) {
+            rollback(&rollback_log, &touched);
+            return Err(e);
+        }
+        touched.insert(sys::clean(&w.path));
+    }
+
+    // Phase 3: remove move sources that were NOT overwritten as destinations in the same batch
+    // (preserving swaps `a <-> b` and chained moves `a -> b, b -> c`), propagating errors.
     for w in &files {
-        if let Some(src) = &w.move_from
-            && src != &w.path
-        {
-            sys::remove(src);
+        if let Some(src) = &w.move_from {
+            let clean_src = sys::clean(src);
+            if clean_src == sys::clean(&w.path)
+                || written_paths.contains(&clean_src)
+                || removed_move_sources.contains(&clean_src)
+            {
+                continue;
+            }
+            if let Err(e) =
+                std::fs::remove_file(src).map_err(|e| sys::path_error("remove", src, &e))
+            {
+                rollback(&rollback_log, &touched);
+                return Err(e);
+            }
+            touched.insert(clean_src.clone());
+            removed_move_sources.insert(clean_src);
         }
     }
+
     for w in &files {
         record_snapshot(env, w);
     }
@@ -133,7 +244,8 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
 }
 
 /// Updates the snapshot store after `w` landed: hashline mode records the new text with every
-/// line seen (so the model can chain edits from the result); other modes invalidate.
+/// addressable line (including the trailing sentinel line `n + 1`) seen so the model can chain
+/// edits from the result; other modes invalidate.
 pub fn record_snapshot(env: &EditEnv, w: &PlannedWrite) {
     let key = snap_key(&w.path);
     if let Some(src) = &w.move_from {
@@ -147,7 +259,8 @@ pub fn record_snapshot(env: &EditEnv, w: &PlannedWrite) {
     match &w.after {
         Some(text) if env.hashline() => {
             let n = super::hashline::format::split_addressable_file_lines(text).len();
-            env.snapshots.record(&key, text, Some(&mut (1..=n)));
+            let last = n + usize::from(text.ends_with('\n'));
+            env.snapshots.record(&key, text, Some(&mut (1..=last)));
         }
         _ => env.snapshots.invalidate(&key),
     }
@@ -177,6 +290,66 @@ mod tests {
         .expect_err("parent is a file");
         assert!(err.contains("not a directory"), "{err}");
         assert_eq!(std::fs::read_to_string(&a).expect("a"), "old\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn commit_preserves_chained_and_swapped_moves() {
+        let dir = std::env::temp_dir().join(format!("noruma-edit-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "from-a\n").expect("seed a");
+        std::fs::write(&b, "from-b\n").expect("seed b");
+        let env = EditEnv::new(EditSettings::default(), None);
+        commit(
+            &env,
+            vec![
+                PlannedWrite {
+                    path: b.clone(),
+                    before: Some("from-a\n".into()),
+                    after: Some("from-a\n".into()),
+                    bom: false,
+                    eol: "\n",
+                    move_from: Some(a.clone()),
+                },
+                PlannedWrite {
+                    path: a.clone(),
+                    before: Some("from-b\n".into()),
+                    after: Some("from-b\n".into()),
+                    bom: false,
+                    eol: "\n",
+                    move_from: Some(b.clone()),
+                },
+            ],
+        )
+        .expect("swap succeeds");
+        assert_eq!(std::fs::read_to_string(&a).expect("a"), "from-b\n");
+        assert_eq!(std::fs::read_to_string(&b).expect("b"), "from-a\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn commit_allows_delete_file_then_create_under_same_name() {
+        let dir = std::env::temp_dir().join(format!("noruma-edit-del-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let f = dir.join("foo");
+        std::fs::write(&f, "file\n").expect("seed");
+        let env = EditEnv::new(EditSettings::default(), None);
+        commit(
+            &env,
+            vec![
+                PlannedWrite::new(f.clone(), Some("file\n".into()), None),
+                PlannedWrite::new(f.join("child.txt"), None, Some("hi\n".into())),
+            ],
+        )
+        .expect("replace file with dir");
+        assert_eq!(
+            std::fs::read_to_string(f.join("child.txt")).expect("child"),
+            "hi\n"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

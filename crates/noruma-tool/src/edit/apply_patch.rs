@@ -20,6 +20,7 @@ use super::patch::{
 };
 use super::write::{PlannedWrite, commit};
 use crate::input::decode;
+use crate::sys;
 use crate::tool::{ToolContext, ToolResult, errorf, text};
 
 /// One path touched by the patch: its on-disk text and its staged text (`None` = absent).
@@ -77,6 +78,7 @@ impl Overlay {
                 && s.original.is_some()
                 && s.current.is_none()
                 && !consumed.contains(&si)
+                && !move_src.contains_key(&di)
             {
                 move_src.insert(di, si);
                 consumed.insert(si);
@@ -199,6 +201,40 @@ fn multi_file_failure(hunks: &[PatchInput], failed: usize, err: &PatchError) -> 
     out
 }
 
+fn check_within_workspace(cwd: &Path, raw: &str) -> Result<(), String> {
+    if cwd.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let root = std::fs::canonicalize(cwd).unwrap_or_else(|_| sys::clean(cwd));
+    let resolved = super::patch::resolve_to_cwd(raw, cwd);
+    // Reject obvious lexical escapes (`../../outside`, `/etc/...`).
+    let clean_cwd = sys::clean(cwd);
+    if !resolved.starts_with(&clean_cwd) && !resolved.starts_with(&root) {
+        return Err(format!(
+            "Path '{raw}' escapes the working directory {}",
+            cwd.display()
+        ));
+    }
+    // Resolve symlinks on the target (or its nearest existing ancestor) to block symlink escapes.
+    let mut probe = resolved.as_path();
+    while !probe.as_os_str().is_empty() {
+        if let Ok(canon) = std::fs::canonicalize(probe) {
+            if !canon.starts_with(&root) {
+                return Err(format!(
+                    "Path '{raw}' resolves outside the working directory {}",
+                    cwd.display()
+                ));
+            }
+            break;
+        }
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        probe = parent;
+    }
+    Ok(())
+}
+
 /// Parses and applies a Codex envelope, commits every file atomically, and auto-repairs;
 /// returns the tool result.
 pub async fn run_patch(
@@ -214,11 +250,25 @@ pub async fn run_patch(
     if hunks.is_empty() {
         return errorf("No files were modified.");
     }
+    let cwd_str = tc.map(|tc| tc.working_dir.as_str()).unwrap_or_default();
+    let cwd_path = Path::new(cwd_str);
+    if !cwd_str.is_empty() {
+        for h in &hunks {
+            if let Err(e) = check_within_workspace(cwd_path, &h.path) {
+                return errorf(e);
+            }
+            if let Some(dest) = &h.rename
+                && let Err(e) = check_within_workspace(cwd_path, dest)
+            {
+                return errorf(e);
+            }
+        }
+    }
     let settings = env.settings();
     let options = ApplyPatchOptions {
         fuzzy_threshold: settings.threshold(),
         allow_fuzzy: settings.fuzzy_match,
-        ..ApplyPatchOptions::new(tc.map(|tc| tc.working_dir.as_str()).unwrap_or_default())
+        ..ApplyPatchOptions::new(cwd_str)
     };
     let mut overlay = Overlay::default();
     let mut moves = Vec::new();
@@ -290,15 +340,18 @@ fn extract_heredoc(command: &str) -> Option<String> {
     if let Some(q) = quote {
         rest = rest.strip_prefix(q)?;
     }
-    let body = rest.trim_start_matches([' ', '\t']).strip_prefix('\n')?;
+    let normalized = rest.replace("\r\n", "\n");
+    let body = normalized
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix('\n')?;
     let lines: Vec<&str> = body.split('\n').collect();
-    let close = lines
-        .iter()
-        .position(|l| l.trim_matches([' ', '\t']) == tag)?;
-    if lines[close + 1..].iter().any(|l| !l.trim().is_empty()) {
+    // Skip trailing blank lines and match the closing heredoc delimiter from the end so diff
+    // context lines like ` EOF` inside the patch body do not terminate the heredoc prematurely.
+    let last_non_empty = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    if lines[last_non_empty].trim_matches([' ', '\t']) != tag {
         return None;
     }
-    Some(lines[..close].join("\n"))
+    Some(lines[..last_non_empty].join("\n"))
 }
 
 fn unescape_double(s: &str) -> String {

@@ -94,14 +94,20 @@ pub fn find_line_windows(
     let mut second = 0.0_f64;
     for i in start..=hay.len() - k {
         let window = hay[i..i + k].join("\n");
-        // Ratio can't exceed 2·min/(a+b); skip windows that can't beat the current best.
+        // Ratio can't exceed 2·min/(a+b). Only prune windows that can neither improve `second`
+        // nor challenge the dominance gap against `miss.best_ratio`.
         let (a, b) = (window.chars().count(), target.chars().count());
         let bound = if a + b == 0 {
             1.0
         } else {
             2.0 * a.min(b) as f64 / (a + b) as f64
         };
-        if bound < second.max(threshold.min(miss.best_ratio)) {
+        let min_relevant = if miss.best_ratio >= threshold {
+            second.max(miss.best_ratio - 0.08)
+        } else {
+            second.max(miss.best_ratio)
+        };
+        if bound < min_relevant {
             continue;
         }
         let r = similarity(&window, &target);
@@ -115,8 +121,13 @@ pub fn find_line_windows(
             second = r;
         }
     }
+    let dominant = if second >= threshold {
+        miss.best_ratio >= 0.97 && miss.best_ratio - second >= 0.08
+    } else {
+        miss.best_ratio - second > 0.001
+    };
     match miss.best_start {
-        Some(i) if fuzzy && miss.best_ratio >= threshold && miss.best_ratio - second > 0.001 => {
+        Some(i) if fuzzy && miss.best_ratio >= threshold && dominant => {
             Ok((Level::Similar(miss.best_ratio), vec![i]))
         }
         _ => Err(miss),

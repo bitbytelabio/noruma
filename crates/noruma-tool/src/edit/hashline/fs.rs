@@ -174,11 +174,11 @@ impl OsFilesystem {
         OsFilesystem { root: root.into() }
     }
 
-    /// Absolute (or root-joined) path for `path`.
+    /// Absolute (or root-joined) cleaned path for `path`.
     pub fn resolve(&self, path: &str) -> PathBuf {
         let p = Path::new(path);
         if p.is_absolute() || self.root.is_empty() {
-            return p.to_path_buf();
+            return sys::clean(p);
         }
         sys::join(&[Path::new(&self.root), p])
     }
@@ -237,6 +237,17 @@ impl Filesystem for OsFilesystem {
 
     fn canonical(&self, path: &str) -> String {
         snap_key(&self.resolve(path))
+    }
+
+    fn allow_tag_path_recovery(&self, _authored: &str, resolved: &str) -> bool {
+        if self.root.is_empty() {
+            return true;
+        }
+        let root =
+            std::fs::canonicalize(&self.root).unwrap_or_else(|_| sys::clean(Path::new(&self.root)));
+        let target =
+            std::fs::canonicalize(resolved).unwrap_or_else(|_| sys::clean(Path::new(resolved)));
+        target.starts_with(&root)
     }
 }
 
@@ -322,6 +333,20 @@ impl<F: Filesystem> Filesystem for StagedFilesystem<F> {
     }
 
     fn move_to(&self, from: &str, to: &str, content: Option<&str>) -> HlResult<()> {
+        let dest_canon = self.inner.canonical(to);
+        {
+            let moves = self
+                .moves
+                .lock()
+                .expect("no code panics while holding the staging lock");
+            if let Some(prev) = moves.get(&dest_canon)
+                && self.inner.canonical(prev) != self.inner.canonical(from)
+            {
+                return Err(HashlineError::msg(format!(
+                    "Conflicting moves to the same destination: {to}"
+                )));
+            }
+        }
         let text = match content {
             Some(t) => t.to_owned(),
             None => self.read_text(from)?,
@@ -331,7 +356,7 @@ impl<F: Filesystem> Filesystem for StagedFilesystem<F> {
         self.moves
             .lock()
             .expect("no code panics while holding the staging lock")
-            .insert(self.inner.canonical(to), from.to_owned());
+            .insert(dest_canon, from.to_owned());
         Ok(())
     }
 

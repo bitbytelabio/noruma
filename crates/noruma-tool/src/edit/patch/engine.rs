@@ -53,7 +53,9 @@ pub struct OsFileSystem;
 
 impl FileSystem for OsFileSystem {
     fn exists(&self, path: &Path) -> bool {
-        sys::stat(path).is_ok()
+        // Use symlink_metadata (lstat) so broken symlinks are treated as existing and cannot
+        // bypass non-overwrite guards to create files outside the workspace.
+        std::fs::symlink_metadata(path).is_ok()
     }
 
     fn read(&self, path: &Path) -> io::Result<String> {
@@ -1352,7 +1354,11 @@ fn compute_replacements(
 
         if matches!(
             search.strategy,
-            Some(SequenceMatchStrategy::Prefix | SequenceMatchStrategy::Substring)
+            Some(
+                SequenceMatchStrategy::Prefix
+                    | SequenceMatchStrategy::Substring
+                    | SequenceMatchStrategy::Character
+            )
         ) {
             assert_partial_match_preserves_discarded_text(
                 path,

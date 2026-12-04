@@ -60,14 +60,84 @@ fn leading_ws(s: &str) -> &str {
     &s[..s.len() - s.trim_start().len()]
 }
 
-fn reindent(new_lines: &[&str], from: &str, to: &str) -> Vec<String> {
+fn indent_style(lines: &[&str]) -> (Option<char>, bool) {
+    let mut kind: Option<char> = None;
+    for &line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        for c in leading_ws(line).chars() {
+            if c != ' ' && c != '\t' {
+                continue;
+            }
+            match kind {
+                None => kind = Some(c),
+                Some(k) if k != c => return (None, true),
+                Some(_) => {}
+            }
+        }
+    }
+    (kind, false)
+}
+
+/// Adjusts `new_lines` by the uniform leading-whitespace delta between `needle` and `actual`
+/// (mirroring omp's `computeUniformIndentDelta` + `applyIndentDelta`). Non-uniform deltas,
+/// mixed tabs/spaces, or indentation-only rewrites leave `new_lines` untouched.
+fn reindent(needle: &[&str], actual: &[&str], new_lines: &[&str]) -> Vec<String> {
+    let unchanged = || new_lines.iter().map(|&l| l.to_owned()).collect();
+    if needle == actual {
+        return unchanged();
+    }
+    let indent_only = needle.len() == new_lines.len()
+        && needle
+            .iter()
+            .zip(new_lines)
+            .all(|(o, n)| o.trim() == n.trim());
+    if indent_only {
+        return unchanged();
+    }
+    let (old_char, old_mixed) = indent_style(needle);
+    let (act_char, act_mixed) = indent_style(actual);
+    let (new_char, new_mixed) = indent_style(new_lines);
+    if old_mixed || act_mixed || new_mixed {
+        return unchanged();
+    }
+    if old_char.is_some() && act_char.is_some() && old_char != act_char {
+        return unchanged();
+    }
+    if new_char.is_some() && act_char.is_some() && new_char != act_char {
+        return unchanged();
+    }
+    let mut delta: Option<isize> = None;
+    for (o, a) in needle.iter().zip(actual.iter()) {
+        if o.trim().is_empty() || a.trim().is_empty() {
+            continue;
+        }
+        let d = leading_ws(a).chars().count() as isize - leading_ws(o).chars().count() as isize;
+        match delta {
+            None => delta = Some(d),
+            Some(prev) if prev != d => return unchanged(),
+            Some(_) => {}
+        }
+    }
+    let Some(delta) = delta.filter(|&d| d != 0) else {
+        return unchanged();
+    };
+    let indent_char = act_char.or(old_char).unwrap_or(' ');
     new_lines
         .iter()
-        .map(|l| {
-            if l.is_empty() || from == to {
-                return (*l).to_owned();
+        .map(|&l| {
+            if l.trim().is_empty() {
+                return l.to_owned();
             }
-            format!("{to}{}", l.strip_prefix(from).unwrap_or(l))
+            if delta > 0 {
+                let prefix: String = std::iter::repeat_n(indent_char, delta as usize).collect();
+                format!("{prefix}{l}")
+            } else {
+                let remove = (-delta as usize).min(leading_ws(l).chars().count());
+                let byte_off = l.char_indices().nth(remove).map_or(l.len(), |(idx, _)| idx);
+                l[byte_off..].to_owned()
+            }
         })
         .collect()
 }
@@ -99,7 +169,8 @@ pub fn replace_text(
             level: None,
         });
     }
-    let hay: Vec<&str> = content.split('\n').collect();
+    let trailing_nl = content.ends_with('\n');
+    let hay = body_lines(content);
     let needle = body_lines(&old);
     let found = find_line_windows(&hay, &needle, 0, settings.fuzzy_match, settings.threshold());
     let (level, windows) = match found {
@@ -139,11 +210,15 @@ pub fn replace_text(
     };
     let mut out: Vec<String> = hay.iter().map(|s| (*s).to_owned()).collect();
     for &s in picked.iter().rev() {
-        let repl = reindent(&new_lines, leading_ws(needle[0]), leading_ws(hay[s]));
+        let repl = reindent(&needle, &hay[s..s + needle.len()], &new_lines);
         out.splice(s..s + needle.len(), repl);
     }
+    let mut joined = out.join("\n");
+    if trailing_nl && !joined.is_empty() {
+        joined.push('\n');
+    }
     Ok(Replaced {
-        text: out.join("\n"),
+        text: joined,
         count: picked.len(),
         level: Some(level),
     })
@@ -322,6 +397,11 @@ pub async fn run_multi_edit(
     let mut total = 0;
     for (i, e) in r#in.edits.iter().enumerate() {
         let n = i + 1;
+        if e.old_string.is_empty() {
+            return Ok(errorf(format!(
+                "Error in edit {n}: old_string must not be empty"
+            )));
+        }
         if e.old_string == e.new_string {
             return Ok(errorf(format!(
                 "Error in edit {n}: old_string and new_string are identical"
@@ -446,7 +526,9 @@ mod tests {
             out.flatten(),
             "Edited a.txt (1 replacement(s); fuzzy match: trim)"
         );
-        assert_eq!(d.read("a.txt"), "one\r\n  2\r\n  3\r\n");
+        // Non-uniform indent delta across lines (`  two  ` vs `three`) preserves new_string's
+        // indentation rather than blindly indenting `three`.
+        assert_eq!(d.read("a.txt"), "one\r\n2\r\n3\r\n");
         let out = call(
             &tools[0],
             &d,

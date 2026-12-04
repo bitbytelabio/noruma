@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::diff_preview::{DIFF_CONTEXT_LINES, build_compact_diff_preview, generate_diff_string};
-use super::fs::{OsFilesystem, StagedFilesystem};
+use super::fs::{Filesystem as _, OsFilesystem, StagedFilesystem};
 use super::input::Patch;
 use super::messages::block_op_form;
 use super::normalize::{BOM, detect_line_ending, strip_bom};
@@ -128,6 +128,9 @@ fn stage(env: &EditEnv, tc: Option<&ToolContext>, input: &str) -> HlResult<Stage
     // Lines an unseen-lines rejection revealed stay revealed, so a same-tag retry succeeds.
     env.snapshots.merge_seen_lines_from(&scratch);
     let results = applied?;
+    if results.sections.is_empty() {
+        return Err(HashlineError::msg("No edits found in patch."));
+    }
     if let Some(noop) = results.sections.iter().find(|r| r.op == SectionOp::Noop) {
         return Err(HashlineError::msg(format!(
             "Edits to {} resulted in no changes being made.",
@@ -140,12 +143,23 @@ fn stage(env: &EditEnv, tc: Option<&ToolContext>, input: &str) -> HlResult<Stage
     for r in &results.sections {
         let move_from = r.move_dest.as_ref().and_then(|d| fs.moved_from(d));
         let stripped = strip_bom(&r.persisted);
+        // Prefer the original file's EOL over post-edit detection when the edited body has no
+        // newlines (single-line file) or could contain a bare `\r` payload line.
+        let src_path = move_from.as_deref().unwrap_or(&r.path);
+        let eol = if r.op != SectionOp::Create
+            && let Ok(orig_raw) = os.read_text(src_path)
+            && orig_raw.contains('\n')
+        {
+            detect_line_ending(strip_bom(&orig_raw).text)
+        } else {
+            detect_line_ending(stripped.text)
+        };
         writes.push(PlannedWrite {
             path: os.resolve(&r.path),
-            before: Some(r.before.clone()),
+            before: (r.op != SectionOp::Create).then(|| r.before.clone()),
             after: (r.op != SectionOp::Delete).then(|| r.after.clone()),
             bom: stripped.bom == BOM,
-            eol: detect_line_ending(stripped.text),
+            eol,
             move_from: move_from.as_deref().map(|f| os.resolve(f)),
         });
         rendered.push(render(r, move_from.as_deref()));

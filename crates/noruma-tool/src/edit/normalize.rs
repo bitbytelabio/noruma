@@ -12,10 +12,10 @@ pub fn detect_eol(text: &str) -> &'static str {
     }
 }
 
-/// Converts CRLF to LF.
+/// Converts CRLF and standalone CR to LF (matching `hashline::normalize::normalize_to_lf`).
 pub fn to_lf(text: &str) -> Cow<'_, str> {
     if text.contains('\r') {
-        Cow::Owned(text.replace("\r\n", "\n"))
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
     } else {
         Cow::Borrowed(text)
     }

@@ -486,9 +486,12 @@ fn render_text(
         }
     }
     let hashline = env.hashline() && !view.raw && src.snap_path.is_some();
+    let record_seen = env.hashline() && src.snap_path.is_some();
     let mut b = String::new();
-    // Per shown line: its 1-based number when it counts as seen (not truncated).
-    let mut seen: Vec<Option<usize>> = Vec::with_capacity(picked.len());
+    // Per shown line: its 1-based number. Even column-truncated or `:raw` lines count as seen
+    // once shown (matching omp `file-snapshot-store.ts`), while lines dropped by the 30 KB
+    // output budget remain unseen.
+    let mut seen: Vec<usize> = Vec::with_capacity(picked.len());
     for &i in &picked {
         let line = lines[i];
         let truncated = line.len() > MAX_LINE_LEN;
@@ -502,15 +505,19 @@ fn render_text(
             b.push_str(&body);
         } else if hashline {
             b.push_str(&format!("{}:{body}", i + 1));
-            seen.push((!truncated).then_some(i + 1));
         } else {
             b.push_str(&format!("{:6}\t{body}", i + 1));
+        }
+        if record_seen {
+            seen.push(i + 1);
         }
         b.push('\n');
     }
     let start = i64::try_from(picked.first().copied().unwrap_or(0)).unwrap_or(0);
     let mut body = read_capture(tc, &b, start);
-    let captured = body.len() == b.len();
+    let truncation_marker = "\n... [Read truncated";
+    let was_truncated = body.contains(truncation_marker) || body.starts_with("... [Read truncated");
+    let captured = !was_truncated;
     if captured && let Some(f) = footer {
         body.push_str(&format!("\n{f}\n"));
     }
@@ -518,23 +525,36 @@ fn render_text(
         body.push_str(&notice);
         body.push('\n');
     }
-    if let (true, Some(p)) = (hashline, src.snap_path) {
-        // Lines cut by the output budget were not shown.
+    if let (true, Some(p)) = (record_seen, src.snap_path) {
+        // Lines cut by the output budget were not shown. Only complete lines before the
+        // truncation notice count as seen (a mid-line cut yields 0 seen lines for that line).
         let kept = if captured {
             seen.len()
+        } else if let Some((head, _)) = body.split_once(truncation_marker) {
+            if head.is_empty() {
+                0
+            } else {
+                // `read_capture` cuts at a line boundary unless line 0 alone exceeded the budget.
+                let prefix_lines = head.split('\n').count();
+                if prefix_lines == 1 && b.split('\n').next().is_some_and(|l| l.len() > head.len()) {
+                    0
+                } else {
+                    prefix_lines
+                }
+            }
         } else {
-            body.split("\n... [Read truncated")
-                .next()
-                .map_or(0, |h| h.lines().count())
+            0
         };
-        let mut lines_seen = seen.into_iter().take(kept).flatten();
+        let mut lines_seen = seen.into_iter().take(kept);
         let tag = env
             .snapshots
             .record(&snap_key(p), &lf, Some(&mut lines_seen));
-        return text(format!(
-            "{}\n{body}",
-            format_hashline_header(&display_path(tc, p), &tag)
-        ));
+        if hashline {
+            return text(format!(
+                "{}\n{body}",
+                format_hashline_header(&display_path(tc, p), &tag)
+            ));
+        }
     }
     text(body)
 }
@@ -942,7 +962,8 @@ mod tests {
             .snapshots
             .head(&snap_key(&d.path("f.txt")))
             .expect("recorded");
-        assert_eq!(snap.seen_lines, Some([6, 7, 8].into()));
+        // Raw read (:raw:2-3) and hashline read (:7-) both merge into seen_lines.
+        assert_eq!(snap.seen_lines, Some([2, 3, 6, 7, 8].into()));
     }
 
     // Ported from omp v18.0.5 `test/tools/read-raw-range.test.ts`.
@@ -1119,7 +1140,8 @@ mod tests {
             .snapshots
             .head(&snap_key(&d.path("n.txt")))
             .expect("recorded");
-        assert_eq!(snap.seen_lines, Some([1, 2].into()));
+        // Includes addressable trailing sentinel line 3 (from trailing '\n').
+        assert_eq!(snap.seen_lines, Some([1, 2, 3].into()));
     }
 
     #[test]
