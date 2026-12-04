@@ -12,6 +12,14 @@ pub enum AgentError {
     #[error("agentcore: resume requires Options.transcript")]
     TranscriptRequired,
 
+    /// Checkpoint or rewind was called without [`crate::Options::checkpoints`] enabled.
+    #[error("agentcore: checkpoints are not enabled (set Options.checkpoints)")]
+    CheckpointsDisabled,
+
+    /// Requested checkpoint id does not exist in this session.
+    #[error("agentcore: unknown checkpoint {0:?}")]
+    CheckpointNotFound(String),
+
     /// Agent execution loop error.
     #[error("{0}")]
     Harness(#[from] noruma_harness::HarnessError),

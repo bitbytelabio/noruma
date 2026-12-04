@@ -21,7 +21,8 @@ use crate::sql::{Op, Row, SqlStore};
 
 /// Discriminator of a transcript [`Record`].
 ///
-/// Serializes as `"message"`, `"boundary"`, `"ttsr_injection"`, `"fork"`, or `"model"`.
+/// Serializes as `"message"`, `"boundary"`, `"ttsr_injection"`, `"fork"`, `"model"`,
+/// `"checkpoint"`, or `"rewind"`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordKind {
@@ -36,6 +37,10 @@ pub enum RecordKind {
     Fork,
     /// A model switch (skipped by [`messages`]); a resume restores the last one.
     Model,
+    /// A session/file checkpoint snapshot (or incremental file-delta update for an existing id).
+    Checkpoint,
+    /// A session/file rewind operation; conversation rewinds reset the active resume tail.
+    Rewind,
 }
 
 impl RecordKind {
@@ -48,8 +53,81 @@ impl RecordKind {
             Self::TtsrInjection => "ttsr_injection",
             Self::Fork => "fork",
             Self::Model => "model",
+            Self::Checkpoint => "checkpoint",
+            Self::Rewind => "rewind",
         }
     }
+}
+
+/// Controls which state [`RecordKind::Rewind`] and session rewind restore.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewindMode {
+    /// Restore conversation history only; leave workspace files untouched.
+    ConversationOnly,
+    /// Restore workspace files only; keep conversation history intact.
+    FilesOnly,
+    /// Restore both conversation history and workspace files.
+    #[default]
+    Both,
+}
+
+/// Pre-mutation state of one file captured after a checkpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileSnapshotEntry {
+    /// Cleaned file path on disk.
+    pub path: String,
+    /// SHA-256 hex digest of pre-mutation bytes, or `None` when the file did not exist yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// Optional inline base64 bytes (used when no external blob directory is configured).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_b64: Option<String>,
+    /// Original Unix permission bits, if captured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+}
+
+/// Metadata persisted for a [`RecordKind::Checkpoint`] record.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckpointRecord {
+    /// Unique checkpoint identifier.
+    pub id: String,
+    /// Human-readable label (e.g. turn prompt preview or host label).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Monotonic 0-based checkpoint sequence number within the session.
+    pub index: usize,
+    /// Number of messages in the session history when the checkpoint was created.
+    pub message_count: usize,
+    /// Active model key when the checkpoint was created.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// Cumulative usage snapshot when the checkpoint was created.
+    pub usage: Usage,
+    /// Pre-mutation file states captured for edits occurring after this checkpoint.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<FileSnapshotEntry>,
+}
+
+/// Metadata persisted for a [`RecordKind::Rewind`] record.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RewindRecord {
+    /// Target checkpoint id rewound to.
+    pub checkpoint_id: String,
+    /// What was restored.
+    pub mode: RewindMode,
+    /// Existing files overwritten with their pre-checkpoint contents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub restored_files: Vec<String>,
+    /// Files created after the checkpoint that were removed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deleted_files: Vec<String>,
+    /// Number of trailing conversation messages dropped (0 for [`RewindMode::FilesOnly`]).
+    pub truncated_messages: usize,
 }
 
 impl fmt::Display for RecordKind {
@@ -103,6 +181,12 @@ pub struct Record {
     /// Source session id when `kind` is [`RecordKind::Fork`].
     #[serde(skip_serializing_if = "String::is_empty")]
     pub parent_session: String,
+    /// Checkpoint snapshot metadata when `kind` is [`RecordKind::Checkpoint`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<CheckpointRecord>,
+    /// Rewind audit/boundary metadata when `kind` is [`RecordKind::Rewind`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewind: Option<RewindRecord>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -140,6 +224,10 @@ struct RecordRef<'a> {
     injected_rules: &'a [String],
     #[serde(skip_serializing_if = "is_empty_str")]
     model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<&'a CheckpointRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rewind: Option<&'a RewindRecord>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -461,6 +549,16 @@ impl Store {
         Ok(copied)
     }
 
+    /// Reconstructs active checkpoints for `session_id` by merging incremental file-delta records
+    /// and trimming checkpoints invalidated by prior rewinds.
+    pub async fn checkpoints(&self, session_id: &str) -> Result<Vec<CheckpointRecord>> {
+        let recs = self
+            .load(session_id, "")
+            .await
+            .map_err(TranscriptError::into_inner)?;
+        Ok(reconstruct_checkpoints(&recs))
+    }
+
     /// Copies the main chain and sidechains of `session_id` from `src`, skipping chains already
     /// present here. Each chain lands in one write, so a failed import is safe to rerun.
     /// Returns the number of records copied.
@@ -499,13 +597,64 @@ impl Store {
     }
 }
 
+/// Reconstructs the active checkpoint list from a transcript record slice.
+///
+/// Multiple [`RecordKind::Checkpoint`] records with the same `id` merge their file entries
+/// (first-recorded pre-mutation state wins per path). [`RecordKind::Rewind`] records trim
+/// checkpoints or clear restored file deltas according to [`RewindMode`].
+#[must_use]
+pub fn reconstruct_checkpoints(recs: &[Record]) -> Vec<CheckpointRecord> {
+    let mut out: Vec<CheckpointRecord> = Vec::new();
+    for r in recs {
+        match r.kind {
+            RecordKind::Checkpoint => {
+                let Some(cp) = &r.checkpoint else { continue };
+                if let Some(existing) = out.iter_mut().find(|e| e.id == cp.id) {
+                    for f in &cp.files {
+                        if !existing.files.iter().any(|ef| ef.path == f.path) {
+                            existing.files.push(f.clone());
+                        }
+                    }
+                } else {
+                    out.push(cp.clone());
+                }
+            }
+            RecordKind::Rewind => {
+                let Some(rw) = &r.rewind else { continue };
+                let Some(pos) = out.iter().position(|e| e.id == rw.checkpoint_id) else {
+                    continue;
+                };
+                match rw.mode {
+                    RewindMode::ConversationOnly => {
+                        out.truncate(pos + 1);
+                    }
+                    RewindMode::FilesOnly => {
+                        for cp in &mut out[pos..] {
+                            cp.files.clear();
+                        }
+                    }
+                    RewindMode::Both => {
+                        out.truncate(pos + 1);
+                        out[pos].files.clear();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Reconstructs conversation messages and summed usage, skipping boundaries and empty records.
 #[must_use]
 pub fn messages(recs: &[Record]) -> (Vec<Message>, Usage) {
     let mut msgs = Vec::with_capacity(recs.len());
     let mut total = Usage::default();
     for r in recs {
-        if r.kind == RecordKind::Boundary {
+        if matches!(
+            r.kind,
+            RecordKind::Boundary | RecordKind::Checkpoint | RecordKind::Rewind
+        ) {
             continue;
         }
         let Some(m) = &r.message else { continue };
@@ -565,6 +714,8 @@ enum Item<'a> {
     Boundary(&'a BoundaryMeta),
     Ttsr(&'a [String]),
     Model(&'a str),
+    Checkpoint(&'a CheckpointRecord),
+    Rewind(&'a RewindRecord),
 }
 
 /// Appends timestamped, parent-chained records for one session or subagent sidechain. Write
@@ -660,6 +811,8 @@ impl Writer {
                 boundary: None,
                 injected_rules: &[],
                 model: "",
+                checkpoint: None,
+                rewind: None,
             };
             match item {
                 Item::Message(m, u) => {
@@ -677,6 +830,14 @@ impl Writer {
                 Item::Model(key) => {
                     rec.kind = RecordKind::Model;
                     rec.model = key;
+                }
+                Item::Checkpoint(cp) => {
+                    rec.kind = RecordKind::Checkpoint;
+                    rec.checkpoint = Some(cp);
+                }
+                Item::Rewind(rw) => {
+                    rec.kind = RecordKind::Rewind;
+                    rec.rewind = Some(rw);
                 }
             }
             match &self.sink {
@@ -696,7 +857,11 @@ impl Writer {
                             st.preview_sent = !preview.is_empty();
                         }
                         rows.push(Row {
-                            boundary: rec.kind == RecordKind::Boundary,
+                            boundary: rec.kind == RecordKind::Boundary
+                                || (rec.kind == RecordKind::Rewind
+                                    && rec
+                                        .rewind
+                                        .is_some_and(|rw| rw.mode != RewindMode::FilesOnly)),
                             uuid: uuid.clone(),
                             payload,
                             ts_ms: now.timestamp_millis(),
@@ -769,6 +934,24 @@ impl Writer {
         }
         self.write([Item::Ttsr(rule_names)]);
     }
+
+    /// Persists a checkpoint snapshot (or incremental file-delta update for an existing id).
+    pub fn record_checkpoint(&self, cp: &CheckpointRecord) {
+        self.write([Item::Checkpoint(cp)]);
+    }
+
+    /// Persists a rewind operation. When `snapshot` is `Some`, atomically writes the rewind
+    /// boundary followed by the rewound conversation snapshot so [`Store::resume`] materializes
+    /// the exact rewound history across all backends.
+    pub fn record_rewind(&self, rw: &RewindRecord, snapshot: Option<&[Message]>) {
+        match snapshot {
+            Some(msgs) => {
+                let items = msgs.iter().map(|m| Item::Message(m, Usage::default()));
+                self.write(std::iter::once(Item::Rewind(rw)).chain(items));
+            }
+            None => self.write([Item::Rewind(rw)]),
+        }
+    }
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -834,6 +1017,8 @@ mod tests {
             (RecordKind::TtsrInjection, "\"ttsr_injection\""),
             (RecordKind::Fork, "\"fork\""),
             (RecordKind::Model, "\"model\""),
+            (RecordKind::Checkpoint, "\"checkpoint\""),
+            (RecordKind::Rewind, "\"rewind\""),
         ] {
             assert_eq!(serde_json::to_string(&kind).unwrap(), wire);
             assert_eq!(serde_json::from_str::<RecordKind>(wire).unwrap(), kind);
@@ -870,6 +1055,8 @@ mod tests {
             injected_rules: rules.clone(),
             model: "m".into(),
             parent_session: String::new(),
+            checkpoint: None,
+            rewind: None,
         };
         let r = RecordRef {
             uuid: "u",
@@ -884,6 +1071,8 @@ mod tests {
             boundary: Some(&meta),
             injected_rules: &rules,
             model: "m",
+            checkpoint: None,
+            rewind: None,
         };
         let encoded_ref = serde_json::to_string(&r).unwrap();
         let encoded_full = serde_json::to_string(&full).unwrap();
@@ -903,6 +1092,8 @@ mod tests {
             boundary: None,
             injected_rules: &[],
             model: "",
+            checkpoint: None,
+            rewind: None,
         };
         let bare = Record {
             uuid: "u".into(),

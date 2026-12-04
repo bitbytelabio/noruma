@@ -66,7 +66,9 @@ pub enum LlmError {
     InvalidUrl(#[from] url::ParseError),
 
     /// Unknown wire protocol format.
-    #[error("llm: unknown format {0:?} (use anthropic, openai, openai-responses, or openai-codex)")]
+    #[error(
+        "llm: unknown format {0:?} (use anthropic, openai, openai-responses, openai-codex, or gemini)"
+    )]
     UnknownFormat(String),
 
     /// Proxy URL could not be parsed or constructed.

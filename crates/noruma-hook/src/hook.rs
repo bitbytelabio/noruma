@@ -11,6 +11,9 @@ use noruma_llm::types::{Message, RawJson};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
+use crate::command::{CommandHookConfig, command_hook};
+use crate::error::Result;
+
 /// Lifecycle point of the agent loop at which a hook can fire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HookEventKind {
@@ -235,6 +238,13 @@ impl Registry {
         self
     }
 
+    /// Registers a shell command hook to run whenever `kind` fires.
+    pub fn on_command(&mut self, kind: HookEventKind, cfg: CommandHookConfig) -> Result<&mut Self> {
+        let f = command_hook(cfg)?;
+        self.on(kind, f);
+        Ok(self)
+    }
+
     async fn run(&self, ctx: &Ctx, kind: HookEventKind, mut ev: Event) -> Vec<HookResult> {
         ev.kind = kind;
         let mut out = Vec::new();
@@ -280,6 +290,21 @@ impl Registry {
         result: &str,
         is_err: bool,
     ) {
+        let _ = self
+            .post_tool_use_context(ctx, name, input, result, is_err)
+            .await;
+    }
+
+    /// Runs `PostToolUse` (and `PostToolUseFailure` when `is_err`) hooks, concatenating any
+    /// non-empty `additional_context` strings returned by hooks.
+    pub async fn post_tool_use_context(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        input: &RawValue,
+        result: &str,
+        is_err: bool,
+    ) -> String {
         let ev = Event {
             tool_name: name.to_owned(),
             input: Some(input.to_owned()),
@@ -287,12 +312,20 @@ impl Registry {
             is_error: is_err,
             ..Event::new(HookEventKind::PostToolUse)
         };
+        let mut results = self.run(ctx, HookEventKind::PostToolUse, ev.clone()).await;
         if is_err {
-            self.run(ctx, HookEventKind::PostToolUse, ev.clone()).await;
-            self.run(ctx, HookEventKind::PostToolUseFailure, ev).await;
-        } else {
-            self.run(ctx, HookEventKind::PostToolUse, ev).await;
+            results.extend(self.run(ctx, HookEventKind::PostToolUseFailure, ev).await);
         }
+        let mut ctx_add = String::new();
+        for res in results {
+            if !res.additional_context.is_empty() {
+                if !ctx_add.is_empty() {
+                    ctx_add.push('\n');
+                }
+                ctx_add.push_str(&res.additional_context);
+            }
+        }
+        ctx_add
     }
 
     pub async fn stop(&self, ctx: &Ctx, messages: &[Message]) -> StopOutcome {
@@ -388,6 +421,19 @@ impl HookRunner for Registry {
         Box::pin(Self::post_tool_use(self, ctx, name, input, result, is_err))
     }
 
+    fn post_tool_use_context<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        name: &'a str,
+        input: &'a RawValue,
+        result: &'a str,
+        is_err: bool,
+    ) -> BoxFuture<'a, String> {
+        Box::pin(Self::post_tool_use_context(
+            self, ctx, name, input, result, is_err,
+        ))
+    }
+
     fn stop<'a>(&'a self, ctx: &'a Ctx, messages: &'a [Message]) -> BoxFuture<'a, StopOutcome> {
         Box::pin(Self::stop(self, ctx, messages))
     }
@@ -412,6 +458,10 @@ impl HookFirer for Registry {
         prompt: &'a str,
     ) -> BoxFuture<'a, String> {
         Box::pin(Self::fire_user_prompt_submit(self, ctx, prompt))
+    }
+
+    fn fire_session_end<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, ()> {
+        Box::pin(Self::fire_session_end(self, ctx))
     }
 }
 

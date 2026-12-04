@@ -139,6 +139,7 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
     o.permission_mode = spec.permission_mode;
     o.plan = None;
     o.goal = None;
+    o.checkpoints = None;
     o.mcp = None;
     if let Some(rt) = &f.mcp_runtime {
         o.extra_tools.extend(rt.tools());

@@ -1,4 +1,4 @@
-//! Vendor-neutral LLM message model and Anthropic/OpenAI/Codex providers for noruma.
+//! Vendor-neutral LLM message model and Anthropic/OpenAI/Codex/Gemini providers for noruma.
 
 pub mod accumulate;
 pub mod anthropic;
@@ -6,6 +6,7 @@ pub mod boundary;
 pub mod context;
 pub mod credentials;
 pub mod error;
+pub mod gemini;
 pub mod openai;
 pub mod openai_codex;
 pub mod openai_responses;

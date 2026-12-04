@@ -133,6 +133,8 @@ static OVERFLOW_RE: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?i)context_length",
         r"(?i)maximum context",
         r"(?i)status 413",
+        r"(?i)exceeds the maximum number of tokens",
+        r"(?i)token count.*exceeds",
     ])
     .expect("valid static overflow regex set")
 });
@@ -1005,6 +1007,11 @@ mod tests {
             ("maximum context window reached", true),
             ("error: context_length_exceeded", true),
             ("anthropic: status 413", true),
+            (
+                "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).",
+                true,
+            ),
+            ("gemini: status 400: input token count exceeds limit", true),
             ("network timeout", false),
             ("rate limited", false),
             ("MAXIMUM CONTEXT", true),

@@ -10,6 +10,7 @@ pub mod transcript;
 pub use error::{Result, TranscriptError};
 pub use jsonl::JsonlStore;
 pub use transcript::{
-    Record, RecordKind, Resumed, SessionInfo, Store, Writer, generate_agent_id,
-    generate_session_id, injected_ttsr_rules, last_uuid, messages,
+    CheckpointRecord, FileSnapshotEntry, Record, RecordKind, Resumed, RewindMode, RewindRecord,
+    SessionInfo, Store, Writer, generate_agent_id, generate_session_id, injected_ttsr_rules,
+    last_uuid, messages, reconstruct_checkpoints,
 };

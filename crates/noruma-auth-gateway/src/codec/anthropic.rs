@@ -85,9 +85,6 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest> {
             }
         }
     }
-    if saw_long_ttl {
-        req.cache_retention = Some(CacheRetention::Long);
-    }
 
     // `messages`
     let raw_messages = obj
@@ -104,6 +101,18 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest> {
             .and_then(Value::as_str)
             .ok_or_else(|| GatewayError::invalid_request("message missing `role`"))?;
         let content_val = m_obj.get("content");
+        if let Some(arr) = content_val.and_then(Value::as_array) {
+            for blk in arr {
+                if blk
+                    .get("cache_control")
+                    .and_then(|c| c.get("ttl"))
+                    .and_then(Value::as_str)
+                    == Some("1h")
+                {
+                    saw_long_ttl = true;
+                }
+            }
+        }
 
         match role {
             "system" | "developer" => {
@@ -136,6 +145,14 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest> {
             let Some(tobj) = tool.as_object() else {
                 continue;
             };
+            if tobj
+                .get("cache_control")
+                .and_then(|c| c.get("ttl"))
+                .and_then(Value::as_str)
+                == Some("1h")
+            {
+                saw_long_ttl = true;
+            }
             let Some(name) = tobj.get("name").and_then(Value::as_str) else {
                 continue;
             };
@@ -155,6 +172,9 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest> {
                 input_schema,
             });
         }
+    }
+    if saw_long_ttl {
+        req.cache_retention = Some(CacheRetention::Long);
     }
 
     // `tool_choice`
@@ -1365,5 +1385,35 @@ mod tests {
         assert_eq!(ctx.err(), None);
         drop(data);
         assert_eq!(ctx.err(), Some(CtxError::Canceled));
+    }
+
+    #[test]
+    fn parse_detects_long_cache_ttl_on_tools_and_messages() {
+        let with_tool_ttl = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "name": "Read",
+                "description": "read",
+                "input_schema": {"type": "object"},
+                "cache_control": {"type": "ephemeral", "ttl": "1h"}
+            }]
+        });
+        let p1 = parse(&with_tool_ttl, &HeaderMap::new()).unwrap();
+        assert_eq!(p1.req.cache_retention, Some(CacheRetention::Long));
+
+        let with_msg_ttl = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": "hi",
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                }]
+            }]
+        });
+        let p2 = parse(&with_msg_ttl, &HeaderMap::new()).unwrap();
+        assert_eq!(p2.req.cache_retention, Some(CacheRetention::Long));
     }
 }

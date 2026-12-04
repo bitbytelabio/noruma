@@ -1,5 +1,6 @@
 //! Shared state behind the edit tools and the Read/Grep/Write hashline integration.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 
 use noruma_llm::provider::Provider;
@@ -11,6 +12,10 @@ use super::settings::{EditMode, EditSettings};
 /// Names of every tool an [`EditEnv`] can install; the session swaps these on model change.
 pub const EDIT_FAMILY: [&str; 3] = ["Edit", "MultiEdit", "apply_patch"];
 
+/// Callback notified with `(cleaned_path, pre_mutation_raw_bytes, unix_mode)` after a built-in
+/// file mutation succeeds, carrying the exact bytes captured before disk writes began.
+pub type PreWriteFn = Arc<dyn Fn(&Path, Option<&[u8]>, Option<u32>) + Send + Sync>;
+
 /// Edit settings, the active mode, and per-session hashline state.
 pub struct EditEnv {
     settings: EditSettings,
@@ -20,6 +25,8 @@ pub struct EditEnv {
     pub(crate) clipboard: Mutex<Clipboard>,
     /// Provider for syntax auto-repair; `None` downgrades repair to a warning.
     repair: RwLock<Option<Arc<dyn Provider>>>,
+    /// Optional pre-mutation file-snapshot observer (used by session checkpoints).
+    pre_write: RwLock<Option<PreWriteFn>>,
 }
 
 impl EditEnv {
@@ -32,7 +39,42 @@ impl EditEnv {
             snapshots: InMemorySnapshotStore::default(),
             clipboard: Mutex::new(Clipboard::default()),
             repair: RwLock::new(repair),
+            pre_write: RwLock::new(None),
         })
+    }
+
+    /// Installs or clears the pre-mutation file-snapshot observer.
+    pub fn set_pre_write(&self, hook: Option<PreWriteFn>) {
+        *self
+            .pre_write
+            .write()
+            .expect("no code panics while holding the pre_write lock") = hook;
+    }
+
+    /// Returns `true` when a pre-mutation observer is installed.
+    #[must_use]
+    pub fn has_pre_write(&self) -> bool {
+        self.pre_write
+            .read()
+            .expect("no code panics while holding the pre_write lock")
+            .is_some()
+    }
+
+    /// Notifies the installed pre-mutation observer, if any.
+    pub(crate) fn notify_pre_write(&self, path: &Path, before: Option<&[u8]>, mode: Option<u32>) {
+        let hook = self
+            .pre_write
+            .read()
+            .expect("no code panics while holding the pre_write lock")
+            .clone();
+        if let Some(f) = hook {
+            f(path, before, mode);
+        }
+    }
+
+    /// Clears only the hashline file-snapshot cache (e.g. after a workspace file rewind).
+    pub fn clear_snapshots(&self) {
+        self.snapshots.clear();
     }
 
     pub fn settings(&self) -> &EditSettings {

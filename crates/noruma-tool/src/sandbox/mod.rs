@@ -15,8 +15,8 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-use crate::process::ProcessCommand;
-use crate::sys::Sys;
+use crate::process::{self, ProcessCommand};
+use crate::sys::{self, OsSys, Sys};
 
 /// Filesystem isolation level enforced on sandboxed commands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -259,6 +259,56 @@ fn expand_tilde_path(sys: &dyn Sys, path: &Path) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     path.to_path_buf()
+}
+
+/// Opaque prepared shell command (sandboxed when configured, with `setpgid` enabled).
+///
+/// Keep this value alive until after `Command::spawn` returns so any kernel sandbox fd (Linux
+/// Landlock) stays open across `fork`/`exec`.
+pub struct PreparedShellCommand {
+    inner: PreparedSandbox,
+}
+
+impl PreparedShellCommand {
+    /// Builds a ready-to-spawn `std::process::Command` with process-group isolation and any OS
+    /// sandbox pre-exec hook attached.
+    pub fn prepare(&self) -> Result<Command, String> {
+        self.inner.prepare(&OsSys)
+    }
+}
+
+/// Prepares `shell -c <command>` with process-group isolation, merged environment, optional
+/// working directory, and optional OS-level [`SandboxConfig`].
+pub fn prepare_shell_command(
+    shell: &str,
+    command: &str,
+    working_dir: Option<&Path>,
+    extra_env: &[(String, String)],
+    sandbox: Option<&SandboxConfig>,
+) -> Result<PreparedShellCommand, String> {
+    let sh = if shell.trim().is_empty() { "sh" } else { shell };
+    let mut cmd = process::command(&OsSys, sh, &["-c", command]);
+    cmd.setpgid = true;
+    if let Some(dir) = working_dir.filter(|p| !p.as_os_str().is_empty()) {
+        cmd.dir = Some(dir.to_path_buf());
+    }
+    if !extra_env.is_empty() {
+        let mut env = OsSys.environ();
+        if let Some(dir) = &cmd.dir
+            && let Ok(pwd) = sys::abs(&OsSys, dir)
+        {
+            env.push(("PWD".to_owned(), pwd.to_string_lossy().into_owned()));
+        }
+        env.extend(extra_env.iter().cloned());
+        cmd.env = Some(env);
+    }
+    let inner = wrap_command(&OsSys, cmd, sandbox, working_dir, false)?;
+    Ok(PreparedShellCommand { inner })
+}
+
+/// Sends `SIGKILL` to the process group rooted at `pid` (falling back to the single process).
+pub fn kill_process_group(pid: u32) {
+    process::tree_kill(pid);
 }
 
 /// Wraps `cmd` in the platform's OS sandbox when `cfg` is active for this invocation.

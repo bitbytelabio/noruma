@@ -29,7 +29,9 @@ use noruma_llm::boundary::{BoundaryMeta, pair_tool_blocks};
 use noruma_llm::context::{BoxFuture, BoxStream, Ctx};
 use noruma_llm::error::LlmError;
 use noruma_llm::provider::{Completion, ModelEntry, Provider};
-use noruma_llm::types::{CompletionRequest, ContentBlock, Message, Role, StreamEvent, Usage};
+use noruma_llm::types::{
+    CacheRetention, CompletionRequest, ContentBlock, Message, Role, StreamEvent, Usage,
+};
 use noruma_mcp::{
     Client as McpClient, HttpConfig as McpHttpConfig, InProcessServer, InProcessTool,
     InProcessToolSpec, StdioConfig as McpStdioConfig, mcp::in_process_server,
@@ -66,7 +68,9 @@ use noruma_tool::todo::TodoStore;
 use noruma_tool::tool::Tool;
 use noruma_tool::webfetch::{WebFetchConfig, web_fetch_tool};
 use noruma_tool::websearch::{WebSearchConfig, web_search_tool};
-use noruma_transcript::transcript::{Store as TranscriptStore, Writer, generate_session_id};
+use noruma_transcript::transcript::{
+    RewindMode, Store as TranscriptStore, Writer, generate_session_id,
+};
 use noruma_ttsr::{
     ActiveRules, BucketOptions, DiscoveryOptions, Rule, Settings as TtsrSettings, TtsrManager,
     bucket_rules, discover as discover_rules, render_always_apply, render_rulebook,
@@ -75,6 +79,9 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tracing::warn as log_warn;
 
+use crate::checkpoint::{
+    CheckpointManager, CheckpointOptions, CheckpointSummary, RewindReport, prompt_checkpoint_label,
+};
 use crate::error::{AgentError, Result};
 use crate::subagent::{ChildLink, SessionFactory};
 
@@ -230,6 +237,8 @@ pub struct Options {
     pub subagents: Option<SubagentOptions>,
     /// Per-request reasoning effort (`None` = provider's configured effort).
     pub reasoning_effort: Option<String>,
+    /// Per-request Anthropic prompt-cache retention (`None` = provider's configured retention).
+    pub cache_retention: Option<CacheRetention>,
     /// Keeps only the tools whose normalized name (see [`normalize_tool_name`]) is listed. The
     /// subagent tools (`Agent`, `SendMessage`, `Wait`, `SubmitResult`) are added after it.
     pub tool_allowlist: Option<Vec<String>>,
@@ -251,6 +260,8 @@ pub struct Options {
     /// Configures autonomous Goal Mode (`agy /goal` style), either activated immediately via
     /// `objective` or handed off from approved `ExitPlanMode` calls.
     pub goal: Option<GoalOptions>,
+    /// Enables host-driven conversation + file-snapshot checkpointing and [`Session::rewind`].
+    pub checkpoints: Option<CheckpointOptions>,
 }
 
 /// Plan mode configuration.
@@ -342,6 +353,9 @@ pub struct McpOptions {
     pub include_instructions: bool,
     /// Per-server connect + `tools/list` timeout (`None` defaults to 30s).
     pub connect_timeout: Option<Duration>,
+    /// Defer all MCP tools behind `SearchExtraTools` / `ExecuteExtraTool` instead of sending
+    /// every MCP tool schema on every model request (default `false`).
+    pub defer_tools: bool,
 }
 
 impl Default for McpOptions {
@@ -351,6 +365,7 @@ impl Default for McpOptions {
             fail_fast: false,
             include_instructions: true,
             connect_timeout: None,
+            defer_tools: false,
         }
     }
 }
@@ -474,6 +489,10 @@ pub struct Session {
     mcp_pending: Vec<McpServer>,
     /// Stored MCP connect policy.
     mcp_cfg: McpConnectCfg,
+    /// Optional host-driven conversation + file-snapshot checkpoint manager.
+    checkpoints: Option<Arc<CheckpointManager>>,
+    /// Guards `SessionEnd` so repeated `close_async` calls fire it at most once.
+    session_ended: bool,
 }
 
 /// Event stream returned by [`Session::prompt`]. Errors arrive in [`Event::Result`].
@@ -526,6 +545,13 @@ impl Session {
         };
         let edit_env = EditEnv::new(opts.edit.clone(), repair_provider);
         edit_env.select(&initial_model);
+        let checkpoints = opts.checkpoints.take().map(|ck_opts| {
+            let mgr = CheckpointManager::new(ck_opts, opts.on_warn.clone());
+            if mgr.track_files() {
+                edit_env.set_pre_write(Some(mgr.pre_write_hook()));
+            }
+            mgr
+        });
 
         let host_tools = opts.tools.is_some();
         let mut tools = opts
@@ -646,11 +672,17 @@ impl Session {
                     .connect_timeout
                     .filter(|d| !d.is_zero())
                     .unwrap_or(DEFAULT_MCP_CONNECT_TIMEOUT),
+                defer_tools: m.defer_tools,
             };
             for srv in m.servers {
                 match srv {
                     McpServer::InProcess { server, tools: ts } => {
                         let built = in_process_server(&server, &ts);
+                        if mcp_cfg.defer_tools {
+                            for t in &built {
+                                push_unique(&mut opts.deferred_tools, t.name());
+                            }
+                        }
                         mcp_in_process_tools.extend(built.iter().cloned());
                         tools.extend(built);
                     }
@@ -660,6 +692,11 @@ impl Session {
                             builder = builder.tool(spec);
                         }
                         let built = builder.build();
+                        if mcp_cfg.defer_tools {
+                            for t in &built {
+                                push_unique(&mut opts.deferred_tools, t.name());
+                            }
+                        }
                         mcp_in_process_tools.extend(built.iter().cloned());
                         tools.extend(built);
                     }
@@ -861,7 +898,8 @@ impl Session {
                     "interactive shell requires background tasks; shell_* tools not registered",
                 );
             } else {
-                tools.extend(shell_session_tools_with(Arc::new(OsSys)));
+                let tool_sys = opts.deps.sys.clone().unwrap_or_else(|| Arc::new(OsSys));
+                tools.extend(shell_session_tools_with(tool_sys));
             }
         }
 
@@ -1069,6 +1107,8 @@ impl Session {
             mcp_runtime,
             mcp_pending,
             mcp_cfg,
+            checkpoints,
+            session_ended: false,
         };
         session.sync_edit_tools();
         session
@@ -1130,8 +1170,8 @@ impl Session {
         }
     }
 
-    /// Eagerly connects all async MCP servers configured in [`Options::mcp`] and registers their
-    /// discovered tools into the session registry.
+    /// Eagerly connects all async MCP servers configured in [`Options::mcp`] concurrently and
+    /// registers their discovered tools into the session registry in declaration order.
     ///
     /// Also invoked automatically on the first [`Session::prompt`] if not called explicitly.
     /// Safe to call repeatedly; once connected, subsequent calls return `Ok(())`.
@@ -1146,86 +1186,104 @@ impl Session {
         let timeout = self.mcp_cfg.connect_timeout;
         let fail_fast = self.mcp_cfg.fail_fast;
         let include_instructions = self.mcp_cfg.include_instructions;
+        let defer_tools = self.mcp_cfg.defer_tools;
         let allow_keep: Option<HashSet<String>> = self
             .opts
             .tool_allowlist
             .as_ref()
             .map(|list| list.iter().map(|n| normalize_tool_name(n)).collect());
 
+        let pending = self.mcp_pending.clone();
+        let outcomes = futures::future::join_all(
+            pending
+                .into_iter()
+                .map(|srv| async move { connect_one_mcp(ctx, srv, timeout).await }),
+        )
+        .await;
+
         let mut connected_clients: Vec<McpClient> = Vec::new();
         let mut owned_clients: Vec<McpClient> = Vec::new();
         let mut discovered_tools: Vec<Tool> = Vec::new();
         let mut instructions: Vec<String> = Vec::new();
+        let mut newly_deferred: Vec<String> = Vec::new();
+        let mut first_err: Option<noruma_mcp::McpError> = None;
 
-        for srv in self.mcp_pending.clone() {
-            let (tctx, _cancel) = ctx.with_timeout(timeout);
-            let (client_res, is_owned, label) = match srv {
-                McpServer::Stdio(cfg) => {
-                    let lbl = cfg.server.clone();
-                    (McpClient::connect_stdio(&tctx, cfg).await, true, lbl)
-                }
-                McpServer::Http(cfg) => {
-                    let lbl = cfg.server.clone();
-                    (McpClient::connect_http(&tctx, cfg).await, true, lbl)
-                }
-                McpServer::Client(c) => {
-                    let lbl = c
-                        .server_info()
-                        .map_or_else(|| "client".to_owned(), |i| i.name);
-                    (Ok(c), false, lbl)
-                }
-                McpServer::InProcess { .. } | McpServer::InProcessRich { .. } => continue,
-            };
-            let client = match client_res {
-                Ok(c) => c,
-                Err(e) => {
-                    if fail_fast {
-                        for oc in owned_clients {
-                            let _ = oc.close();
-                        }
-                        return Err(AgentError::Mcp(e));
+        for outcome in outcomes {
+            match outcome {
+                McpConnectOutcome::Skip => {}
+                McpConnectOutcome::Connected {
+                    client,
+                    is_owned,
+                    tools,
+                } => {
+                    if is_owned {
+                        owned_clients.push(client.clone());
                     }
-                    warn(&self.opts, &format!("mcp({label}): connect failed: {e}"));
-                    continue;
-                }
-            };
-            let tools_res = client.tools(&tctx).await;
-            match tools_res {
-                Ok(ts) => {
+                    if first_err.is_some() {
+                        continue;
+                    }
                     if include_instructions
                         && let Some(inst) = client.server_instructions()
                         && !inst.trim().is_empty()
                     {
                         instructions.push(inst);
                     }
-                    for t in ts {
+                    for t in tools {
                         discovered_tools.push(Arc::clone(&t));
                         let allowed = allow_keep
                             .as_ref()
                             .is_none_or(|keep| keep.contains(&normalize_tool_name(t.name())));
                         if allowed {
+                            if defer_tools {
+                                newly_deferred.push(t.name().to_owned());
+                            }
                             self.registry.add(t);
                         }
                     }
-                    if is_owned {
-                        owned_clients.push(client.clone());
-                    }
                     connected_clients.push(client);
                 }
-                Err(e) => {
-                    if is_owned {
-                        let _ = client.close();
-                    }
+                McpConnectOutcome::Failed { label, phase, err } => {
                     if fail_fast {
-                        for oc in owned_clients {
-                            let _ = oc.close();
+                        if first_err.is_none() {
+                            first_err = Some(err);
                         }
-                        return Err(AgentError::Mcp(e));
+                    } else {
+                        warn(&self.opts, &format!("mcp({label}): {phase} failed: {err}"));
                     }
-                    warn(&self.opts, &format!("mcp({label}): tools/list failed: {e}"));
                 }
             }
         }
+
+        if let Some(err) = first_err {
+            for oc in owned_clients {
+                let _ = oc.close();
+            }
+            return Err(AgentError::Mcp(err));
+        }
+
+        if !newly_deferred.is_empty() {
+            for name in &newly_deferred {
+                push_unique(&mut self.opts.deferred_tools, name);
+            }
+            let set = match &self.unlock {
+                Some(existing) => {
+                    existing.add(&newly_deferred);
+                    Arc::clone(existing)
+                }
+                None => {
+                    let s = UnlockSet::new(&self.opts.deferred_tools);
+                    self.unlock = Some(Arc::clone(&s));
+                    s
+                }
+            };
+            let weak = Arc::downgrade(&self.registry);
+            self.registry.add(search_extra_tools_tool(
+                weak.clone(),
+                &self.opts.deferred_tools,
+            ));
+            self.registry.add(execute_extra_tool(weak, Some(set)));
+        }
+
         self.mcp_pending.clear();
         rt.finish_connect(
             connected_clients,
@@ -1295,8 +1353,105 @@ impl Session {
         }
     }
 
-    /// Async shutdown helper: flushes pending background work and then calls [`Session::close`].
+    /// Creates a manual checkpoint at the current conversation state and starts a new file-delta
+    /// bucket for subsequent built-in file edits.
+    pub fn checkpoint(&mut self, label: impl Into<String>) -> Result<CheckpointSummary> {
+        let Some(ck) = &self.checkpoints else {
+            return Err(AgentError::CheckpointsDisabled);
+        };
+        if let Some(w) = &self.writer
+            && let Some(delta) = ck.take_unflushed_delta()
+        {
+            w.record_checkpoint(&delta);
+        }
+        let (summary, record) =
+            ck.create(label.into(), self.messages.len(), self.model(), self.usage);
+        if let Some(w) = &self.writer {
+            w.record_checkpoint(&record);
+        }
+        Ok(summary)
+    }
+
+    /// Lists all active session checkpoints in chronological order.
+    #[must_use]
+    pub fn checkpoints(&self) -> Vec<CheckpointSummary> {
+        self.checkpoints
+            .as_deref()
+            .map(CheckpointManager::list)
+            .unwrap_or_default()
+    }
+
+    /// Rewinds conversation state, workspace files modified by built-in file tools, or both back
+    /// to `checkpoint_id`.
+    pub async fn rewind(&mut self, checkpoint_id: &str, mode: RewindMode) -> Result<RewindReport> {
+        let Some(ck) = self.checkpoints.clone() else {
+            return Err(AgentError::CheckpointsDisabled);
+        };
+        let plan = ck.rewind(checkpoint_id, mode, self.messages.len())?;
+
+        if mode != RewindMode::ConversationOnly {
+            self.edit_env.clear_snapshots();
+        }
+        if mode != RewindMode::FilesOnly {
+            self.messages.truncate(plan.message_count);
+            self.usage = plan.usage;
+            if !plan.model.is_empty()
+                && plan.model != self.model()
+                && self.set_model(&plan.model).is_err()
+            {
+                warn(
+                    &self.opts,
+                    &format!(
+                        "rewind: unknown model {:?}; keeping {:?}",
+                        plan.model,
+                        self.model()
+                    ),
+                );
+            }
+            if let Some(ctrl) = &self.autolearn_ctrl {
+                ctrl.reset_turn();
+            }
+        }
+        if let Some(w) = &self.writer {
+            let snapshot = (mode != RewindMode::FilesOnly).then_some(self.messages.as_slice());
+            w.record_rewind(&plan.record, snapshot);
+            if let Err(e) = w.flush().await {
+                log_warn!("transcript: {e}");
+            }
+        }
+        Ok(plan.report)
+    }
+
+    fn hook_ctx(&self, base: &Ctx) -> Ctx {
+        let sid = match &self.link {
+            Some(l) => l.transcript_session_id.as_str(),
+            None => self.session_id.as_str(),
+        };
+        let mut ctx = base.with_session_id(sid);
+        if let Some(p) = self.writer.as_ref().and_then(|w| w.path()) {
+            ctx = ctx.with_transcript_path(p);
+        }
+        if let Some(wd) = self
+            .opts
+            .working_dir
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            ctx = ctx.with_working_dir(wd);
+        }
+        ctx
+    }
+
+    /// Async shutdown helper: fires `SessionEnd` hooks once, flushes pending background work, and
+    /// calls [`Session::close`].
     pub async fn close_async(&mut self) {
+        if !self.session_ended
+            && let Some(hf) = self.opts.hooks.as_ref().and_then(|h| h.as_hook_firer())
+        {
+            self.session_ended = true;
+            let end_ctx = self.hook_ctx(&Ctx::background());
+            hf.fire_session_end(&end_ctx).await;
+        }
         self.flush_background().await;
         self.close();
     }
@@ -1329,6 +1484,9 @@ impl Session {
         }
         if let Some(g) = &self.goal_ctrl {
             g.reset();
+        }
+        if let Some(ck) = &self.checkpoints {
+            ck.clear();
         }
     }
 
@@ -1477,6 +1635,10 @@ impl Session {
             mgr.reset_session();
             mgr.restore_injected(&r.injected_rules);
         }
+        if let Some(ck) = &self.checkpoints {
+            let cps = store.checkpoints(session_id).await?;
+            ck.hydrate(cps);
+        }
         Ok(())
     }
 
@@ -1580,12 +1742,31 @@ impl Session {
             .boxed();
         }
         let mut input: String = input.into();
+        let ctx = self.hook_ctx(ctx);
+        if let Some(ck) = &self.checkpoints
+            && ck.auto_checkpoint()
+        {
+            if let Some(w) = &self.writer
+                && let Some(delta) = ck.take_unflushed_delta()
+            {
+                w.record_checkpoint(&delta);
+            }
+            let (_, record) = ck.create(
+                prompt_checkpoint_label(&input),
+                self.messages.len(),
+                self.model(),
+                self.usage,
+            );
+            if let Some(w) = &self.writer {
+                w.record_checkpoint(&record);
+            }
+        }
         let skill_msg = self.expand_skill_command(&mut input);
         let is_first_turn = self.messages.is_empty();
         let prev_msg_len = self.messages.len();
         if let Some(mb) = &self.memory_backend {
             match mb
-                .before_agent_start(ctx, &self.messages, &input, is_first_turn)
+                .before_agent_start(&ctx, &self.messages, &input, is_first_turn)
                 .await
             {
                 Ok(Some(extra_mem)) if !extra_mem.is_empty() => {
@@ -1600,9 +1781,9 @@ impl Session {
         }
         if let Some(hf) = self.opts.hooks.as_ref().and_then(|h| h.as_hook_firer()) {
             if self.messages.is_empty() {
-                hf.fire_session_start(ctx).await;
+                hf.fire_session_start(&ctx).await;
             }
-            let extra = hf.fire_user_prompt_submit(ctx, &input).await;
+            let extra = hf.fire_user_prompt_submit(&ctx, &input).await;
             if !extra.is_empty() {
                 input.push_str("\n\n");
                 input.push_str(&extra);
@@ -1639,11 +1820,6 @@ impl Session {
             self.messages.push(m);
         }
         let user_msg = Message::user_text(input);
-        let sid = match &self.link {
-            Some(l) => l.transcript_session_id.as_str(),
-            None => self.session_id.as_str(),
-        };
-        let mut ctx = ctx.with_session_id(sid);
         if let Some(w) = &self.writer {
             let cur = self.model();
             if cur != self.recorded_model {
@@ -1651,9 +1827,6 @@ impl Session {
                 self.recorded_model = cur;
             }
             w.record_message(&user_msg, Usage::default());
-            if let Some(p) = w.path() {
-                ctx = ctx.with_transcript_path(p);
-            }
         }
         self.messages.push(user_msg);
         let extra = self
@@ -1718,6 +1891,7 @@ impl Session {
                 .unwrap_or_default(),
             inbox: self.inbox.clone(),
             reasoning_effort: o.reasoning_effort.clone(),
+            cache_retention: o.cache_retention,
             sandbox: o.sandbox.clone(),
             goal: self.goal_ctrl.clone().map(|g| g as Arc<dyn GoalGate>),
             ..QueryInput::default()
@@ -1745,6 +1919,7 @@ impl Session {
         let bg_deps = o.deps.clone();
         let bg_ctx = ctx.clone();
         let bg_writer = self.writer.clone();
+        let bg_checkpoints = self.checkpoints.clone();
 
         let (messages, usage) = (&mut self.messages, &mut self.usage);
         inner
@@ -1810,10 +1985,17 @@ impl Session {
                     }
                     _ => {}
                 }
-                // Surface transcript write errors once the prompt has settled.
-                let flush = matches!(&ev, Event::Result(_))
-                    .then(|| bg_writer.clone())
-                    .flatten();
+                // Persist any new checkpoint file snapshots and surface transcript errors.
+                let flush = if matches!(&ev, Event::Result(_)) {
+                    if let (Some(w), Some(ck)) = (&bg_writer, &bg_checkpoints)
+                        && let Some(delta) = ck.take_unflushed_delta()
+                    {
+                        w.record_checkpoint(&delta);
+                    }
+                    bg_writer.clone()
+                } else {
+                    None
+                };
                 async move {
                     if let Some(w) = flush
                         && let Err(e) = w.flush().await
@@ -1841,6 +2023,7 @@ struct McpConnectCfg {
     fail_fast: bool,
     include_instructions: bool,
     connect_timeout: Duration,
+    defer_tools: bool,
 }
 
 impl Default for McpConnectCfg {
@@ -1849,7 +2032,78 @@ impl Default for McpConnectCfg {
             fail_fast: false,
             include_instructions: true,
             connect_timeout: DEFAULT_MCP_CONNECT_TIMEOUT,
+            defer_tools: false,
         }
+    }
+}
+
+enum McpConnectOutcome {
+    Skip,
+    Connected {
+        client: McpClient,
+        is_owned: bool,
+        tools: Vec<Tool>,
+    },
+    Failed {
+        label: String,
+        phase: &'static str,
+        err: noruma_mcp::McpError,
+    },
+}
+
+async fn connect_one_mcp(ctx: &Ctx, srv: McpServer, timeout: Duration) -> McpConnectOutcome {
+    let (tctx, _cancel) = ctx.with_timeout(timeout);
+    let (client_res, is_owned, label) = match srv {
+        McpServer::Stdio(cfg) => {
+            let lbl = cfg.server.clone();
+            (McpClient::connect_stdio(&tctx, cfg).await, true, lbl)
+        }
+        McpServer::Http(cfg) => {
+            let lbl = cfg.server.clone();
+            (McpClient::connect_http(&tctx, cfg).await, true, lbl)
+        }
+        McpServer::Client(c) => {
+            let lbl = c
+                .server_info()
+                .map_or_else(|| "client".to_owned(), |i| i.name);
+            (Ok(c), false, lbl)
+        }
+        McpServer::InProcess { .. } | McpServer::InProcessRich { .. } => {
+            return McpConnectOutcome::Skip;
+        }
+    };
+    let client = match client_res {
+        Ok(c) => c,
+        Err(err) => {
+            return McpConnectOutcome::Failed {
+                label,
+                phase: "connect",
+                err,
+            };
+        }
+    };
+    match client.tools(&tctx).await {
+        Ok(tools) => McpConnectOutcome::Connected {
+            client,
+            is_owned,
+            tools,
+        },
+        Err(err) => {
+            if is_owned {
+                let _ = client.close();
+            }
+            McpConnectOutcome::Failed {
+                label,
+                phase: "tools/list",
+                err,
+            }
+        }
+    }
+}
+
+fn push_unique(list: &mut Vec<String>, item: &str) {
+    if !list.iter().any(|existing| existing == item) {
+        list.push(item.to_owned());
     }
 }
 

@@ -63,6 +63,7 @@ struct CtxInner {
     parent: Option<Arc<CtxInner>>,
     session_id: Option<Arc<str>>,
     transcript_path: Option<Arc<Path>>,
+    working_dir: Option<Arc<Path>>,
     extensions: Option<Arc<Extensions>>,
 }
 
@@ -172,6 +173,7 @@ impl Ctx {
                 parent: None,
                 session_id: None,
                 transcript_path: None,
+                working_dir: None,
                 extensions: None,
             }),
         }
@@ -186,6 +188,7 @@ impl Ctx {
                 parent: Some(Arc::clone(&self.inner)),
                 session_id: self.inner.session_id.clone(),
                 transcript_path: self.inner.transcript_path.clone(),
+                working_dir: self.inner.working_dir.clone(),
                 extensions: self.inner.extensions.clone(),
             }),
         }
@@ -232,6 +235,7 @@ impl Ctx {
                 parent: Some(Arc::clone(&self.inner)),
                 session_id: Some(session_id.into()),
                 transcript_path: self.inner.transcript_path.clone(),
+                working_dir: self.inner.working_dir.clone(),
                 extensions: self.inner.extensions.clone(),
             }),
         }
@@ -254,6 +258,7 @@ impl Ctx {
                 parent: Some(Arc::clone(&self.inner)),
                 session_id: self.inner.session_id.clone(),
                 transcript_path: Some(path.into()),
+                working_dir: self.inner.working_dir.clone(),
                 extensions: self.inner.extensions.clone(),
             }),
         }
@@ -263,6 +268,29 @@ impl Ctx {
     #[must_use]
     pub fn transcript_path(&self) -> Option<&Path> {
         self.inner.transcript_path.as_deref()
+    }
+
+    /// Attaches a working directory path to a derived context.
+    #[must_use]
+    pub fn with_working_dir(&self, path: impl Into<Arc<Path>>) -> Self {
+        Self {
+            inner: Arc::new(CtxInner {
+                token: self.inner.token.clone(),
+                reason: AtomicU8::new(self.inner.reason.load(Ordering::Acquire)),
+                deadline: self.inner.deadline,
+                parent: Some(Arc::clone(&self.inner)),
+                session_id: self.inner.session_id.clone(),
+                transcript_path: self.inner.transcript_path.clone(),
+                working_dir: Some(path.into()),
+                extensions: self.inner.extensions.clone(),
+            }),
+        }
+    }
+
+    /// Working directory path attached to this context, if any.
+    #[must_use]
+    pub fn working_dir(&self) -> Option<&Path> {
+        self.inner.working_dir.as_deref()
     }
 
     /// Attaches an immutable host-defined extension value keyed by its type.
@@ -283,6 +311,7 @@ impl Ctx {
                 parent: Some(Arc::clone(&self.inner)),
                 session_id: self.inner.session_id.clone(),
                 transcript_path: self.inner.transcript_path.clone(),
+                working_dir: self.inner.working_dir.clone(),
                 extensions: Some(Arc::new(map)),
             }),
         }

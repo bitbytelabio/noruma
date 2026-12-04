@@ -773,6 +773,9 @@ pub struct CompletionRequest {
     pub metadata_user_id: Option<String>,
     /// Per-request prompt-caching retention (`None` inherits `ProviderConfig.cache_retention`).
     pub cache_retention: Option<CacheRetention>,
+    /// Optional caller-owned Gemini context cache resource name (`cachedContents/...`).
+    #[serde(deserialize_with = "de_nonempty_string_opt")]
+    pub cached_content: Option<String>,
     /// Additional HTTP headers forwarded to the provider.
     #[serde(skip)]
     pub extra_headers: HeaderMap,
@@ -840,6 +843,9 @@ pub enum ProviderFormat {
     /// OpenAI Codex (ChatGPT OAuth) Responses API.
     #[serde(rename = "openai-codex")]
     OpenAiCodex,
+    /// Native Google Gemini Generative Language API (`v1beta`).
+    #[serde(rename = "gemini")]
+    Gemini,
 }
 
 impl ProviderFormat {
@@ -851,6 +857,7 @@ impl ProviderFormat {
             Self::OpenAi => "openai",
             Self::OpenAiResponses => "openai-responses",
             Self::OpenAiCodex => "openai-codex",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -870,6 +877,7 @@ impl FromStr for ProviderFormat {
             "openai" => Ok(Self::OpenAi),
             "openai-responses" => Ok(Self::OpenAiResponses),
             "openai-codex" => Ok(Self::OpenAiCodex),
+            "gemini" => Ok(Self::Gemini),
             other => Err(LlmError::UnknownFormat(other.to_owned())),
         }
     }
@@ -976,6 +984,7 @@ mod tests {
             ("openai", ProviderFormat::OpenAi),
             ("openai-responses", ProviderFormat::OpenAiResponses),
             ("openai-codex", ProviderFormat::OpenAiCodex),
+            ("gemini", ProviderFormat::Gemini),
         ] {
             assert_eq!(raw.parse::<ProviderFormat>().unwrap(), expected);
             assert_eq!(expected.to_string(), raw);

@@ -102,6 +102,32 @@ fn restore_raw(path: &Path, orig: Option<&[u8]>) {
     }
 }
 
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)]
+pub(crate) fn file_mode(meta: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+    Some(meta.mode() & 0o7777)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn file_mode(_meta: &std::fs::Metadata) -> Option<u32> {
+    None
+}
+
+struct RollbackEntry {
+    path: PathBuf,
+    orig: Option<Vec<u8>>,
+    mode: Option<u32>,
+}
+
+/// Snapshot raw pre-commit bytes and Unix mode for rollback and checkpoint recording.
+fn snapshot_existing(p: &Path) -> (Option<Vec<u8>>, Option<u32>) {
+    match std::fs::symlink_metadata(p) {
+        Ok(meta) => (sys::read_file(p).ok(), file_mode(&meta)),
+        Err(_) => (None, None),
+    }
+}
+
 /// Writes every planned change or none: preflight checks run first, and a failed write or
 /// move-source removal rolls back every modified path to its exact pre-commit bytes. Updates the
 /// env's snapshot store for every path touched.
@@ -159,17 +185,17 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
 
     // Snapshot raw pre-commit bytes for every destination and move source so rollback restores
     // pre-existing move targets, removes failed creates, and preserves exact bytes.
-    let mut rollback_log: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    let mut rollback_log: Vec<RollbackEntry> = Vec::new();
     let mut snapshotted: HashSet<PathBuf> = HashSet::new();
     let mut snapshot_path = |p: &Path| {
         let clean = sys::clean(p);
         if snapshotted.insert(clean.clone()) {
-            let orig = if std::fs::symlink_metadata(p).is_ok() {
-                sys::read_file(p).ok()
-            } else {
-                None
-            };
-            rollback_log.push((clean, orig));
+            let (orig, mode) = snapshot_existing(p);
+            rollback_log.push(RollbackEntry {
+                path: clean,
+                orig,
+                mode,
+            });
         }
     };
     for w in &files {
@@ -179,10 +205,10 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
         }
     }
 
-    let rollback = |log: &[(PathBuf, Option<Vec<u8>>)], touched: &HashSet<PathBuf>| {
-        for (p, orig) in log.iter().rev() {
-            if touched.contains(p) {
-                restore_raw(p, orig.as_deref());
+    let rollback = |log: &[RollbackEntry], touched: &HashSet<PathBuf>| {
+        for entry in log.iter().rev() {
+            if touched.contains(&entry.path) {
+                restore_raw(&entry.path, entry.orig.as_deref());
             }
         }
     };
@@ -249,6 +275,11 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
         }
     }
 
+    if env.has_pre_write() {
+        for entry in &rollback_log {
+            env.notify_pre_write(&entry.path, entry.orig.as_deref(), entry.mode);
+        }
+    }
     for w in &files {
         record_snapshot(env, w);
     }

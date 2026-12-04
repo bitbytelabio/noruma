@@ -2746,6 +2746,7 @@ dependencies = [
 name = "noruma-agentcore"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
  "futures",
  "noruma-autolearn",
@@ -2767,6 +2768,7 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror",
  "tokio",
  "tracing",
@@ -2897,7 +2899,13 @@ dependencies = [
  "futures",
  "noruma-harness",
  "noruma-llm",
+ "noruma-tool",
+ "regex",
+ "serde",
  "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -127,13 +127,16 @@ pub(crate) async fn exec_one(
         Ok(res) => res,
         Err(e) => tool::error_result(format!("Error: {e}")),
     };
-    let res = cap_output(sh.sys.as_ref(), &tc, res, i.untrusted_output_boundary);
+    let mut res = cap_output(sh.sys.as_ref(), &tc, res, i.untrusted_output_boundary);
 
     if let Some(hooks) = &i.hooks {
         let raw = serde_json::to_string(&res.flatten()).unwrap_or_default();
-        hooks
-            .post_tool_use(&sh.ctx, tool_name, &input, &raw, res.is_error)
+        let extra_ctx = hooks
+            .post_tool_use_context(&sh.ctx, tool_name, &input, &raw, res.is_error)
             .await;
+        if !extra_ctx.trim().is_empty() {
+            res.extra.push(Message::user_text(extra_ctx));
+        }
     }
 
     let content = if res.content.is_empty() {

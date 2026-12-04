@@ -13,6 +13,7 @@ use crate::anthropic::AnthropicProvider;
 use crate::context::{BoxStream, Ctx, HttpClient, Request, Response, RoundTripper};
 use crate::credentials::CredentialResolver;
 use crate::error::{LlmError, Result};
+use crate::gemini::{GEMINI_BASE_URL, GeminiProvider};
 use crate::openai::OpenAiProvider;
 use crate::openai_codex::{CODEX_BASE_URL, OpenAiCodexProvider};
 use crate::openai_responses::OpenAiResponsesProvider;
@@ -51,7 +52,7 @@ impl RetryPolicy {
 /// Configures the built-in LLM providers.
 #[derive(Clone, Default)]
 pub struct ProviderConfig {
-    /// Wire protocol (`Anthropic`, `OpenAi`, `OpenAiResponses`, `OpenAiCodex`).
+    /// Wire protocol (`Anthropic`, `OpenAi`, `OpenAiResponses`, `OpenAiCodex`, `Gemini`).
     pub format: ProviderFormat,
     /// Base URL; `None` falls back to env or public default.
     pub base_url: Option<String>,
@@ -204,6 +205,19 @@ impl ProviderConfig {
                     self.base_url = Some(CODEX_BASE_URL.to_owned());
                 }
                 Ok(Arc::new(OpenAiCodexProvider::new(Core {
+                    cfg: self,
+                    client,
+                    limiter,
+                })))
+            }
+            ProviderFormat::Gemini => {
+                if self.credentials.is_none() && self.api_key_str().is_empty() {
+                    self.api_key = getenv("GEMINI_API_KEY").or_else(|| getenv("GOOGLE_API_KEY"));
+                }
+                if self.base_url_str().is_empty() {
+                    self.base_url = Some(env_or("GEMINI_BASE_URL", GEMINI_BASE_URL));
+                }
+                Ok(Arc::new(GeminiProvider::new(Core {
                     cfg: self,
                     client,
                     limiter,

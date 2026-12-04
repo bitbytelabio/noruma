@@ -15,7 +15,9 @@ use noruma_llm::types::{Message, Usage};
 use serde::Deserialize;
 
 use crate::error::{Result, TranscriptError};
-use crate::transcript::{Record, RecordKind, Resumed, SessionInfo, lock, preview_of, push_rules};
+use crate::transcript::{
+    Record, RecordKind, Resumed, RewindMode, SessionInfo, lock, preview_of, push_rules,
+};
 
 const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 const TAIL_CHUNK: usize = 64 * 1024;
@@ -25,6 +27,12 @@ const TAIL_CHUNK: usize = 64 * 1024;
 pub struct JsonlStore {
     dir: PathBuf,
     pub(crate) mu: Mutex<()>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RewindProbe {
+    mode: RewindMode,
 }
 
 /// Fields of a record a scan keeps; `message` and `boundary` are skipped without allocating.
@@ -43,6 +51,7 @@ struct Probe<'a> {
     parent_session: Cow<'a, str>,
     #[serde(borrow)]
     model: Cow<'a, str>,
+    rewind: Option<RewindProbe>,
 }
 
 /// The message of a record, nothing else.
@@ -262,7 +271,10 @@ impl JsonlStore {
                 s.parent_session.push_str(&p.parent_session);
             }
             if want_tail {
-                if p.kind == RecordKind::Boundary {
+                let resets_tail = p.kind == RecordKind::Boundary
+                    || (p.kind == RecordKind::Rewind
+                        && p.rewind.is_some_and(|r| r.mode != RewindMode::FilesOnly));
+                if resets_tail {
                     s.tail.clear();
                 } else {
                     s.tail.extend_from_slice(&buf);

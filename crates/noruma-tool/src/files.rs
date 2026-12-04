@@ -16,7 +16,7 @@ use crate::edit::hashline::format::{
     compute_file_hash, format_hashline_header, split_addressable_file_lines,
 };
 use crate::edit::normalize::Decoded;
-use crate::edit::write::{PlannedWrite, display_path, record_snapshot, snap_key};
+use crate::edit::write::{PlannedWrite, display_path, file_mode, record_snapshot, snap_key};
 use crate::error::Result;
 use crate::helpers::{capture, char_safe_len, max_out, resolve_path};
 use crate::input::decode;
@@ -909,6 +909,12 @@ fn run_write(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Resul
         }
         existed = true;
     }
+    let pre_write = env
+        .has_pre_write()
+        .then(|| match std::fs::symlink_metadata(&path) {
+            Ok(meta) => (sys::read_file(&path).ok(), file_mode(&meta)),
+            Err(_) => (None, None),
+        });
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
         && let Err(e) = sys::mkdir_all(parent, 0o755)
@@ -924,6 +930,9 @@ fn run_write(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Resul
             r#in.file_path,
             sys::path_error("write", &path, &e)
         )));
+    }
+    if let Some((orig, mode)) = pre_write {
+        env.notify_pre_write(&sys::clean(&path), orig.as_deref(), mode);
     }
     let verb = if existed { "Overwrote" } else { "Created" };
     let mut out = format!(

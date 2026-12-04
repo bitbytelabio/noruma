@@ -10,10 +10,17 @@ description = "Lifecycle hook registry and event runner for noruma"
 [dependencies]
 noruma-harness.workspace = true
 noruma-llm.workspace = true
+noruma-tool.workspace = true
+regex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

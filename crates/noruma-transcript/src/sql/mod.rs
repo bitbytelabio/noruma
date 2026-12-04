@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use crate::error::{Result, TranscriptError};
 use crate::jsonl::MsgProbe;
 use crate::transcript::{
-    Record, RecordKind, Resumed, SessionInfo, latch, lock, preview_of, push_rules,
+    Record, RecordKind, Resumed, RewindMode, SessionInfo, latch, lock, preview_of, push_rules,
 };
 
 /// Rows a writer's drain task gathers into one transaction (a single `Op::Rows` is never split).
@@ -256,7 +256,11 @@ impl SqlStore {
                 preview_sent = !preview.is_empty();
             }
             rows.push(Row {
-                boundary: r.kind == RecordKind::Boundary,
+                boundary: r.kind == RecordKind::Boundary
+                    || (r.kind == RecordKind::Rewind
+                        && r.rewind
+                            .as_ref()
+                            .is_some_and(|rw| rw.mode != RewindMode::FilesOnly)),
                 uuid: r.uuid.clone(),
                 payload: serde_json::to_string(r)?,
                 ts_ms: DateTime::parse_from_rfc3339(&r.timestamp)

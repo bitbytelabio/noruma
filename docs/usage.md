@@ -26,16 +26,24 @@ The pool is a SQLite database at `$NORUMA_HOME/auth.db`; `NORUMA_HOME` defaults 
 
 Every session needs an `Arc<dyn noruma::llm::Provider>`. There are three ways to get one.
 
-**API key**
+**API key** (Anthropic, OpenAI, or native Google Gemini)
 
 ```rust,no_run
 use noruma::llm::{ProviderConfig, ProviderFormat};
 
 # fn main() -> noruma::llm::Result<()> {
-let provider = ProviderConfig {
+let claude = ProviderConfig {
     format: ProviderFormat::Anthropic,
     model: "claude-sonnet-4-6".into(),
     api_key: std::env::var("ANTHROPIC_API_KEY").ok(),
+    ..Default::default()
+}
+.build()?;
+
+let gemini = ProviderConfig {
+    format: ProviderFormat::Gemini,
+    model: "gemini-2.5-pro".into(),
+    // Falls back to GEMINI_API_KEY / GOOGLE_API_KEY and GEMINI_BASE_URL.
     ..Default::default()
 }
 .build()?;
@@ -108,6 +116,11 @@ session.close_async().await;
 | `permission_mode` | `PermissionMode::Default` (ask for non-read-only tools), `AcceptEdits` (auto-allow file edits), `BypassPermissions` (allow everything), `Plan` (read-only tools only). |
 | `can_use_tool` | `Arc<dyn Fn(&str, &RawValue, &Context) -> Decision>` called when a tool needs approval; return `Decision::allow()` or `Decision::deny(reason)`. Without it, approval requests are denied. |
 | `max_turns` | Optional cap (`Option<usize>`) on model round trips per prompt. |
+| `mcp` | `Some(McpOptions { servers, fail_fast, include_instructions, connect_timeout, defer_tools })` connects MCP servers concurrently (`Stdio`, `Http`, borrowed `Client`, `InProcess`, `InProcessRich`), injects server instructions, shares tools with subagents, and optionally defers schemas behind `SearchExtraTools`/`ExecuteExtraTool`. |
+| `enable_interactive_shell` | Registers the PTY shell tools (`shell_open`, `shell_send`, `shell_read`, `shell_close`, `shell_list`); requires background tasks. |
+| `cache_retention` | Per-session Anthropic prompt-cache retention (`CacheRetention::None`, `Short` 5m, `Long` 1h) covering system, tools, and recent message blocks. |
+| `hooks` | Lifecycle hooks (`noruma::hook::Registry`), supporting both Rust closures (`on`) and Claude Code-compatible shell command hooks (`on_command` with JSON stdin/stdout, exit 0/2, regex `matcher`, timeout, and optional `SandboxConfig`). |
+| `checkpoints` | `Some(CheckpointOptions::default())` enables automatic/manual conversation + built-in file-tool snapshot checkpoints (`Session::checkpoint`, `Session::checkpoints`, `Session::rewind(id, RewindMode::{ConversationOnly, FilesOnly, Both})`) persisted across transcript resume. |
 
 Read-only tools (Read, Glob, Grep, AstGrep, Find) never ask for approval.
 

@@ -12,7 +12,8 @@ use std::time::Duration;
 use noruma_llm::boundary::{BoundaryMeta, boundary_message, is_boundary_marker};
 use noruma_llm::types::{Message, Usage};
 use noruma_transcript::{
-    Record, RecordKind, Resumed, Store, TranscriptError, generate_session_id, last_uuid, messages,
+    CheckpointRecord, FileSnapshotEntry, Record, RecordKind, Resumed, RewindMode, RewindRecord,
+    Store, TranscriptError, generate_session_id, last_uuid, messages,
 };
 
 type Case = for<'a> fn(&'a Store) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
@@ -415,4 +416,108 @@ CREATE TABLE transcript_records (
     assert_eq!(again.resume(sid).await.expect("resume").model, "x");
     pool.close().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn checkpoint_and_rewind_parity() {
+    on_backends(|store| {
+        Box::pin(async move {
+            let sid = "s-ckpt";
+            let w = store.new_writer(sid, "");
+            w.record_checkpoint(&CheckpointRecord {
+                id: "cp1".into(),
+                label: "turn 1".into(),
+                index: 0,
+                message_count: 0,
+                model: "claude".into(),
+                usage: Usage::default(),
+                files: Vec::new(),
+            });
+            w.record_message(&Message::user_text("u1"), Usage::default());
+            w.record_message(&Message::assistant_text("a1"), usage(10, 5));
+            // Incremental file delta for cp1 (first entry wins per path).
+            w.record_checkpoint(&CheckpointRecord {
+                id: "cp1".into(),
+                files: vec![
+                    FileSnapshotEntry {
+                        path: "/repo/a.rs".into(),
+                        sha256: Some("h0".into()),
+                        content_b64: Some("djA=".into()),
+                        mode: Some(0o644),
+                    },
+                    FileSnapshotEntry {
+                        path: "/repo/new.rs".into(),
+                        sha256: None,
+                        content_b64: None,
+                        mode: None,
+                    },
+                ],
+                ..Default::default()
+            });
+            w.record_checkpoint(&CheckpointRecord {
+                id: "cp2".into(),
+                label: "turn 2".into(),
+                index: 1,
+                message_count: 2,
+                model: "claude".into(),
+                usage: usage(10, 5),
+                files: vec![FileSnapshotEntry {
+                    path: "/repo/a.rs".into(),
+                    sha256: Some("h1".into()),
+                    content_b64: Some("djE=".into()),
+                    mode: Some(0o644),
+                }],
+            });
+            w.record_message(&Message::user_text("u2"), Usage::default());
+            w.record_message(&Message::assistant_text("a2"), usage(20, 8));
+            w.flush().await.expect("flush initial");
+
+            let cps = store.checkpoints(sid).await.expect("load checkpoints");
+            assert_eq!(cps.len(), 2);
+            assert_eq!(cps[0].files.len(), 2);
+            assert_eq!(cps[0].files[0].sha256.as_deref(), Some("h0"));
+
+            // 1. FilesOnly rewind does NOT reset resumed messages, clears file deltas from cp2 on.
+            w.record_rewind(
+                &RewindRecord {
+                    checkpoint_id: "cp2".into(),
+                    mode: RewindMode::FilesOnly,
+                    restored_files: vec!["/repo/a.rs".into()],
+                    deleted_files: Vec::new(),
+                    truncated_messages: 0,
+                },
+                None,
+            );
+            w.flush().await.expect("flush files-only rewind");
+            let r1 = store.resume(sid).await.expect("resume after files-only");
+            assert_eq!(texts(&r1.messages), ["u1", "a1", "u2", "a2"]);
+            let cps1 = store.checkpoints(sid).await.expect("cps after files-only");
+            assert_eq!(cps1.len(), 2);
+            assert_eq!(cps1[0].files.len(), 2);
+            assert!(cps1[1].files.is_empty());
+
+            // 2. Both rewind resets resumed tail to the rewound snapshot and trims checkpoints.
+            let snap = [Message::user_text("u1"), Message::assistant_text("a1")];
+            w.record_rewind(
+                &RewindRecord {
+                    checkpoint_id: "cp1".into(),
+                    mode: RewindMode::Both,
+                    restored_files: vec!["/repo/a.rs".into()],
+                    deleted_files: vec!["/repo/new.rs".into()],
+                    truncated_messages: 2,
+                },
+                Some(&snap),
+            );
+            w.record_message(&Message::user_text("u3"), Usage::default());
+            w.flush().await.expect("flush both rewind");
+
+            let r2 = store.resume(sid).await.expect("resume after both rewind");
+            assert_eq!(texts(&r2.messages), ["u1", "a1", "u3"]);
+            let cps2 = store.checkpoints(sid).await.expect("cps after both rewind");
+            assert_eq!(cps2.len(), 1);
+            assert_eq!(cps2[0].id, "cp1");
+            assert!(cps2[0].files.is_empty());
+        })
+    })
+    .await;
 }

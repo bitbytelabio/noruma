@@ -1,6 +1,7 @@
 //! High-level agent session SDK entry point for noruma.
 
 pub mod agentcore;
+pub mod checkpoint;
 pub mod coordinator;
 pub mod error;
 mod subagent;
@@ -11,6 +12,7 @@ pub use agentcore::{
     TranscriptRecorder, TtsrOptions, build_system_reminder, build_system_reminder_at,
     clean_resumed, run,
 };
+pub use checkpoint::{CheckpointOptions, CheckpointSummary, RewindReport};
 pub use error::{AgentError, Result};
 pub use noruma_llm::{CacheRetention, ModelEntry};
 pub use noruma_plan::{
@@ -21,3 +23,4 @@ pub use noruma_subagent::{
     AgentDefinition, AgentDiscoveryOptions, IsolationOptions, SubagentOptions,
 };
 pub use noruma_tool::{LinuxBackend, NetworkPolicy, SandboxConfig, SandboxFallback, SandboxMode};
+pub use noruma_transcript::RewindMode;

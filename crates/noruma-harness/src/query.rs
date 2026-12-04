@@ -24,8 +24,8 @@ use noruma_llm::error::LlmError;
 use noruma_llm::provider::{Completion, Provider};
 use noruma_llm::skillmsg::{is_todo_reminder, todo_reminder_message};
 use noruma_llm::types::{
-    CompletionRequest, ContentBlock, Message, RawJson, Role, StreamEvent, ToolSchema, Usage,
-    empty_raw_json, raw_json_or_empty,
+    CacheRetention, CompletionRequest, ContentBlock, Message, RawJson, Role, StreamEvent,
+    ToolSchema, Usage, empty_raw_json, raw_json_or_empty,
 };
 use noruma_permission::PermissionMode;
 use noruma_permission::pipeline::CanUseTool;
@@ -131,6 +131,8 @@ pub struct QueryInput {
     pub inbox: Option<Arc<Inbox>>,
     /// Per-request reasoning effort override (`None` = provider default).
     pub reasoning_effort: Option<String>,
+    /// Per-request Anthropic prompt-cache retention override (`None` = provider default).
+    pub cache_retention: Option<CacheRetention>,
     /// Optional OS sandbox forwarded to `ToolContext` for `Bash`, `Monitor`, and PTY `shell_open`.
     pub sandbox: Option<SandboxConfig>,
     /// Autonomous goal-mode gate intercepting premature stops until criteria are verified.
@@ -350,6 +352,21 @@ pub trait HookRunner: Send + Sync {
         result: &'a str,
         is_err: bool,
     ) -> BoxFuture<'a, ()>;
+    /// Runs `PostToolUse` (and `PostToolUseFailure` on error) hooks and returns any optional
+    /// `additional_context` to feed back into the loop.
+    fn post_tool_use_context<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        name: &'a str,
+        input: &'a RawValue,
+        result: &'a str,
+        is_err: bool,
+    ) -> BoxFuture<'a, String> {
+        Box::pin(async move {
+            self.post_tool_use(ctx, name, input, result, is_err).await;
+            String::new()
+        })
+    }
     fn stop<'a>(&'a self, ctx: &'a Ctx, messages: &'a [Message]) -> BoxFuture<'a, StopOutcome>;
     fn as_hook_firer(&self) -> Option<&dyn HookFirer> {
         None
@@ -367,6 +384,10 @@ pub trait HookFirer: Send + Sync {
         ctx: &'a Ctx,
         prompt: &'a str,
     ) -> BoxFuture<'a, String>;
+    /// Fires `SessionEnd` hooks when a session closes asynchronously.
+    fn fire_session_end<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Optional subagent-start hook capability accessed through [`HookRunner::as_subagent_starter`].
@@ -450,6 +471,16 @@ pub fn query(ctx: &Ctx, mut input: QueryInput, mut deps: QueryDeps) -> EventStre
     let conc = input.max_concurrency.filter(|&c| c > 0).unwrap_or(10);
     let messages = mem::take(&mut input.messages);
     let sys = deps.sys.clone().unwrap_or_else(|| Arc::new(OsSys));
+    let ctx = if ctx.working_dir().is_none()
+        && let Some(wd) = input
+            .working_dir
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+    {
+        ctx.with_working_dir(wd)
+    } else {
+        ctx.clone()
+    };
     let shared = Arc::new(Shared {
         ctx: ctx.clone(),
         tool_ctx: RwLock::new(ctx.clone()),
@@ -459,7 +490,7 @@ pub fn query(ctx: &Ctx, mut input: QueryInput, mut deps: QueryDeps) -> EventStre
     });
     let slot = Arc::new(Mutex::new(None));
     let l = Loop {
-        ctx: ctx.clone(),
+        ctx,
         sh: shared,
         deps,
         co: Co {
@@ -1338,6 +1369,7 @@ impl Loop {
             max_tokens: Some(self.max_tokens()),
             temperature: i.temperature,
             reasoning_effort: i.reasoning_effort.clone(),
+            cache_retention: i.cache_retention,
             session_id: self.ctx.session_id().map(str::to_owned),
             ..CompletionRequest::default()
         };
