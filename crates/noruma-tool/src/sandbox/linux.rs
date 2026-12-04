@@ -172,7 +172,7 @@ mod linux_impl {
                     let rc = libc::syscall(
                         libc::SYS_landlock_restrict_self,
                         libc::c_long::from(fd),
-                        0 as libc::c_long,
+                        libc::c_long::from(0i32),
                     );
                     if rc != 0 {
                         return Err(io::Error::last_os_error());
@@ -188,8 +188,14 @@ mod linux_impl {
         PROBED
             .get_or_init(|| {
                 let path = sys::look_path(sys, "bwrap").ok()?;
+                let true_bin =
+                    sys::look_path(sys, "true").unwrap_or_else(|_| PathBuf::from("/bin/true"));
                 let ok = Command::new(&path)
-                    .args(["--ro-bind", "/", "/", "--", "/bin/true"])
+                    .arg("--ro-bind")
+                    .arg("/")
+                    .arg("/")
+                    .arg("--")
+                    .arg(&true_bin)
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -281,7 +287,7 @@ mod linux_impl {
                 libc::c_long::from(ruleset.as_raw_fd()),
                 libc::c_long::from(LANDLOCK_RULE_PATH_BENEATH),
                 (&raw const attr).cast::<libc::c_void>(),
-                0 as libc::c_long,
+                libc::c_long::from(0i32),
             )
         };
         if rc != 0 {
@@ -290,19 +296,19 @@ mod linux_impl {
         Ok(())
     }
 
-    /// Recursively grants read-only access under `dir` while carving out any path in `deny_set`.
-    fn grant_read_carving_denied(
+    /// Recursively grants `access` under `dir` while carving out any path in `deny_set`.
+    fn grant_access_carving_denied(
         ruleset: &OwnedFd,
         dir: &Path,
         deny_set: &BTreeSet<PathBuf>,
-        ro_access: u64,
+        access: u64,
     ) -> io::Result<()> {
-        if deny_set.contains(dir) {
+        if deny_set.iter().any(|d| dir.starts_with(d)) {
             return Ok(());
         }
         let has_denied_descendant = deny_set.iter().any(|d| d != dir && d.starts_with(dir));
         if !has_denied_descendant {
-            return add_path_rule(ruleset, dir, ro_access);
+            return add_path_rule(ruleset, dir, access);
         }
         let Ok(entries) = fs::read_dir(dir) else {
             return Ok(());
@@ -310,13 +316,16 @@ mod linux_impl {
         for entry in entries.flatten() {
             let child = entry.path();
             let resolved = fs::canonicalize(&child).unwrap_or_else(|_| child.clone());
-            if deny_set.contains(&resolved) || deny_set.contains(&child) {
+            if deny_set
+                .iter()
+                .any(|d| resolved.starts_with(d) || child.starts_with(d))
+            {
                 continue;
             }
             if deny_set.iter().any(|d| d.starts_with(&resolved)) {
-                grant_read_carving_denied(ruleset, &resolved, deny_set, ro_access)?;
+                grant_access_carving_denied(ruleset, &resolved, deny_set, access)?;
             } else {
-                let _ = add_path_rule(ruleset, &child, ro_access);
+                let _ = add_path_rule(ruleset, &child, access);
             }
         }
         Ok(())
@@ -400,7 +409,7 @@ mod linux_impl {
             deny_set.insert(canon);
         }
 
-        grant_read_carving_denied(&ruleset, Path::new("/"), &deny_set, ro_access)
+        grant_access_carving_denied(&ruleset, Path::new("/"), &deny_set, ro_access)
             .map_err(|e| format!("landlock read rules failed: {e}"))?;
 
         let mut writable: BTreeSet<PathBuf> = BTreeSet::new();
@@ -417,10 +426,7 @@ mod linux_impl {
         }
         for p in writable {
             let target = fs::canonicalize(&p).unwrap_or(p);
-            if deny_set.iter().any(|d| target.starts_with(d)) {
-                continue;
-            }
-            add_path_rule(&ruleset, &target, all_fs)
+            grant_access_carving_denied(&ruleset, &target, &deny_set, all_fs)
                 .map_err(|e| format!("landlock write rule for {}: {e}", target.display()))?;
         }
 
