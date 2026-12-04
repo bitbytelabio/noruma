@@ -15,22 +15,22 @@ doc-readers = ["dep:pdf-extract", "dep:zip", "dep:tar", "dep:flate2", "dep:quick
 [dependencies]
 base64.workspace = true
 dirs.workspace = true
-flate2 = { version = "1", optional = true }
-globset = "0.4.22"
-grep-pcre2 = "0.1.11"
-grep-regex = "0.1.15"
-grep-searcher = "0.1.18"
-ignore = "0.4.35"
+flate2 = { workspace = true, optional = true }
+globset.workspace = true
+grep-pcre2.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
+ignore.workspace = true
 lru.workspace = true
 noruma-syntax.workspace = true
-pdf-extract = { version = "0.12.1", optional = true }
-quick-xml = { version = "0.42.0", optional = true }
-similar = "3.2.1"
+pdf-extract = { workspace = true, optional = true }
+quick-xml = { workspace = true, optional = true }
+similar.workspace = true
 sqlx = { workspace = true, features = ["sqlite"], optional = true }
-tar = { version = "0.4.46", optional = true }
-unicode-normalization = "0.1.26"
+tar = { workspace = true, optional = true }
+unicode-normalization.workspace = true
 xxhash-rust.workspace = true
-zip = { version = "9.9.0", default-features = false, features = ["deflate"], optional = true }
+zip = { workspace = true, optional = true }
 bytes.workspace = true
 futures.workspace = true
 http.workspace = true
@@ -46,8 +46,8 @@ url.workspace = true
 
 [dev-dependencies]
 serde_norway.workspace = true
-rustls = "0.23"
-tokio-rustls = "0.26"
+rustls.workspace = true
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true

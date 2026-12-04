@@ -16,7 +16,7 @@ local-embeddings = ["dep:fastembed"]
 [dependencies]
 chrono.workspace = true
 dirs.workspace = true
-fastembed = { version = "5", optional = true }
+fastembed = { workspace = true, optional = true }
 futures.workspace = true
 lru.workspace = true
 noruma-llm.workspace = true

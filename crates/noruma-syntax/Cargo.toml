@@ -8,9 +8,9 @@ repository.workspace = true
 description = "Tree-sitter and ast-grep helpers for noruma's coding tools"
 
 [dependencies]
-ast-grep-core = "0.51.3"
-ast-grep-language = "0.51.3"
-tree-sitter = "0.27"
+ast-grep-core.workspace = true
+ast-grep-language.workspace = true
+tree-sitter.workspace = true
 
 [lints]
 workspace = true
