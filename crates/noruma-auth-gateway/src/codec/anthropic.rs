@@ -1,6 +1,7 @@
 //! Anthropic Messages API (`POST /v1/messages`) codec.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,34 +13,33 @@ use futures::StreamExt as _;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use noruma_llm::context::{BoxStream, CancelFn};
-use noruma_llm::types::{
-    BLOCK_IMAGE, BLOCK_REDACTED_THINKING, BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT,
-    BLOCK_TOOL_USE, ContentBlock, Message, ROLE_ASSISTANT, ROLE_USER, StreamEvent, Usage,
-    image_block, raw_json_or_empty, se, text_block,
+use noruma_llm::types::{empty_raw_json, raw_json_or_empty};
+use noruma_llm::{
+    Completion, CompletionRequest, ContentBlock, Message, Role, StreamEvent, ToolChoice,
+    ToolSchema, Usage,
 };
-use noruma_llm::{Completion, CompletionRequest, ToolChoice, ToolSchema};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::{ParsedRequest, StreamDropGuard};
 use crate::clients::ClientScope;
-use crate::error::classify_error;
+use crate::error::{GatewayError, Result, classify_error};
 use crate::session::extract_client_session_key;
 
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Parses a `POST /v1/messages` request body into [`ParsedRequest`].
-pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String> {
+pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest> {
     let obj = body
         .as_object()
-        .ok_or_else(|| "request body must be a JSON object".to_owned())?;
+        .ok_or_else(|| GatewayError::invalid_request("request body must be a JSON object"))?;
 
     let model = obj
         .get("model")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing top-level `model` field".to_owned())?
+        .ok_or_else(|| GatewayError::invalid_request("missing top-level `model` field"))?
         .to_owned();
 
     if obj.get("output_format").is_some_and(|v| !v.is_null())
@@ -48,10 +48,9 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
             .and_then(|v| v.get("format"))
             .is_some_and(|v| !v.is_null())
     {
-        return Err(
-            "structured output (`output_config.format` / `output_format`) is not supported by this route"
-                .to_owned(),
-        );
+        return Err(GatewayError::invalid_request(
+            "structured output (`output_config.format` / `output_format`) is not supported by this route",
+        ));
     }
 
     let mut req = CompletionRequest::default();
@@ -70,7 +69,11 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
                 }
             }
             Value::Null | Value::String(_) => {}
-            _ => return Err("`system` must be a string or array of text blocks".to_owned()),
+            _ => {
+                return Err(GatewayError::invalid_request(
+                    "`system` must be a string or array of text blocks",
+                ));
+            }
         }
     }
 
@@ -78,16 +81,16 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
     let raw_messages = obj
         .get("messages")
         .and_then(Value::as_array)
-        .ok_or_else(|| "missing or invalid `messages` array".to_owned())?;
+        .ok_or_else(|| GatewayError::invalid_request("missing or invalid `messages` array"))?;
 
     for msg in raw_messages {
-        let m_obj = msg
-            .as_object()
-            .ok_or_else(|| "each entry in `messages` must be an object".to_owned())?;
+        let m_obj = msg.as_object().ok_or_else(|| {
+            GatewayError::invalid_request("each entry in `messages` must be an object")
+        })?;
         let role = m_obj
             .get("role")
             .and_then(Value::as_str)
-            .ok_or_else(|| "message missing `role`".to_owned())?;
+            .ok_or_else(|| GatewayError::invalid_request("message missing `role`"))?;
         let content_val = m_obj.get("content");
 
         match role {
@@ -99,14 +102,16 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
             }
             "user" => {
                 let blocks = parse_user_blocks(content_val);
-                req.messages.push(Message::new(ROLE_USER, blocks));
+                req.messages.push(Message::new(Role::User, blocks));
             }
             "assistant" => {
                 let blocks = parse_assistant_blocks(content_val);
-                req.messages.push(Message::new(ROLE_ASSISTANT, blocks));
+                req.messages.push(Message::new(Role::Assistant, blocks));
             }
             other => {
-                return Err(format!("unsupported message role: {other}"));
+                return Err(GatewayError::invalid_request(format!(
+                    "unsupported message role: {other}"
+                )));
             }
         }
     }
@@ -162,12 +167,13 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
     {
         match kind {
             "enabled" | "adaptive" | "disabled" => {
-                req.thinking = kind.to_owned();
-                if kind == "enabled"
-                    && let Some(budget) = thinking.get("budget_tokens").and_then(Value::as_i64)
-                    && budget > 0
-                {
-                    req.thinking_budget_tokens = budget;
+                req.thinking = Some(kind.to_owned());
+                if kind == "enabled" {
+                    req.thinking_budget_tokens = thinking
+                        .get("budget_tokens")
+                        .and_then(Value::as_i64)
+                        .filter(|&v| v > 0)
+                        .and_then(|v| u32::try_from(v).ok());
                 }
             }
             _ => {}
@@ -177,8 +183,9 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
         .get("output_config")
         .and_then(|o| o.get("effort"))
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
     {
-        req.reasoning_effort = effort.to_owned();
+        req.reasoning_effort = Some(effort.to_owned());
     }
 
     // `metadata.user_id`
@@ -186,19 +193,23 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
         .get("metadata")
         .and_then(|m| m.get("user_id"))
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
     {
-        req.metadata_user_id = user_id.to_owned();
+        req.metadata_user_id = Some(user_id.to_owned());
     }
 
     // Sampling & limits
-    if let Some(max_tokens) = obj.get("max_tokens").and_then(Value::as_i64)
-        && max_tokens > 0
-    {
-        req.max_tokens = max_tokens;
-    }
+    req.max_tokens = obj
+        .get("max_tokens")
+        .and_then(Value::as_i64)
+        .filter(|&v| v > 0)
+        .and_then(|v| u32::try_from(v).ok());
     req.temperature = obj.get("temperature").and_then(Value::as_f64);
     req.top_p = obj.get("top_p").and_then(Value::as_f64);
-    req.top_k = obj.get("top_k").and_then(Value::as_i64);
+    req.top_k = obj
+        .get("top_k")
+        .and_then(Value::as_i64)
+        .and_then(|v| u32::try_from(v).ok());
     if let Some(stops) = obj.get("stop_sequences").and_then(Value::as_array) {
         req.stop = stops
             .iter()
@@ -236,7 +247,7 @@ fn parse_user_blocks(val: Option<&Value>) -> Vec<ContentBlock> {
         return Vec::new();
     };
     if let Some(s) = val.as_str() {
-        return vec![text_block(s)];
+        return vec![ContentBlock::text(s)];
     }
     let Some(arr) = val.as_array() else {
         return Vec::new();
@@ -250,34 +261,27 @@ fn parse_user_blocks(val: Option<&Value>) -> Vec<ContentBlock> {
         match btype {
             "text" => {
                 let text = bobj.get("text").and_then(Value::as_str).unwrap_or_default();
-                out.push(text_block(text));
+                out.push(ContentBlock::text(text));
             }
             "image" => {
                 if let Some(source) = bobj.get("source") {
-                    out.push(image_block(source.clone()));
+                    out.push(ContentBlock::image(source.clone()));
                 }
             }
             "tool_result" => {
                 let tool_use_id = bobj
                     .get("tool_use_id")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
+                    .unwrap_or_default();
                 let is_error = bobj
                     .get("is_error")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let nested = parse_tool_result_content(bobj.get("content"));
-                out.push(ContentBlock {
-                    r#type: BLOCK_TOOL_RESULT.into(),
-                    tool_use_id,
-                    content: nested,
-                    is_error,
-                    ..Default::default()
-                });
+                out.push(ContentBlock::tool_result(tool_use_id, nested, is_error));
             }
             other => {
-                out.push(text_block(describe_unknown(other, block)));
+                out.push(ContentBlock::text(describe_unknown(other, block)));
             }
         }
     }
@@ -289,7 +293,7 @@ fn parse_tool_result_content(val: Option<&Value>) -> Vec<ContentBlock> {
         return Vec::new();
     };
     if let Some(s) = val.as_str() {
-        return vec![text_block(s)];
+        return vec![ContentBlock::text(s)];
     }
     let Some(arr) = val.as_array() else {
         return Vec::new();
@@ -302,12 +306,12 @@ fn parse_tool_result_content(val: Option<&Value>) -> Vec<ContentBlock> {
         match obj.get("type").and_then(Value::as_str) {
             Some("text") => {
                 if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                    out.push(text_block(t));
+                    out.push(ContentBlock::text(t));
                 }
             }
             Some("image") => {
                 if let Some(src) = obj.get("source") {
-                    out.push(image_block(src.clone()));
+                    out.push(ContentBlock::image(src.clone()));
                 }
             }
             _ => {}
@@ -321,7 +325,7 @@ fn parse_assistant_blocks(val: Option<&Value>) -> Vec<ContentBlock> {
         return Vec::new();
     };
     if let Some(s) = val.as_str() {
-        return vec![text_block(s)];
+        return vec![ContentBlock::text(s)];
     }
     let Some(arr) = val.as_array() else {
         return Vec::new();
@@ -335,63 +339,34 @@ fn parse_assistant_blocks(val: Option<&Value>) -> Vec<ContentBlock> {
         match btype {
             "text" => {
                 let text = bobj.get("text").and_then(Value::as_str).unwrap_or_default();
-                out.push(text_block(text));
+                out.push(ContentBlock::text(text));
             }
             "thinking" => {
                 let thinking = bobj
                     .get("thinking")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
+                    .unwrap_or_default();
                 let signature = bobj
                     .get("signature")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                out.push(ContentBlock {
-                    r#type: BLOCK_THINKING.into(),
-                    thinking,
-                    signature,
-                    ..Default::default()
-                });
+                    .unwrap_or_default();
+                out.push(ContentBlock::thinking(thinking, signature));
             }
             "redacted_thinking" => {
-                let data = bobj
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                out.push(ContentBlock {
-                    r#type: BLOCK_REDACTED_THINKING.into(),
-                    data,
-                    ..Default::default()
-                });
+                let data = bobj.get("data").and_then(Value::as_str).unwrap_or_default();
+                out.push(ContentBlock::redacted_thinking(data));
             }
             "tool_use" => {
-                let id = bobj
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let name = bobj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let input_str = bobj
+                let id = bobj.get("id").and_then(Value::as_str).unwrap_or_default();
+                let name = bobj.get("name").and_then(Value::as_str).unwrap_or_default();
+                let input = bobj
                     .get("input")
                     .and_then(|v| serde_json::to_string(v).ok())
-                    .unwrap_or_else(|| "{}".to_owned());
-                out.push(ContentBlock {
-                    r#type: BLOCK_TOOL_USE.into(),
-                    id,
-                    name,
-                    input: Some(raw_json_or_empty(&input_str)),
-                    ..Default::default()
-                });
+                    .map_or_else(empty_raw_json, |s| raw_json_or_empty(&s));
+                out.push(ContentBlock::tool_use(id, name, Some(input)));
             }
             other => {
-                out.push(text_block(describe_unknown(other, block)));
+                out.push(ContentBlock::text(describe_unknown(other, block)));
             }
         }
     }
@@ -408,45 +383,48 @@ fn describe_unknown(kind: &str, block: &Value) -> String {
 }
 
 /// Encodes a non-streaming [`Completion`] as an Anthropic `message` JSON object.
+#[must_use]
 pub fn encode_response(comp: &Completion, requested_model: &str) -> Value {
-    let mut content = Vec::new();
+    let mut content = Vec::with_capacity(comp.message.blocks().len());
     let mut has_tool_use = false;
 
     for block in comp.message.blocks() {
-        match block.r#type.as_str() {
-            BLOCK_TEXT => {
-                content.push(json!({ "type": "text", "text": block.text }));
+        match block {
+            ContentBlock::Text { text } => {
+                content.push(json!({ "type": "text", "text": text }));
             }
-            BLOCK_THINKING => {
+            ContentBlock::Thinking {
+                thinking,
+                signature,
+            } => {
                 let mut m = Map::new();
                 m.insert("type".into(), json!("thinking"));
-                m.insert("thinking".into(), json!(block.thinking));
-                if !block.signature.is_empty() {
-                    m.insert("signature".into(), json!(block.signature));
+                m.insert("thinking".into(), json!(thinking));
+                if !signature.is_empty() {
+                    m.insert("signature".into(), json!(signature));
                 }
                 content.push(Value::Object(m));
             }
-            BLOCK_REDACTED_THINKING => {
-                content.push(json!({ "type": "redacted_thinking", "data": block.data }));
+            ContentBlock::RedactedThinking { data } => {
+                content.push(json!({ "type": "redacted_thinking", "data": data }));
             }
-            BLOCK_TOOL_USE => {
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => {
                 has_tool_use = true;
-                let input_val: Value = block
-                    .input
+                let input_val: Value = input
                     .as_deref()
                     .and_then(|r| serde_json::from_str(r.get()).ok())
                     .unwrap_or_else(|| json!({}));
                 content.push(json!({
                     "type": "tool_use",
-                    "id": block.id,
-                    "name": block.name,
+                    "id": id,
+                    "name": name,
                     "input": input_val,
                 }));
             }
-            BLOCK_IMAGE => {
-                if let Some(src) = &block.source {
-                    content.push(json!({ "type": "image", "source": src }));
-                }
+            ContentBlock::Image { source } if !source.is_null() => {
+                content.push(json!({ "type": "image", "source": source }));
             }
             _ => {}
         }
@@ -480,8 +458,8 @@ pub fn encode_stream(
         let mut next_index: usize = 0;
         let mut active_text: Option<usize> = None;
         let mut active_thinking: Option<usize> = None;
-        let mut open_tools: HashMap<i64, usize> = HashMap::new();
-        let mut open_indices: BTreeMap<usize, ()> = BTreeMap::new();
+        let mut open_tools: HashMap<usize, usize> = HashMap::new();
+        let mut open_indices: BTreeSet<usize> = BTreeSet::new();
         let mut has_tool_use = false;
         let mut stop_reason = String::new();
         let mut usage = Usage::default();
@@ -498,7 +476,7 @@ pub fn encode_stream(
                 tokio::select! {
                     item = rest.next() => item,
                     _ = ping.tick() => {
-                        yield Ok::<Bytes, std::io::Error>(sse_frame("ping", json!({ "type": "ping" })));
+                        yield Ok::<Bytes, std::io::Error>(sse_frame("ping", &json!({ "type": "ping" })));
                         continue;
                     }
                 }
@@ -509,207 +487,208 @@ pub fn encode_stream(
             };
 
             match item {
-                Ok(ev) => {
-                    match &*ev.r#type {
-                        se::MESSAGE_START => {
-                            usage.add(ev.usage);
-                            if !started {
-                                started = true;
-                                yield Ok(sse_frame("message_start", message_start_payload(&msg_id, &requested_model, usage)));
-                            }
+                Ok(ev) => match ev {
+                    StreamEvent::MessageStart { usage: start_usage } => {
+                        usage += start_usage;
+                        if !started {
+                            started = true;
+                            yield Ok(sse_frame("message_start", &message_start_payload(&msg_id, &requested_model, usage)));
                         }
-                        se::TEXT_DELTA => {
-                            if !started {
-                                started = true;
-                                yield Ok(sse_frame("message_start", message_start_payload(&msg_id, &requested_model, usage)));
-                            }
-                            if let Some(idx) = active_thinking.take() {
-                                open_indices.remove(&idx);
-                                yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": idx })));
-                            }
-                            let idx = match active_text {
-                                Some(i) => i,
-                                None => {
-                                    // Close any open tool blocks before opening text.
-                                    for tidx in std::mem::take(&mut open_indices).into_keys() {
-                                        yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": tidx })));
-                                    }
-                                    open_tools.clear();
-                                    let i = next_index;
-                                    next_index += 1;
-                                    active_text = Some(i);
-                                    open_indices.insert(i, ());
-                                    yield Ok(sse_frame("content_block_start", json!({
-                                        "type": "content_block_start",
-                                        "index": i,
-                                        "content_block": { "type": "text", "text": "" }
-                                    })));
-                                    i
+                    }
+                    StreamEvent::TextDelta(text) => {
+                        if !started {
+                            started = true;
+                            yield Ok(sse_frame("message_start", &message_start_payload(&msg_id, &requested_model, usage)));
+                        }
+                        if let Some(idx) = active_thinking.take() {
+                            open_indices.remove(&idx);
+                            yield Ok(sse_frame("content_block_stop", &json!({ "type": "content_block_stop", "index": idx })));
+                        }
+                        let idx = match active_text {
+                            Some(i) => i,
+                            None => {
+                                // Close any open tool blocks before opening text.
+                                for tidx in std::mem::take(&mut open_indices) {
+                                    yield Ok(sse_frame("content_block_stop", &json!({ "type": "content_block_stop", "index": tidx })));
                                 }
-                            };
-                            if !ev.text.is_empty() {
-                                yield Ok(sse_frame("content_block_delta", json!({
-                                    "type": "content_block_delta",
-                                    "index": idx,
-                                    "delta": { "type": "text_delta", "text": ev.text }
+                                open_tools.clear();
+                                let i = next_index;
+                                next_index += 1;
+                                active_text = Some(i);
+                                open_indices.insert(i);
+                                yield Ok(sse_frame("content_block_start", &json!({
+                                    "type": "content_block_start",
+                                    "index": i,
+                                    "content_block": { "type": "text", "text": "" }
                                 })));
+                                i
                             }
-                        }
-                        se::THINKING_DELTA => {
-                            if !started {
-                                started = true;
-                                yield Ok(sse_frame("message_start", message_start_payload(&msg_id, &requested_model, usage)));
-                            }
-                            if let Some(idx) = active_text.take() {
-                                open_indices.remove(&idx);
-                                yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": idx })));
-                            }
-                            let idx = match active_thinking {
-                                Some(i) => i,
-                                None => {
-                                    for tidx in std::mem::take(&mut open_indices).into_keys() {
-                                        yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": tidx })));
-                                    }
-                                    open_tools.clear();
-                                    let i = next_index;
-                                    next_index += 1;
-                                    active_thinking = Some(i);
-                                    open_indices.insert(i, ());
-                                    yield Ok(sse_frame("content_block_start", json!({
-                                        "type": "content_block_start",
-                                        "index": i,
-                                        "content_block": { "type": "thinking", "thinking": "" }
-                                    })));
-                                    i
-                                }
-                            };
-                            if !ev.text.is_empty() {
-                                yield Ok(sse_frame("content_block_delta", json!({
-                                    "type": "content_block_delta",
-                                    "index": idx,
-                                    "delta": { "type": "thinking_delta", "thinking": ev.text }
-                                })));
-                            }
-                        }
-                        se::THINKING_SIGNATURE => {
-                            if !started {
-                                started = true;
-                                yield Ok(sse_frame("message_start", message_start_payload(&msg_id, &requested_model, usage)));
-                            }
-                            let idx = match active_thinking {
-                                Some(i) => i,
-                                None => {
-                                    if let Some(tidx) = active_text.take() {
-                                        open_indices.remove(&tidx);
-                                        yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": tidx })));
-                                    }
-                                    for (_, tidx) in std::mem::take(&mut open_tools) {
-                                        if open_indices.remove(&tidx).is_some() {
-                                            yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": tidx })));
-                                        }
-                                    }
-                                    let i = next_index;
-                                    next_index += 1;
-                                    active_thinking = Some(i);
-                                    open_indices.insert(i, ());
-                                    yield Ok(sse_frame("content_block_start", json!({
-                                        "type": "content_block_start",
-                                        "index": i,
-                                        "content_block": { "type": "thinking", "thinking": "" }
-                                    })));
-                                    i
-                                }
-                            };
-                            yield Ok(sse_frame("content_block_delta", json!({
+                        };
+                        if !text.is_empty() {
+                            yield Ok(sse_frame("content_block_delta", &json!({
                                 "type": "content_block_delta",
                                 "index": idx,
-                                "delta": { "type": "signature_delta", "signature": ev.text }
+                                "delta": { "type": "text_delta", "text": text }
                             })));
                         }
-                        se::REDACTED_THINKING => {
-                            if !started {
-                                started = true;
-                                yield Ok(sse_frame("message_start", message_start_payload(&msg_id, &requested_model, usage)));
-                            }
-                            active_text = None;
-                            active_thinking = None;
-                            open_tools.clear();
-                            for idx in std::mem::take(&mut open_indices).into_keys() {
-                                yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": idx })));
-                            }
-                            let idx = next_index;
-                            next_index += 1;
-                            yield Ok(sse_frame("content_block_start", json!({
-                                "type": "content_block_start",
-                                "index": idx,
-                                "content_block": { "type": "redacted_thinking", "data": ev.text }
-                            })));
-                            yield Ok(sse_frame("content_block_stop", json!({
-                                "type": "content_block_stop",
-                                "index": idx
-                            })));
-                        }
-                        se::TOOL_USE_START => {
-                            if !started {
-                                started = true;
-                                yield Ok(sse_frame("message_start", message_start_payload(&msg_id, &requested_model, usage)));
-                            }
-                            if let Some(idx) = active_text.take() {
-                                open_indices.remove(&idx);
-                                yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": idx })));
-                            }
-                            if let Some(idx) = active_thinking.take() {
-                                open_indices.remove(&idx);
-                                yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": idx })));
-                            }
-                            if let Some(prev_idx) = open_tools.remove(&ev.tool_index)
-                                && open_indices.remove(&prev_idx).is_some()
-                            {
-                                yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": prev_idx })));
-                            }
-                            let idx = next_index;
-                            next_index += 1;
-                            has_tool_use = true;
-                            open_tools.insert(ev.tool_index, idx);
-                            open_indices.insert(idx, ());
-                            last_tool_wire_idx = Some(idx);
-                            yield Ok(sse_frame("content_block_start", json!({
-                                "type": "content_block_start",
-                                "index": idx,
-                                "content_block": {
-                                    "type": "tool_use",
-                                    "id": ev.tool_id,
-                                    "name": ev.tool_name,
-                                    "input": {}
-                                }
-                            })));
-                        }
-                        se::TOOL_INPUT_JSON => {
-                            if let Some(idx) = open_tools.get(&ev.tool_index).copied().or(last_tool_wire_idx)
-                                && !ev.text.is_empty()
-                            {
-                                yield Ok(sse_frame("content_block_delta", json!({
-                                    "type": "content_block_delta",
-                                    "index": idx,
-                                    "delta": { "type": "input_json_delta", "partial_json": ev.text }
-                                })));
-                            }
-                        }
-                        se::MESSAGE_DELTA => {
-                            if !ev.stop_reason.is_empty() {
-                                stop_reason.clone_from(&ev.stop_reason);
-                            }
-                            usage.merge_echo(ev.usage);
-                        }
-                        se::MESSAGE_STOP => {
-                            break;
-                        }
-                        _ => {}
                     }
-                }
+                    StreamEvent::ThinkingDelta(thinking) => {
+                        if !started {
+                            started = true;
+                            yield Ok(sse_frame("message_start", &message_start_payload(&msg_id, &requested_model, usage)));
+                        }
+                        if let Some(idx) = active_text.take() {
+                            open_indices.remove(&idx);
+                            yield Ok(sse_frame("content_block_stop", &json!({ "type": "content_block_stop", "index": idx })));
+                        }
+                        let idx = match active_thinking {
+                            Some(i) => i,
+                            None => {
+                                for tidx in std::mem::take(&mut open_indices) {
+                                    yield Ok(sse_frame("content_block_stop", &json!({ "type": "content_block_stop", "index": tidx })));
+                                }
+                                open_tools.clear();
+                                let i = next_index;
+                                next_index += 1;
+                                active_thinking = Some(i);
+                                open_indices.insert(i);
+                                yield Ok(sse_frame("content_block_start", &json!({
+                                    "type": "content_block_start",
+                                    "index": i,
+                                    "content_block": { "type": "thinking", "thinking": "" }
+                                })));
+                                i
+                            }
+                        };
+                        if !thinking.is_empty() {
+                            yield Ok(sse_frame("content_block_delta", &json!({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": { "type": "thinking_delta", "thinking": thinking }
+                            })));
+                        }
+                    }
+                    StreamEvent::ThinkingSignature(signature) => {
+                        if !started {
+                            started = true;
+                            yield Ok(sse_frame("message_start", &message_start_payload(&msg_id, &requested_model, usage)));
+                        }
+                        let idx = match active_thinking {
+                            Some(i) => i,
+                            None => {
+                                if let Some(tidx) = active_text.take() {
+                                    open_indices.remove(&tidx);
+                                    yield Ok(sse_frame("content_block_stop", &json!({ "type": "content_block_stop", "index": tidx })));
+                                }
+                                for (_, tidx) in std::mem::take(&mut open_tools) {
+                                    if open_indices.remove(&tidx) {
+                                        yield Ok(sse_frame("content_block_stop", &json!({ "type": "content_block_stop", "index": tidx })));
+                                    }
+                                }
+                                let i = next_index;
+                                next_index += 1;
+                                active_thinking = Some(i);
+                                open_indices.insert(i);
+                                yield Ok(sse_frame("content_block_start", &json!({
+                                    "type": "content_block_start",
+                                    "index": i,
+                                    "content_block": { "type": "thinking", "thinking": "" }
+                                })));
+                                i
+                            }
+                        };
+                        yield Ok(sse_frame("content_block_delta", &json!({
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": { "type": "signature_delta", "signature": signature }
+                        })));
+                    }
+                    StreamEvent::RedactedThinking(data) => {
+                        if !started {
+                            started = true;
+                            yield Ok(sse_frame("message_start", &message_start_payload(&msg_id, &requested_model, usage)));
+                        }
+                        active_text = None;
+                        active_thinking = None;
+                        open_tools.clear();
+                        for idx in std::mem::take(&mut open_indices) {
+                            yield Ok(sse_frame("content_block_stop", &json!({ "type": "content_block_stop", "index": idx })));
+                        }
+                        let idx = next_index;
+                        next_index += 1;
+                        yield Ok(sse_frame("content_block_start", &json!({
+                            "type": "content_block_start",
+                            "index": idx,
+                            "content_block": { "type": "redacted_thinking", "data": data }
+                        })));
+                        yield Ok(sse_frame("content_block_stop", &json!({
+                            "type": "content_block_stop",
+                            "index": idx
+                        })));
+                    }
+                    StreamEvent::ToolUseStart { index, id, name } => {
+                        if !started {
+                            started = true;
+                            yield Ok(sse_frame("message_start", &message_start_payload(&msg_id, &requested_model, usage)));
+                        }
+                        if let Some(idx) = active_text.take() {
+                            open_indices.remove(&idx);
+                            yield Ok(sse_frame("content_block_stop", &json!({ "type": "content_block_stop", "index": idx })));
+                        }
+                        if let Some(idx) = active_thinking.take() {
+                            open_indices.remove(&idx);
+                            yield Ok(sse_frame("content_block_stop", &json!({ "type": "content_block_stop", "index": idx })));
+                        }
+                        if let Some(prev_idx) = open_tools.remove(&index)
+                            && open_indices.remove(&prev_idx)
+                        {
+                            yield Ok(sse_frame("content_block_stop", &json!({ "type": "content_block_stop", "index": prev_idx })));
+                        }
+                        let idx = next_index;
+                        next_index += 1;
+                        has_tool_use = true;
+                        open_tools.insert(index, idx);
+                        open_indices.insert(idx);
+                        last_tool_wire_idx = Some(idx);
+                        yield Ok(sse_frame("content_block_start", &json!({
+                            "type": "content_block_start",
+                            "index": idx,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": id,
+                                "name": name,
+                                "input": {}
+                            }
+                        })));
+                    }
+                    StreamEvent::ToolInputJson { index, partial_json } => {
+                        if let Some(idx) = open_tools.get(&index).copied().or(last_tool_wire_idx)
+                            && !partial_json.is_empty()
+                        {
+                            yield Ok(sse_frame("content_block_delta", &json!({
+                                "type": "content_block_delta",
+                                "index": idx,
+                                "delta": { "type": "input_json_delta", "partial_json": partial_json }
+                            })));
+                        }
+                    }
+                    StreamEvent::MessageDelta {
+                        stop_reason: delta_stop,
+                        usage: delta_usage,
+                    } => {
+                        if let Some(reason) = delta_stop
+                            && !reason.is_empty()
+                        {
+                            stop_reason = reason;
+                        }
+                        usage.merge_echo(delta_usage);
+                    }
+                    StreamEvent::MessageStop => break,
+                    _ => {}
+                },
                 Err(err) => {
                     let classified = classify_error(&err);
-                    yield Ok(sse_frame("error", json!({
+                    yield Ok(sse_frame("error", &json!({
                         "type": "error",
                         "error": {
                             "type": classified.error_type,
@@ -722,12 +701,12 @@ pub fn encode_stream(
         }
 
         if !started {
-            yield Ok(sse_frame("message_start", message_start_payload(&msg_id, &requested_model, usage)));
+            yield Ok(sse_frame("message_start", &message_start_payload(&msg_id, &requested_model, usage)));
         }
-        for idx in open_indices.into_keys() {
-            yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": idx })));
+        for idx in open_indices {
+            yield Ok(sse_frame("content_block_stop", &json!({ "type": "content_block_stop", "index": idx })));
         }
-        yield Ok(sse_frame("message_delta", json!({
+        yield Ok(sse_frame("message_delta", &json!({
             "type": "message_delta",
             "delta": {
                 "stop_reason": map_stop_reason(&stop_reason, has_tool_use),
@@ -735,13 +714,14 @@ pub fn encode_stream(
             },
             "usage": encode_usage(usage),
         })));
-        yield Ok(sse_frame("message_stop", json!({ "type": "message_stop" })));
+        yield Ok(sse_frame("message_stop", &json!({ "type": "message_stop" })));
     };
 
     Body::from_stream(stream)
 }
 
 /// Formats an Anthropic error envelope: `{"type":"error","error":{"type","message"}}`.
+#[must_use]
 pub fn error_response(status: u16, err_type: &str, message: &str) -> Response {
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     let body = serde_json::to_string(&json!({
@@ -763,13 +743,21 @@ pub fn error_response(status: u16, err_type: &str, message: &str) -> Response {
 }
 
 fn new_message_id() -> String {
-    let hex = Uuid::new_v4().simple().to_string();
+    let mut buf = [0u8; uuid::fmt::Simple::LENGTH];
+    let hex = Uuid::new_v4().simple().encode_lower(&mut buf);
     format!("msg_{}", &hex[..24])
 }
 
-fn sse_frame(event: &str, data: Value) -> Bytes {
-    let payload = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_owned());
-    Bytes::from(format!("event: {event}\ndata: {payload}\n\n"))
+fn sse_frame(event: &str, data: &Value) -> Bytes {
+    let mut buf = Vec::with_capacity(event.len() + 128);
+    let _ = write!(buf, "event: {event}\ndata: ");
+    let prefix_len = buf.len();
+    if serde_json::to_writer(&mut buf, data).is_err() {
+        buf.truncate(prefix_len);
+        buf.extend_from_slice(b"{}");
+    }
+    buf.extend_from_slice(b"\n\n");
+    Bytes::from(buf)
 }
 
 fn message_start_payload(id: &str, model: &str, usage: Usage) -> Value {
@@ -794,8 +782,7 @@ fn encode_usage(usage: Usage) -> Value {
     let uncached = usage
         .input_tokens
         .saturating_sub(usage.cache_read_tokens)
-        .saturating_sub(usage.cache_write_tokens)
-        .max(0);
+        .saturating_sub(usage.cache_write_tokens);
     json!({
         "input_tokens": uncached,
         "output_tokens": usage.output_tokens,
@@ -816,40 +803,35 @@ fn map_stop_reason(reason: &str, has_tool_use: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use noruma_llm::context::{Ctx, CtxError, Error};
+    use noruma_llm::{Ctx, CtxError, Result as LlmResult};
+    use serde_json::value::RawValue;
 
     use super::super::test_support::{
-        Frame, delta, ev, fail, frames, ok_stream, start, stream_of, tool_input, tool_start,
+        Frame, delta, fail, frames, ok_stream, start, stream_of, tool_input, tool_start,
     };
     use super::*;
 
-    fn parse_ok(body: Value) -> ParsedRequest {
-        parse(&body, &HeaderMap::new()).unwrap()
+    fn parse_ok(body: &Value) -> ParsedRequest {
+        parse(body, &HeaderMap::new()).unwrap()
     }
 
-    fn parse_err(body: Value) -> String {
-        parse(&body, &HeaderMap::new()).unwrap_err()
+    fn parse_err(body: &Value) -> String {
+        parse(body, &HeaderMap::new()).unwrap_err().to_string()
     }
 
     fn completion(blocks: Vec<ContentBlock>, stop_reason: &str) -> Completion {
         Completion {
-            message: Message::new(ROLE_ASSISTANT, blocks),
+            message: Message::new(Role::Assistant, blocks),
             stop_reason: stop_reason.to_owned(),
             usage: Usage::default(),
         }
     }
 
     fn tool_use(id: &str, name: &str, input: Option<&str>) -> ContentBlock {
-        ContentBlock {
-            r#type: BLOCK_TOOL_USE.into(),
-            id: id.to_owned(),
-            name: name.to_owned(),
-            input: input.map(raw_json_or_empty),
-            ..Default::default()
-        }
+        ContentBlock::tool_use(id, name, input.map(raw_json_or_empty))
     }
 
-    async fn run(first: Option<StreamEvent>, rest: Vec<Result<StreamEvent, Error>>) -> Vec<Frame> {
+    async fn run(first: Option<StreamEvent>, rest: Vec<LlmResult<StreamEvent>>) -> Vec<Frame> {
         let (_ctx, cancel) = Ctx::background().with_cancel();
         frames(encode_stream(
             first,
@@ -867,51 +849,51 @@ mod tests {
 
     #[test]
     fn parse_rejects_bad_bodies() {
-        assert_eq!(parse_err(json!([])), "request body must be a JSON object");
+        assert_eq!(parse_err(&json!([])), "request body must be a JSON object");
         assert_eq!(
-            parse_err(json!({"messages": []})),
+            parse_err(&json!({"messages": []})),
             "missing top-level `model` field"
         );
         assert_eq!(
-            parse_err(json!({"model": "  ", "messages": []})),
+            parse_err(&json!({"model": "  ", "messages": []})),
             "missing top-level `model` field"
         );
         assert_eq!(
-            parse_err(json!({"model": "m"})),
+            parse_err(&json!({"model": "m"})),
             "missing or invalid `messages` array"
         );
         assert_eq!(
-            parse_err(json!({"model": "m", "messages": [{"role": "tool", "content": "x"}]})),
+            parse_err(&json!({"model": "m", "messages": [{"role": "tool", "content": "x"}]})),
             "unsupported message role: tool"
         );
         assert_eq!(
-            parse_err(json!({"model": "m", "messages": [{"content": "x"}]})),
+            parse_err(&json!({"model": "m", "messages": [{"content": "x"}]})),
             "message missing `role`"
         );
         assert_eq!(
-            parse_err(json!({"model": "m", "system": 5, "messages": []})),
+            parse_err(&json!({"model": "m", "system": 5, "messages": []})),
             "`system` must be a string or array of text blocks"
         );
     }
 
     #[test]
     fn parse_rejects_structured_output() {
-        let e = parse_err(
-            json!({"model": "m", "messages": [], "output_config": {"format": {"type": "json"}}}),
-        );
+        let e = parse_err(&json!(
+            {"model": "m", "messages": [], "output_config": {"format": {"type": "json"}}}
+        ));
         assert!(e.starts_with("structured output"), "{e}");
-        let e = parse_err(json!({"model": "m", "messages": [], "output_format": {}}));
+        let e = parse_err(&json!({"model": "m", "messages": [], "output_format": {}}));
         assert!(e.starts_with("structured output"), "{e}");
-        let p = parse_ok(json!({"model": " m ", "messages": [], "output_format": null}));
+        let p = parse_ok(&json!({"model": " m ", "messages": [], "output_format": null}));
         assert_eq!(p.model, "m");
     }
 
     #[test]
     fn parse_system_variants() {
-        let p = parse_ok(json!({"model": "m", "system": "S", "messages": []}));
+        let p = parse_ok(&json!({"model": "m", "system": "S", "messages": []}));
         assert_eq!(p.req.system, ["S"]);
 
-        let p = parse_ok(json!({
+        let p = parse_ok(&json!({
             "model": "m",
             "system": [{"type": "text", "text": "a"}, {"text": ""}, {"text": "b"}],
             "messages": []
@@ -919,11 +901,11 @@ mod tests {
         assert_eq!(p.req.system, ["a", "b"]);
 
         for sys in [json!(""), Value::Null] {
-            let p = parse_ok(json!({"model": "m", "system": sys, "messages": []}));
+            let p = parse_ok(&json!({"model": "m", "system": sys, "messages": []}));
             assert!(p.req.system.is_empty());
         }
 
-        let p = parse_ok(json!({
+        let p = parse_ok(&json!({
             "model": "m",
             "messages": [{"role": "developer", "content": [{"text": "x"}, {"text": "y"}]}]
         }));
@@ -934,7 +916,7 @@ mod tests {
     #[test]
     fn parse_user_blocks() {
         let source = json!({"type": "base64", "media_type": "image/png", "data": "AA"});
-        let p = parse_ok(json!({
+        let p = parse_ok(&json!({
             "model": "m",
             "messages": [{"role": "user", "content": [
                 {"type": "text", "text": "hi"},
@@ -945,34 +927,26 @@ mod tests {
             ]}]
         }));
         let msg = &p.req.messages[0];
-        assert_eq!(msg.role, ROLE_USER);
+        assert_eq!(msg.role, Role::User);
         let b = msg.blocks();
         assert_eq!(b.len(), 5);
-        assert_eq!(b[0], text_block("hi"));
-        assert_eq!(b[1], image_block(source));
-        assert_eq!(
-            b[2],
-            ContentBlock {
-                r#type: BLOCK_TOOL_RESULT.into(),
-                tool_use_id: "t1".into(),
-                is_error: true,
-                content: vec![text_block("oops")],
-                ..Default::default()
-            }
-        );
-        assert_eq!(b[3].r#type, BLOCK_TEXT);
-        assert!(b[3].text.starts_with("[weird: {"), "{}", b[3].text);
-        assert!(b[3].text.contains(r#""a":1"#));
-        assert!(b[3].text.contains(r#""type":"weird""#));
-        assert_eq!(b[4], text_block("[weird]"));
+        assert_eq!(b[0], ContentBlock::text("hi"));
+        assert_eq!(b[1], ContentBlock::image(source));
+        assert_eq!(b[2], ContentBlock::tool_result_text("t1", "oops", true));
+        let weird_text = b[3].as_text().expect("unknown block rendered as text");
+        assert!(weird_text.starts_with("[weird: {"), "{weird_text}");
+        assert!(weird_text.contains(r#""a":1"#));
+        assert!(weird_text.contains(r#""type":"weird""#));
+        assert_eq!(b[4], ContentBlock::text("[weird]"));
 
-        let p = parse_ok(json!({"model": "m", "messages": [{"role": "user", "content": "plain"}]}));
-        assert_eq!(p.req.messages[0].blocks(), [text_block("plain")]);
+        let p =
+            parse_ok(&json!({"model": "m", "messages": [{"role": "user", "content": "plain"}]}));
+        assert_eq!(p.req.messages[0].blocks(), [ContentBlock::text("plain")]);
     }
 
     #[test]
     fn parse_assistant_blocks() {
-        let p = parse_ok(json!({
+        let p = parse_ok(&json!({
             "model": "m",
             "messages": [{"role": "assistant", "content": [
                 {"type": "thinking", "thinking": "hmm", "signature": "sig"},
@@ -982,23 +956,23 @@ mod tests {
             ]}]
         }));
         let msg = &p.req.messages[0];
-        assert_eq!(msg.role, ROLE_ASSISTANT);
+        assert_eq!(msg.role, Role::Assistant);
         let b = msg.blocks();
         assert_eq!(b.len(), 4);
-        assert_eq!(b[0].r#type, BLOCK_THINKING);
-        assert_eq!(b[0].thinking, "hmm");
-        assert_eq!(b[0].signature, "sig");
-        assert_eq!(b[1].r#type, BLOCK_REDACTED_THINKING);
-        assert_eq!(b[1].data, "ENC");
+        assert_eq!(b[0], ContentBlock::thinking("hmm", "sig"));
+        assert_eq!(b[1], ContentBlock::redacted_thinking("ENC"));
         assert_eq!(b[2], tool_use("t1", "N", Some(r#"{"a":1}"#)));
         // A missing `input` falls back to an empty object.
-        assert_eq!(b[3].input.as_deref().map(|r| r.get()), Some("{}"));
+        let ContentBlock::ToolUse { ref input, .. } = b[3] else {
+            panic!("expected tool_use");
+        };
+        assert_eq!(input.as_deref().map(RawValue::get), Some("{}"));
     }
 
     #[test]
     fn parse_tool_choice_thinking_effort_metadata() {
         let tc = |choice: Value| {
-            parse_ok(json!({"model": "m", "messages": [], "tool_choice": choice}))
+            parse_ok(&json!({"model": "m", "messages": [], "tool_choice": choice}))
                 .req
                 .tool_choice
         };
@@ -1013,35 +987,35 @@ mod tests {
         assert_eq!(tc(json!({"type": "bogus"})), None);
 
         let thinking = |kind: &str| {
-            parse_ok(json!({"model": "m", "messages": [], "thinking": {"type": kind}}))
+            parse_ok(&json!({"model": "m", "messages": [], "thinking": {"type": kind}}))
                 .req
                 .thinking
         };
-        assert_eq!(thinking("adaptive"), "adaptive");
-        assert_eq!(thinking("weird"), "");
+        assert_eq!(thinking("adaptive").as_deref(), Some("adaptive"));
+        assert_eq!(thinking("weird"), None);
 
-        let p = parse_ok(json!({
+        let p = parse_ok(&json!({
             "model": "m",
             "messages": [],
             "output_config": {"effort": "high"},
             "metadata": {"user_id": "u-1"}
         }));
-        assert_eq!(p.req.reasoning_effort, "high");
-        assert_eq!(p.req.metadata_user_id, "u-1");
+        assert_eq!(p.req.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(p.req.metadata_user_id.as_deref(), Some("u-1"));
     }
 
     #[test]
     fn parse_limits_and_stop() {
         let max = |v: Value| {
-            parse_ok(json!({"model": "m", "messages": [], "max_tokens": v}))
+            parse_ok(&json!({"model": "m", "messages": [], "max_tokens": v}))
                 .req
                 .max_tokens
         };
-        assert_eq!(max(json!(0)), 0);
-        assert_eq!(max(json!(-5)), 0);
-        assert_eq!(max(json!(256)), 256);
+        assert_eq!(max(json!(0)), None);
+        assert_eq!(max(json!(-5)), None);
+        assert_eq!(max(json!(256)), Some(256));
 
-        let p = parse_ok(json!({
+        let p = parse_ok(&json!({
             "model": "m",
             "messages": [],
             "stop_sequences": ["a", 3, "b"],
@@ -1058,7 +1032,7 @@ mod tests {
 
     #[test]
     fn parse_tools_skips_nameless() {
-        let p = parse_ok(json!({
+        let p = parse_ok(&json!({
             "model": "m",
             "messages": [],
             "tools": [{"description": "d"}, {"name": "T", "input_schema": {"type": "object"}}]
@@ -1077,23 +1051,10 @@ mod tests {
     fn encode_response_blocks_and_stop_reason() {
         let comp = completion(
             vec![
-                text_block("hi"),
-                ContentBlock {
-                    r#type: BLOCK_THINKING.into(),
-                    thinking: "t1".into(),
-                    signature: "s".into(),
-                    ..Default::default()
-                },
-                ContentBlock {
-                    r#type: BLOCK_THINKING.into(),
-                    thinking: "t2".into(),
-                    ..Default::default()
-                },
-                ContentBlock {
-                    r#type: BLOCK_REDACTED_THINKING.into(),
-                    data: "D".into(),
-                    ..Default::default()
-                },
+                ContentBlock::text("hi"),
+                ContentBlock::thinking("t1", "s"),
+                ContentBlock::thinking("t2", ""),
+                ContentBlock::redacted_thinking("D"),
                 tool_use("tu", "N", Some(r#"{"x":1}"#)),
             ],
             "end_turn",
@@ -1128,7 +1089,7 @@ mod tests {
 
     #[test]
     fn encode_response_usage_keys() {
-        let mut comp = completion(vec![text_block("x")], "end_turn");
+        let mut comp = completion(vec![ContentBlock::text("x")], "end_turn");
         comp.usage = Usage {
             input_tokens: 10,
             output_tokens: 2,
@@ -1182,11 +1143,11 @@ mod tests {
         let f = run(
             Some(start(10, 0)),
             vec![
-                Ok(ev(se::TEXT_DELTA, "hi")),
+                Ok(StreamEvent::TextDelta("hi".into())),
                 Ok(tool_start(1, "t", "N")),
                 Ok(tool_input(1, r#"{"a":1}"#)),
                 Ok(delta("end_turn", 5)),
-                Ok(StreamEvent::of(se::MESSAGE_STOP)),
+                Ok(StreamEvent::MessageStop),
             ],
         )
         .await;
@@ -1243,9 +1204,9 @@ mod tests {
         let f = run(
             None,
             vec![
-                Ok(ev(se::THINKING_DELTA, "a")),
-                Ok(ev(se::THINKING_SIGNATURE, "SIG")),
-                Ok(ev(se::TEXT_DELTA, "b")),
+                Ok(StreamEvent::ThinkingDelta("a".into())),
+                Ok(StreamEvent::ThinkingSignature("SIG".into())),
+                Ok(StreamEvent::TextDelta("b".into())),
             ],
         )
         .await;
@@ -1286,8 +1247,8 @@ mod tests {
         let f = run(
             None,
             vec![
-                Ok(ev(se::REDACTED_THINKING, "ENC")),
-                Ok(ev(se::TEXT_DELTA, "x")),
+                Ok(StreamEvent::RedactedThinking("ENC".into())),
+                Ok(StreamEvent::TextDelta("x".into())),
             ],
         )
         .await;
@@ -1327,7 +1288,10 @@ mod tests {
     async fn stream_error_emits_error_frame_and_no_message_stop() {
         let f = run(
             None,
-            vec![Ok(ev(se::TEXT_DELTA, "x")), fail("HTTP 429 rate limited")],
+            vec![
+                Ok(StreamEvent::TextDelta("x".into())),
+                fail("HTTP 429 rate limited"),
+            ],
         )
         .await;
         let last = f.last().unwrap();
@@ -1347,7 +1311,7 @@ mod tests {
             vec![
                 Ok(tool_start(1, "t", "N")),
                 Ok(tool_input(99, "{}")),
-                Ok(ev(se::TEXT_DELTA, "")),
+                Ok(StreamEvent::TextDelta(String::new())),
             ],
         )
         .await;
@@ -1378,7 +1342,7 @@ mod tests {
             .chain(futures::stream::pending())
             .boxed();
         let body = encode_stream(
-            Some(ev(se::TEXT_DELTA, "x")),
+            Some(StreamEvent::TextDelta("x".into())),
             rest,
             "m".into(),
             cancel,

@@ -9,6 +9,8 @@ use noruma_tool::sys::{OsSys, look_path};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::error::{DapError, Result};
+
 /// One debug adapter definition, as written in `dap.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -163,9 +165,9 @@ fn normalize_ext(e: &str) -> String {
 }
 
 /// Merges the fields present in `src` into `spec`; defaults merge per key.
-fn merge_fields(spec: &mut AdapterSpec, src: &Map<String, Value>) -> Result<(), String> {
-    fn get<T: serde::de::DeserializeOwned>(k: &str, v: &Value) -> Result<T, String> {
-        serde_json::from_value(v.clone()).map_err(|e| format!("{k}: {e}"))
+fn merge_fields(spec: &mut AdapterSpec, src: &Map<String, Value>) -> Result<()> {
+    fn get<T: serde::de::DeserializeOwned>(k: &str, v: &Value) -> Result<T> {
+        serde_json::from_value(v.clone()).map_err(|e| DapError::Adapter(format!("{k}: {e}")))
     }
     for (k, v) in src {
         match k.as_str() {
@@ -343,17 +345,17 @@ fn resolve_explicit(
     adapters: &BTreeMap<String, AdapterSpec>,
     id: &str,
     wd: &Path,
-) -> Result<ResolvedAdapter, String> {
+) -> Result<ResolvedAdapter> {
     match adapters.get(id) {
         Some(spec) => resolve(id, spec, wd).ok_or_else(|| {
-            format!(
+            DapError::Adapter(format!(
                 "adapter '{id}' is not available (command '{}' not found)",
                 spec.command
-            )
+            ))
         }),
-        None => Err(format!(
+        None => Err(DapError::Adapter(format!(
             "adapter '{id}' is not available (command '{id}' not found)"
-        )),
+        ))),
     }
 }
 
@@ -381,11 +383,11 @@ fn rank(a: &ResolvedAdapter, program: &Path) -> (bool, usize, String) {
     (!has_root_marker(&a.spec, program), pref, a.id.clone())
 }
 
-fn directory_error(program: &Path) -> String {
-    format!(
+fn directory_error(program: &Path) -> DapError {
+    DapError::InvalidInput(format!(
         "launch program resolves to a directory: {}/. Pass an executable file path or choose an adapter that supports package directories.",
         program.display()
-    )
+    ))
 }
 
 /// Picks the adapter for launching `program` (absolute). `wd` resolves `./` commands.
@@ -394,7 +396,7 @@ pub fn select_launch(
     explicit: Option<&str>,
     program: &Path,
     wd: &Path,
-) -> Result<ResolvedAdapter, String> {
+) -> Result<ResolvedAdapter> {
     let is_dir = program.is_dir();
     if let Some(id) = explicit.filter(|s| !s.is_empty()) {
         let a = resolve_explicit(adapters, id, wd)?;
@@ -428,15 +430,17 @@ pub fn select_launch(
             .collect();
         if found.is_empty() {
             let ids: Vec<&str> = by_ext.iter().map(|s| s.as_str()).collect();
-            return Err(format!(
+            return Err(DapError::Adapter(format!(
                 "adapter for '{ext}' is not available: {} not installed",
                 ids.join(", ")
-            ));
+            )));
         }
         found
     };
     if candidates.is_empty() {
-        return Err("No debugger adapter available. Installed adapters: none".into());
+        return Err(DapError::Adapter(
+            "No debugger adapter available. Installed adapters: none".into(),
+        ));
     }
     if is_dir {
         candidates.retain(|a| a.spec.accepts_directory_program);
@@ -454,7 +458,7 @@ pub fn select_attach(
     adapters: &BTreeMap<String, AdapterSpec>,
     explicit: Option<&str>,
     wd: &Path,
-) -> Result<ResolvedAdapter, String> {
+) -> Result<ResolvedAdapter> {
     if let Some(id) = explicit.filter(|s| !s.is_empty()) {
         return resolve_explicit(adapters, id, wd);
     }
@@ -469,7 +473,9 @@ pub fn select_attach(
         )
     });
     let installed = ids.iter().find_map(|id| resolve(id, &adapters[*id], wd));
-    installed.ok_or_else(|| "No debugger adapter available. Installed adapters: none".into())
+    installed.ok_or_else(|| {
+        DapError::Adapter("No debugger adapter available. Installed adapters: none".into())
+    })
 }
 
 fn path_value(p: &Path) -> Value {
@@ -680,7 +686,7 @@ mod tests {
         let err = select_launch(&t, None, &dir, &dir).unwrap_err();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(
-            err,
+            err.to_string(),
             format!(
                 "launch program resolves to a directory: {}/. Pass an executable file path or choose an adapter that supports package directories.",
                 dir.display()

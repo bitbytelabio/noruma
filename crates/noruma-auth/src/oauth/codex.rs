@@ -202,10 +202,7 @@ async fn exchange_code(
 }
 
 /// Interactive browser OAuth login for OpenAI Codex (fixed port 1455).
-pub async fn login_browser(
-    http: &reqwest::Client,
-    auth_base: &str,
-) -> Result<OAuthCredential> {
+pub async fn login_browser(http: &reqwest::Client, auth_base: &str) -> Result<OAuthCredential> {
     let pkce = Pkce::generate()?;
     let server = CallbackServer::bind(
         CALLBACK_PORT,
@@ -246,10 +243,7 @@ pub async fn login_browser(
 }
 
 /// Headless device-code OAuth login for OpenAI Codex.
-pub async fn login_device(
-    http: &reqwest::Client,
-    auth_base: &str,
-) -> Result<OAuthCredential> {
+pub async fn login_device(http: &reqwest::Client, auth_base: &str) -> Result<OAuthCredential> {
     let base = auth_base.trim_end_matches('/');
     let resp = http
         .post(format!("{base}/api/accounts/deviceauth/usercode"))

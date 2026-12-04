@@ -821,8 +821,7 @@ mod tests {
             assert!(spend(&s).is_none(), "{s}");
         }
 
-        let unlimited =
-            spend(&json!({"enabled": true, "used": usd(2500), "limit": null})).unwrap();
+        let unlimited = spend(&json!({"enabled": true, "used": usd(2500), "limit": null})).unwrap();
         assert_eq!(unlimited.used_fraction, None);
         assert_eq!(unlimited.status, LimitStatus::Ok);
 

@@ -16,23 +16,23 @@ pub type Result<T, E = McpError> = std::result::Result<T, E>;
 #[non_exhaustive]
 pub enum McpError {
     /// Underlying LLM / HTTP client / SSE transport error.
-    #[error(transparent)]
+    #[error("{0}")]
     Llm(#[from] LlmError),
 
     /// Execution context cancellation or deadline exceeded.
-    #[error(transparent)]
+    #[error("{0}")]
     Ctx(#[from] CtxError),
 
     /// JSON-RPC 2.0 / MCP error object returned by the server.
-    #[error(transparent)]
+    #[error("{0}")]
     Rpc(#[from] RpcError),
 
     /// I/O error from stdio pipes or streams.
-    #[error(transparent)]
+    #[error("{0}")]
     Io(#[from] std::io::Error),
 
     /// JSON encoding or decoding error.
-    #[error(transparent)]
+    #[error("{0}")]
     Json(#[from] serde_json::Error),
 
     /// Streamable HTTP configuration, header, or stream framing error.
@@ -64,7 +64,7 @@ pub enum McpError {
     Message(String),
 
     /// Error returned by a host seam (`Handler`, `RichHandler`, `InputHandler`, `HeaderProvider`, `Closer`).
-    #[error(transparent)]
+    #[error("{0}")]
     External(#[from] Box<dyn StdError + Send + Sync + 'static>),
 }
 

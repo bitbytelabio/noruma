@@ -434,7 +434,7 @@ mod tests {
         (Arc::clone(&cache), NotificationRouter::new(cache))
     }
 
-    fn sub_meta(id: Value) -> Value {
+    fn sub_meta(id: &Value) -> Value {
         json!({ meta_key::SUBSCRIPTION_ID: id })
     }
 
@@ -584,7 +584,7 @@ mod tests {
         let (mut ack, _ev) = r.register_subscription(RequestId::Int(5));
         r.dispatch_notification(
             "notifications/subscriptions/acknowledged",
-            json!({"_meta": sub_meta(json!(5)), "notifications":{"toolsListChanged":true}}),
+            json!({"_meta": sub_meta(&json!(5)), "notifications":{"toolsListChanged":true}}),
         );
         let f = ack.try_recv().unwrap().unwrap();
         assert_eq!(f.tools_list_changed, Some(true));
@@ -592,7 +592,7 @@ mod tests {
         let (mut ack, _ev) = r.register_subscription(RequestId::Int(6));
         r.dispatch_notification(
             "notifications/subscriptions/acknowledged",
-            json!({"_meta": sub_meta(json!(6))}),
+            json!({"_meta": sub_meta(&json!(6))}),
         );
         assert_eq!(
             ack.try_recv().unwrap().unwrap(),
@@ -611,7 +611,7 @@ mod tests {
     fn tagged_events_to_variants() {
         let (_cache, r) = router();
         let (_ack, mut ev) = r.register_subscription(RequestId::Str("s".into()));
-        let meta = sub_meta(json!("s"));
+        let meta = sub_meta(&json!("s"));
         r.dispatch_notification(
             "notifications/resources/updated",
             json!({"uri":"file:///x","_meta": meta}),
@@ -658,7 +658,7 @@ mod tests {
         let (_ack, mut ev) = r.register_subscription(RequestId::Int(5));
         r.dispatch_notification(
             "notifications/tasks",
-            json!({"taskId":"t1","_meta": sub_meta(json!(5))}),
+            json!({"taskId":"t1","_meta": sub_meta(&json!(5))}),
         );
         assert_eq!(watcher.try_recv().unwrap().task_id, "t1");
         assert!(matches!(
@@ -702,7 +702,7 @@ mod tests {
         let (mut ack, mut ev) = r.register_subscription(RequestId::Int(8));
         r.dispatch_notification(
             "notifications/subscriptions/acknowledged",
-            json!({"_meta": sub_meta(json!(8))}),
+            json!({"_meta": sub_meta(&json!(8))}),
         );
         assert!(ack.try_recv().unwrap().is_ok());
         r.fail_subscription(&RequestId::Int(8), McpError::message("late"));
@@ -712,16 +712,16 @@ mod tests {
     #[test]
     fn extract_subscription_id_forms() {
         assert_eq!(
-            extract_subscription_id(&json!({"_meta": sub_meta(json!(3))})),
+            extract_subscription_id(&json!({"_meta": sub_meta(&json!(3))})),
             Some(RequestId::Int(3))
         );
         assert_eq!(
-            extract_subscription_id(&json!({"_meta": sub_meta(json!("s"))})),
+            extract_subscription_id(&json!({"_meta": sub_meta(&json!("s"))})),
             Some(RequestId::Str("s".into()))
         );
         assert_eq!(extract_subscription_id(&json!({})), None);
         assert_eq!(
-            extract_subscription_id(&json!({"_meta": sub_meta(json!(true))})),
+            extract_subscription_id(&json!({"_meta": sub_meta(&json!(true))})),
             None
         );
     }

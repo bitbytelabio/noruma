@@ -1,6 +1,7 @@
 //! Axum HTTP router, auth, CORS, and inference dispatch for the auth gateway.
 
 use std::collections::HashSet;
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,16 +15,15 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use futures::StreamExt as _;
 use http::header::{CACHE_CONTROL, CONNECTION, CONTENT_TYPE};
-use noruma_auth::Pool;
 use noruma_auth::store::now_ms;
-use noruma_llm::FORMAT_OPENAI_CODEX;
-use noruma_llm::context::{CancelFn, Ctx};
+use noruma_auth::{AuthProvider, Pool};
+use noruma_llm::{Ctx, ProviderFormat};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::clients::{ClientScope, ClientTable};
 use crate::codec::{self, ParsedRequest, anthropic, chat, responses};
-use crate::error::classify_error;
+use crate::error::{Result, classify_auth_error, classify_error};
 use crate::models::{ModelCatalog, ModelListRow};
 use crate::session::resolve_session_key;
 use crate::token::constant_time_eq;
@@ -45,7 +45,7 @@ pub struct GatewayState {
 }
 
 impl GatewayState {
-    async fn enabled_providers(&self) -> HashSet<String> {
+    async fn enabled_providers(&self) -> HashSet<AuthProvider> {
         self.pool
             .accounts(None)
             .await
@@ -64,10 +64,17 @@ enum AuthIdentity {
 }
 
 impl AuthIdentity {
-    fn client(&self) -> Option<&Arc<ClientScope>> {
+    fn client(&self) -> Option<&ClientScope> {
         match self {
             AuthIdentity::Unscoped => None,
-            AuthIdentity::Scoped(c) => Some(c),
+            AuthIdentity::Scoped(c) => Some(c.as_ref()),
+        }
+    }
+
+    fn client_arc(&self) -> Option<Arc<ClientScope>> {
+        match self {
+            AuthIdentity::Unscoped => None,
+            AuthIdentity::Scoped(c) => Some(Arc::clone(c)),
         }
     }
 }
@@ -80,7 +87,7 @@ enum WireFormat {
 }
 
 impl WireFormat {
-    fn parse(self, body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String> {
+    fn parse(self, body: &Value, headers: &HeaderMap) -> Result<ParsedRequest> {
         match self {
             WireFormat::Anthropic => anthropic::parse(body, headers),
             WireFormat::Responses => responses::parse(body, headers),
@@ -151,8 +158,8 @@ fn apply_cors_headers(headers: &mut HeaderMap) {
     }
 }
 
-fn json_response(status: StatusCode, body: Value) -> Response {
-    let text = serde_json::to_string(&body).unwrap_or_else(|_| "null".to_owned());
+fn json_response(status: StatusCode, body: &Value) -> Response {
+    let text = serde_json::to_string(body).unwrap_or_else(|_| "null".to_owned());
     (
         status,
         [
@@ -190,7 +197,10 @@ fn extract_bearer_or_api_key(headers: &HeaderMap) -> Option<String> {
 }
 
 fn unauthorized_response() -> Response {
-    json_response(StatusCode::UNAUTHORIZED, json!({ "error": "unauthorized" }))
+    json_response(
+        StatusCode::UNAUTHORIZED,
+        &json!({ "error": "unauthorized" }),
+    )
 }
 
 fn authenticate(state: &GatewayState, headers: &HeaderMap) -> Option<AuthIdentity> {
@@ -237,7 +247,7 @@ fn peer_from_headers(state: &GatewayState, headers: &HeaderMap) -> String {
 async fn handle_healthz(State(state): State<Arc<GatewayState>>) -> Response {
     json_response(
         StatusCode::OK,
-        json!({ "ok": true, "version": state.version }),
+        &json!({ "ok": true, "version": state.version }),
     )
 }
 
@@ -247,10 +257,12 @@ async fn handle_models(State(state): State<Arc<GatewayState>>, headers: HeaderMa
     };
     let enabled = state.enabled_providers().await;
     let models = state.catalog.list_served(&enabled, |prov, id| {
-        identity.client().is_none_or(|c| c.allows(prov, id))
+        identity
+            .client()
+            .is_none_or(|c| c.allows(prov.as_str(), id))
     });
     let data: Vec<ModelListRow> = models.iter().map(ModelListRow::from).collect();
-    json_response(StatusCode::OK, json!({ "object": "list", "data": data }))
+    json_response(StatusCode::OK, &json!({ "object": "list", "data": data }))
 }
 
 async fn handle_usage(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {
@@ -260,14 +272,17 @@ async fn handle_usage(State(state): State<Arc<GatewayState>>, headers: HeaderMap
     if identity.client().is_some() {
         return json_response(
             StatusCode::FORBIDDEN,
-            json!({ "error": GATEWAY_WIDE_FORBIDDEN }),
+            &json!({ "error": GATEWAY_WIDE_FORBIDDEN }),
         );
     }
 
     let rows = match state.pool.usage(None, false).await {
         Ok(rows) => rows,
         Err(err) => {
-            return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": err }));
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err.to_string() }),
+            );
         }
     };
 
@@ -294,7 +309,7 @@ async fn handle_usage(State(state): State<Arc<GatewayState>>, headers: HeaderMap
 
     json_response(
         StatusCode::OK,
-        json!({
+        &json!({
             "generatedAt": now_ms(),
             "reports": reports,
         }),
@@ -311,14 +326,17 @@ async fn handle_credentials_check(
     if identity.client().is_some() {
         return json_response(
             StatusCode::FORBIDDEN,
-            json!({ "error": GATEWAY_WIDE_FORBIDDEN }),
+            &json!({ "error": GATEWAY_WIDE_FORBIDDEN }),
         );
     }
 
     let rows = match state.pool.check(false).await {
         Ok(rows) => rows,
         Err(err) => {
-            return json_response(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": err }));
+            return json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({ "error": err.to_string() }),
+            );
         }
     };
 
@@ -344,7 +362,7 @@ async fn handle_credentials_check(
 
     json_response(
         StatusCode::OK,
-        json!({
+        &json!({
             "generatedAt": now_ms(),
             "credentials": credentials,
         }),
@@ -381,32 +399,8 @@ async fn handle_fallback(State(state): State<Arc<GatewayState>>, req: Request) -
     }
     json_response(
         StatusCode::NOT_FOUND,
-        json!({ "error": format!("No route: {} {}", req.method(), req.uri().path()) }),
+        &json!({ "error": format!("No route: {} {}", req.method(), req.uri().path()) }),
     )
-}
-
-struct HandlerCancelGuard {
-    cancel: Option<CancelFn>,
-}
-
-impl HandlerCancelGuard {
-    fn new(cancel: CancelFn) -> Self {
-        HandlerCancelGuard {
-            cancel: Some(cancel),
-        }
-    }
-
-    fn take(&mut self) -> Option<CancelFn> {
-        self.cancel.take()
-    }
-}
-
-impl Drop for HandlerCancelGuard {
-    fn drop(&mut self) {
-        if let Some(c) = self.cancel.take() {
-            c.cancel();
-        }
-    }
 }
 
 async fn dispatch_chat(
@@ -455,12 +449,14 @@ async fn dispatch_chat(
 
     let mut parsed = match wire.parse(&body_val, &headers) {
         Ok(p) => p,
-        Err(msg) => return wire.error(400, "invalid_request_error", &msg),
+        Err(err) => return wire.error(400, "invalid_request_error", &err.to_string()),
     };
 
     let enabled = state.enabled_providers().await;
     let Some(resolved) = state.catalog.resolve(&parsed.model, &enabled, |prov, id| {
-        identity.client().is_none_or(|c| c.allows(prov, id))
+        identity
+            .client()
+            .is_none_or(|c| c.allows(prov.as_str(), id))
     }) else {
         return wire.error(
             404,
@@ -474,19 +470,19 @@ async fn dispatch_chat(
         &headers,
         &parsed.model,
         &parsed.req,
-        identity.client().map(|c| c.session_prefix()),
+        identity.client().map(ClientScope::session_prefix),
     );
-    parsed.req.session_id = session_key;
+    parsed.req.session_id = Some(session_key);
 
     if identity.client().is_none() {
         parsed.req.extra_headers = codec::capture_passthrough_headers(&headers);
     } else {
         // Prevent scoped client tokens from spoofing Anthropic OAuth account/device metadata.
-        parsed.req.metadata_user_id.clear();
+        parsed.req.metadata_user_id = None;
     }
 
     let format = resolved.format();
-    if format == FORMAT_OPENAI_CODEX {
+    if format == ProviderFormat::OpenAiCodex {
         parsed.req.temperature = None;
         parsed.req.top_p = None;
         parsed.req.top_k = None;
@@ -496,7 +492,7 @@ async fn dispatch_chat(
     let provider = match state.pool.provider(format, &resolved.id) {
         Ok(p) => p,
         Err(err) => {
-            let c = classify_error(&err);
+            let c = classify_auth_error(&err);
             return wire.error(c.status, c.error_type, &c.message);
         }
     };
@@ -506,7 +502,7 @@ async fn dispatch_chat(
     tracing::info!(
         request_id = %request_id,
         peer = %peer,
-        client = identity.client().map(|c| c.name.as_str()).unwrap_or("gateway"),
+        client = identity.client().map_or("gateway", |c| c.name.as_str()),
         requested_model = %parsed.model,
         provider = %resolved.provider,
         resolved_model = %resolved.id,
@@ -515,7 +511,7 @@ async fn dispatch_chat(
     );
 
     let (ctx, cancel) = Ctx::background().with_cancel();
-    let mut cancel_guard = HandlerCancelGuard::new(cancel);
+    let cancel_guard = DropGuard::new(cancel, |c| c.cancel());
 
     if !parsed.stream {
         match provider.complete(&ctx, parsed.req).await {
@@ -523,7 +519,7 @@ async fn dispatch_chat(
                 // Keep client Arc alive until completion finished above.
                 let _ = &identity;
                 let payload = wire.encode_response(&comp, &parsed.model);
-                let mut resp = json_response(StatusCode::OK, payload);
+                let mut resp = json_response(StatusCode::OK, &payload);
                 apply_attribution_headers(resp.headers_mut(), &request_id, &resolved.id);
                 resp
             }
@@ -535,6 +531,7 @@ async fn dispatch_chat(
     } else {
         const MAX_PRE_STREAM_ROTATIONS: usize = 3;
         let mut attempt = 0usize;
+        let empty_headers = HeaderMap::new();
         let (first_event, stream) = loop {
             let mut stream = provider.stream(&ctx, parsed.req.clone());
             // Wait for the first stream event before committing HTTP 200 + SSE headers so
@@ -544,18 +541,26 @@ async fn dispatch_chat(
                 Some(Ok(ev)) => break (Some(ev), stream),
                 Some(Err(err)) => {
                     let c = classify_error(&err);
-                    if attempt < MAX_PRE_STREAM_ROTATIONS
+                    // Only rotate at the gateway layer when the error was NOT already handled by
+                    // `noruma-llm`'s HTTP establishment rotation loop (e.g. post-200 initial SSE
+                    // `event: error` / `response.failed` before the first content event, or 529).
+                    let already_rotated_upstream = err
+                        .as_http_status()
+                        .is_some_and(|h| matches!(h.status, 401 | 402 | 403 | 429));
+                    let err_headers = err.as_http_status().map_or(&empty_headers, |h| &h.headers);
+                    if !already_rotated_upstream
+                        && attempt < MAX_PRE_STREAM_ROTATIONS
                         && matches!(c.status, 401 | 402 | 403 | 429 | 529)
                         && state
                             .pool
                             .rotate(
-                                &resolved.provider,
-                                &parsed.req.session_id,
+                                resolved.provider,
+                                parsed.req.session_id.as_deref().unwrap_or_default(),
                                 &resolved.id,
                                 "",
                                 Some(c.status),
                                 &c.message,
-                                &HeaderMap::new(),
+                                err_headers,
                             )
                             .await
                             .is_some()
@@ -569,10 +574,8 @@ async fn dispatch_chat(
             }
         };
 
-        let cancel_for_body = cancel_guard
-            .take()
-            .expect("cancel guard armed until handoff");
-        let client_hold = identity.client().cloned();
+        let cancel_for_body = DropGuard::dismiss(cancel_guard);
+        let client_hold = identity.client_arc();
         let body: Body = match wire {
             WireFormat::Anthropic => anthropic::encode_stream(
                 first_event,
@@ -724,7 +727,7 @@ mod tests {
 
     #[tokio::test]
     async fn json_response_headers() {
-        let resp = json_response(StatusCode::FORBIDDEN, json!({"error": "x"}));
+        let resp = json_response(StatusCode::FORBIDDEN, &json!({"error": "x"}));
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         assert_eq!(
             resp.headers().get(CONTENT_TYPE).unwrap(),

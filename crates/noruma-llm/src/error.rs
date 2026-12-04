@@ -46,15 +46,15 @@ pub struct UrlError {
 #[non_exhaustive]
 pub enum LlmError {
     /// Execution context was cancelled or exceeded its deadline.
-    #[error(transparent)]
+    #[error("{0}")]
     Ctx(#[from] CtxError),
 
     /// Upstream server returned a non-2xx HTTP status.
-    #[error(transparent)]
+    #[error("{0}")]
     HttpStatus(#[from] Box<HttpStatusError>),
 
     /// Transport failure attributed to a specific HTTP operation and redacted URL.
-    #[error(transparent)]
+    #[error("{0}")]
     Url(#[from] Box<UrlError>),
 
     /// Invalid HTTP method string.
@@ -66,9 +66,7 @@ pub enum LlmError {
     InvalidUrl(#[from] url::ParseError),
 
     /// Unknown wire protocol format.
-    #[error(
-        "llm: unknown format {0:?} (use anthropic, openai, openai-responses, or openai-codex)"
-    )]
+    #[error("llm: unknown format {0:?} (use anthropic, openai, openai-responses, or openai-codex)")]
     UnknownFormat(String),
 
     /// Proxy URL could not be parsed or constructed.
@@ -120,7 +118,7 @@ pub enum LlmError {
     Message(String),
 
     /// Error returned by an external host seam (`RoundTripper` / `CredentialResolver`).
-    #[error(transparent)]
+    #[error("{0}")]
     External(#[from] Box<dyn StdError + Send + Sync + 'static>),
 }
 
@@ -202,7 +200,66 @@ pub fn find_in_source_chain<'a, T: StdError + 'static>(
         if let Some(t) = e.downcast_ref::<T>() {
             return Some(t);
         }
+        if let Some(boxed) = e.downcast_ref::<Box<T>>() {
+            return Some(boxed.as_ref());
+        }
         cur = e.source();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct CustomHostErr(u16);
+
+    impl std::fmt::Display for CustomHostErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "host {}", self.0)
+        }
+    }
+
+    impl StdError for CustomHostErr {}
+
+    #[test]
+    fn source_chain_preserves_wrapped_error_types() {
+        let ext = LlmError::external(CustomHostErr(529));
+        assert_eq!(
+            find_in_source_chain::<CustomHostErr>(&ext).map(|e| e.0),
+            Some(529)
+        );
+
+        let ctx = LlmError::Ctx(CtxError::Canceled);
+        assert_eq!(
+            find_in_source_chain::<CtxError>(&ctx).copied(),
+            Some(CtxError::Canceled)
+        );
+
+        let http = LlmError::HttpStatus(Box::new(HttpStatusError {
+            status: 429,
+            body: String::new(),
+            headers: HeaderMap::new(),
+            message: "rate limited".into(),
+        }));
+        assert_eq!(
+            find_in_source_chain::<HttpStatusError>(&http).map(|e| e.status),
+            Some(429)
+        );
+
+        let url = LlmError::Url(Box::new(UrlError {
+            op: "Post".into(),
+            url: "http://example.test".into(),
+            source: Box::new(LlmError::Ctx(CtxError::DeadlineExceeded)),
+        }));
+        assert_eq!(
+            find_in_source_chain::<UrlError>(&url).map(|e| e.op.as_str()),
+            Some("Post")
+        );
+        assert_eq!(
+            find_in_source_chain::<CtxError>(&url).copied(),
+            Some(CtxError::DeadlineExceeded)
+        );
+    }
 }

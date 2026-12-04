@@ -6,15 +6,15 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use noruma_auth::oauth::LoginMode;
-use noruma_auth::store::{PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX, now_ms};
+use noruma_auth::store::now_ms;
 use noruma_auth::usage::LimitUnit;
-use noruma_auth::{DatabaseConfig, DbBackend, Pool, PoolOptions};
+use noruma_auth::{AuthProvider, DatabaseConfig, DbBackend, LoginMode, Pool, PoolOptions};
 use noruma_llm::noruma_home;
 use serde_json::json;
 
 use crate::clients::ClientTable;
 use crate::config::GatewayConfig;
+use crate::error::{GatewayError, Result};
 use crate::models::ModelCatalog;
 use crate::server::{GatewayState, build_router};
 use crate::token;
@@ -121,11 +121,17 @@ pub enum ProviderArg {
 }
 
 impl ProviderArg {
-    fn as_str(self) -> &'static str {
+    const fn to_provider(self) -> AuthProvider {
         match self {
-            ProviderArg::Anthropic => PROVIDER_ANTHROPIC,
-            ProviderArg::OpenaiCodex => PROVIDER_OPENAI_CODEX,
+            ProviderArg::Anthropic => AuthProvider::Anthropic,
+            ProviderArg::OpenaiCodex => AuthProvider::OpenAiCodex,
         }
+    }
+}
+
+impl From<ProviderArg> for AuthProvider {
+    fn from(arg: ProviderArg) -> Self {
+        arg.to_provider()
     }
 }
 
@@ -226,7 +232,7 @@ pub async fn run(cli: Cli) -> ExitCode {
     }
 }
 
-async fn open_context(db_args: &DbArgs) -> Result<(PathBuf, GatewayConfig, Pool), String> {
+async fn open_context(db_args: &DbArgs) -> Result<(PathBuf, GatewayConfig, Pool)> {
     let home = noruma_home();
     let cfg = GatewayConfig::load(&home)?;
     let db_cfg = cfg.resolve_database(&db_args.to_overlay())?;
@@ -234,7 +240,7 @@ async fn open_context(db_args: &DbArgs) -> Result<(PathBuf, GatewayConfig, Pool)
     Ok((home, cfg, pool))
 }
 
-async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
+async fn run_inner(cli: Cli) -> Result<ExitCode> {
     let db_args = cli.db;
     match cli.command {
         Command::Clients(args) => {
@@ -260,8 +266,11 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Login(args) => {
-            if args.device && matches!(args.provider, ProviderArg::Anthropic) {
-                return Err("--device is only supported for openai-codex".to_owned());
+            let provider = args.provider.to_provider();
+            if args.device && provider == AuthProvider::Anthropic {
+                return Err(GatewayError::cli(
+                    "--device is only supported for openai-codex",
+                ));
             }
             let (_, _, pool) = open_context(&db_args).await?;
             let mode = if args.device {
@@ -269,7 +278,7 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
             } else {
                 LoginMode::Browser
             };
-            let account = pool.login(args.provider.as_str(), mode).await?;
+            let account = pool.login(provider, mode).await?;
             println!(
                 "Logged in: provider={} id={} identity={}",
                 account.provider, account.id, account.identity_key
@@ -277,29 +286,23 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Logout(args) => {
+            let provider = args.provider.to_provider();
             let (_, _, pool) = open_context(&db_args).await?;
-            let removed = pool
-                .remove(Some(args.provider.as_str()), &args.target)
-                .await?;
+            let removed = pool.remove(Some(provider), &args.target).await?;
             if removed {
-                println!(
-                    "Removed {} credential {}",
-                    args.provider.as_str(),
-                    args.target
-                );
+                println!("Removed {provider} credential {}", args.target);
                 Ok(ExitCode::SUCCESS)
             } else {
-                Err(format!(
-                    "no {} credential matching {:?}",
-                    args.provider.as_str(),
+                Err(GatewayError::cli(format!(
+                    "no {provider} credential matching {:?}",
                     args.target
-                ))
+                )))
             }
         }
         Command::Accounts(args) => {
             let (_, _, pool) = open_context(&db_args).await?;
             let accounts = pool
-                .accounts(args.provider.map(ProviderArg::as_str))
+                .accounts(args.provider.map(ProviderArg::to_provider))
                 .await?;
             if args.json {
                 println!(
@@ -333,7 +336,7 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
         Command::Usage(args) => {
             let (_, _, pool) = open_context(&db_args).await?;
             let rows = pool
-                .usage(args.provider.map(ProviderArg::as_str), args.refresh)
+                .usage(args.provider.map(ProviderArg::to_provider), args.refresh)
                 .await?;
             if args.json {
                 let payload: Vec<_> = rows
@@ -473,13 +476,13 @@ async fn run_inner(cli: Cli) -> Result<ExitCode, String> {
 async fn import_omp_with_fallback(
     pool: &Pool,
     explicit: Option<&Path>,
-) -> Result<(PathBuf, usize), String> {
+) -> Result<(PathBuf, usize)> {
     if let Some(p) = explicit {
         let count = pool.import_omp(p).await?;
         return Ok((p.to_path_buf(), count));
     }
     let home = dirs::home_dir()
-        .ok_or_else(|| "cannot locate home directory; pass --db <PATH>".to_owned())?;
+        .ok_or_else(|| GatewayError::cli("cannot locate home directory; pass --db <PATH>"))?;
     let candidates = [
         home.join(".omp").join("agent").join("agent.db"),
         home.join(".omp").join("agent").join("models.db"),
@@ -491,22 +494,21 @@ async fn import_omp_with_fallback(
         }
         match pool.import_omp(&path).await {
             Ok(count) => return Ok((path, count)),
-            Err(err) => last_err = err,
+            Err(err) => last_err = err.to_string(),
         }
     }
     if last_err.is_empty() {
-        Err(
-            "could not find ~/.omp/agent/agent.db or ~/.omp/agent/models.db; pass --db <PATH>"
-                .to_owned(),
-        )
-    } else {
-        Err(format!(
-            "{last_err} (pass --db <PATH> to specify another database)"
+        Err(GatewayError::cli(
+            "could not find ~/.omp/agent/agent.db or ~/.omp/agent/models.db; pass --db <PATH>",
         ))
+    } else {
+        Err(GatewayError::cli(format!(
+            "{last_err} (pass --db <PATH> to specify another database)"
+        )))
     }
 }
 
-async fn serve(args: ServeArgs, db_args: &DbArgs) -> Result<ExitCode, String> {
+async fn serve(args: ServeArgs, db_args: &DbArgs) -> Result<ExitCode> {
     let (home, cfg, pool) = open_context(db_args).await?;
     let catalog = ModelCatalog::from_config(&cfg);
 
@@ -555,10 +557,10 @@ async fn serve(args: ServeArgs, db_args: &DbArgs) -> Result<ExitCode, String> {
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&args.bind)
         .await
-        .map_err(|e| format!("bind {}: {e}", args.bind))?;
+        .map_err(|e| GatewayError::io(format!("bind {}", args.bind), e))?;
     let local_addr = listener
         .local_addr()
-        .map_err(|e| format!("local_addr: {e}"))?;
+        .map_err(|e| GatewayError::io("local_addr", e))?;
 
     tracing::info!(addr = %local_addr, no_auth = args.no_auth, "noruma-auth-gateway listening");
     eprintln!("noruma-auth-gateway listening on http://{local_addr}");
@@ -566,7 +568,7 @@ async fn serve(args: ServeArgs, db_args: &DbArgs) -> Result<ExitCode, String> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
-        .map_err(|e| format!("server error: {e}"))?;
+        .map_err(|e| GatewayError::io("server error", e))?;
 
     Ok(ExitCode::SUCCESS)
 }
@@ -604,7 +606,7 @@ mod tests {
 
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+    fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("noruma-auth-gateway").chain(args.iter().copied()))
     }
 
@@ -678,8 +680,19 @@ mod tests {
         assert_eq!(err_kind(&["login", "foo"]), ErrorKind::InvalidValue);
         assert_eq!(err_kind(&["login"]), ErrorKind::MissingRequiredArgument);
 
-        assert_eq!(ProviderArg::Anthropic.as_str(), PROVIDER_ANTHROPIC);
-        assert_eq!(ProviderArg::OpenaiCodex.as_str(), PROVIDER_OPENAI_CODEX);
+        assert_eq!(
+            ProviderArg::Anthropic.to_provider(),
+            AuthProvider::Anthropic
+        );
+        assert_eq!(
+            ProviderArg::OpenaiCodex.to_provider(),
+            AuthProvider::OpenAiCodex
+        );
+        assert_eq!(ProviderArg::Anthropic.to_provider().as_str(), "anthropic");
+        assert_eq!(
+            ProviderArg::OpenaiCodex.to_provider().as_str(),
+            "openai-codex"
+        );
     }
 
     #[test]

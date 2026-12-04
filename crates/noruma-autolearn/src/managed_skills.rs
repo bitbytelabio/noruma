@@ -15,6 +15,8 @@ use noruma_memory::redact_memory_secrets;
 use regex::Regex;
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::error::{AutoLearnError, Result};
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum allowed byte size of a generated managed `SKILL.md` file.
@@ -25,23 +27,21 @@ static SKILL_NAME_RE: LazyLock<Regex> =
 
 /// Normalizes (`trim` + ASCII lowercase) and validates a managed skill name against
 /// `^[a-z0-9][a-z0-9-]{0,63}$`.
-pub fn normalize_skill_name(raw: &str) -> Result<String, String> {
+pub fn normalize_skill_name(raw: &str) -> Result<String> {
     let norm = raw.trim().to_ascii_lowercase();
     if !SKILL_NAME_RE.is_match(&norm) {
-        return Err(format!(
-            "Invalid skill name {raw:?}: must match ^[a-z0-9][a-z0-9-]{{0,63}}$ (kebab-case)."
-        ));
+        return Err(AutoLearnError::InvalidSkillName(raw.to_owned()));
     }
     Ok(norm)
 }
 
 /// Sanitizes a one-line managed skill description, stripping control characters, newlines, and
 /// leading/trailing whitespace.
-pub fn sanitize_managed_description(name: &str, raw: &str) -> Result<String, String> {
+pub fn sanitize_managed_description(name: &str, raw: &str) -> Result<String> {
     let cleaned: String = raw
         .chars()
         .map(|c| {
-            if c == '\r' || c == '\n' || c == '\t' {
+            if matches!(c, '\r' | '\n' | '\t') {
                 ' '
             } else {
                 c
@@ -51,14 +51,15 @@ pub fn sanitize_managed_description(name: &str, raw: &str) -> Result<String, Str
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
-        return Err(format!(
-            "Managed skill \"{name}\" needs a non-empty description."
-        ));
+        return Err(AutoLearnError::EmptyDescription {
+            name: name.to_owned(),
+        });
     }
     Ok(collapsed)
 }
 
 /// Generates safe YAML frontmatter strictly from normalized `name` and sanitized `description`.
+#[must_use]
 pub fn to_skill_frontmatter(name: &str, description: &str) -> String {
     let escaped_desc = serde_json::to_string(description).unwrap_or_else(|_| "\"\"".to_owned());
     format!("---\nname: {name}\ndescription: {escaped_desc}\n---\n\n")
@@ -66,17 +67,15 @@ pub fn to_skill_frontmatter(name: &str, description: &str) -> String {
 
 /// Renders the final managed `SKILL.md` document (redacting recognizable secrets) and enforces
 /// the 64,000-byte limit.
-pub fn render_managed_skill_file(
-    name: &str,
-    description: &str,
-    body: &str,
-) -> Result<String, String> {
+pub fn render_managed_skill_file(name: &str, description: &str, body: &str) -> Result<String> {
     let redacted_desc = redact_memory_secrets(description);
     let clean_desc = sanitize_managed_description(name, &redacted_desc)?;
     let redacted_body = redact_memory_secrets(body);
     let trimmed_body = redacted_body.trim();
     if trimmed_body.is_empty() {
-        return Err(format!("Managed skill \"{name}\" needs a non-empty body."));
+        return Err(AutoLearnError::EmptyBody {
+            name: name.to_owned(),
+        });
     }
     let mut rendered = to_skill_frontmatter(name, &clean_desc);
     rendered.push_str(trimmed_body);
@@ -84,9 +83,10 @@ pub fn render_managed_skill_file(
 
     let bytes = rendered.len();
     if bytes > MAX_MANAGED_SKILL_BYTES {
-        return Err(format!(
-            "Managed skill is {bytes} bytes; the limit is {MAX_MANAGED_SKILL_BYTES}."
-        ));
+        return Err(AutoLearnError::SkillTooLarge {
+            bytes,
+            limit: MAX_MANAGED_SKILL_BYTES,
+        });
     }
     Ok(rendered)
 }
@@ -99,6 +99,7 @@ pub struct ManagedSkillStore {
 }
 
 impl ManagedSkillStore {
+    #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
@@ -106,6 +107,7 @@ impl ManagedSkillStore {
         }
     }
 
+    #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -118,22 +120,23 @@ impl ManagedSkillStore {
         )
     }
 
-    fn validate_root(&self) -> Result<(), String> {
+    fn validate_root(&self) -> Result<()> {
         if self.root.as_os_str().is_empty() {
-            return Err("managed skills root path is empty".to_owned());
+            return Err(AutoLearnError::EmptyRoot);
         }
         if let Ok(meta) = fs::symlink_metadata(&self.root) {
             if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "refusing to write managed skills through symlink root {}",
-                    self.root.display()
-                ));
+                return Err(AutoLearnError::Symlink {
+                    action: "write managed skills through",
+                    label: "root",
+                    path: self.root.clone(),
+                });
             }
             if !meta.is_dir() {
-                return Err(format!(
-                    "managed skills root {} is not a directory",
-                    self.root.display()
-                ));
+                return Err(AutoLearnError::NotADirectory {
+                    label: "managed skills root",
+                    path: self.root.clone(),
+                });
             }
         }
         Ok(())
@@ -145,25 +148,21 @@ impl ManagedSkillStore {
         (dir, file)
     }
 
-    fn ensure_not_symlink(path: &Path, label: &str) -> Result<(), String> {
+    fn ensure_not_symlink(path: &Path, label: &'static str) -> Result<()> {
         if let Ok(meta) = fs::symlink_metadata(path)
             && meta.file_type().is_symlink()
         {
-            return Err(format!(
-                "refusing to touch symlinked {label} at {}",
-                path.display()
-            ));
+            return Err(AutoLearnError::Symlink {
+                action: "touch",
+                label,
+                path: path.to_path_buf(),
+            });
         }
         Ok(())
     }
 
     /// Creates a new managed skill using exclusive open (`create_new`, equivalent to `wx`).
-    pub async fn create(
-        &self,
-        raw_name: &str,
-        description: &str,
-        body: &str,
-    ) -> Result<String, String> {
+    pub async fn create(&self, raw_name: &str, description: &str, body: &str) -> Result<String> {
         let name = normalize_skill_name(raw_name)?;
         let content = render_managed_skill_file(&name, description, body)?;
         let mutex = self.lock_for(&name);
@@ -171,19 +170,19 @@ impl ManagedSkillStore {
 
         self.validate_root()?;
         fs::create_dir_all(&self.root)
-            .map_err(|e| format!("create managed-skills root {}: {e}", self.root.display()))?;
+            .map_err(|e| AutoLearnError::path_io("create managed-skills root", &self.root, e))?;
         self.validate_root()?;
 
         let (dir, file) = self.skill_paths(&name);
         Self::ensure_not_symlink(&dir, "managed skill directory")?;
         if dir.exists() && !dir.is_dir() {
-            return Err(format!(
-                "managed skill path {} is not a directory",
-                dir.display()
-            ));
+            return Err(AutoLearnError::NotADirectory {
+                label: "managed skill path",
+                path: dir,
+            });
         }
         fs::create_dir_all(&dir)
-            .map_err(|e| format!("create managed skill dir {}: {e}", dir.display()))?;
+            .map_err(|e| AutoLearnError::path_io("create managed skill dir", &dir, e))?;
         Self::ensure_not_symlink(&dir, "managed skill directory")?;
         Self::ensure_not_symlink(&file, "managed skill file")?;
 
@@ -193,61 +192,56 @@ impl ManagedSkillStore {
             .open(&file)
             .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::AlreadyExists {
-                    format!(
-                        "Managed skill \"{name}\" already exists; use action \"update\" instead."
-                    )
+                    AutoLearnError::SkillAlreadyExists { name: name.clone() }
                 } else {
-                    format!("create {}: {e}", file.display())
+                    AutoLearnError::path_io("create", &file, e)
                 }
             })?;
         if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
             drop(f);
             let _ = fs::remove_file(&file);
-            return Err(format!("write {}: {e}", file.display()));
+            return Err(AutoLearnError::path_io("write", &file, e));
         }
 
         Ok(name)
     }
 
-    fn verify_updatable_regular_file(file: &Path, name: &str) -> Result<(), String> {
+    fn verify_updatable_regular_file(file: &Path, name: &str) -> Result<()> {
         let meta = fs::symlink_metadata(file).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                format!("Managed skill \"{name}\" does not exist; use action \"create\" instead.")
+                AutoLearnError::SkillNotFound {
+                    name: name.to_owned(),
+                    suggest_create: true,
+                }
             } else {
-                format!("stat {}: {e}", file.display())
+                AutoLearnError::path_io("stat", file, e)
             }
         })?;
         if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to update symlinked managed skill at {}",
-                file.display()
-            ));
+            return Err(AutoLearnError::Symlink {
+                action: "update",
+                label: "managed skill",
+                path: file.to_path_buf(),
+            });
         }
         if !meta.file_type().is_file() {
-            return Err(format!(
-                "refusing to update non-regular managed skill at {}",
-                file.display()
-            ));
+            return Err(AutoLearnError::NotRegularFile {
+                path: file.to_path_buf(),
+            });
         }
         #[cfg(unix)]
         if meta.nlink() > 1 {
-            return Err(format!(
-                "refusing to update multiply hard-linked managed skill at {} (nlink={})",
-                file.display(),
-                meta.nlink()
-            ));
+            return Err(AutoLearnError::HardLinked {
+                path: file.to_path_buf(),
+                nlink: meta.nlink(),
+            });
         }
         Ok(())
     }
 
     /// Overwrites an existing managed skill atomically (temp-file + rename) after verifying it is
     /// a regular, non-symlink, single-link (`nlink <= 1`) file.
-    pub async fn update(
-        &self,
-        raw_name: &str,
-        description: &str,
-        body: &str,
-    ) -> Result<String, String> {
+    pub async fn update(&self, raw_name: &str, description: &str, body: &str) -> Result<String> {
         let name = normalize_skill_name(raw_name)?;
         let content = render_managed_skill_file(&name, description, body)?;
         let mutex = self.lock_for(&name);
@@ -264,11 +258,11 @@ impl ManagedSkillStore {
             .write(true)
             .create_new(true)
             .open(&tmp)
-            .map_err(|e| format!("create temp {}: {e}", tmp.display()))?;
+            .map_err(|e| AutoLearnError::path_io("create temp", &tmp, e))?;
         if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
             drop(f);
             let _ = fs::remove_file(&tmp);
-            return Err(format!("write {}: {e}", tmp.display()));
+            return Err(AutoLearnError::path_io("write", &tmp, e));
         }
         drop(f);
 
@@ -282,18 +276,18 @@ impl ManagedSkillStore {
         }
         if let Err(e) = fs::rename(&tmp, &file) {
             let _ = fs::remove_file(&tmp);
-            return Err(format!(
-                "rename {} -> {}: {e}",
-                tmp.display(),
-                file.display()
-            ));
+            return Err(AutoLearnError::RenameIo {
+                from: tmp,
+                to: file,
+                source: e,
+            });
         }
 
         Ok(name)
     }
 
     /// Deletes an existing managed skill directory (`<root>/<name>`).
-    pub async fn delete(&self, raw_name: &str) -> Result<String, String> {
+    pub async fn delete(&self, raw_name: &str) -> Result<String> {
         let name = normalize_skill_name(raw_name)?;
         let mutex = self.lock_for(&name);
         let _guard = mutex.lock().await;
@@ -302,26 +296,32 @@ impl ManagedSkillStore {
         let (dir, file) = self.skill_paths(&name);
         let meta = fs::symlink_metadata(&dir).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                format!("Managed skill \"{name}\" does not exist.")
+                AutoLearnError::SkillNotFound {
+                    name: name.clone(),
+                    suggest_create: false,
+                }
             } else {
-                format!("stat {}: {e}", dir.display())
+                AutoLearnError::path_io("stat", &dir, e)
             }
         })?;
         if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to delete symlinked managed skill dir {}",
-                dir.display()
-            ));
+            return Err(AutoLearnError::Symlink {
+                action: "delete",
+                label: "managed skill dir",
+                path: dir,
+            });
         }
         Self::ensure_not_symlink(&file, "managed skill file")?;
 
-        fs::remove_dir_all(&dir).map_err(|e| format!("delete {}: {e}", dir.display()))?;
+        fs::remove_dir_all(&dir).map_err(|e| AutoLearnError::path_io("delete", &dir, e))?;
         Ok(name)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn mk_temp(tag: &str) -> PathBuf {
@@ -337,16 +337,35 @@ mod tests {
         let root = mk_temp("crud");
         let store = ManagedSkillStore::new(root.join("managed-skills"));
 
-        // Invalid names
-        assert!(store.create("../escape", "d", "b").await.is_err());
-        assert!(store.create("-bad", "d", "b").await.is_err());
-        assert!(store.create("ok-name", "   \n\t ", "b").await.is_err());
-        assert!(store.create("ok-name", "desc", "   ").await.is_err());
+        // Invalid names / empty description / empty body
+        assert_matches!(
+            store.create("../escape", "d", "b").await,
+            Err(AutoLearnError::InvalidSkillName(_))
+        );
+        assert_matches!(
+            store.create("-bad", "d", "b").await,
+            Err(AutoLearnError::InvalidSkillName(_))
+        );
+        assert_matches!(
+            store.create("ok-name", "   \n\t ", "b").await,
+            Err(AutoLearnError::EmptyDescription { .. })
+        );
+        assert_matches!(
+            store.create("ok-name", "desc", "   ").await,
+            Err(AutoLearnError::EmptyBody { .. })
+        );
 
         // Size cap
         let huge = "x".repeat(MAX_MANAGED_SKILL_BYTES + 10);
         let err = store.create("big-one", "desc", &huge).await.unwrap_err();
-        assert!(err.contains("limit is 64000"));
+        assert_matches!(
+            err,
+            AutoLearnError::SkillTooLarge {
+                limit: MAX_MANAGED_SKILL_BYTES,
+                ..
+            }
+        );
+        assert!(err.to_string().contains("limit is 64000"));
 
         // Create succeeds once, second create fails (wx)
         let n = store
@@ -358,7 +377,10 @@ mod tests {
             .await
             .expect("create");
         assert_eq!(n, "release-flow");
-        assert!(store.create("release-flow", "d", "b").await.is_err());
+        assert_matches!(
+            store.create("release-flow", "d", "b").await,
+            Err(AutoLearnError::SkillAlreadyExists { .. })
+        );
 
         // Update succeeds
         store
@@ -383,13 +405,20 @@ mod tests {
                 .update("release-flow", "d", "b")
                 .await
                 .expect_err("hardlinked update must fail");
-            assert!(err.contains("hard-linked"));
+            assert_matches!(err, AutoLearnError::HardLinked { nlink: 2, .. });
+            assert!(err.to_string().contains("hard-linked"));
             let _ = fs::remove_file(&link_path);
         }
 
         // Delete succeeds once, second delete fails
         store.delete("release-flow").await.expect("delete");
-        assert!(store.delete("release-flow").await.is_err());
+        assert_matches!(
+            store.delete("release-flow").await,
+            Err(AutoLearnError::SkillNotFound {
+                suggest_create: false,
+                ..
+            })
+        );
 
         // Secrets in description and body are redacted on both create and update.
         store

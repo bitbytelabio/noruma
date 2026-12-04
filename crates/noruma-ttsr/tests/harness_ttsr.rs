@@ -4,46 +4,46 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
-use noruma_harness::event::{
-    KIND_RESULT, KIND_TEXT, KIND_TOOL_RESULT, KIND_TOOL_USE, KIND_TTSR, REASON_COMPLETED,
-    TtsrAction,
-};
+use noruma_harness::event::{TerminalReason, TtsrAction};
 use noruma_harness::query::{CallModelFn, call_model_sync_fn, query};
 use noruma_harness::{Event, QueryDeps, QueryInput, Recorder, Terminal};
+use noruma_llm::LlmError;
 use noruma_llm::boundary::BoundaryMeta;
-use noruma_llm::context::{Ctx, Error};
+use noruma_llm::context::Ctx;
 use noruma_llm::provider::Completion;
 use noruma_llm::types::{
-    BLOCK_TOOL_USE, CompletionRequest, ContentBlock, Message, ROLE_ASSISTANT, StreamEvent, Usage,
-    raw_json_or_empty, se, text_block, user_text,
+    CompletionRequest, ContentBlock, Message, Role, StreamEvent, Usage, raw_json_or_empty,
 };
-use noruma_permission::pipeline::mode;
+use noruma_permission::PermissionMode;
 use noruma_tool::registry::Registry;
 use noruma_tool::schema::{Schema, map, s};
 use noruma_tool::tool::{Spec, build, run_fn, text};
 use noruma_ttsr::{ContextMode, InterruptMode, RepeatMode, Rule, Settings, TtsrManager};
 
-fn ev(t: &'static str, body: &str) -> StreamEvent {
-    StreamEvent::text(t, body)
-}
-
 fn stop(reason: &str) -> StreamEvent {
-    StreamEvent {
-        stop_reason: reason.into(),
-        ..StreamEvent::of(se::MESSAGE_DELTA)
+    StreamEvent::MessageDelta {
+        stop_reason: Some(reason.into()),
+        usage: Usage::default(),
     }
 }
 
 fn tool_start(id: &str, name: &str) -> StreamEvent {
-    StreamEvent {
-        tool_id: id.into(),
-        tool_name: name.into(),
-        ..StreamEvent::of(se::TOOL_USE_START)
+    StreamEvent::ToolUseStart {
+        index: 0,
+        id: id.into(),
+        name: name.into(),
     }
 }
 
-fn object_schema() -> Option<Schema> {
-    Some(map([("type", s("object"))]))
+fn tool_input(json: &str) -> StreamEvent {
+    StreamEvent::ToolInputJson {
+        index: 0,
+        partial_json: json.into(),
+    }
+}
+
+fn object_schema() -> Schema {
+    map([("type", s("object"))])
 }
 
 fn recording_model(
@@ -55,7 +55,7 @@ fn recording_model(
     let f: CallModelFn = Arc::new(move |_ctx, req| {
         seen_clone.lock().unwrap().push(req);
         let i = idx.fetch_add(1, Ordering::SeqCst).min(turns.len() - 1);
-        let items: Vec<Result<StreamEvent, Error>> = turns[i].iter().cloned().map(Ok).collect();
+        let items: Vec<Result<StreamEvent, LlmError>> = turns[i].iter().cloned().map(Ok).collect();
         futures::stream::iter(items).boxed()
     });
     (f, seen)
@@ -77,15 +77,15 @@ impl Recorder for SpyRecorder {
 async fn drain(input: QueryInput, deps: QueryDeps) -> Vec<Event> {
     let mut out = Vec::new();
     let mut stream = query(&Ctx::background(), input, deps);
-    while let Some(item) = stream.next().await {
-        out.push(item.unwrap_or_default());
+    while let Some(ev) = stream.next().await {
+        out.push(ev);
     }
     out
 }
 
 fn terminal(evs: &[Event]) -> &Terminal {
     evs.last()
-        .and_then(|e| e.terminal.as_deref())
+        .and_then(Event::as_terminal)
         .expect("terminal event")
 }
 
@@ -103,20 +103,20 @@ async fn mid_stream_text_interrupt_discard_rewinds_and_retries() {
 
     let (model, reqs) = recording_model(vec![
         vec![
-            ev(se::TEXT_DELTA, "Let us reach for "),
-            ev(se::TEXT_DELTA, "Box::leak(s)"),
-            ev(se::TEXT_DELTA, " right now."),
+            StreamEvent::TextDelta("Let us reach for ".into()),
+            StreamEvent::TextDelta("Box::leak(s)".into()),
+            StreamEvent::TextDelta(" right now.".into()),
             stop("end_turn"),
         ],
         vec![
-            ev(se::TEXT_DELTA, "Use Arc<str> instead."),
+            StreamEvent::TextDelta("Use Arc<str> instead.".into()),
             stop("end_turn"),
         ],
     ]);
     let spy = Arc::new(SpyRecorder::default());
     let evs = drain(
         QueryInput {
-            messages: vec![user_text("Fix lifetime")],
+            messages: vec![Message::user_text("Fix lifetime")],
             ttsr: Some(Arc::clone(&mgr) as _),
             recorder: Some(Arc::clone(&spy) as _),
             ..QueryInput::default()
@@ -128,9 +128,15 @@ async fn mid_stream_text_interrupt_discard_rewinds_and_retries() {
     )
     .await;
 
-    let ttsr_evs: Vec<_> = evs.iter().filter(|e| e.kind == KIND_TTSR).collect();
+    let ttsr_evs: Vec<_> = evs
+        .iter()
+        .filter_map(|e| match e {
+            Event::Ttsr(te) => Some(te),
+            _ => None,
+        })
+        .collect();
     assert_eq!(ttsr_evs.len(), 1);
-    let te = ttsr_evs[0].ttsr.as_ref().unwrap();
+    let te = ttsr_evs[0];
     assert_eq!(te.action, TtsrAction::Interrupt);
     assert!(te.discarded);
     assert_eq!(te.rules[0].name, "no-leak");
@@ -138,13 +144,15 @@ async fn mid_stream_text_interrupt_discard_rewinds_and_retries() {
     // Offending chunk was not emitted to the caller.
     let emitted_text: String = evs
         .iter()
-        .filter(|e| e.kind == KIND_TEXT)
-        .map(|e| e.text.as_str())
+        .filter_map(|e| match e {
+            Event::Text(s) => Some(s.as_str()),
+            _ => None,
+        })
         .collect();
     assert!(!emitted_text.contains("Box::leak"), "{emitted_text}");
 
     let t = terminal(&evs);
-    assert_eq!(t.reason.as_ref(), REASON_COMPLETED);
+    assert_eq!(t.reason, TerminalReason::Completed);
     assert_eq!(t.turns, 1, "retry does not advance turn_count");
     assert_eq!(t.text, "Use Arc<str> instead.");
 
@@ -152,7 +160,7 @@ async fn mid_stream_text_interrupt_discard_rewinds_and_retries() {
     let sent = reqs.lock().unwrap();
     assert_eq!(sent.len(), 2);
     assert!(
-        sent[1].messages.iter().all(|m| m.role != ROLE_ASSISTANT),
+        sent[1].messages.iter().all(|m| m.role != Role::Assistant),
         "discard dropped partial assistant turn: {:?}",
         sent[1].messages
     );
@@ -178,16 +186,19 @@ async fn mid_stream_text_interrupt_keep_retains_partial_output() {
 
     let (model, reqs) = recording_model(vec![
         vec![
-            ev(se::TEXT_DELTA, "Prefix before violation. "),
-            ev(se::TEXT_DELTA, "Box::leak(s)"),
+            StreamEvent::TextDelta("Prefix before violation. ".into()),
+            StreamEvent::TextDelta("Box::leak(s)".into()),
             stop("end_turn"),
         ],
-        vec![ev(se::TEXT_DELTA, "Corrected."), stop("end_turn")],
+        vec![
+            StreamEvent::TextDelta("Corrected.".into()),
+            stop("end_turn"),
+        ],
     ]);
 
     let evs = drain(
         QueryInput {
-            messages: vec![user_text("Fix")],
+            messages: vec![Message::user_text("Fix")],
             ttsr: Some(mgr),
             ..QueryInput::default()
         },
@@ -200,8 +211,10 @@ async fn mid_stream_text_interrupt_keep_retains_partial_output() {
 
     let te = evs
         .iter()
-        .find(|e| e.kind == KIND_TTSR)
-        .and_then(|e| e.ttsr.as_ref())
+        .find_map(|e| match e {
+            Event::Ttsr(te) => Some(te),
+            _ => None,
+        })
         .unwrap();
     assert!(!te.discarded);
 
@@ -211,7 +224,7 @@ async fn mid_stream_text_interrupt_keep_retains_partial_output() {
         sent[1]
             .messages
             .iter()
-            .any(|m| m.role == ROLE_ASSISTANT && m.text().contains("Prefix before violation.")),
+            .any(|m| m.role == Role::Assistant && m.text().contains("Prefix before violation.")),
         "keep retains emitted partial assistant text: {:?}",
         sent[1].messages
     );
@@ -225,7 +238,7 @@ async fn tool_interrupt_prevents_side_effects_and_ghost_writes() {
         name: "Edit".into(),
         description: String::new(),
         prompt: String::new(),
-        schema: object_schema(),
+        schema: Some(object_schema()),
         read_only: None,
         concurrent: None, // mutating (!safe) -> deferred while TTSR is active
         permissions: None,
@@ -254,38 +267,31 @@ async fn tool_interrupt_prevents_side_effects_and_ghost_writes() {
         // Because `defer_mutating` holds Edit #1 until stream EOF, NEITHER Edit #1 nor Edit #2 runs!
         vec![
             tool_start("c1", "Edit"),
-            ev(
-                se::TOOL_INPUT_JSON,
-                r#"{"file_path":"src/a.ts","old_string":"a","new_string":"b"}"#,
-            ),
+            tool_input(r#"{"file_path":"src/a.ts","old_string":"a","new_string":"b"}"#),
             tool_start("c2", "Edit"),
-            ev(
-                se::TOOL_INPUT_JSON,
-                r#"{"file_path":"src/b.ts","old_string":"x","#,
-            ),
-            ev(
-                se::TOOL_INPUT_JSON,
-                r#""new_string":"const v = y as any;"}"#,
-            ),
+            tool_input(r#"{"file_path":"src/b.ts","old_string":"x","#),
+            tool_input(r#""new_string":"const v = y as any;"}"#),
             stop("tool_use"),
         ],
         // Attempt 2 (retry): clean edit on b.ts.
         vec![
             tool_start("c3", "Edit"),
-            ev(
-                se::TOOL_INPUT_JSON,
+            tool_input(
                 r#"{"file_path":"src/b.ts","old_string":"x","new_string":"const v: unknown = y;"}"#,
             ),
             stop("tool_use"),
         ],
-        vec![ev(se::TEXT_DELTA, "All clean."), stop("end_turn")],
+        vec![
+            StreamEvent::TextDelta("All clean.".into()),
+            stop("end_turn"),
+        ],
     ]);
 
     let evs = drain(
         QueryInput {
-            messages: vec![user_text("Refactor")],
+            messages: vec![Message::user_text("Refactor")],
             tools: Some(Arc::new(Registry::new([edit_tool]))),
-            permission_mode: mode::BYPASS.into(),
+            permission_mode: PermissionMode::BypassPermissions,
             ttsr: Some(mgr),
             ..QueryInput::default()
         },
@@ -312,7 +318,7 @@ async fn non_interrupting_tool_reminder_preserves_tool_result_and_appends_guidan
         name: "Edit".into(),
         description: String::new(),
         prompt: String::new(),
-        schema: object_schema(),
+        schema: Some(object_schema()),
         read_only: None,
         concurrent: None,
         permissions: None,
@@ -331,20 +337,20 @@ async fn non_interrupting_tool_reminder_preserves_tool_result_and_appends_guidan
     let (model, reqs) = recording_model(vec![
         vec![
             tool_start("c1", "Edit"),
-            ev(
-                se::TOOL_INPUT_JSON,
-                r#"{"file_path":"src/a.ts","old_string":"x","new_string":"x as any"}"#,
-            ),
+            tool_input(r#"{"file_path":"src/a.ts","old_string":"x","new_string":"x as any"}"#),
             stop("tool_use"),
         ],
-        vec![ev(se::TEXT_DELTA, "Noted and fixed."), stop("end_turn")],
+        vec![
+            StreamEvent::TextDelta("Noted and fixed.".into()),
+            stop("end_turn"),
+        ],
     ]);
     let spy = Arc::new(SpyRecorder::default());
     let evs = drain(
         QueryInput {
-            messages: vec![user_text("Edit file")],
+            messages: vec![Message::user_text("Edit file")],
             tools: Some(Arc::new(Registry::new([edit_tool]))),
-            permission_mode: mode::BYPASS.into(),
+            permission_mode: PermissionMode::BypassPermissions,
             ttsr: Some(mgr),
             recorder: Some(Arc::clone(&spy) as _),
             ..QueryInput::default()
@@ -356,16 +362,18 @@ async fn non_interrupting_tool_reminder_preserves_tool_result_and_appends_guidan
     )
     .await;
 
-    let kinds: Vec<&str> = evs.iter().map(|e| e.kind.as_ref()).collect();
-    assert!(kinds.contains(&KIND_TTSR));
-    assert!(kinds.contains(&KIND_TOOL_USE));
-    assert!(kinds.contains(&KIND_TOOL_RESULT));
-    assert!(kinds.contains(&KIND_RESULT));
+    let kinds: Vec<&str> = evs.iter().map(Event::kind).collect();
+    assert!(kinds.contains(&"ttsr"));
+    assert!(kinds.contains(&"tool_use"));
+    assert!(kinds.contains(&"tool_result"));
+    assert!(kinds.contains(&"result"));
 
     let te = evs
         .iter()
-        .find(|e| e.kind == KIND_TTSR)
-        .and_then(|e| e.ttsr.as_ref())
+        .find_map(|e| match e {
+            Event::Ttsr(te) => Some(te),
+            _ => None,
+        })
         .unwrap();
     assert_eq!(te.action, TtsrAction::ToolReminder);
     assert!(!te.discarded);
@@ -393,20 +401,20 @@ async fn non_interrupting_prose_notice_runs_followup_and_always_does_not_loop() 
 
     let (model, reqs) = recording_model(vec![
         vec![
-            ev(se::TEXT_DELTA, "Here is a VERBOSE_PHRASE."),
+            StreamEvent::TextDelta("Here is a VERBOSE_PHRASE.".into()),
             stop("end_turn"),
         ],
         // Even if the follow-up turn repeats the phrase, `repeatMode: Always` must exempt the
         // follow-up turn itself so it never loops infinitely.
         vec![
-            ev(se::TEXT_DELTA, "Acknowledged VERBOSE_PHRASE."),
+            StreamEvent::TextDelta("Acknowledged VERBOSE_PHRASE.".into()),
             stop("end_turn"),
         ],
     ]);
 
     let evs = drain(
         QueryInput {
-            messages: vec![user_text("Explain")],
+            messages: vec![Message::user_text("Explain")],
             ttsr: Some(mgr),
             ..QueryInput::default()
         },
@@ -420,8 +428,10 @@ async fn non_interrupting_prose_notice_runs_followup_and_always_does_not_loop() 
     assert_eq!(reqs.lock().unwrap().len(), 2);
     let te = evs
         .iter()
-        .find(|e| e.kind == KIND_TTSR)
-        .and_then(|e| e.ttsr.as_ref())
+        .find_map(|e| match e {
+            Event::Ttsr(te) => Some(te),
+            _ => None,
+        })
         .unwrap();
     assert_eq!(te.action, TtsrAction::DeferProse);
     assert_eq!(terminal(&evs).text, "Acknowledged VERBOSE_PHRASE.");
@@ -435,7 +445,7 @@ async fn non_streaming_mode_interrupts_tool_call_before_execution() {
         name: "Write".into(),
         description: String::new(),
         prompt: String::new(),
-        schema: object_schema(),
+        schema: Some(object_schema()),
         read_only: None,
         concurrent: None,
         permissions: None,
@@ -458,15 +468,14 @@ async fn non_streaming_mode_interrupts_tool_call_before_execution() {
             if n == 0 {
                 Ok(Completion {
                     message: Message::new(
-                        ROLE_ASSISTANT,
-                        vec![ContentBlock {
-                            r#type: BLOCK_TOOL_USE.into(),
+                        Role::Assistant,
+                        vec![ContentBlock::ToolUse {
                             id: "t1".into(),
                             name: "Write".into(),
                             input: Some(raw_json_or_empty(
                                 r#"{"file_path":"src/lib.rs","content":"Box::leak(x)"}"#,
                             )),
-                            ..ContentBlock::default()
+                            thought_signature: String::new(),
                         }],
                     ),
                     stop_reason: "tool_use".into(),
@@ -474,7 +483,10 @@ async fn non_streaming_mode_interrupts_tool_call_before_execution() {
                 })
             } else {
                 Ok(Completion {
-                    message: Message::new(ROLE_ASSISTANT, vec![text_block("Used Arc instead.")]),
+                    message: Message::new(
+                        Role::Assistant,
+                        vec![ContentBlock::text("Used Arc instead.")],
+                    ),
                     stop_reason: "end_turn".into(),
                     usage: Usage::default(),
                 })
@@ -484,9 +496,9 @@ async fn non_streaming_mode_interrupts_tool_call_before_execution() {
 
     let evs = drain(
         QueryInput {
-            messages: vec![user_text("Write helper")],
+            messages: vec![Message::user_text("Write helper")],
             tools: Some(Arc::new(Registry::new([write_tool]))),
-            permission_mode: mode::BYPASS.into(),
+            permission_mode: PermissionMode::BypassPermissions,
             non_streaming: true,
             ttsr: Some(mgr),
             ..QueryInput::default()
@@ -500,5 +512,5 @@ async fn non_streaming_mode_interrupts_tool_call_before_execution() {
 
     assert_eq!(ran.load(Ordering::SeqCst), 0, "Write must never execute");
     assert_eq!(terminal(&evs).text, "Used Arc instead.");
-    assert!(evs.iter().any(|e| e.kind == KIND_TTSR));
+    assert!(evs.iter().any(|e| matches!(e, Event::Ttsr(_))));
 }

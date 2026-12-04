@@ -653,7 +653,7 @@ pub(crate) fn withdraw_in(msgs: &[CoreMessage], set: &mut impl IdSet) -> Vec<Str
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches::assert_matches;
+    use std::assert_matches;
 
     use super::*;
     use crate::prune::render_summary_message;
@@ -674,9 +674,15 @@ mod tests {
     #[test]
     fn parse_boundary_forms() {
         let r = parse_boundary("m5").unwrap();
-        assert_eq!((r.kind, r.raw.as_str(), r.num), (BoundaryKind::Message, "m00005", 5));
+        assert_eq!(
+            (r.kind, r.raw.as_str(), r.num),
+            (BoundaryKind::Message, "m00005", 5)
+        );
         let r = parse_boundary("b05").unwrap();
-        assert_eq!((r.kind, r.raw.as_str(), r.num), (BoundaryKind::Block, "b5", 5));
+        assert_eq!(
+            (r.kind, r.raw.as_str(), r.num),
+            (BoundaryKind::Block, "b5", 5)
+        );
         let r = parse_boundary("5").unwrap();
         assert_eq!((r.kind, r.raw.as_str()), (BoundaryKind::Block, "b5"));
         assert_eq!(parse_boundary("m0"), None);
@@ -717,11 +723,17 @@ mod tests {
         );
 
         let e = resolve_boundaries("m00099", "m00001", &msgs, &st).unwrap_err();
-        assert_eq!(e.boundary_not_found_kind(), Some(BoundaryNotFoundKind::Unknown));
+        assert_eq!(
+            e.boundary_not_found_kind(),
+            Some(BoundaryNotFoundKind::Unknown)
+        );
         assert_eq!(e.to_string(), "m00099 does not exist in this session");
 
         let e = resolve_boundaries("b9", "m00001", &msgs, &st).unwrap_err();
-        assert_eq!(e.boundary_not_found_kind(), Some(BoundaryNotFoundKind::Unknown));
+        assert_eq!(
+            e.boundary_not_found_kind(),
+            Some(BoundaryNotFoundKind::Unknown)
+        );
         assert_eq!(e.to_string(), "block b9 does not exist in this session");
 
         st.message_refs
@@ -733,7 +745,10 @@ mod tests {
             e.boundary_not_found_kind(),
             Some(BoundaryNotFoundKind::Consumed)
         );
-        assert_eq!(e.to_string(), "m00005 is already covered by an active block");
+        assert_eq!(
+            e.to_string(),
+            "m00005 is already covered by an active block"
+        );
     }
 
     #[test]
@@ -970,7 +985,10 @@ mod tests {
         assert!(withdrawn.is_empty());
 
         let empty = BTreeSet::new();
-        assert_eq!(withdraw_split_turns(&msgs, &empty), (BTreeSet::new(), vec![]));
+        assert_eq!(
+            withdraw_split_turns(&msgs, &empty),
+            (BTreeSet::new(), vec![])
+        );
     }
 
     #[test]
@@ -986,12 +1004,19 @@ mod tests {
         let snake = serde_json::to_string(&range).unwrap();
         assert!(snake.contains("\"start_index\":1"), "{snake}");
         assert!(snake.contains("\"kind\":\"block\""), "{snake}");
-        assert_eq!(serde_json::from_str::<ResolvedRange>(&snake).unwrap(), range);
+        assert_eq!(
+            serde_json::from_str::<ResolvedRange>(&snake).unwrap(),
+            range
+        );
 
         let legacy = r#"{"StartIndex":1,"EndIndex":3,"Kind":"block","MessageIDs":["a"],"NestedBlockIDs":["b1"],"Warnings":["warn"]}"#;
-        assert_eq!(serde_json::from_str::<ResolvedRange>(legacy).unwrap(), range);
+        assert_eq!(
+            serde_json::from_str::<ResolvedRange>(legacy).unwrap(),
+            range
+        );
 
-        let legacy_tier = r#"{"TargetTier":1,"OutputTier":2,"ConsumedBlockIDs":["b1"],"SurvivingBlockIDs":null}"#;
+        let legacy_tier =
+            r#"{"TargetTier":1,"OutputTier":2,"ConsumedBlockIDs":["b1"],"SurvivingBlockIDs":null}"#;
         let td: TierDecision = serde_json::from_str(legacy_tier).unwrap();
         assert_eq!((td.target_tier, td.output_tier), (Tier::T1, Tier::T2));
         assert_eq!(td.consumed_block_ids, ids(&["b1"]));

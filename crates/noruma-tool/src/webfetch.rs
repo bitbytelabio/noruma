@@ -267,7 +267,9 @@ async fn web_fetch(
 ) -> Result<ToolResult> {
     let r#in: FetchIn = decode(input)?;
     if !r#in.url.starts_with("http://") && !r#in.url.starts_with("https://") {
-        return Ok(error_result("Error: url must start with http:// or https://"));
+        return Ok(error_result(
+            "Error: url must start with http:// or https://",
+        ));
     }
     let ext = static_asset_ext(&r#in.url);
     if !ext.is_empty() {

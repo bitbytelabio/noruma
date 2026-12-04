@@ -1,5 +1,8 @@
 //! Façade crate re-exporting the `noruma` Agent Harness SDK crates under short module names.
 
+pub mod error;
+
+pub use error::{Error, Result};
 pub use noruma_agentcore as agentcore;
 #[cfg(any(feature = "auth", feature = "auth-sqlite", feature = "auth-postgres"))]
 pub use noruma_auth as auth;

@@ -2,25 +2,23 @@
 
 use std::sync::Arc;
 
-use noruma_llm::context::{Ctx, Error, errorf as llm_errorf};
+use noruma_llm::context::Ctx;
 use noruma_memory::{LearnedLessonRequest, MemoryBackend, MemoryScope};
-use noruma_permission::pipeline::{self as permission, Context as PermissionContext};
+use noruma_permission::{Context as PermissionContext, Decision};
 use noruma_skill::Registry as SkillRegistry;
+use noruma_tool::input;
 use noruma_tool::schema::{Value, any_strings, map, prop, s};
-use noruma_tool::tool::{Spec, Tool, build, errorf, run_fn, text};
+use noruma_tool::tool::{Spec, Tool, ToolResult, build, constant, error_result, run_fn};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::error::Result;
 use crate::managed_skills::{ManagedSkillStore, normalize_skill_name};
 use crate::prompts::{render_learn_prompt, render_manage_skill_prompt};
 
 /// Callback invoked by `manage_skill` after a successful FS mutation to hot-reload the active
 /// session's `<skills>` catalog.
-pub type RefreshSkillsFn = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
-
-fn unmarshal<T: for<'de> Deserialize<'de>>(input: &RawValue) -> Result<T, Error> {
-    serde_json::from_str(input.get()).map_err(|e| llm_errorf(e.to_string()))
-}
+pub type RefreshSkillsFn = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -33,6 +31,7 @@ struct ManageSkillIn {
 
 /// Builds the `manage_skill` tool (`create` | `update` | `delete` under `managed-skills`,
 /// authored-skill shadow check on `create`, hot `refresh_skills` after success).
+#[must_use]
 pub fn manage_skill_tool(
     store: Arc<ManagedSkillStore>,
     skills: Option<Arc<SkillRegistry>>,
@@ -81,35 +80,35 @@ pub fn manage_skill_tool(
             ),
             ("required", any_strings(&["action", "name"])),
         ])),
-        read_only: Some(Arc::new(|_: &RawValue| false)),
-        concurrent: Some(Arc::new(|_: &RawValue| false)),
+        read_only: constant(false),
+        concurrent: constant(false),
         permissions: Some(Arc::new(|_: &Ctx, _: &RawValue, _: &PermissionContext| {
-            permission::ask_user("approve writing managed skill?")
+            Decision::ask("approve writing managed skill?")
         })),
-        run: run_fn(move |_, input, _| {
+        run: run_fn(move |_, raw_input, _| {
             let store = Arc::clone(&store);
             let skills = skills.clone();
             let refresh = refresh_skills.clone();
             Box::pin(async move {
-                let a: ManageSkillIn = unmarshal(input)?;
+                let a: ManageSkillIn = input::decode(raw_input)?;
                 let action = a.action.trim().to_ascii_lowercase();
                 let outcome = match action.as_str() {
                     "create" => {
                         let (Some(desc), Some(body)) = (a.description.as_deref(), a.body.as_deref())
                         else {
-                            return Ok(errorf(
+                            return Ok(error_result(
                                 "\"create\" requires both \"description\" and \"body\".",
                             ));
                         };
                         let norm = match normalize_skill_name(&a.name) {
                             Ok(n) => n,
-                            Err(e) => return Ok(errorf(e)),
+                            Err(e) => return Ok(error_result(e.to_string())),
                         };
                         if skills
                             .as_ref()
                             .is_some_and(|reg| reg.has_authored(&norm))
                         {
-                            return Ok(errorf(format!(
+                            return Ok(error_result(format!(
                                 "Cannot create managed skill \"{norm}\": an active user-authored skill with that name already exists (managed skill would be shadowed)."
                             )));
                         }
@@ -117,13 +116,13 @@ pub fn manage_skill_tool(
                             Ok(name) => format!(
                                 "Created managed skill \"{name}\" (managed-skills/{name}/SKILL.md)."
                             ),
-                            Err(e) => return Ok(errorf(e)),
+                            Err(e) => return Ok(error_result(e.to_string())),
                         }
                     }
                     "update" => {
                         let (Some(desc), Some(body)) = (a.description.as_deref(), a.body.as_deref())
                         else {
-                            return Ok(errorf(
+                            return Ok(error_result(
                                 "\"update\" requires both \"description\" and \"body\".",
                             ));
                         };
@@ -131,15 +130,15 @@ pub fn manage_skill_tool(
                             Ok(name) => format!(
                                 "Updated managed skill \"{name}\" (managed-skills/{name}/SKILL.md)."
                             ),
-                            Err(e) => return Ok(errorf(e)),
+                            Err(e) => return Ok(error_result(e.to_string())),
                         }
                     }
                     "delete" => match store.delete(&a.name).await {
                         Ok(name) => format!("Deleted managed skill \"{name}\"."),
-                        Err(e) => return Ok(errorf(e)),
+                        Err(e) => return Ok(error_result(e.to_string())),
                     },
                     other => {
-                        return Ok(errorf(format!(
+                        return Ok(error_result(format!(
                             "Invalid action {other:?}: expected \"create\", \"update\", or \"delete\"."
                         )));
                     }
@@ -148,11 +147,11 @@ pub fn manage_skill_tool(
                 if let Some(ref_fn) = refresh
                     && let Err(e) = ref_fn()
                 {
-                    return Ok(errorf(format!(
+                    return Ok(error_result(format!(
                         "{outcome} However, refreshing active skills failed: {e}"
                     )));
                 }
-                Ok(text(outcome))
+                Ok(ToolResult::text(outcome))
             })
         }),
         raw_input: false,
@@ -177,8 +176,8 @@ struct LearnIn {
     skill: Option<LearnSkillIn>,
 }
 
-fn learn_needs_write_approval(backend: &dyn MemoryBackend, input: &RawValue) -> bool {
-    let Ok(a) = serde_json::from_str::<LearnIn>(input.get()) else {
+fn learn_needs_write_approval(backend: &dyn MemoryBackend, raw_input: &RawValue) -> bool {
+    let Ok(a) = input::decode::<LearnIn>(raw_input) else {
         return true;
     };
     if a.skill.is_some() {
@@ -187,7 +186,7 @@ fn learn_needs_write_approval(backend: &dyn MemoryBackend, input: &RawValue) -> 
     let scope = a
         .scope
         .as_deref()
-        .and_then(|s| MemoryScope::parse(s).ok())
+        .and_then(|s| s.parse::<MemoryScope>().ok())
         .unwrap_or(MemoryScope::Project);
     backend.requires_write_approval_for_learn(scope)
 }
@@ -195,6 +194,7 @@ fn learn_needs_write_approval(backend: &dyn MemoryBackend, input: &RawValue) -> 
 /// Builds the `learn` tool (lesson persisted to `backend` strictly BEFORE any optional
 /// managed-skill write; dynamic read/write approval; intentionally does NOT call `refresh_skills`
 /// so the current session's prompt-cache prefix stays intact).
+#[must_use]
 pub fn learn_tool(
     backend: Arc<dyn MemoryBackend>,
     store: Arc<ManagedSkillStore>,
@@ -279,31 +279,31 @@ pub fn learn_tool(
             ("properties", Value::Object(props)),
             ("required", any_strings(&["memory"])),
         ])),
-        read_only: Some(Arc::new(move |input: &RawValue| {
-            !learn_needs_write_approval(ro_backend.as_ref(), input)
+        read_only: Some(Arc::new(move |raw_input: &RawValue| {
+            !learn_needs_write_approval(ro_backend.as_ref(), raw_input)
         })),
-        concurrent: Some(Arc::new(|_: &RawValue| false)),
+        concurrent: constant(false),
         permissions: Some(Arc::new(
-            move |_: &Ctx, input: &RawValue, _: &PermissionContext| {
-                if learn_needs_write_approval(perm_backend.as_ref(), input) {
-                    permission::ask_user("approve storing lesson / writing managed skill?")
+            move |_: &Ctx, raw_input: &RawValue, _: &PermissionContext| {
+                if learn_needs_write_approval(perm_backend.as_ref(), raw_input) {
+                    Decision::ask("approve storing lesson / writing managed skill?")
                 } else {
-                    permission::allowed()
+                    Decision::allow()
                 }
             },
         )),
-        run: run_fn(move |ctx, input, _| {
+        run: run_fn(move |ctx, raw_input, _| {
             let backend = Arc::clone(&backend);
             let store = Arc::clone(&store);
             let skills = skills.clone();
             let session_id = session_id.clone();
             let cwd = cwd.clone();
             Box::pin(async move {
-                let a: LearnIn = unmarshal(input)?;
+                let a: LearnIn = input::decode(raw_input)?;
                 let scope = match a.scope.as_deref() {
                     Some(raw) => match MemoryScope::parse(raw) {
                         Ok(s) => s,
-                        Err(e) => return Ok(errorf(e)),
+                        Err(e) => return Ok(error_result(e.to_string())),
                     },
                     None => MemoryScope::Project,
                 };
@@ -323,12 +323,12 @@ pub fn learn_tool(
                     .await
                 {
                     Ok(out) => out,
-                    Err(e) => return Ok(errorf(e)),
+                    Err(e) => return Ok(error_result(e.to_string())),
                 };
 
                 // 2. Optional managed-skill mutation (no rollback on partial failure; no refresh_skills).
                 let Some(sk) = a.skill else {
-                    return Ok(text(lesson.summary));
+                    return Ok(ToolResult::text(lesson.summary));
                 };
 
                 let sk_action = sk.action.trim().to_ascii_lowercase();
@@ -337,7 +337,7 @@ pub fn learn_tool(
                         let norm = match normalize_skill_name(&sk.name) {
                             Ok(n) => n,
                             Err(e) => {
-                                return Ok(errorf(format!(
+                                return Ok(error_result(format!(
                                     "{}, but the managed skill could not be written: {e}",
                                     lesson.summary
                                 )));
@@ -347,33 +347,33 @@ pub fn learn_tool(
                             .as_ref()
                             .is_some_and(|reg| reg.has_authored(&norm))
                         {
-                            return Ok(errorf(format!(
+                            return Ok(error_result(format!(
                                 "{}, but managed skill \"{norm}\" was not created because an active user-authored skill shadows it.",
                                 lesson.summary
                             )));
                         }
                         match store.create(&norm, &sk.description, &sk.body).await {
-                            Ok(name) => Ok(text(format!(
+                            Ok(name) => Ok(ToolResult::text(format!(
                                 "{} Created managed skill \"{name}\" (managed-skills/{name}/SKILL.md).",
                                 lesson.summary
                             ))),
-                            Err(e) => Ok(errorf(format!(
+                            Err(e) => Ok(error_result(format!(
                                 "{}, but the managed skill could not be written: {e}",
                                 lesson.summary
                             ))),
                         }
                     }
                     "update" => match store.update(&sk.name, &sk.description, &sk.body).await {
-                        Ok(name) => Ok(text(format!(
+                        Ok(name) => Ok(ToolResult::text(format!(
                             "{} Updated managed skill \"{name}\" (managed-skills/{name}/SKILL.md).",
                             lesson.summary
                         ))),
-                        Err(e) => Ok(errorf(format!(
+                        Err(e) => Ok(error_result(format!(
                             "{}, but the managed skill could not be written: {e}",
                             lesson.summary
                         ))),
                     },
-                    other => Ok(errorf(format!(
+                    other => Ok(error_result(format!(
                         "{}, but the managed skill could not be written: invalid skill action {other:?} (expected \"create\" or \"update\").",
                         lesson.summary
                     ))),
@@ -386,15 +386,19 @@ pub fn learn_tool(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::assert_matches;
     use std::path::PathBuf;
     use std::sync::Mutex;
 
     use noruma_llm::context::BoxFuture;
     use noruma_llm::types::Message;
     use noruma_memory::{LearnedLessonOutcome, LocalBackend, LocalBackendOptions, Store};
+    use noruma_permission::Behavior;
     use noruma_skill::{Skill, SkillProviderKind, SkillSourceMeta};
-    use noruma_tool::tool::{Tool, ToolResult};
+    use noruma_tool::{ToolError, tool::Tool};
+
+    use super::*;
+    use crate::error::AutoLearnError;
 
     fn mk_temp(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
@@ -410,7 +414,7 @@ mod tests {
         RawValue::from_string(s.to_owned()).unwrap()
     }
 
-    async fn call(t: &Tool, input: &str) -> Result<ToolResult, Error> {
+    async fn call(t: &Tool, input: &str) -> noruma_tool::Result<ToolResult> {
         t.call(&Ctx::background(), &raw(input), None).await
     }
 
@@ -435,7 +439,7 @@ mod tests {
             _history: &'a [Message],
             _user_input: &'a str,
             _is_first_turn: bool,
-        ) -> BoxFuture<'a, Result<Option<String>, String>> {
+        ) -> BoxFuture<'a, noruma_memory::Result<Option<String>>> {
             Box::pin(async { Ok(None) })
         }
 
@@ -443,7 +447,7 @@ mod tests {
             &'a self,
             _ctx: &'a Ctx,
             req: LearnedLessonRequest,
-        ) -> BoxFuture<'a, Result<LearnedLessonOutcome, String>> {
+        ) -> BoxFuture<'a, noruma_memory::Result<LearnedLessonOutcome>> {
             self.saved.lock().unwrap().push(req);
             Box::pin(async {
                 Ok(LearnedLessonOutcome {
@@ -510,7 +514,7 @@ mod tests {
             r.flatten(),
             r#"Invalid action "purge": expected "create", "update", or "delete"."#
         );
-        assert!(call(&t, r#""create""#).await.is_err());
+        assert_matches!(call(&t, r#""create""#).await, Err(ToolError::Json(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -521,7 +525,7 @@ mod tests {
         let t = manage_skill_tool(
             Arc::clone(&store),
             None,
-            Some(Arc::new(|| Err("disk".to_owned()))),
+            Some(Arc::new(|| Err(AutoLearnError::message("disk")))),
         );
         let r = call(
             &t,
@@ -548,7 +552,7 @@ mod tests {
         );
         let input = raw(r#"{"action":"delete","name":"x"}"#);
         let d = t.check_permissions(&Ctx::background(), &input, &PermissionContext::default());
-        assert_eq!(d.behavior, permission::ASK);
+        assert_eq!(d.behavior, Behavior::Ask);
         assert_eq!(d.message, "approve writing managed skill?");
         assert!(!t.is_read_only(&input));
         assert!(!t.is_concurrency_safe(&input));
@@ -612,7 +616,7 @@ mod tests {
         let input = raw(r#"{"memory":"m"}"#);
         assert_eq!(
             local.check_permissions(&ctx, &input, &pc).behavior,
-            permission::ASK
+            Behavior::Ask
         );
         assert!(!local.is_read_only(&input));
 
@@ -632,11 +636,7 @@ mod tests {
             ("[1]", true),
         ] {
             let r = raw(input);
-            let want = if ask {
-                permission::ASK
-            } else {
-                permission::ALLOW
-            };
+            let want = if ask { Behavior::Ask } else { Behavior::Allow };
             assert_eq!(t.check_permissions(&ctx, &r, &pc).behavior, want, "{input}");
             assert_eq!(t.is_read_only(&r), !ask, "{input}");
         }

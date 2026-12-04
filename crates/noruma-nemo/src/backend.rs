@@ -3,19 +3,23 @@
 //! throttled auto-retain every N user turns, `pre_compaction_context`, `save_learned_lesson`,
 //! subagent state aliasing, and maintenance commands (`stats`, `diagnose`, `enqueue`, `clear`).
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use noruma_llm::context::{BoxFuture, Ctx};
-use noruma_llm::types::{Message, ROLE_ASSISTANT, ROLE_USER};
-use noruma_memory::{LearnedLessonOutcome, LearnedLessonRequest, MemoryBackend, MemoryScope};
+use noruma_llm::types::Message;
+use noruma_memory::{
+    LearnedLessonOutcome, LearnedLessonRequest, MemoryBackend, MemoryError, MemoryScope,
+    Result as MemoryResult,
+};
 use noruma_tool::tool::Tool;
+use rustc_hash::FxHashSet;
 use serde_json::json;
 
 use crate::config::{RecallRelevanceMode, Scoping};
+use crate::error::Result;
 use crate::extraction::judge_candidate_relevance;
 use crate::nemo::Nemo;
 use crate::scoping::ScopedBanks;
@@ -75,10 +79,10 @@ impl NemoSessionState {
         query: &str,
         limit: usize,
         content_preview_chars: Option<usize>,
-    ) -> Result<Vec<RecallHit>, String> {
+    ) -> Result<Vec<RecallHit>> {
         let recall_banks = self.banks.recall_banks();
         let mut combined = Vec::new();
-        let mut seen: HashSet<(String, StoreKind, String)> = HashSet::new();
+        let mut seen: FxHashSet<(String, StoreKind, String)> = FxHashSet::default();
 
         for bank in &recall_banks {
             let hits = self
@@ -175,7 +179,7 @@ impl NemoSessionState {
         content: &str,
         scope: MemoryScope,
         mut opts: RememberOptions,
-    ) -> Result<(String, String), String> {
+    ) -> Result<(String, String)> {
         let bank = self.banks.write_bank(scope)?;
         opts.bank = Some(bank.clone());
         let id = self.nemo.remember(ctx, content, opts).await?;
@@ -183,17 +187,13 @@ impl NemoSessionState {
     }
 
     /// Edits a memory within the session's scoped banks.
-    pub async fn edit_scoped_memory(
-        &self,
-        ctx: &Ctx,
-        req: EditRequest,
-    ) -> Result<EditResult, String> {
+    pub async fn edit_scoped_memory(&self, ctx: &Ctx, req: EditRequest) -> Result<EditResult> {
         let allowed = self.banks.recall_banks();
         self.nemo.beam().edit_in_banks(ctx, &allowed, req).await
     }
 
     /// Reads an unclipped `memory://` URI restricted to this session's scoped banks.
-    pub async fn read_scoped_uri(&self, uri_or_id: &str) -> Result<MemoryDocument, String> {
+    pub async fn read_scoped_uri(&self, uri_or_id: &str) -> Result<MemoryDocument> {
         let allowed = self.banks.recall_banks();
         self.nemo.read_uri(uri_or_id, &allowed).await
     }
@@ -207,7 +207,7 @@ impl NemoSessionState {
             let recent: Vec<String> = history
                 .iter()
                 .rev()
-                .filter(|m| m.role == ROLE_USER)
+                .filter(|m| m.role.is_user())
                 .take(cfg.recall_context_turns)
                 .map(Message::text)
                 .filter(|t| !t.trim().is_empty())
@@ -235,7 +235,7 @@ impl NemoSessionState {
         history: &[Message],
         user_input: &str,
         is_first_turn: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>> {
         let cfg = self.nemo.beam().config();
         if !cfg.auto_recall || !is_first_turn {
             return Ok(None);
@@ -289,7 +289,7 @@ impl NemoSessionState {
         ctx: &Ctx,
         new_messages: &[Message],
         force: bool,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>> {
         let cfg = self.nemo.beam().config();
         if !force && !cfg.auto_retain {
             return Ok(None);
@@ -299,7 +299,7 @@ impl NemoSessionState {
         } else {
             new_messages
                 .iter()
-                .filter(|m| m.role == ROLE_USER)
+                .filter(|m| m.role.is_user())
                 .count()
                 .max(1)
         };
@@ -355,7 +355,7 @@ impl NemoSessionState {
         ctx: &Ctx,
         messages: &[Message],
         force_age_gate: bool,
-    ) -> Result<Vec<SleepReport>, String> {
+    ) -> Result<Vec<SleepReport>> {
         let has_buffered = !self
             .retain_buf
             .lock()
@@ -373,7 +373,7 @@ impl NemoSessionState {
         Ok(reports)
     }
 
-    pub async fn stats(&self) -> Result<Vec<BankStats>, String> {
+    pub async fn stats(&self) -> Result<Vec<BankStats>> {
         let mut out = Vec::new();
         for bank in self.banks.recall_banks() {
             out.push(self.nemo.stats(Some(&bank)).await?);
@@ -381,11 +381,11 @@ impl NemoSessionState {
         Ok(out)
     }
 
-    pub async fn diagnose(&self) -> Result<DiagnoseReport, String> {
+    pub async fn diagnose(&self) -> Result<DiagnoseReport> {
         self.nemo.diagnose().await
     }
 
-    pub async fn clear(&self) -> Result<(), String> {
+    pub async fn clear(&self) -> Result<()> {
         for bank in self.banks.recall_banks() {
             self.nemo.clear(Some(&bank)).await?;
         }
@@ -455,11 +455,12 @@ impl MemoryBackend for NemoBackend {
         history: &'a [Message],
         user_input: &'a str,
         is_first_turn: bool,
-    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+    ) -> BoxFuture<'a, MemoryResult<Option<String>>> {
         Box::pin(async move {
-            self.state
+            Ok(self
+                .state
                 .before_agent_start_prompt(ctx, history, user_input, is_first_turn)
-                .await
+                .await?)
         })
     }
 
@@ -467,7 +468,7 @@ impl MemoryBackend for NemoBackend {
         &'a self,
         ctx: &'a Ctx,
         new_messages: Vec<Message>,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    ) -> BoxFuture<'a, MemoryResult<()>> {
         Box::pin(async move {
             let _ = self
                 .state
@@ -481,7 +482,7 @@ impl MemoryBackend for NemoBackend {
         &'a self,
         ctx: &'a Ctx,
         messages: &'a [Message],
-    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+    ) -> BoxFuture<'a, MemoryResult<Option<String>>> {
         Box::pin(async move {
             let query = self.state.compose_recall_query(messages, "");
             if query.trim().is_empty() {
@@ -507,7 +508,7 @@ impl MemoryBackend for NemoBackend {
         &'a self,
         ctx: &'a Ctx,
         req: LearnedLessonRequest,
-    ) -> BoxFuture<'a, Result<LearnedLessonOutcome, String>> {
+    ) -> BoxFuture<'a, MemoryResult<LearnedLessonOutcome>> {
         Box::pin(async move {
             let mut body = req.memory.trim().to_owned();
             if let Some(c) = req
@@ -542,7 +543,7 @@ impl MemoryBackend for NemoBackend {
                     },
                 )
                 .await
-                .map_err(|e| format!("Nemo did not store the lesson: {e}"))?;
+                .map_err(|e| MemoryError::from(e.with_context("Nemo did not store the lesson")))?;
 
             Ok(LearnedLessonOutcome {
                 id: Some(id.clone()),
@@ -555,7 +556,7 @@ impl MemoryBackend for NemoBackend {
         })
     }
 
-    fn flush<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+    fn flush<'a>(&'a self) -> BoxFuture<'a, MemoryResult<()>> {
         Box::pin(async move {
             self.state.nemo.flush_extractions().await;
             Ok(())
@@ -570,7 +571,7 @@ impl MemoryBackend for NemoBackend {
 fn render_turn_transcript(messages: &[Message]) -> String {
     let mut lines = Vec::new();
     for m in messages {
-        if m.role != ROLE_USER && m.role != ROLE_ASSISTANT {
+        if !m.role.is_user() && !m.role.is_assistant() {
             continue;
         }
         let txt = m.text();
@@ -589,10 +590,14 @@ mod tests {
     use super::*;
     use crate::config::NemoConfig;
     use crate::test_support::{mem_cfg, mem_nemo};
-    use noruma_llm::types::{text_block, user_text};
+    use noruma_llm::types::{ContentBlock, Role};
+
+    fn user(s: &str) -> Message {
+        Message::user_text(s)
+    }
 
     fn assistant(s: &str) -> Message {
-        Message::new(ROLE_ASSISTANT, vec![text_block(s)])
+        Message::assistant_text(s)
     }
 
     async fn state(cfg: NemoConfig) -> NemoSessionState {
@@ -613,14 +618,14 @@ mod tests {
     #[test]
     fn render_turn_transcript_filters_and_clips() {
         let msgs = [
-            user_text("hi"),
-            Message::new("system", vec![text_block("sys")]),
-            Message::new("tool", vec![text_block("tool out")]),
-            user_text("   "),
+            user("hi"),
+            Message::new(Role::from("system"), vec![ContentBlock::text("sys")]),
+            Message::new(Role::from("tool"), vec![ContentBlock::text("tool out")]),
+            user("   "),
             assistant("yo"),
         ];
         assert_eq!(render_turn_transcript(&msgs), "user: hi\n\nassistant: yo");
-        let long = render_turn_transcript(&[user_text("é".repeat(2_000))]);
+        let long = render_turn_transcript(&[Message::user_text("é".repeat(2_000))]);
         assert_eq!(long, format!("user: {}", "é".repeat(1_500)));
         assert_eq!(render_turn_transcript(&[]), "");
     }
@@ -664,13 +669,13 @@ mod tests {
     #[tokio::test]
     async fn compose_query_turn_window() {
         let history = [
-            user_text("u1"),
+            user("u1"),
             assistant("a1"),
-            user_text("u2"),
+            user("u2"),
             assistant("a2"),
-            user_text("u3"),
+            user("u3"),
             assistant("a3"),
-            user_text("u4"),
+            user("u4"),
             assistant("a4"),
         ];
         let st = state(NemoConfig {
@@ -771,12 +776,13 @@ mod tests {
         })
         .await;
         assert_eq!(
-            st.retain_completed_turn(&ctx, &[user_text("hi")], false)
-                .await,
-            Ok(None)
+            st.retain_completed_turn(&ctx, &[user("hi")], false)
+                .await
+                .unwrap(),
+            None
         );
         assert!(
-            st.retain_completed_turn(&ctx, &[user_text("hi")], true)
+            st.retain_completed_turn(&ctx, &[user("hi")], true)
                 .await
                 .unwrap()
                 .is_some()
@@ -789,9 +795,10 @@ mod tests {
         })
         .await;
         assert_eq!(
-            off.retain_completed_turn(&ctx, &[user_text("hi")], false)
-                .await,
-            Ok(None)
+            off.retain_completed_turn(&ctx, &[user("hi")], false)
+                .await
+                .unwrap(),
+            None
         );
 
         // An empty transcript stores nothing but still resets the counter.
@@ -801,19 +808,22 @@ mod tests {
         })
         .await;
         assert_eq!(
-            st.retain_completed_turn(&ctx, &[user_text("  ")], false)
-                .await,
-            Ok(None)
+            st.retain_completed_turn(&ctx, &[user("  ")], false)
+                .await
+                .unwrap(),
+            None
         );
         assert_eq!(
-            st.retain_completed_turn(&ctx, &[user_text("  ")], true)
-                .await,
-            Ok(None)
+            st.retain_completed_turn(&ctx, &[user("  ")], true)
+                .await
+                .unwrap(),
+            None
         );
         assert_eq!(
-            st.retain_completed_turn(&ctx, &[user_text("b")], false)
-                .await,
-            Ok(None)
+            st.retain_completed_turn(&ctx, &[user("b")], false)
+                .await
+                .unwrap(),
+            None
         );
 
         // Intermediate turns 1..N-1 are buffered and flushed together on turn N.
@@ -823,17 +833,19 @@ mod tests {
         })
         .await;
         assert_eq!(
-            st.retain_completed_turn(&ctx, &[user_text("turn1")], false)
-                .await,
-            Ok(None)
+            st.retain_completed_turn(&ctx, &[user("turn1")], false)
+                .await
+                .unwrap(),
+            None
         );
         assert_eq!(
-            st.retain_completed_turn(&ctx, &[user_text("turn2")], false)
-                .await,
-            Ok(None)
+            st.retain_completed_turn(&ctx, &[user("turn2")], false)
+                .await
+                .unwrap(),
+            None
         );
         let id = st
-            .retain_completed_turn(&ctx, &[user_text("turn3")], false)
+            .retain_completed_turn(&ctx, &[user("turn3")], false)
             .await
             .unwrap()
             .expect("flushed on 3rd turn");
@@ -858,8 +870,9 @@ mod tests {
         .await;
         assert_eq!(
             st.retain_completed_turn(&ctx, &[assistant("x")], false)
-                .await,
-            Ok(None)
+                .await
+                .unwrap(),
+            None
         );
         assert!(
             st.retain_completed_turn(&ctx, &[assistant("y")], false)
@@ -875,7 +888,7 @@ mod tests {
         let ctx = Ctx::background();
         let st = state(mem_cfg()).await;
         let id = st
-            .retain_completed_turn(&ctx, &[user_text("hi"), assistant("yo")], true)
+            .retain_completed_turn(&ctx, &[user("hi"), assistant("yo")], true)
             .await
             .unwrap()
             .expect("stored");

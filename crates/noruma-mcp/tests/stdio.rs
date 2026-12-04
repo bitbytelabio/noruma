@@ -9,7 +9,7 @@ use std::{fs, process, thread};
 use noruma_llm::context::Ctx;
 use noruma_mcp::mcp::Client;
 use noruma_mcp::protocol::{NegotiatedProtocol, PROTOCOL_VERSION_2_0, PROTOCOL_VERSION_2024_11_05};
-use noruma_mcp::stdio::{new_stdio_client, new_stdio_client_with};
+use noruma_mcp::stdio::StdioConfig;
 use noruma_tool::sys::Sys;
 use noruma_tool::tool::Tool;
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
@@ -84,18 +84,22 @@ fn alive(pid: Pid) -> bool {
     test_kill_process(pid).is_ok()
 }
 
+fn bash_cfg(args: Vec<String>, env: BTreeMap<String, String>) -> StdioConfig {
+    StdioConfig {
+        server: "s".into(),
+        command: "bash".into(),
+        args,
+        env,
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn close_kills_and_reaps_the_server() {
     let case = Case::new("close");
-    let client = new_stdio_client(
-        &Ctx::background(),
-        "s",
-        "bash",
-        &BTreeMap::new(),
-        &case.args(),
-    )
-    .await
-    .expect("handshake");
+    let client = Client::connect_stdio(&Ctx::background(), bash_cfg(case.args(), BTreeMap::new()))
+        .await
+        .expect("handshake");
     assert_eq!(
         client.protocol(),
         NegotiatedProtocol::Stateless2026(PROTOCOL_VERSION_2_0.into())
@@ -116,12 +120,9 @@ async fn close_kills_and_reaps_the_server() {
 #[tokio::test]
 async fn legacy_stdio_server_fallback() {
     let case = Case::new("legacy");
-    let client = new_stdio_client(
+    let client = Client::connect_stdio(
         &Ctx::background(),
-        "s",
-        "bash",
-        &BTreeMap::new(),
-        &case.args_for(LEGACY_SERVER),
+        bash_cfg(case.args_for(LEGACY_SERVER), BTreeMap::new()),
     )
     .await
     .expect("legacy handshake");
@@ -142,7 +143,7 @@ async fn legacy_stdio_server_fallback() {
 async fn handshake_context_does_not_bound_the_server() {
     let case = Case::new("ctx");
     let (ctx, cancel) = Ctx::background().with_cancel();
-    let client = new_stdio_client(&ctx, "s", "bash", &BTreeMap::new(), &case.args())
+    let client = Client::connect_stdio(&ctx, bash_cfg(case.args(), BTreeMap::new()))
         .await
         .expect("handshake");
     cancel.cancel();
@@ -154,22 +155,18 @@ async fn handshake_context_does_not_bound_the_server() {
 }
 
 #[tokio::test]
-async fn dropped_client_leaves_the_server_running() {
+async fn dropped_client_kills_and_reaps_the_server() {
     let case = Case::new("drop");
-    let client = new_stdio_client(
-        &Ctx::background(),
-        "s",
-        "bash",
-        &BTreeMap::new(),
-        &case.args(),
-    )
-    .await
-    .expect("handshake");
-    drop(client);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let client = Client::connect_stdio(&Ctx::background(), bash_cfg(case.args(), BTreeMap::new()))
+        .await
+        .expect("handshake");
     let pid = case.pid();
     assert!(alive(pid));
-    kill_process(pid, Signal::KILL).expect("kill the orphan");
+    let cloned = client.clone();
+    drop(client);
+    assert!(alive(pid));
+    drop(cloned);
+    assert!(!alive(pid));
 }
 
 struct Env(Vec<(String, String)>);
@@ -203,7 +200,7 @@ async fn env_map_is_appended_to_the_process_environment() {
         ("A".to_owned(), "3".to_owned()),
         ("B".to_owned(), "2".to_owned()),
     ]);
-    let client = new_stdio_client_with(&sys, &Ctx::background(), "s", "bash", &env, &case.args())
+    let client = Client::connect_stdio_with(&sys, &Ctx::background(), bash_cfg(case.args(), env))
         .await
         .expect("handshake");
     let tools = client.tools(&Ctx::background()).await.expect("tools");
@@ -211,13 +208,10 @@ async fn env_map_is_appended_to_the_process_environment() {
     client.close().expect("close");
 
     let case = Case::new("env-empty");
-    let client = new_stdio_client_with(
+    let client = Client::connect_stdio_with(
         &sys,
         &Ctx::background(),
-        "s",
-        "bash",
-        &BTreeMap::new(),
-        &case.args(),
+        bash_cfg(case.args(), BTreeMap::new()),
     )
     .await
     .expect("handshake");
@@ -242,9 +236,10 @@ where
 }
 
 async fn holding_client(args: &[String]) -> (Client, Tool) {
-    let client = new_stdio_client(&Ctx::background(), "s", "bash", &BTreeMap::new(), args)
-        .await
-        .expect("handshake");
+    let client =
+        Client::connect_stdio(&Ctx::background(), bash_cfg(args.to_vec(), BTreeMap::new()))
+            .await
+            .expect("handshake");
     let mut tools = client.tools(&Ctx::background()).await.expect("tools");
     (client, tools.remove(0))
 }

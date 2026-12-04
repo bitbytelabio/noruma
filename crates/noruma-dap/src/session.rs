@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs;
+use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,14 +22,13 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::adapters::{self, AdapterSpec, AttachParams, ResolvedAdapter};
 use crate::client::{self, Client, EventFn, OutputBuffer, lock};
+use crate::error::{DapError, Result};
 use crate::ida;
 use crate::symbols::{
     SymbolMap, SymbolStore, describe_runtime, first_hex, fmt_slide, parse_num, runtime_of,
 };
-use crate::tool::{DebugIn, READ_ACTIONS, new_debug_tool};
+use crate::tool::{DebugIn, READ_ACTIONS, debug_tool};
 
-const NO_SESSION: &str = "No active debug session. Use launch or attach first.";
-const NO_ACTIVE: &str = "no active debug session";
 const SHORT: Duration = Duration::from_secs(5);
 const PREMATURE_STOP: Duration = Duration::from_secs(1);
 
@@ -303,8 +303,8 @@ fn absolutize(base: &Path, p: &str) -> PathBuf {
     }
 }
 
-fn joined(r: Result<Result<Value, String>, JoinError>) -> Result<Value, String> {
-    r.unwrap_or_else(|e| Err(format!("request task failed: {e}")))
+fn joined(r: std::result::Result<Result<Value>, JoinError>) -> Result<Value> {
+    r.unwrap_or_else(|e| Err(DapError::Transport(format!("request task failed: {e}"))))
 }
 
 fn spawn_env(tc: Option<&ToolContext>) -> Vec<(String, String)> {
@@ -332,12 +332,15 @@ fn spawn_env(tc: Option<&ToolContext>) -> Vec<(String, String)> {
     env
 }
 
-fn launch_error(cmd: &str, e: &str) -> String {
+fn launch_error(cmd: &str, e: DapError) -> DapError {
+    let msg = e.to_string();
     // `python3 -m debugpy.adapter` reports `No module named 'debugpy'`.
-    if e.contains("No module named") && e.contains("debugpy") {
-        "adapter 'debugpy' is not available: install with 'pip install debugpy'".into()
+    if msg.contains("No module named") && msg.contains("debugpy") {
+        DapError::Adapter(
+            "adapter 'debugpy' is not available: install with 'pip install debugpy'".into(),
+        )
     } else {
-        format!("DAP {cmd} failed: {e}")
+        DapError::command(cmd, e)
     }
 }
 
@@ -409,10 +412,10 @@ fn opt_str(v: Option<&str>) -> Option<Value> {
 
 impl DebugManager {
     /// Creates a manager; an empty `working_dir` means the process cwd at use time.
-    pub fn new(opts: DebugOptions, working_dir: &str) -> Arc<DebugManager> {
+    pub fn new(opts: DebugOptions, working_dir: impl AsRef<Path>) -> Arc<DebugManager> {
         Arc::new(DebugManager {
             opts,
-            working_dir: PathBuf::from(working_dir),
+            working_dir: working_dir.as_ref().to_path_buf(),
             next_id: AtomicU64::new(0),
             session: tokio::sync::Mutex::new(None),
             live_client: Mutex::new(None),
@@ -424,7 +427,7 @@ impl DebugManager {
 
     /// The `Debug` tool bound to this manager.
     pub fn tool(self: &Arc<Self>) -> Tool {
-        new_debug_tool(Arc::clone(self))
+        debug_tool(Arc::clone(self))
     }
 
     /// Kills the live adapter without waiting.
@@ -467,8 +470,11 @@ impl DebugManager {
     }
 
     fn base_dir(&self, tc: Option<&ToolContext>) -> PathBuf {
-        if let Some(wd) = tc.map(|t| t.working_dir.as_str()).filter(|w| !w.is_empty()) {
-            return PathBuf::from(wd);
+        if let Some(wd) = tc
+            .and_then(|t| t.working_dir.as_deref())
+            .filter(|w| !w.as_os_str().is_empty())
+        {
+            return wd.to_path_buf();
         }
         if !self.working_dir.as_os_str().is_empty() {
             return self.working_dir.clone();
@@ -481,7 +487,7 @@ impl DebugManager {
         ctx: &Ctx,
         tc: Option<&ToolContext>,
         p: DebugIn,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         let limit = Duration::from_secs(p.timeout.unwrap_or(30).clamp(5, 300).unsigned_abs());
         if p.action == "ida_setup" {
             let path = ida::install()?;
@@ -492,7 +498,7 @@ impl DebugManager {
         }
         let mut slot = tokio::select! {
             biased;
-            () = ctx.done() => return Err("cancelled".into()),
+            () = ctx.done() => return Err(DapError::Canceled),
             guard = self.session.lock() => guard,
         };
         if let Some(s) = slot.as_ref()
@@ -503,16 +509,16 @@ impl DebugManager {
         }
         match p.action.as_str() {
             "launch" | "attach" => self.start(&mut slot, ctx, tc, &p, limit).await,
-            "terminate" => self.terminate(slot.clone(), ctx, limit).await,
+            "terminate" => Ok(self.terminate(slot.clone(), ctx, limit).await),
             "sessions" => Ok(self.sessions(slot.as_deref(), ctx, limit).await),
             "load_symbols" => self.load_symbols(slot.as_deref(), ctx, tc, &p, limit).await,
             "rebase" => self.rebase(slot.as_deref(), ctx, &p, limit).await,
             "output" => slot
                 .as_ref()
                 .map(|s| s.client.output().snapshot())
-                .ok_or_else(|| NO_SESSION.to_owned()),
+                .ok_or(DapError::NoSession),
             _ => {
-                let s = slot.clone().ok_or_else(|| NO_SESSION.to_owned())?;
+                let s = slot.clone().ok_or(DapError::NoSession)?;
                 self.act(&s, ctx, &p, limit).await
             }
         }
@@ -525,7 +531,7 @@ impl DebugManager {
         env: Vec<(String, String)>,
         on_event: EventFn,
         output: Arc<OutputBuffer>,
-    ) -> Result<Arc<Client>, String> {
+    ) -> Result<Arc<Client>> {
         #[cfg(test)]
         {
             let streams = lock(&self.connector).as_mut().map(|c| c());
@@ -551,14 +557,14 @@ impl DebugManager {
         tc: Option<&ToolContext>,
         p: &DebugIn,
         limit: Duration,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         if let Some(s) = slot.as_ref()
             && s.status() != Status::Terminated
         {
-            return Err(format!(
+            return Err(DapError::InvalidInput(format!(
                 "Debug session {} is still active. Terminate it before launching another.",
                 s.id
-            ));
+            )));
         }
         let attach = p.action == "attach";
         let base = self.base_dir(tc);
@@ -569,20 +575,26 @@ impl DebugManager {
             warnings,
             ..
         } = adapters::load(&cwd, &self.opts.adapters);
-        let warned = |e: String| {
-            let mut out = e;
+        let warned = |e: DapError| {
+            if warnings.is_empty() {
+                return e;
+            }
+            let mut out = e.to_string();
             for w in &warnings {
                 let _ = write!(out, "\nWarning: {w}");
             }
-            out
+            DapError::Message(out)
         };
         let (adapter, arguments) = if attach {
             let port = p
                 .port
-                .map(|v| u16::try_from(v).map_err(|_| format!("invalid port {v}")))
+                .map(|v| {
+                    u16::try_from(v)
+                        .map_err(|_| DapError::InvalidInput(format!("invalid port {v}")))
+                })
                 .transpose()?;
             if p.pid.is_none() && port.is_none() && nonempty(p.adapter.as_deref()).is_none() {
-                return Err("attach requires pid or port".into());
+                return Err(DapError::InvalidInput("attach requires pid or port".into()));
             }
             let a = adapters::select_attach(&table, p.adapter.as_deref(), &cwd).map_err(warned)?;
             let params = AttachParams {
@@ -595,7 +607,9 @@ impl DebugManager {
             let args = adapters::attach_arguments(&a, &params);
             (a, args)
         } else {
-            let prog = program.as_deref().ok_or("launch requires program")?;
+            let prog = program
+                .as_deref()
+                .ok_or_else(|| DapError::InvalidInput("launch requires program".into()))?;
             let a = adapters::select_launch(&table, p.adapter.as_deref(), prog, &cwd)
                 .map_err(warned)?;
             let args = adapters::launch_arguments(&a, prog, &cwd, p.args.as_deref());
@@ -610,33 +624,19 @@ impl DebugManager {
         let output = Arc::new(OutputBuffer::default());
         let client = tokio::select! {
             biased;
-            () = ctx.done() => return Err(warned("cancelled".into())),
+            () = ctx.done() => return Err(warned(DapError::Canceled)),
             res = self.connect(&adapter, &cwd, spawn_env(tc), on_event, output) => {
                 res.map_err(warned)?
             }
         };
         *lock(&self.live_client) = Some(Arc::clone(&client));
-        struct StartGuard<'a> {
-            live_client: &'a Mutex<Option<Arc<Client>>>,
-            client: Arc<Client>,
-            armed: bool,
-        }
-        impl Drop for StartGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.client.kill();
-                    let mut g = lock(self.live_client);
-                    if g.as_ref().is_some_and(|c| Arc::ptr_eq(c, &self.client)) {
-                        *g = None;
-                    }
-                }
+        let start_guard = DropGuard::new(Arc::clone(&client), |c| {
+            c.kill();
+            let mut g = lock(&self.live_client);
+            if g.as_ref().is_some_and(|live| Arc::ptr_eq(live, &c)) {
+                *g = None;
             }
-        }
-        let mut start_guard = StartGuard {
-            live_client: &self.live_client,
-            client: Arc::clone(&client),
-            armed: true,
-        };
+        });
         let cmd = p.action.as_str();
         let init = json!({
             "clientID": "noruma", "clientName": "noruma", "adapterID": adapter.id, "locale": "en-US",
@@ -646,7 +646,7 @@ impl DebugManager {
         });
         let capabilities = match client.request(ctx, "initialize", init, limit).await {
             Ok(c) => c,
-            Err(e) => return Err(warned(launch_error("initialize", &e))),
+            Err(e) => return Err(warned(launch_error("initialize", e))),
         };
         let sess = Arc::new(DebugSession {
             id: format!("debug-{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1),
@@ -660,7 +660,7 @@ impl DebugManager {
         let gen0 = sess.st().stop_gen;
         client.allow_run_in_terminal(true);
         let mut handle = client.send_no_wait(ctx.clone(), cmd, arguments, limit);
-        let mut early: Option<Result<Value, String>> = None;
+        let mut early: Option<Result<Value>> = None;
         let mut config_err = None;
         if sess.cap("supportsConfigurationDoneRequest") {
             let deadline = Instant::now() + limit;
@@ -691,7 +691,7 @@ impl DebugManager {
             if ctx.err().is_some() {
                 handle.abort();
                 client.allow_run_in_terminal(false);
-                return Err(warned("cancelled".into()));
+                return Err(warned(DapError::Canceled));
             }
             let ready = {
                 let st = sess.st();
@@ -722,24 +722,24 @@ impl DebugManager {
                 biased;
                 () = ctx.done() => {
                     handle.abort();
-                    Err("cancelled".into())
+                    Err(DapError::Canceled)
                 }
                 r = &mut handle => joined(r),
             },
         };
         client.allow_run_in_terminal(false);
         let err = match (launched, config_err) {
-            (Err(e1), Some(e2)) => Some(format!(
+            (Err(e1), Some(e2)) => Some(DapError::Message(format!(
                 "DAP {cmd} failed: {e1}\nDAP configurationDone also failed: {e2}"
-            )),
-            (Err(e1), None) => Some(launch_error(cmd, &e1)),
-            (Ok(_), Some(e2)) => Some(format!("DAP configurationDone failed: {e2}")),
+            ))),
+            (Err(e1), None) => Some(launch_error(cmd, e1)),
+            (Ok(_), Some(e2)) => Some(DapError::command("configurationDone", e2)),
             (Ok(_), None) => None,
         };
         if let Some(e) = err {
             return Err(warned(e));
         }
-        start_guard.armed = false;
+        let _ = DropGuard::dismiss(start_guard);
         *slot = Some(Arc::clone(&sess));
         // A stop with an empty stack (lldb-dap attaching over gdb-remote) is premature; give the
         // real one a moment.
@@ -762,12 +762,7 @@ impl DebugManager {
         Ok(out)
     }
 
-    async fn ensure_config(
-        &self,
-        s: &DebugSession,
-        ctx: &Ctx,
-        limit: Duration,
-    ) -> Result<(), String> {
+    async fn ensure_config(&self, s: &DebugSession, ctx: &Ctx, limit: Duration) -> Result<()> {
         if s.st().configuration_done_sent {
             return Ok(());
         }
@@ -782,7 +777,7 @@ impl DebugManager {
             })
             .await;
         if !seen && ctx.err().is_some() {
-            return Err("cancelled".into());
+            return Err(DapError::Canceled);
         }
         if !seen || s.status() == Status::Terminated {
             return Ok(());
@@ -790,12 +785,12 @@ impl DebugManager {
         s.client
             .request(ctx, "configurationDone", json!({}), limit)
             .await
-            .map_err(|e| format!("DAP configurationDone failed: {e}"))?;
+            .map_err(|e| DapError::command("configurationDone", e))?;
         s.mark_configured();
         Ok(())
     }
 
-    async fn thread_id(&self, s: &DebugSession, ctx: &Ctx, limit: Duration) -> Result<i64, String> {
+    async fn thread_id(&self, s: &DebugSession, ctx: &Ctx, limit: Duration) -> Result<i64> {
         let known = {
             let st = s.st();
             st.stop
@@ -810,7 +805,7 @@ impl DebugManager {
             .await?
             .first()
             .map(|t| t.0)
-            .ok_or_else(|| "Debugger reported no threads.".into())
+            .ok_or_else(|| DapError::Message("Debugger reported no threads.".into()))
     }
 
     async fn refresh_threads(
@@ -818,12 +813,12 @@ impl DebugManager {
         s: &DebugSession,
         ctx: &Ctx,
         limit: Duration,
-    ) -> Result<Vec<(i64, String)>, String> {
+    ) -> Result<Vec<(i64, String)>> {
         let body = s
             .client
             .request(ctx, "threads", json!({}), limit)
             .await
-            .map_err(|e| format!("DAP threads failed: {e}"))?;
+            .map_err(|e| DapError::command("threads", e))?;
         let threads: Vec<(i64, String)> = body
             .get("threads")
             .and_then(Value::as_array)
@@ -859,32 +854,31 @@ impl DebugManager {
         ctx: &Ctx,
         limit: Duration,
         key: &str,
-    ) -> Result<i128, String> {
+    ) -> Result<i128> {
         let (module, imagebase, base) = {
             let store = lock(&self.symbols);
-            let m = store
-                .maps
-                .get(key)
-                .ok_or_else(|| format!("no symbol map loaded for module '{key}'"))?;
+            let m = store.maps.get(key).ok_or_else(|| {
+                DapError::Symbol(format!("no symbol map loaded for module '{key}'"))
+            })?;
             (m.module.clone(), m.imagebase, m.base_override)
         };
         if let Some(b) = base {
             return Ok(i128::from(b) - i128::from(imagebase));
         }
-        let s = s.filter(|s| s.alive()).ok_or(NO_ACTIVE)?;
+        let s = s.filter(|s| s.alive()).ok_or(DapError::NoActiveSession)?;
         if let Some(sl) = s.st().slides.get(key) {
             return Ok(*sl);
         }
         if !s.cap("supportsModulesRequest") {
-            return Err(format!(
+            return Err(DapError::Unsupported(format!(
                 "cannot determine runtime base for module '{module}': adapter does not support modules"
-            ));
+            )));
         }
         let body = s
             .client
             .request(ctx, "modules", json!({}), limit)
             .await
-            .map_err(|e| format!("DAP modules failed: {e}"))?;
+            .map_err(|e| DapError::command("modules", e))?;
         let empty = Vec::new();
         let mods = body
             .get("modules")
@@ -898,16 +892,18 @@ impl DebugManager {
         };
         let Some(found) = mods.iter().find(|m| matches(m)) else {
             let names: Vec<&str> = mods.iter().take(10).map(|m| vstr(m, "name")).collect();
-            return Err(format!(
+            return Err(DapError::Symbol(format!(
                 "module '{module}' not among loaded modules ({})",
                 names.join(", ")
-            ));
+            )));
         };
         let runtime = found
             .get("addressRange")
             .and_then(Value::as_str)
             .and_then(first_hex)
-            .ok_or_else(|| format!("module '{module}' reports no addressRange"))?;
+            .ok_or_else(|| {
+                DapError::Symbol(format!("module '{module}' reports no addressRange"))
+            })?;
         let sl = i128::from(runtime) - i128::from(imagebase);
         s.st().slides.insert(key.to_owned(), sl);
         Ok(sl)
@@ -927,7 +923,7 @@ impl DebugManager {
         ctx: &Ctx,
         limit: Duration,
         text: &str,
-    ) -> Result<(String, Option<String>), String> {
+    ) -> Result<(String, Option<String>)> {
         let parsed = lock(&self.symbols).parse_ref(text)?;
         let Some(r) = parsed else {
             return Ok((text.to_owned(), None));
@@ -957,18 +953,28 @@ impl DebugManager {
         tc: Option<&ToolContext>,
         p: &DebugIn,
         limit: Duration,
-    ) -> Result<String, String> {
-        let raw = nonempty(p.path.as_deref()).ok_or("load_symbols requires path")?;
+    ) -> Result<String> {
+        let raw = nonempty(p.path.as_deref())
+            .ok_or_else(|| DapError::InvalidInput("load_symbols requires path".into()))?;
         let base_dir = s.map_or_else(|| self.base_dir(tc), |s| s.cwd.clone());
         let path = absolutize(&base_dir, raw);
         if !path.is_file() {
-            return Err(format!("{}: not a regular file", path.display()));
+            return Err(DapError::InvalidInput(format!(
+                "{}: not a regular file",
+                path.display()
+            )));
         }
-        let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = fs::read_to_string(&path).map_err(|source| DapError::PathIo {
+            path: path.clone(),
+            source,
+        })?;
         let mut map = SymbolMap::parse(&text, p.module.as_deref())
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+            .map_err(|e| DapError::Symbol(format!("{}: {e}", path.display())))?;
         if let Some(b) = nonempty(p.base.as_deref()) {
-            map.base_override = Some(parse_num(b).ok_or_else(|| format!("invalid base '{b}'"))?);
+            map.base_override = Some(
+                parse_num(b)
+                    .ok_or_else(|| DapError::InvalidInput(format!("invalid base '{b}'")))?,
+            );
         }
         let head = format!(
             "Loaded {} functions, {} names for module '{}' (imagebase 0x{:x}).",
@@ -987,7 +993,7 @@ impl DebugManager {
                 Ok(rt) => format!("Runtime base: {rt} (slide {})", fmt_slide(sl)),
                 Err(e) => format!("Runtime base: unresolved ({e}); pass base to load_symbols"),
             },
-            Err(e) if e == NO_ACTIVE => "Runtime base: unresolved (no active session)".into(),
+            Err(DapError::NoActiveSession) => "Runtime base: unresolved (no active session)".into(),
             Err(e) => format!("Runtime base: unresolved ({e}); pass base to load_symbols"),
         };
         Ok(format!("{head}\n{tail}"))
@@ -999,9 +1005,9 @@ impl DebugManager {
         ctx: &Ctx,
         p: &DebugIn,
         limit: Duration,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         let addr = nonempty(p.address.as_deref())
-            .ok_or("rebase requires address")?
+            .ok_or_else(|| DapError::InvalidInput("rebase requires address".into()))?
             .trim();
         let parsed = lock(&self.symbols).parse_ref(addr)?;
         if let Some(r) = parsed {
@@ -1014,13 +1020,16 @@ impl DebugManager {
                 fmt_slide(sl)
             ));
         }
-        let rt = parse_num(addr).ok_or_else(|| format!("invalid address '{addr}'"))?;
+        let rt = parse_num(addr)
+            .ok_or_else(|| DapError::InvalidInput(format!("invalid address '{addr}'")))?;
         self.warm_slides(s, ctx, limit).await;
         let slides = self.slides(s);
         let store = lock(&self.symbols);
-        let (key, st, sl) = store
-            .to_static(&slides, rt)
-            .ok_or_else(|| format!("address 0x{rt:x} is not inside any loaded symbol map"))?;
+        let (key, st, sl) = store.to_static(&slides, rt).ok_or_else(|| {
+            DapError::Symbol(format!(
+                "address 0x{rt:x} is not inside any loaded symbol map"
+            ))
+        })?;
         let ida = describe_runtime(&store, &slides, rt).unwrap_or_else(|| "(no function)".into());
         Ok(format!(
             "Runtime: 0x{rt:x}\nStatic: 0x{st:x}\nIDA: {ida}\nModule: {} (slide {})",
@@ -1166,14 +1175,9 @@ impl DebugManager {
 
     // ---------------------------------------------------------------- lifecycle
 
-    async fn terminate(
-        &self,
-        s: Option<Arc<DebugSession>>,
-        ctx: &Ctx,
-        limit: Duration,
-    ) -> Result<String, String> {
+    async fn terminate(&self, s: Option<Arc<DebugSession>>, ctx: &Ctx, limit: Duration) -> String {
         let Some(s) = s else {
-            return Ok("No debug session to terminate.".into());
+            return "No debug session to terminate.".into();
         };
         let snap = self.snapshot(&s);
         let short = limit.min(SHORT);
@@ -1187,7 +1191,7 @@ impl DebugManager {
         s.client.kill();
         s.mark_terminated();
         *lock(&self.live_client) = None;
-        Ok(format!("{snap}\nDebug session terminated."))
+        format!("{snap}\nDebug session terminated.")
     }
 
     async fn resume(
@@ -1197,7 +1201,7 @@ impl DebugManager {
         limit: Duration,
         command: &str,
         verb: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         self.ensure_config(s, ctx, limit).await?;
         let tid = self.thread_id(s, ctx, limit).await?;
         // Mark running before sending: a fast `stopped` event may beat the response.
@@ -1216,7 +1220,7 @@ impl DebugManager {
             if st.stop_gen == gen0 && st.status == Status::Running {
                 (st.status, st.stop, st.frame) = before;
             }
-            return Err(format!("DAP {command} failed: {e}"));
+            return Err(DapError::command(command, e));
         }
         let stopped = s.shared.wait_gen(ctx, gen0, limit).await;
         self.after_wait(s, ctx, limit, stopped, |me, s| {
@@ -1243,7 +1247,7 @@ impl DebugManager {
         limit: Duration,
         stopped: bool,
         on_stop: impl FnOnce(&Self, &DebugSession) -> String,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         match s.status() {
             Status::Stopped if stopped => {
                 self.capture_frame(s, ctx).await;
@@ -1254,7 +1258,7 @@ impl DebugManager {
                 Some(c) => format!("Program terminated with exit code {c}."),
                 None => "Program terminated.".into(),
             }),
-            _ if ctx.err().is_some() => Err("cancelled".into()),
+            _ if ctx.err().is_some() => Err(DapError::Canceled),
             _ => Ok(format!(
                 "Program is still running after {}s. Use pause to interrupt and inspect state.",
                 limit.as_secs()
@@ -1262,7 +1266,7 @@ impl DebugManager {
         }
     }
 
-    async fn pause(&self, s: &DebugSession, ctx: &Ctx, limit: Duration) -> Result<String, String> {
+    async fn pause(&self, s: &DebugSession, ctx: &Ctx, limit: Duration) -> Result<String> {
         self.ensure_config(s, ctx, limit).await?;
         if s.status() == Status::Stopped {
             self.warm_slides(Some(s), ctx, limit.min(SHORT)).await;
@@ -1276,13 +1280,13 @@ impl DebugManager {
             .await
         {
             Ok(_) => {}
-            Err(e) if e.contains("notStopped") => {
-                return Err(
+            Err(e) if e.to_string().contains("notStopped") => {
+                return Err(DapError::Message(
                     "The debug adapter refused to pause (notStopped): the target is still running."
                         .into(),
-                );
+                ));
             }
-            Err(e) => return Err(format!("DAP pause failed: {e}")),
+            Err(e) => return Err(DapError::command("pause", e)),
         }
         let stopped = s.shared.wait_gen(ctx, gen0, limit).await;
         self.after_wait(s, ctx, limit, stopped, |me, s| {
@@ -1300,7 +1304,7 @@ impl DebugManager {
         limit: Duration,
         path: &Path,
         mut next: Vec<SourceBp>,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         let bps: Vec<Value> = next
             .iter()
             .map(|b| {
@@ -1320,7 +1324,7 @@ impl DebugManager {
             .client
             .request(ctx, "setBreakpoints", args, limit)
             .await
-            .map_err(|e| format!("DAP setBreakpoints failed: {e}"))?;
+            .map_err(|e| DapError::command("setBreakpoints", e))?;
         merge_states(next.iter_mut().map(|b| &mut b.st), &body);
         let mut st = s.st();
         if next.is_empty() {
@@ -1352,7 +1356,7 @@ impl DebugManager {
         ctx: &Ctx,
         limit: Duration,
         mut next: Vec<FnBp>,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         let bps: Vec<Value> = next
             .iter()
             .map(|b| {
@@ -1371,7 +1375,7 @@ impl DebugManager {
                 limit,
             )
             .await
-            .map_err(|e| format!("DAP setFunctionBreakpoints failed: {e}"))?;
+            .map_err(|e| DapError::command("setFunctionBreakpoints", e))?;
         merge_states(next.iter_mut().map(|b| &mut b.st), &body);
         let mut st = s.st();
         st.function = next;
@@ -1397,7 +1401,7 @@ impl DebugManager {
         ctx: &Ctx,
         limit: Duration,
         mut next: Vec<InsnBp>,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         let bps: Vec<Value> = next
             .iter()
             .map(|b| {
@@ -1418,7 +1422,7 @@ impl DebugManager {
                 limit,
             )
             .await
-            .map_err(|e| format!("DAP setInstructionBreakpoints failed: {e}"))?;
+            .map_err(|e| DapError::command("setInstructionBreakpoints", e))?;
         merge_states(next.iter_mut().map(|b| &mut b.st), &body);
         let mut st = s.st();
         st.instruction = next;
@@ -1459,7 +1463,7 @@ impl DebugManager {
         ctx: &Ctx,
         limit: Duration,
         mut next: Vec<DataBp>,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         let bps: Vec<Value> = next
             .iter()
             .map(|b| {
@@ -1480,7 +1484,7 @@ impl DebugManager {
                 limit,
             )
             .await
-            .map_err(|e| format!("DAP setDataBreakpoints failed: {e}"))?;
+            .map_err(|e| DapError::command("setDataBreakpoints", e))?;
         merge_states(next.iter_mut().map(|b| &mut b.st), &body);
         let mut st = s.st();
         st.data = next;
@@ -1505,7 +1509,7 @@ impl DebugManager {
         p: &DebugIn,
         limit: Duration,
         set: bool,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         let verb = if set {
             "set_breakpoint"
         } else {
@@ -1544,7 +1548,9 @@ impl DebugManager {
             }
             return self.sync_functions(s, ctx, limit, next).await;
         }
-        Err(format!("{verb} requires file+line or function"))
+        Err(DapError::InvalidInput(format!(
+            "{verb} requires file+line or function"
+        )))
     }
 
     async fn instruction_breakpoint(
@@ -1554,12 +1560,15 @@ impl DebugManager {
         p: &DebugIn,
         limit: Duration,
         set: bool,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         if !s.cap("supportsInstructionBreakpoints") {
-            return Err("Current adapter does not support instruction breakpoints".into());
+            return Err(DapError::Unsupported(
+                "Current adapter does not support instruction breakpoints".into(),
+            ));
         }
-        let raw = nonempty(p.instruction_reference.as_deref())
-            .ok_or_else(|| format!("{} requires instruction_reference", p.action))?;
+        let raw = nonempty(p.instruction_reference.as_deref()).ok_or_else(|| {
+            DapError::InvalidInput(format!("{} requires instruction_reference", p.action))
+        })?;
         let (reference, label) = self.resolve_ref(s, ctx, limit, raw).await?;
         let mut next = s.st().instruction.clone();
         if set {
@@ -1594,12 +1603,14 @@ impl DebugManager {
         p: &DebugIn,
         limit: Duration,
         set: bool,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         if !s.cap("supportsDataBreakpoints") {
-            return Err("Current adapter does not support data breakpoints".into());
+            return Err(DapError::Unsupported(
+                "Current adapter does not support data breakpoints".into(),
+            ));
         }
         let id = nonempty(p.data_id.as_deref())
-            .ok_or_else(|| format!("{} requires data_id", p.action))?;
+            .ok_or_else(|| DapError::InvalidInput(format!("{} requires data_id", p.action)))?;
         let mut next = s.st().data.clone();
         next.retain(|b| b.data_id != id);
         if set {
@@ -1631,11 +1642,11 @@ impl DebugManager {
         command: &str,
         args: Value,
         limit: Duration,
-    ) -> Result<Value, String> {
+    ) -> Result<Value> {
         s.client
             .request(ctx, command, args, limit)
             .await
-            .map_err(|e| format!("DAP {command} failed: {e}"))
+            .map_err(|e| DapError::command(command, e))
     }
 
     async fn act(
@@ -1644,7 +1655,7 @@ impl DebugManager {
         ctx: &Ctx,
         p: &DebugIn,
         limit: Duration,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         match p.action.as_str() {
             "set_breakpoint" => return self.breakpoint(s, ctx, p, limit, true).await,
             "remove_breakpoint" => return self.breakpoint(s, ctx, p, limit, false).await,
@@ -1684,8 +1695,11 @@ impl DebugManager {
                 Ok(out)
             }
             "scopes" => {
-                let fid = Self::frame_id(s, p)
-                    .ok_or("No active stack frame. Run stack_trace first or supply frame_id.")?;
+                let fid = Self::frame_id(s, p).ok_or_else(|| {
+                    DapError::InvalidInput(
+                        "No active stack frame. Run stack_trace first or supply frame_id.".into(),
+                    )
+                })?;
                 let body = self
                     .request(s, ctx, "scopes", json!({"frameId": fid}), limit)
                     .await?;
@@ -1707,10 +1721,9 @@ impl DebugManager {
                 Ok(out)
             }
             "variables" => {
-                let r = p
-                    .variable_ref
-                    .or(p.scope_id)
-                    .ok_or("variables requires variable_ref or scope_id")?;
+                let r = p.variable_ref.or(p.scope_id).ok_or_else(|| {
+                    DapError::InvalidInput("variables requires variable_ref or scope_id".into())
+                })?;
                 let body = self
                     .request(s, ctx, "variables", json!({"variablesReference": r}), limit)
                     .await?;
@@ -1734,9 +1747,11 @@ impl DebugManager {
             "disassemble" => self.disassemble(s, ctx, p, limit).await,
             "read_memory" => self.read_memory(s, ctx, p, limit).await,
             "write_memory" => {
-                let raw = nonempty(p.memory_reference.as_deref())
-                    .ok_or("write_memory requires memory_reference")?;
-                let data = nonempty(p.data.as_deref()).ok_or("write_memory requires data")?;
+                let raw = nonempty(p.memory_reference.as_deref()).ok_or_else(|| {
+                    DapError::InvalidInput("write_memory requires memory_reference".into())
+                })?;
+                let data = nonempty(p.data.as_deref())
+                    .ok_or_else(|| DapError::InvalidInput("write_memory requires data".into()))?;
                 let (reference, _) = self.resolve_ref(s, ctx, limit, raw).await?;
                 let mut args = Map::new();
                 args.insert("memoryReference".into(), json!(reference));
@@ -1785,20 +1800,25 @@ impl DebugManager {
                 Ok(out)
             }
             "custom_request" => {
-                let command =
-                    nonempty(p.command.as_deref()).ok_or("custom_request requires command")?;
+                let command = nonempty(p.command.as_deref()).ok_or_else(|| {
+                    DapError::InvalidInput("custom_request requires command".into())
+                })?;
                 let args = match nonempty(p.expression.as_deref()) {
                     None => json!({}),
                     Some(e) => match serde_json::from_str::<Value>(e) {
                         Ok(v @ Value::Object(_)) => v,
-                        _ => return Err("custom_request expression must be a JSON object".into()),
+                        _ => {
+                            return Err(DapError::InvalidInput(
+                                "custom_request expression must be a JSON object".into(),
+                            ));
+                        }
                     },
                 };
                 let body = self.request(s, ctx, command, args, limit).await?;
                 let pretty = serde_json::to_string_pretty(&body).unwrap_or_default();
                 Ok(format!("{command} response:\n{pretty}"))
             }
-            other => Err(format!("unknown action '{other}'")),
+            other => Err(DapError::InvalidInput(format!("unknown action '{other}'"))),
         }
     }
 
@@ -1808,8 +1828,9 @@ impl DebugManager {
         ctx: &Ctx,
         p: &DebugIn,
         limit: Duration,
-    ) -> Result<String, String> {
-        let name = nonempty(p.name.as_deref()).ok_or("data_breakpoint_info requires name")?;
+    ) -> Result<String> {
+        let name = nonempty(p.name.as_deref())
+            .ok_or_else(|| DapError::InvalidInput("data_breakpoint_info requires name".into()))?;
         let mut args = Map::new();
         args.insert("name".into(), json!(name));
         opt_insert(
@@ -1853,8 +1874,9 @@ impl DebugManager {
         ctx: &Ctx,
         p: &DebugIn,
         limit: Duration,
-    ) -> Result<String, String> {
-        let expr = nonempty(p.expression.as_deref()).ok_or("evaluate requires expression")?;
+    ) -> Result<String> {
+        let expr = nonempty(p.expression.as_deref())
+            .ok_or_else(|| DapError::InvalidInput("evaluate requires expression".into()))?;
         let mut args = Map::new();
         args.insert("expression".into(), json!(expr));
         args.insert(
@@ -1881,7 +1903,7 @@ impl DebugManager {
         ctx: &Ctx,
         p: &DebugIn,
         limit: Duration,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         let tid = self.thread_id(s, ctx, limit).await?;
         let mut args = Map::new();
         args.insert("threadId".into(), json!(tid));
@@ -1928,10 +1950,10 @@ impl DebugManager {
         ctx: &Ctx,
         p: &DebugIn,
         limit: Duration,
-    ) -> Result<String, String> {
-        let count = p
-            .instruction_count
-            .ok_or("disassemble requires instruction_count")?;
+    ) -> Result<String> {
+        let count = p.instruction_count.ok_or_else(|| {
+            DapError::InvalidInput("disassemble requires instruction_count".into())
+        })?;
         let reference = match nonempty(p.memory_reference.as_deref()) {
             Some(r) => self.resolve_ref(s, ctx, limit, r).await?.0,
             None => s
@@ -1939,7 +1961,11 @@ impl DebugManager {
                 .frame
                 .as_ref()
                 .and_then(|f| f.ip.clone())
-                .ok_or("disassemble requires memory_reference (no stop location cached)")?,
+                .ok_or_else(|| {
+                    DapError::InvalidInput(
+                        "disassemble requires memory_reference (no stop location cached)".into(),
+                    )
+                })?,
         };
         let mut args = Map::new();
         args.insert("memoryReference".into(), json!(reference));
@@ -2012,10 +2038,13 @@ impl DebugManager {
         ctx: &Ctx,
         p: &DebugIn,
         limit: Duration,
-    ) -> Result<String, String> {
-        let raw = nonempty(p.memory_reference.as_deref())
-            .ok_or("read_memory requires memory_reference")?;
-        let count = p.count.ok_or("read_memory requires count")?;
+    ) -> Result<String> {
+        let raw = nonempty(p.memory_reference.as_deref()).ok_or_else(|| {
+            DapError::InvalidInput("read_memory requires memory_reference".into())
+        })?;
+        let count = p
+            .count
+            .ok_or_else(|| DapError::InvalidInput("read_memory requires count".into()))?;
         let (reference, _) = self.resolve_ref(s, ctx, limit, raw).await?;
         let mut args = Map::new();
         args.insert("memoryReference".into(), json!(reference));
@@ -2024,9 +2053,7 @@ impl DebugManager {
         let body = self
             .request(s, ctx, "readMemory", Value::Object(args), limit)
             .await?;
-        let bytes = STANDARD
-            .decode(vstr(&body, "data"))
-            .map_err(|e| format!("readMemory returned invalid base64: {e}"))?;
+        let bytes = STANDARD.decode(vstr(&body, "data"))?;
         Ok(hex_dump(
             nonempty(body.get("address").and_then(Value::as_str)).unwrap_or(&reference),
             &bytes,

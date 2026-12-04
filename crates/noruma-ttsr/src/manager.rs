@@ -2,17 +2,18 @@
 //! scope/glob filtering, incremental stream buffering, per-file tool isolation, repeat/cooldown
 //! tracking, and live settings updates.
 
-use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use noruma_harness::{
     TtsrAction, TtsrCheckContext, TtsrMatchOutcome, TtsrRuleInfo, TtsrRunner, TtsrSource,
 };
 use noruma_llm::types::Message;
-use regex::Regex;
+use regex::{Regex, RegexSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::warn;
 
-use crate::glob::{looks_like_file_glob, match_file_glob};
+use crate::glob::{CompiledGlob, looks_like_file_glob};
 use crate::inspector::{inspect_tool_final, inspect_tool_partial};
 use crate::rule::{ContextMode, InterruptMode, RepeatMode, Rule, Settings};
 use crate::template::{bounded_excerpt, render_rules};
@@ -24,18 +25,17 @@ pub type SkillResolver = Arc<dyn Fn(&str) -> Vec<Message> + Send + Sync>;
 #[derive(Clone, Debug)]
 struct ToolScopeFilter {
     tool_lower: String,
-    glob: Option<String>,
+    glob: Option<CompiledGlob>,
 }
 
 impl ToolScopeFilter {
     fn matches_tool_name(&self, actual: &str) -> bool {
-        let lower = actual.to_ascii_lowercase();
-        self.tool_lower == lower
+        actual.eq_ignore_ascii_case(&self.tool_lower)
             || (self.tool_lower == "edit"
-                && matches!(
-                    lower.as_str(),
-                    "multiedit" | "multi_edit" | "apply_patch" | "astedit"
-                ))
+                && (actual.eq_ignore_ascii_case("multiedit")
+                    || actual.eq_ignore_ascii_case("multi_edit")
+                    || actual.eq_ignore_ascii_case("apply_patch")
+                    || actual.eq_ignore_ascii_case("astedit")))
     }
 
     fn matches(&self, actual_tool: &str, paths: &[String]) -> bool {
@@ -43,7 +43,7 @@ impl ToolScopeFilter {
             return false;
         }
         match &self.glob {
-            Some(g) => paths.iter().any(|p| match_file_glob(g, p)),
+            Some(g) => paths.iter().any(|p| g.is_match(p)),
             None => true,
         }
     }
@@ -102,7 +102,7 @@ struct CompiledRule {
     rule: Rule,
     regexes: Vec<Regex>,
     scope: ParsedScope,
-    globs: Vec<String>,
+    globs: Vec<CompiledGlob>,
 }
 
 impl CompiledRule {
@@ -135,7 +135,7 @@ impl CompiledRule {
         if !self.globs.is_empty() {
             return paths
                 .iter()
-                .any(|p| self.globs.iter().any(|g| match_file_glob(g, p)));
+                .any(|p| self.globs.iter().any(|g| g.is_match(p)));
         }
         true
     }
@@ -150,101 +150,79 @@ impl CompiledRule {
     }
 }
 
-struct State {
+struct CoreState {
     settings: Settings,
     rules: Vec<CompiledRule>,
-    by_name: HashSet<String>,
+    by_name: FxHashSet<String>,
+    /// Single-pass SIMD prefilter over all non-catch-all rule patterns.
+    regex_set: Option<RegexSet>,
+    /// Maps each pattern index inside `regex_set` back to its index in `rules`.
+    pattern_to_rule: Vec<usize>,
+    /// Rule indices containing catch-all `.*` patterns (evaluated without `regex_set`).
+    catch_all_rules: Vec<usize>,
+    /// Cached per-source interrupting capability flags.
+    has_interrupting_text: bool,
+    has_interrupting_thinking: bool,
+    has_interrupting_tool: bool,
     /// Rule name -> `turn_count` when last injected.
-    injected: HashMap<String, u64>,
+    injected: FxHashMap<String, u64>,
     /// Completed turns observed via [`TtsrManager::on_turn_end`].
     turn_count: u64,
-    /// Per-attempt incremental buffers keyed by `stream_key`.
-    buffers: HashMap<String, String>,
-    /// Deduplication of `(stream_key, rule_name)` notifications within one attempt.
-    notified_in_attempt: HashSet<(String, String)>,
+    /// Deduplication of `stream_key -> {rule_name}` notifications within one attempt.
+    notified_in_attempt: FxHashMap<String, FxHashSet<String>>,
     skill_resolver: Option<SkillResolver>,
 }
 
-/// Thread-safe Time-Traveling Stream Rules manager implementing [`TtsrRunner`].
-#[derive(Clone)]
-pub struct TtsrManager {
-    inner: Arc<Mutex<State>>,
-}
-
-impl std::fmt::Debug for TtsrManager {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let g = self.lock();
-        f.debug_struct("TtsrManager")
-            .field("enabled", &g.settings.enabled)
-            .field("rules", &g.rules.len())
-            .field("turn_count", &g.turn_count)
-            .field("injected", &g.injected.len())
-            .finish()
+impl CoreState {
+    fn is_active(&self) -> bool {
+        self.settings.enabled && !self.rules.is_empty()
     }
-}
 
-impl Default for TtsrManager {
-    fn default() -> TtsrManager {
-        TtsrManager::new(Settings::default())
-    }
-}
+    fn rebuild_index(&mut self) {
+        let global_im = self.settings.interrupt_mode;
+        self.has_interrupting_text = self
+            .rules
+            .iter()
+            .any(|c| c.scope.match_text && c.interrupts(TtsrSource::Text, global_im));
+        self.has_interrupting_thinking = self
+            .rules
+            .iter()
+            .any(|c| c.scope.match_thinking && c.interrupts(TtsrSource::Thinking, global_im));
+        self.has_interrupting_tool = self.rules.iter().any(|c| {
+            (c.scope.match_all_tools || !c.scope.tool_filters.is_empty())
+                && c.interrupts(TtsrSource::Tool, global_im)
+        });
 
-impl TtsrManager {
-    pub fn new(settings: Settings) -> TtsrManager {
-        TtsrManager {
-            inner: Arc::new(Mutex::new(State {
-                settings: settings.normalized(),
-                rules: Vec::new(),
-                by_name: HashSet::new(),
-                injected: HashMap::new(),
-                turn_count: 0,
-                buffers: HashMap::new(),
-                notified_in_attempt: HashSet::new(),
-                skill_resolver: None,
-            })),
+        self.pattern_to_rule.clear();
+        self.catch_all_rules.clear();
+        let mut patterns: Vec<&str> = Vec::new();
+        for (idx, c) in self.rules.iter().enumerate() {
+            let mut is_catch_all = false;
+            for re in &c.regexes {
+                if re.as_str() == ".*" {
+                    is_catch_all = true;
+                } else {
+                    patterns.push(re.as_str());
+                    self.pattern_to_rule.push(idx);
+                }
+            }
+            if is_catch_all {
+                self.catch_all_rules.push(idx);
+            }
         }
+        self.regex_set = if patterns.is_empty() {
+            Some(RegexSet::empty())
+        } else {
+            RegexSet::new(&patterns).ok()
+        };
     }
 
-    /// Installs the resolver turning a triggered rule's `skills` into guidance messages
-    /// ([`TtsrRunner::skill_messages`]); `None` makes rules inject only their own content.
-    pub fn set_skill_resolver(&self, f: Option<SkillResolver>) {
-        self.lock().skill_resolver = f;
-    }
-
-    fn lock(&self) -> MutexGuard<'_, State> {
-        self.inner
-            .lock()
-            .expect("no code panics while holding the ttsr manager lock")
-    }
-
-    /// Returns a snapshot of current runtime settings.
-    pub fn settings(&self) -> Settings {
-        self.lock().settings.clone()
-    }
-
-    /// Applies updated settings live on the next stream check. Preserves `injected` state when
-    /// toggled off and back on.
-    pub fn update_settings(&self, settings: Settings) {
-        self.lock().settings = settings.normalized();
-    }
-
-    /// Registers one TTSR rule; returns `true` when accepted.
-    pub fn add_rule(&self, rule: Rule) -> bool {
-        let (accepted, warnings) = self.add_rule_with_warnings(rule);
-        for w in warnings {
-            warn!("{w}");
-        }
-        accepted
-    }
-
-    /// Registers one TTSR rule and returns `(accepted, warnings)`.
-    pub fn add_rule_with_warnings(&self, rule: Rule) -> (bool, Vec<String>) {
+    fn insert_compiled_rule(&mut self, rule: Rule) -> (bool, Vec<String>) {
         let mut warnings = Vec::new();
-        let mut g = self.lock();
-        if !g.settings.enabled {
+        if !self.settings.enabled {
             return (false, warnings);
         }
-        if rule.name.is_empty() || g.by_name.contains(&rule.name) {
+        if rule.name.is_empty() || self.by_name.contains(&rule.name) {
             return (false, warnings);
         }
         let Some(conds) = rule.condition.as_ref().filter(|c| !c.is_empty()) else {
@@ -262,10 +240,11 @@ impl TtsrManager {
             }
             if looks_like_file_glob(pat) {
                 has_glob_shorthand = true;
+                let compiled = CompiledGlob::compile(pat);
                 for tool_lower in ["edit", "write"] {
                     glob_shorthand_filters.push(ToolScopeFilter {
                         tool_lower: tool_lower.into(),
-                        glob: Some(pat.to_owned()),
+                        glob: Some(compiled.clone()),
                     });
                 }
             } else {
@@ -305,9 +284,13 @@ impl TtsrManager {
             return (false, warnings);
         }
 
-        let globs = rule.globs.clone().unwrap_or_default();
-        g.by_name.insert(rule.name.clone());
-        g.rules.push(CompiledRule {
+        let globs = rule
+            .globs
+            .as_ref()
+            .map(|gs| gs.iter().map(|g| CompiledGlob::compile(g)).collect())
+            .unwrap_or_default();
+        self.by_name.insert(rule.name.clone());
+        self.rules.push(CompiledRule {
             rule,
             regexes,
             scope,
@@ -315,164 +298,284 @@ impl TtsrManager {
         });
         (true, warnings)
     }
+}
+
+struct State {
+    core: CoreState,
+    /// Per-attempt incremental buffers keyed by `stream_key`.
+    buffers: FxHashMap<String, String>,
+}
+
+struct Inner {
+    active: AtomicBool,
+    state: Mutex<State>,
+}
+
+/// Thread-safe Time-Traveling Stream Rules manager implementing [`TtsrRunner`].
+#[derive(Clone)]
+pub struct TtsrManager {
+    inner: Arc<Inner>,
+}
+
+impl std::fmt::Debug for TtsrManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let g = self.lock();
+        f.debug_struct("TtsrManager")
+            .field("enabled", &g.core.settings.enabled)
+            .field("rules", &g.core.rules.len())
+            .field("turn_count", &g.core.turn_count)
+            .field("injected", &g.core.injected.len())
+            .finish()
+    }
+}
+
+impl Default for TtsrManager {
+    fn default() -> TtsrManager {
+        TtsrManager::new(Settings::default())
+    }
+}
+
+impl TtsrManager {
+    #[must_use]
+    pub fn new(settings: Settings) -> TtsrManager {
+        TtsrManager {
+            inner: Arc::new(Inner {
+                active: AtomicBool::new(false),
+                state: Mutex::new(State {
+                    core: CoreState {
+                        settings: settings.normalized(),
+                        rules: Vec::new(),
+                        by_name: FxHashSet::default(),
+                        regex_set: Some(RegexSet::empty()),
+                        pattern_to_rule: Vec::new(),
+                        catch_all_rules: Vec::new(),
+                        has_interrupting_text: false,
+                        has_interrupting_thinking: false,
+                        has_interrupting_tool: false,
+                        injected: FxHashMap::default(),
+                        turn_count: 0,
+                        notified_in_attempt: FxHashMap::default(),
+                        skill_resolver: None,
+                    },
+                    buffers: FxHashMap::default(),
+                }),
+            }),
+        }
+    }
+
+    /// Installs the resolver turning a triggered rule's `skills` into guidance messages
+    /// ([`TtsrRunner::skill_messages`]); `None` makes rules inject only their own content.
+    pub fn set_skill_resolver(&self, f: Option<SkillResolver>) {
+        self.lock().core.skill_resolver = f;
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.inner
+            .state
+            .lock()
+            .expect("no code panics while holding the ttsr manager lock")
+    }
+
+    fn sync_active(&self, core: &CoreState) {
+        self.inner.active.store(core.is_active(), Ordering::Release);
+    }
+
+    /// Returns a snapshot of current runtime settings.
+    #[must_use]
+    pub fn settings(&self) -> Settings {
+        self.lock().core.settings.clone()
+    }
+
+    /// Applies updated settings live on the next stream check. Preserves `injected` state when
+    /// toggled off and back on.
+    pub fn update_settings(&self, settings: Settings) {
+        let mut g = self.lock();
+        g.core.settings = settings.normalized();
+        g.core.rebuild_index();
+        self.sync_active(&g.core);
+    }
+
+    /// Registers one TTSR rule; returns `true` when accepted.
+    pub fn add_rule(&self, rule: Rule) -> bool {
+        let (accepted, warnings) = self.add_rule_with_warnings(rule);
+        for w in warnings {
+            warn!("{w}");
+        }
+        accepted
+    }
+
+    /// Registers one TTSR rule and returns `(accepted, warnings)`.
+    pub fn add_rule_with_warnings(&self, rule: Rule) -> (bool, Vec<String>) {
+        let mut g = self.lock();
+        let (accepted, warnings) = g.core.insert_compiled_rule(rule);
+        if accepted {
+            g.core.rebuild_index();
+            self.sync_active(&g.core);
+        }
+        (accepted, warnings)
+    }
 
     /// Replaces registered rules atomically while preserving injection history for surviving rule
     /// names (matching OMP session prompt rebuild semantics).
     pub fn replace_rules(&self, rules: Vec<Rule>) -> Vec<String> {
         let mut all_warnings = Vec::new();
-        let saved_injected = {
-            let mut g = self.lock();
-            let prev = g.injected.clone();
-            g.rules.clear();
-            g.by_name.clear();
-            g.buffers.clear();
-            g.notified_in_attempt.clear();
-            prev
-        };
+        let mut g = self.lock();
+        let saved_injected = std::mem::take(&mut g.core.injected);
+        g.core.rules.clear();
+        g.core.by_name.clear();
+        g.buffers.clear();
+        g.core.notified_in_attempt.clear();
+
         for r in rules {
-            let (_, ws) = self.add_rule_with_warnings(r);
+            let (_, ws) = g.core.insert_compiled_rule(r);
             all_warnings.extend(ws);
         }
-        let mut g = self.lock();
-        if g.settings.enabled {
-            let active = g.by_name.clone();
-            g.injected = saved_injected
+        g.core.rebuild_index();
+        if g.core.settings.enabled {
+            let active = &g.core.by_name;
+            g.core.injected = saved_injected
                 .into_iter()
                 .filter(|(name, _)| active.contains(name))
                 .collect();
         } else {
-            g.injected = saved_injected;
+            g.core.injected = saved_injected;
         }
+        self.sync_active(&g.core);
         all_warnings
     }
 
     /// Returns all currently registered rules.
+    #[must_use]
     pub fn rules(&self) -> Vec<Rule> {
-        self.lock().rules.iter().map(|c| c.rule.clone()).collect()
+        self.lock()
+            .core
+            .rules
+            .iter()
+            .map(|c| c.rule.clone())
+            .collect()
     }
 
     /// Returns currently tracked injected rule names.
+    #[must_use]
     pub fn injected_rules(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.lock().injected.keys().cloned().collect();
+        let mut names: Vec<String> = self.lock().core.injected.keys().cloned().collect();
         names.sort();
         names
     }
 
     /// Current completed-turn counter.
+    #[must_use]
     pub fn turn_count(&self) -> u64 {
-        self.lock().turn_count
+        self.lock().core.turn_count
     }
 }
 
 impl TtsrRunner for TtsrManager {
     fn is_active(&self) -> bool {
-        let g = self.lock();
-        g.settings.enabled && !g.rules.is_empty()
+        self.inner.active.load(Ordering::Acquire)
     }
 
     fn reset_attempt(&self) {
         let mut g = self.lock();
         g.buffers.clear();
-        g.notified_in_attempt.clear();
+        g.core.notified_in_attempt.clear();
     }
 
     fn check_delta(&self, delta: &str, ctx: &TtsrCheckContext<'_>) -> Option<TtsrMatchOutcome> {
-        if delta.is_empty() {
+        if delta.is_empty() || !self.inner.active.load(Ordering::Acquire) {
             return None;
         }
         let mut g = self.lock();
-        if !g.settings.enabled || g.rules.is_empty() {
+        let State { core, buffers } = &mut *g;
+        if !core.is_active() {
             return None;
         }
-        let global_im = g.settings.interrupt_mode;
 
         // Zero-cost fast path: skip buffering completely when no interrupting rule monitors this
         // stream source / tool name.
         let any_interrupting = match ctx.source {
-            TtsrSource::Text => g
-                .rules
-                .iter()
-                .any(|c| c.scope.match_text && c.interrupts(TtsrSource::Text, global_im)),
-            TtsrSource::Thinking => g
-                .rules
-                .iter()
-                .any(|c| c.scope.match_thinking && c.interrupts(TtsrSource::Thinking, global_im)),
-            TtsrSource::Tool => g.rules.iter().any(|c| {
-                c.scope.matches_tool_name_any_path(ctx.tool_name)
-                    && c.interrupts(TtsrSource::Tool, global_im)
-            }),
+            TtsrSource::Text => core.has_interrupting_text,
+            TtsrSource::Thinking => core.has_interrupting_thinking,
+            TtsrSource::Tool => {
+                core.has_interrupting_tool
+                    && core.rules.iter().any(|c| {
+                        c.scope.matches_tool_name_any_path(ctx.tool_name)
+                            && c.interrupts(TtsrSource::Tool, core.settings.interrupt_mode)
+                    })
+            }
         };
         if !any_interrupting {
             return None;
         }
 
-        let buf = {
-            let entry = g.buffers.entry(ctx.stream_key.to_owned()).or_default();
+        let buf = if let Some(entry) = buffers.get_mut(ctx.stream_key) {
             entry.push_str(delta);
-            entry.clone()
+            entry.as_str()
+        } else {
+            let entry = buffers.entry(ctx.stream_key.to_owned()).or_default();
+            entry.push_str(delta);
+            entry.as_str()
         };
 
         match ctx.source {
-            TtsrSource::Text | TtsrSource::Thinking => {
-                evaluate_slice(&mut g, &buf, ctx, &[], false)
-            }
+            TtsrSource::Text | TtsrSource::Thinking => evaluate_slice(core, buf, ctx, &[], false),
             TtsrSource::Tool => {
-                let insp = inspect_tool_partial(ctx.tool_name, &buf);
-                evaluate_tool_inspection(&mut g, &insp, &buf, ctx, false)
+                let insp = inspect_tool_partial(ctx.tool_name, buf);
+                evaluate_tool_inspection(core, &insp, buf, ctx, false)
             }
         }
     }
 
     fn check_final(&self, content: &str, ctx: &TtsrCheckContext<'_>) -> Option<TtsrMatchOutcome> {
-        if content.is_empty() {
+        if content.is_empty() || !self.inner.active.load(Ordering::Acquire) {
             return None;
         }
         let mut g = self.lock();
-        if !g.settings.enabled || g.rules.is_empty() {
+        if !g.core.is_active() {
             return None;
         }
 
         match ctx.source {
             TtsrSource::Text | TtsrSource::Thinking => {
-                evaluate_slice(&mut g, content, ctx, &[], true)
+                evaluate_slice(&mut g.core, content, ctx, &[], true)
             }
             TtsrSource::Tool => {
                 let insp = inspect_tool_final(ctx.tool_name, content);
-                evaluate_tool_inspection(&mut g, &insp, content, ctx, true)
+                evaluate_tool_inspection(&mut g.core, &insp, content, ctx, true)
             }
         }
     }
 
     fn mark_injected(&self, rule_names: &[String], _is_interrupt_retry: bool) {
         let mut g = self.lock();
-        let now = g.turn_count;
+        let now = g.core.turn_count;
         for name in rule_names {
             if !name.is_empty() {
-                g.injected.insert(name.clone(), now);
+                g.core.injected.insert(name.clone(), now);
             }
         }
     }
 
     fn on_turn_end(&self) {
         let mut g = self.lock();
-        g.turn_count = g.turn_count.saturating_add(1);
+        g.core.turn_count = g.core.turn_count.saturating_add(1);
     }
 
     fn restore_injected(&self, rule_names: &[String]) {
         let mut g = self.lock();
         for name in rule_names {
             if !name.is_empty() {
-                g.injected.insert(name.clone(), 0);
+                g.core.injected.insert(name.clone(), 0);
             }
         }
     }
 
     fn reset_session(&self) {
         let mut g = self.lock();
-        g.injected.clear();
-        g.turn_count = 0;
+        g.core.injected.clear();
+        g.core.turn_count = 0;
         g.buffers.clear();
-        g.notified_in_attempt.clear();
+        g.core.notified_in_attempt.clear();
     }
 
     fn render_message(&self, action: TtsrAction, rules: &[TtsrRuleInfo]) -> String {
@@ -481,10 +584,10 @@ impl TtsrRunner for TtsrManager {
 
     fn skill_messages(&self, rules: &[TtsrRuleInfo]) -> Vec<Message> {
         // Cloned out so the resolver (which locks the skill registry) never runs under our lock.
-        let Some(resolve) = self.lock().skill_resolver.clone() else {
+        let Some(resolve) = self.lock().core.skill_resolver.clone() else {
             return Vec::new();
         };
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
         let mut out = Vec::new();
         for rule in rules {
             for name in &rule.skills {
@@ -505,14 +608,16 @@ impl TtsrRunner for TtsrManager {
     }
 }
 
-fn is_eligible(c: &CompiledRule, g: &State) -> bool {
-    let Some(&last) = g.injected.get(&c.rule.name) else {
+fn is_eligible(c: &CompiledRule, core: &CoreState) -> bool {
+    let Some(&last) = core.injected.get(&c.rule.name) else {
         return true;
     };
-    match c.effective_repeat_mode(g.settings.repeat_mode) {
+    match c.effective_repeat_mode(core.settings.repeat_mode) {
         RepeatMode::Once => false,
-        RepeatMode::AfterGap => g.turn_count.saturating_sub(last) >= g.settings.repeat_gap.max(1),
-        RepeatMode::Always => g.turn_count.saturating_sub(last) >= 1,
+        RepeatMode::AfterGap => {
+            core.turn_count.saturating_sub(last) >= core.settings.repeat_gap.max(1)
+        }
+        RepeatMode::Always => core.turn_count.saturating_sub(last) >= 1,
     }
 }
 
@@ -525,7 +630,7 @@ fn source_label(source: TtsrSource) -> &'static str {
 }
 
 fn evaluate_tool_inspection(
-    g: &mut State,
+    core: &mut CoreState,
     insp: &crate::inspector::ToolInspection,
     raw_fallback: &str,
     ctx: &TtsrCheckContext<'_>,
@@ -547,7 +652,7 @@ fn evaluate_tool_inspection(
                 ..*ctx
             };
             if let Some(out) = evaluate_slice(
-                g,
+                core,
                 &entry.digest,
                 &sub_ctx,
                 std::slice::from_ref(&entry.path),
@@ -562,39 +667,65 @@ fn evaluate_tool_inspection(
         // still fire without breaking per-file glob isolation.
         if let Some(digest) = &insp.combined_digest
             && !digest.is_empty()
-            && let Some(out) = evaluate_slice(g, digest, ctx, &[], is_final)
+            && let Some(out) = evaluate_slice(core, digest, ctx, &[], is_final)
         {
             any_int |= out.interrupt;
             all_rules.extend(out.rules);
         }
-        finalize_outcome(&g.settings, ctx.source, any_int, all_rules)
+        finalize_outcome(&core.settings, ctx.source, any_int, all_rules)
     } else if let Some(digest) = &insp.combined_digest {
         if digest.is_empty() {
             return None;
         }
-        evaluate_slice(g, digest, ctx, &insp.paths, is_final)
+        evaluate_slice(core, digest, ctx, &insp.paths, is_final)
     } else {
-        evaluate_slice(g, raw_fallback, ctx, &insp.paths, is_final)
+        evaluate_slice(core, raw_fallback, ctx, &insp.paths, is_final)
     }
 }
 
 fn evaluate_slice(
-    g: &mut State,
+    core: &mut CoreState,
     text: &str,
     ctx: &TtsrCheckContext<'_>,
     paths: &[String],
     is_final: bool,
 ) -> Option<TtsrMatchOutcome> {
-    let global_im = g.settings.interrupt_mode;
+    // Fast single-pass SIMD RegexSet prefilter: eliminates O(rules) individual regex scans on the
+    // common non-matching path.
+    let candidate_mask: Option<Vec<bool>> = if let Some(set) = &core.regex_set {
+        let has_catch_all = !core.catch_all_rules.is_empty();
+        if !has_catch_all && !set.is_match(text) {
+            return None;
+        }
+        let matches = set.matches(text);
+        if !matches.matched_any() && !has_catch_all {
+            return None;
+        }
+        let mut mask = vec![false; core.rules.len()];
+        for pat_idx in &matches {
+            mask[core.pattern_to_rule[pat_idx]] = true;
+        }
+        for &rule_idx in &core.catch_all_rules {
+            mask[rule_idx] = true;
+        }
+        Some(mask)
+    } else {
+        None
+    };
+
+    let global_im = core.settings.interrupt_mode;
+    let notified = core.notified_in_attempt.get(ctx.stream_key);
     let mut interrupting_hits: Vec<TtsrRuleInfo> = Vec::new();
     let mut deferred_hits: Vec<TtsrRuleInfo> = Vec::new();
 
-    for c in &g.rules {
-        if !is_eligible(c, g) {
+    for (idx, c) in core.rules.iter().enumerate() {
+        if candidate_mask.as_ref().is_some_and(|m| !m[idx]) {
             continue;
         }
-        let pair = (ctx.stream_key.to_owned(), c.rule.name.clone());
-        if g.notified_in_attempt.contains(&pair) {
+        if !is_eligible(c, core) {
+            continue;
+        }
+        if notified.is_some_and(|set| set.contains(c.rule.name.as_str())) {
             continue;
         }
         let interrupts = c.interrupts(ctx.source, global_im);
@@ -623,12 +754,14 @@ fn evaluate_slice(
         }
         // An interrupting rule matched mid-stream: immediately sweep non-interrupting rules on
         // the same buffer so the interrupt payload names EVERY rule the discarded output violated.
-        for c in &g.rules {
-            if !is_eligible(c, g) || c.interrupts(ctx.source, global_im) {
+        for (idx, c) in core.rules.iter().enumerate() {
+            if candidate_mask.as_ref().is_some_and(|m| !m[idx]) {
                 continue;
             }
-            let pair = (ctx.stream_key.to_owned(), c.rule.name.clone());
-            if g.notified_in_attempt.contains(&pair) {
+            if !is_eligible(c, core) || c.interrupts(ctx.source, global_im) {
+                continue;
+            }
+            if notified.is_some_and(|set| set.contains(c.rule.name.as_str())) {
                 continue;
             }
             if !c.matches_scope_and_globs(ctx.source, ctx.tool_name, paths) {
@@ -647,12 +780,18 @@ fn evaluate_slice(
         return None;
     }
 
+    let set = if let Some(s) = core.notified_in_attempt.get_mut(ctx.stream_key) {
+        s
+    } else {
+        core.notified_in_attempt
+            .entry(ctx.stream_key.to_owned())
+            .or_default()
+    };
     for r in &combined {
-        g.notified_in_attempt
-            .insert((ctx.stream_key.to_owned(), r.name.clone()));
+        set.insert(r.name.clone());
     }
 
-    finalize_outcome(&g.settings, ctx.source, any_interrupt, combined)
+    finalize_outcome(&core.settings, ctx.source, any_interrupt, combined)
 }
 
 fn to_rule_info(rule: &Rule, ctx: &TtsrCheckContext<'_>, excerpt: String) -> TtsrRuleInfo {
@@ -677,7 +816,7 @@ fn finalize_outcome(
     if rules.is_empty() {
         return None;
     }
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut deduped = Vec::with_capacity(rules.len());
     let mut names = Vec::with_capacity(rules.len());
     for r in rules {
@@ -726,7 +865,7 @@ fn parse_scope(tokens: &[String], rule_name: &str, warnings: &mut Vec<String>) -
                     if !name.is_empty() && !glob.is_empty() {
                         out.tool_filters.push(ToolScopeFilter {
                             tool_lower: name,
-                            glob: Some(glob.to_owned()),
+                            glob: Some(CompiledGlob::compile(glob)),
                         });
                     } else {
                         warnings.push(format!(
@@ -968,7 +1107,7 @@ mod tests {
         assert!(mgr.skill_messages(std::slice::from_ref(&info)).is_empty());
         mgr.set_skill_resolver(Some(Arc::new(|name: &str| {
             if name == "a" {
-                vec![noruma_llm::types::user_text(format!("SKILL:{name}"))]
+                vec![Message::user_text(format!("SKILL:{name}"))]
             } else {
                 Vec::new()
             }

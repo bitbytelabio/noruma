@@ -111,8 +111,9 @@ impl SqliteStore {
         auto_migrate: bool,
     ) -> Result<(Self, Option<PathBuf>, String)> {
         let mut opts = if let Some(raw_url) = url {
-            SqliteConnectOptions::from_str(raw_url)
-                .map_err(|e| AuthError::invalid_config(format!("parse sqlite url {raw_url:?}: {e}")))?
+            SqliteConnectOptions::from_str(raw_url).map_err(|e| {
+                AuthError::invalid_config(format!("parse sqlite url {raw_url:?}: {e}"))
+            })?
         } else if let Some(p) = path {
             SqliteConnectOptions::new().filename(p)
         } else {

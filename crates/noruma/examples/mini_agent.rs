@@ -39,6 +39,7 @@
 
 use std::io::{self, Write as _};
 use std::mem;
+use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,20 +47,17 @@ use std::thread;
 
 use futures::StreamExt as _;
 use noruma::agentcore::{Options, Session};
-use noruma::auth::store::{PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX};
-use noruma::auth::{CHECK_MODEL_CODEX, Pool};
-use noruma::harness::HookRunner;
-use noruma::harness::event::{KIND_RESULT, KIND_TEXT, KIND_TOOL_RESULT, KIND_TOOL_USE};
-use noruma::hook::hook::{PRE_TOOL_USE, Registry, mcp_session_meta};
-use noruma::llm::{self, Ctx, FORMAT_ANTHROPIC, FORMAT_OPENAI_CODEX};
-use noruma::mcp::mcp::Client;
-use noruma::mcp::stdio::{StdioConfig, connect_stdio};
-use noruma::permission::{CanUseTool, allowed, denied, mode};
+use noruma::auth::{AuthProvider, CHECK_MODEL_CODEX, Pool};
+use noruma::harness::{Event, HookRunner};
+use noruma::hook::{HookEventKind, Registry, mcp_session_meta};
+use noruma::llm::{self, ContentBlock, Ctx, ProviderFormat};
+use noruma::mcp::{Client, StdioConfig};
+use noruma::permission::{CanUseTool, Decision, PermissionMode};
 use noruma::tool::edit::{EditEnv, EditSettings};
 use noruma::tool::registry::default_tools_with;
 use noruma::tool::sys::OsSys;
 use noruma::tool::tool::Tool;
-use noruma::transcript::transcript::{Store as TranscriptStore, new_store};
+use noruma::transcript::Store as TranscriptStore;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::sync::{Mutex, Notify};
 
@@ -72,27 +70,45 @@ type Input = Arc<Mutex<UnboundedReceiver<String>>>;
 const SYSTEM: &str = "You are mini-agent, a concise coding assistant running in the user's terminal. \
 Use the tools to inspect and change files in the working directory. Keep answers short.";
 
+const USAGE: &str = "\
+mini_agent — interactive coding agent powered by noruma
+
+USAGE:
+  mini_agent [OPTIONS] [PROMPT...]
+
+OPTIONS:
+  --claude        Use the Anthropic (Claude) OAuth backend
+  --codex         Use the OpenAI Codex OAuth backend
+  --yolo          Bypass approval prompts (PermissionMode::BypassPermissions)
+  --ida           Attach ida-mcp stdio tools and record a session transcript
+  -h, --help      Print this help message
+
+REPL COMMANDS:
+  /use claude|codex [model]   Switch backend/model and start a new conversation
+  /reset                      Clear conversation history
+  /exit, /quit                Exit mini_agent";
+
 /// An OAuth account family in the pool and how to talk to it.
 struct Backend {
     /// Name used by `--<name>` and `/use <name>`.
     name: &'static str,
-    /// `provider` column of the pool's accounts.
-    account: &'static str,
-    format: &'static str,
+    /// Provider column of the pool's accounts.
+    account: AuthProvider,
+    format: ProviderFormat,
     default_model: &'static str,
 }
 
 const BACKENDS: [Backend; 2] = [
     Backend {
         name: "claude",
-        account: PROVIDER_ANTHROPIC,
-        format: FORMAT_ANTHROPIC,
+        account: AuthProvider::Anthropic,
+        format: ProviderFormat::Anthropic,
         default_model: "claude-sonnet-4-6",
     },
     Backend {
         name: "codex",
-        account: PROVIDER_OPENAI_CODEX,
-        format: FORMAT_OPENAI_CODEX,
+        account: AuthProvider::OpenAiCodex,
+        format: ProviderFormat::OpenAiCodex,
         default_model: CHECK_MODEL_CODEX,
     },
 ];
@@ -101,7 +117,7 @@ const BACKENDS: [Backend; 2] = [
 struct Agent {
     pool: Pool,
     home: String,
-    cwd: String,
+    cwd: PathBuf,
     yolo: bool,
     input: Input,
     turn_abort: Arc<Notify>,
@@ -133,7 +149,7 @@ impl Ida {
             Err(_) => ("uvx".to_owned(), vec!["ida-mcp".to_owned()]),
         };
         args.extend(["stdio".to_owned(), "--agent=noruma".to_owned()]);
-        let client = connect_stdio(
+        let client = Client::connect_stdio(
             &Ctx::background(),
             StdioConfig {
                 server: "ida".into(),
@@ -145,12 +161,12 @@ impl Ida {
         .await?;
         let tools = client.tools(&Ctx::background()).await?;
         let mut hooks = Registry::new();
-        hooks.on(PRE_TOOL_USE, mcp_session_meta("ida", "noruma"));
+        hooks.on(HookEventKind::PreToolUse, mcp_session_meta("ida", "noruma"));
         Ok(Ida {
             client,
             tools,
             hooks: Arc::new(hooks),
-            transcript: new_store(home.join("transcripts")),
+            transcript: Arc::new(TranscriptStore::open(home.join("transcripts"))),
         })
     }
 }
@@ -169,10 +185,10 @@ impl Agent {
         // rotates accounts on every request.
         let provider = self.pool.provider(backend.format, model)?;
         let (permission_mode, can_use_tool) = if self.yolo {
-            (mode::BYPASS, None)
+            (PermissionMode::BypassPermissions, None)
         } else {
             (
-                mode::DEFAULT,
+                PermissionMode::Default,
                 Some(approval_prompt(
                     Arc::clone(&self.input),
                     Arc::clone(&self.turn_abort),
@@ -205,10 +221,10 @@ impl Agent {
             hooks,
             transcript,
             system_prompt: vec![SYSTEM.into()],
-            working_dir: self.cwd.clone(),
-            permission_mode: permission_mode.into(),
+            working_dir: Some(self.cwd.clone()),
+            permission_mode,
             can_use_tool,
-            max_turns: 30,
+            max_turns: Some(30),
             // No `models` table here: the backend name picks the edit variant (claude → replace,
             // codex → apply_patch).
             edit: EditSettings {
@@ -228,6 +244,10 @@ async fn main() -> Result<(), BoxError> {
     let mut words = Vec::new();
     for arg in std::env::args().skip(1) {
         match arg.as_str() {
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return Ok(());
+            }
             "--yolo" => yolo = true,
             "--ida" => ida = true,
             "--claude" => chosen = Some(&BACKENDS[0]),
@@ -241,7 +261,7 @@ async fn main() -> Result<(), BoxError> {
     let agent = Agent {
         pool: Pool::open(&home).await?,
         home: home.display().to_string(),
-        cwd: std::env::current_dir()?.display().to_string(),
+        cwd: std::env::current_dir()?,
         yolo,
         input: read_stdin_lines(),
         turn_abort: Arc::new(Notify::new()),
@@ -268,7 +288,7 @@ async fn main() -> Result<(), BoxError> {
             &agent.turn_cancelled,
         )
         .await;
-        session.close_async().await?;
+        session.close_async().await;
         if let Some(ida) = &agent.ida {
             let _ = ida.client.close();
         }
@@ -278,7 +298,7 @@ async fn main() -> Result<(), BoxError> {
     let mut current = backend.name;
     println!(
         "mini-agent · {current} {model} · {} · /use claude|codex [model] /reset /exit",
-        agent.cwd
+        agent.cwd.display()
     );
     loop {
         print!("\n{current}> ");
@@ -311,8 +331,8 @@ async fn main() -> Result<(), BoxError> {
                 let next_model = args.next().unwrap_or(next.default_model);
                 match agent.session(next, next_model).await {
                     Ok(fresh) => {
-                        let old = mem::replace(&mut session, fresh);
-                        close(old).await;
+                        let mut old = mem::replace(&mut session, fresh);
+                        old.close_async().await;
                         current = next.name;
                         model = next_model.to_owned();
                         println!("(now {current} {model}; conversation cleared)");
@@ -332,7 +352,7 @@ async fn main() -> Result<(), BoxError> {
         }
     }
 
-    session.close_async().await?;
+    session.close_async().await;
     if let Some(ida) = &agent.ida {
         let _ = ida.client.close();
     }
@@ -352,12 +372,6 @@ async fn first_logged_in(agent: &Agent) -> Result<&'static Backend, BoxError> {
         agent.home
     )
     .into())
-}
-
-async fn close(mut session: Session) {
-    if let Err(e) = session.close_async().await {
-        eprintln!("warning: closing previous session: {e}");
-    }
 }
 
 /// Feeds stdin lines into an [`Input`] queue from a background thread.
@@ -402,11 +416,11 @@ fn approval_prompt(
             }
         });
         let Some(answer) = answer else {
-            return denied("cancelled or stdin closed");
+            return Decision::deny("cancelled or stdin closed");
         };
         match answer.trim().to_ascii_lowercase().as_str() {
-            "y" | "yes" => allowed(),
-            _ => denied("user declined"),
+            "y" | "yes" => Decision::allow(),
+            _ => Decision::deny("user declined"),
         }
     })
 }
@@ -431,55 +445,41 @@ async fn run_turn(
     });
 
     let mut events = session.prompt(&ctx, input).await;
-    while let Some(item) = events.next().await {
-        let ev = match item {
-            Ok(ev) => ev,
-            Err(e) => {
-                eprintln!("error: {e}");
-                break;
-            }
-        };
-        match ev.kind.as_ref() {
-            KIND_TEXT => {
-                print!("{}", ev.text);
+    while let Some(ev) = events.next().await {
+        match ev {
+            Event::Text(text) => {
+                print!("{text}");
                 let _ = io::stdout().flush();
             }
-            KIND_TOOL_USE => {
-                if let Some(b) = &ev.tool_use {
-                    let args = b.input.as_deref().map_or("", |raw| raw.get());
-                    println!("\n● {}({})", b.name, trunc(args, 120));
+            Event::ToolUse(ContentBlock::ToolUse { name, input, .. }) => {
+                let args = input.as_deref().map_or("", |raw| raw.get());
+                println!("\n● {name}({})", trunc(args, 120));
+            }
+            Event::ToolResult(ContentBlock::ToolResult {
+                content, is_error, ..
+            }) => {
+                let body = content
+                    .iter()
+                    .filter_map(ContentBlock::as_text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let mut lines = body.lines();
+                let first = trunc(lines.next().unwrap_or(""), 120);
+                let more = lines.count();
+                let tag = if is_error { "error: " } else { "" };
+                if more > 0 {
+                    println!("  ⎿ {tag}{first} (+{more} lines)");
+                } else {
+                    println!("  ⎿ {tag}{first}");
                 }
             }
-            KIND_TOOL_RESULT => {
-                if let Some(b) = &ev.tool_result {
-                    let joined;
-                    let body = if b.text.is_empty() {
-                        let parts: Vec<&str> = b.content.iter().map(|c| c.text.as_str()).collect();
-                        joined = parts.join("\n");
-                        joined.as_str()
-                    } else {
-                        b.text.as_str()
-                    };
-                    let mut lines = body.lines();
-                    let first = trunc(lines.next().unwrap_or(""), 120);
-                    let more = lines.count();
-                    let tag = if b.is_error { "error: " } else { "" };
-                    if more > 0 {
-                        println!("  ⎿ {tag}{first} (+{more} lines)");
-                    } else {
-                        println!("  ⎿ {tag}{first}");
-                    }
-                }
-            }
-            KIND_RESULT => {
-                if let Some(t) = &ev.terminal {
-                    eprintln!(
-                        "\n[{} · {} turns · in {} / out {} tokens]",
-                        t.reason, t.turns, t.usage.input_tokens, t.usage.output_tokens
-                    );
-                    if let Some(e) = &t.err {
-                        eprintln!("error: {e}");
-                    }
+            Event::Result(t) => {
+                eprintln!(
+                    "\n[{} · {} turns · in {} / out {} tokens]",
+                    t.reason, t.turns, t.usage.input_tokens, t.usage.output_tokens
+                );
+                if let Some(e) = &t.err {
+                    eprintln!("error: {e}");
                 }
             }
             _ => {}

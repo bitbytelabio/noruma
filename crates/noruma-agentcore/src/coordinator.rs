@@ -1,20 +1,20 @@
-//! Coordinator mode (port of Norma's `coordinator`): a top-level agent that decomposes work and
-//! delegates each unit to `worker` subagents. [`CoordinatorConfig::apply`] is the LLM-driven
-//! path (the model spawns workers through the `Agent` tool); [`run_parallel`] is the
-//! programmatic one.
+//! Coordinator mode: a top-level agent that decomposes work and delegates each unit to
+//! `worker` subagents. [`CoordinatorConfig::apply`] is the LLM-driven path (the model spawns
+//! workers through the `Agent` tool); [`run_parallel`] is the programmatic one.
 
 use std::sync::Arc;
 
 use futures::future::join_all;
-use noruma_llm::context::{Ctx, Error};
-use noruma_permission::pipeline::mode;
+use noruma_llm::context::Ctx;
+use noruma_permission::PermissionMode;
 use noruma_subagent::{AgentDefinition, Spawns, SubagentOptions};
 use noruma_tool::deferred::UnlockSet;
 use noruma_tool::registry::default_tools;
 use noruma_tool::todo::TodoStore;
 use tokio::sync::Semaphore;
 
-use super::agentcore::{Options, run};
+use crate::agentcore::{Options, run};
+use crate::error::AgentError;
 
 /// Name of the worker agent definition.
 pub const WORKER_AGENT: &str = "worker";
@@ -37,12 +37,12 @@ pub struct CoordinatorConfig {
     pub worker_prompt: Vec<String>,
     /// Worker tool allowlist (empty = every tool of the coordinator session).
     pub worker_tools: Vec<String>,
-    /// Workers' permission mode (empty = the subagent policy, `bypassPermissions`).
-    pub permission_mode: String,
-    /// Per-worker tool-turn cap (0 = inherit).
-    pub max_turns: i64,
-    /// Concurrent workers in [`run_parallel`] (0 = 4).
-    pub max_parallel: usize,
+    /// Workers' permission mode (`None` = the subagent policy, `BypassPermissions`).
+    pub permission_mode: Option<PermissionMode>,
+    /// Per-worker tool-turn cap (`None` = inherit).
+    pub max_turns: Option<usize>,
+    /// Concurrent workers in [`run_parallel`] (`None` or `Some(0)` = 4).
+    pub max_parallel: Option<usize>,
 }
 
 impl CoordinatorConfig {
@@ -55,6 +55,7 @@ impl CoordinatorConfig {
     }
 
     /// The `worker` agent definition.
+    #[must_use]
     pub fn worker_definition(&self) -> AgentDefinition {
         AgentDefinition {
             name: WORKER_AGENT.into(),
@@ -62,13 +63,14 @@ impl CoordinatorConfig {
             system_prompt: self.worker_prompt().join("\n\n"),
             tools: self.worker_tools.clone(),
             spawns: Spawns::None,
-            permission_mode: self.permission_mode.clone(),
+            permission_mode: self.permission_mode,
             max_turns: self.max_turns,
             ..AgentDefinition::default()
         }
     }
 
     /// Coordinator guidance for the system prompt; `tool_names` are the workers' tools.
+    #[must_use]
     pub fn system_segment(&self, tool_names: &[String]) -> String {
         format!(
             "# Coordinator mode\nYou orchestrate work by delegating to worker subagents — you do NOT implement directly. Break the request into independent units and spawn a worker for each via the Agent tool (agent \"worker\" in each tasks[] item), then synthesize their reports into a final answer. Prefer parallel, independent units. Workers have these tools: {}.",
@@ -90,15 +92,14 @@ impl CoordinatorConfig {
         sa.agents
             .retain(|d| !d.name.eq_ignore_ascii_case(WORKER_AGENT));
         sa.agents.push(self.worker_definition());
-        sa.default_agent = WORKER_AGENT.into();
+        sa.default_agent = Some(WORKER_AGENT.into());
         opts.append_system_prompt.push(self.system_segment(&names));
     }
 
-    fn max_parallel(&self) -> usize {
-        if self.max_parallel == 0 {
-            4
-        } else {
-            self.max_parallel
+    const fn resolved_max_parallel(&self) -> usize {
+        match self.max_parallel {
+            Some(n) if n > 0 => n,
+            _ => 4,
         }
     }
 }
@@ -108,7 +109,7 @@ impl CoordinatorConfig {
 pub struct WorkerResult {
     pub task: String,
     pub output: String,
-    pub err: Option<Error>,
+    pub err: Option<AgentError>,
 }
 
 /// Runs each task in its own worker session, at most `cfg.max_parallel` at a time, and returns
@@ -119,17 +120,15 @@ pub async fn run_parallel(
     cfg: &CoordinatorConfig,
     tasks: Vec<String>,
 ) -> Vec<WorkerResult> {
-    let permits = Arc::new(Semaphore::new(cfg.max_parallel()));
+    let permits = Arc::new(Semaphore::new(cfg.resolved_max_parallel()));
     let mut base = opts.clone();
     base.system_prompt = cfg.worker_prompt();
     base.append_system_prompt = Vec::new();
-    base.permission_mode = if cfg.permission_mode.is_empty() {
-        mode::BYPASS.into()
-    } else {
-        cfg.permission_mode.clone()
-    };
-    if cfg.max_turns > 0 {
-        base.max_turns = cfg.max_turns;
+    base.permission_mode = cfg
+        .permission_mode
+        .unwrap_or(PermissionMode::BypassPermissions);
+    if let Some(turns) = cfg.max_turns.filter(|&n| n > 0) {
+        base.max_turns = Some(turns);
     }
     if !cfg.worker_tools.is_empty() {
         base.tool_allowlist = Some(cfg.worker_tools.clone());
@@ -138,8 +137,8 @@ pub async fn run_parallel(
     base.plan = None;
     base.ask_user = None;
     base.autolearn = None;
-    base.token_budget = 0;
-    base.session_id = String::new();
+    base.token_budget = None;
+    base.session_id = None;
     if base.compactor.is_some() {
         base.compactor = None;
         base.compaction = Some(base.compaction.unwrap_or_default());
@@ -175,8 +174,9 @@ pub async fn run_parallel(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::collections::HashSet;
+
+    use super::*;
 
     #[test]
     fn worker_definition_defaults() {
@@ -185,21 +185,21 @@ mod tests {
         assert_eq!(d.system_prompt, DEFAULT_WORKER_PROMPT);
         assert_eq!(d.spawns, Spawns::None);
         assert!(d.tools.is_empty());
-        assert_eq!(d.permission_mode, "");
-        assert_eq!(d.max_turns, 0);
+        assert_eq!(d.permission_mode, None);
+        assert_eq!(d.max_turns, None);
 
         let cfg = CoordinatorConfig {
             worker_prompt: vec!["a".into(), "b".into()],
             worker_tools: vec!["Read".into()],
-            permission_mode: mode::PLAN.into(),
-            max_turns: 3,
-            max_parallel: 0,
+            permission_mode: Some(PermissionMode::Plan),
+            max_turns: Some(3),
+            max_parallel: None,
         };
         let d = cfg.worker_definition();
         assert_eq!(d.system_prompt, "a\n\nb");
         assert_eq!(d.tools, ["Read"]);
-        assert_eq!(d.permission_mode, mode::PLAN);
-        assert_eq!(d.max_turns, 3);
+        assert_eq!(d.permission_mode, Some(PermissionMode::Plan));
+        assert_eq!(d.max_turns, Some(3));
     }
 
     #[test]
@@ -237,7 +237,7 @@ mod tests {
         let names: Vec<&str> = sa.agents.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["other", "worker"]);
         assert_ne!(sa.agents[1].description, "old");
-        assert_eq!(sa.default_agent, "worker");
+        assert_eq!(sa.default_agent.as_deref(), Some("worker"));
     }
 
     #[test]
@@ -285,13 +285,13 @@ mod tests {
     }
 
     #[test]
-    fn max_parallel_zero_is_four() {
-        assert_eq!(CoordinatorConfig::default().max_parallel(), 4);
+    fn max_parallel_none_or_zero_is_four() {
+        assert_eq!(CoordinatorConfig::default().resolved_max_parallel(), 4);
         let cfg = CoordinatorConfig {
-            max_parallel: 7,
+            max_parallel: Some(7),
             ..CoordinatorConfig::default()
         };
-        assert_eq!(cfg.max_parallel(), 7);
+        assert_eq!(cfg.resolved_max_parallel(), 7);
     }
 
     #[tokio::test]

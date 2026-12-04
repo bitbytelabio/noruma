@@ -35,9 +35,8 @@ pub const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 8_000;
 pub const DEFAULT_KEEP_RECENT: usize = 8;
 
 /// Condenses messages into a digest.
-pub type Summarizer = Arc<
-    dyn for<'a> Fn(&'a Ctx, &'a [Message]) -> BoxFuture<'a, Result<String>> + Send + Sync,
->;
+pub type Summarizer =
+    Arc<dyn for<'a> Fn(&'a Ctx, &'a [Message]) -> BoxFuture<'a, Result<String>> + Send + Sync>;
 
 /// Supplies optional long-term memory context to preserve across a compaction boundary.
 pub type PreCompactionContextFn =
@@ -47,10 +46,7 @@ pub type PreCompactionContextFn =
 #[must_use]
 pub fn summarizer<F>(f: F) -> Summarizer
 where
-    F: for<'a> Fn(&'a Ctx, &'a [Message]) -> BoxFuture<'a, Result<String>>
-        + Send
-        + Sync
-        + 'static,
+    F: for<'a> Fn(&'a Ctx, &'a [Message]) -> BoxFuture<'a, Result<String>> + Send + Sync + 'static,
 {
     Arc::new(f)
 }
@@ -369,8 +365,7 @@ impl Compactor {
         pre_tok: u64,
         trigger: &str,
     ) -> bool {
-        let Some((tail_start, inserted)) =
-            self.build_compaction(ctx, msgs, pre_tok, trigger).await
+        let Some((tail_start, inserted)) = self.build_compaction(ctx, msgs, pre_tok, trigger).await
         else {
             return false;
         };
@@ -629,10 +624,9 @@ mod tests {
 
     fn result_text(b: &ContentBlock) -> String {
         match b {
-            ContentBlock::ToolResult { content, .. } => content
-                .iter()
-                .filter_map(ContentBlock::as_text)
-                .collect(),
+            ContentBlock::ToolResult { content, .. } => {
+                content.iter().filter_map(ContentBlock::as_text).collect()
+            }
             _ => String::new(),
         }
     }
@@ -831,7 +825,10 @@ mod tests {
     #[test]
     fn micro_preserves_siblings_and_shared_messages() {
         let mut msgs = vec![
-            Message::new(Role::Assistant, vec![ContentBlock::tool_use("t0", "Read", None)]),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::tool_use("t0", "Read", None)],
+            ),
             Message::new(
                 Role::User,
                 vec![
@@ -1061,7 +1058,11 @@ mod tests {
 
     #[test]
     fn auto_compact_gating() {
-        let three = || (0..3).map(|_| big_msg(Role::User, 4000)).collect::<Vec<_>>();
+        let three = || {
+            (0..3)
+                .map(|_| big_msg(Role::User, 4000))
+                .collect::<Vec<_>>()
+        };
         let mut c = Compactor::new(small_window(), None);
         assert!(!auto(&mut c, &mut three(), 100, "auto"));
         let (s, r) = rec("");
@@ -1079,7 +1080,11 @@ mod tests {
     fn auto_compact_failure_then_success_resets() {
         let (s, r) = failing();
         let mut c = Compactor::new(small_window(), Some(s));
-        let six = || (0..6).map(|_| big_msg(Role::User, 4000)).collect::<Vec<_>>();
+        let six = || {
+            (0..6)
+                .map(|_| big_msg(Role::User, 4000))
+                .collect::<Vec<_>>()
+        };
         auto(&mut c, &mut six(), 100, "auto");
         auto(&mut c, &mut six(), 100, "auto");
         assert_eq!((c.failures, c.tripped), (2, false));
@@ -1165,7 +1170,11 @@ mod tests {
 
     #[test]
     fn reactive_edges() {
-        let three = || (0..3).map(|_| big_msg(Role::User, 4000)).collect::<Vec<_>>();
+        let three = || {
+            (0..3)
+                .map(|_| big_msg(Role::User, 4000))
+                .collect::<Vec<_>>()
+        };
         let (s, _) = rec("");
         let mut c = Compactor::new(small_window(), Some(s));
         c.tripped = true;
@@ -1203,7 +1212,11 @@ mod tests {
             assert!(boundary::messages_for_api(&msgs).len() <= 8);
         }
         assert_eq!(calls(&r), 6);
-        assert!(boundary::messages_for_api(&msgs)[0].text().contains("SUMMARY"));
+        assert!(
+            boundary::messages_for_api(&msgs)[0]
+                .text()
+                .contains("SUMMARY")
+        );
 
         let (s, _) = rec("S");
         let mut c = Compactor::new(cfg(200_000, 8_000, 2), Some(s));

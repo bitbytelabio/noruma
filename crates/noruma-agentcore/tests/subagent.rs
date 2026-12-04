@@ -12,39 +12,43 @@ use noruma_agentcore::coordinator::{CoordinatorConfig, run_parallel};
 use noruma_agentcore::{AgentDefinition, ModelEntry, Options, SubagentOptions, run};
 use noruma_harness::QueryDeps;
 use noruma_harness::query::CallModelFn;
-use noruma_hook::hook::{self, HookResult, Registry};
+use noruma_hook::{HookEventKind, HookResult, Registry, func as hook_func};
 use noruma_llm::Provider;
-use noruma_llm::context::{BoxFuture, BoxStream, Ctx, Error};
+use noruma_llm::context::{BoxFuture, BoxStream, Ctx};
+use noruma_llm::error::LlmError;
 use noruma_llm::provider::Completion;
-use noruma_llm::types::{CompletionRequest, StreamEvent, se};
-use noruma_permission::pipeline::mode;
-use noruma_transcript::transcript::new_store;
+use noruma_llm::types::{CompletionRequest, ContentBlock, Message, StreamEvent, Usage};
+use noruma_permission::PermissionMode;
+use noruma_transcript::Store as TranscriptStore;
 use tokio::sync::Barrier;
 
 fn tool_turn(id: &str, name: &str, input: &str) -> Vec<StreamEvent> {
     vec![
-        StreamEvent {
-            tool_id: id.into(),
-            tool_name: name.into(),
-            ..StreamEvent::of(se::TOOL_USE_START)
+        StreamEvent::ToolUseStart {
+            index: 0,
+            id: id.into(),
+            name: name.into(),
         },
-        StreamEvent::text(se::TOOL_INPUT_JSON, input),
-        StreamEvent {
-            stop_reason: "tool_use".into(),
-            ..StreamEvent::of(se::MESSAGE_DELTA)
+        StreamEvent::ToolInputJson {
+            index: 0,
+            partial_json: input.into(),
         },
-        StreamEvent::of(se::MESSAGE_STOP),
+        StreamEvent::MessageDelta {
+            stop_reason: Some("tool_use".into()),
+            usage: Usage::default(),
+        },
+        StreamEvent::MessageStop,
     ]
 }
 
 fn text_turn(t: &str) -> Vec<StreamEvent> {
     vec![
-        StreamEvent::text(se::TEXT_DELTA, t),
-        StreamEvent {
-            stop_reason: "end_turn".into(),
-            ..StreamEvent::of(se::MESSAGE_DELTA)
+        StreamEvent::TextDelta(t.into()),
+        StreamEvent::MessageDelta {
+            stop_reason: Some("end_turn".into()),
+            usage: Usage::default(),
         },
-        StreamEvent::of(se::MESSAGE_STOP),
+        StreamEvent::MessageStop,
     ]
 }
 
@@ -86,11 +90,20 @@ impl Route {
         let mut s = String::new();
         for m in &req.messages {
             for b in m.blocks() {
-                s.push_str(&b.text);
-                s.push('\n');
-                for c in &b.content {
-                    s.push_str(&c.text);
-                    s.push('\n');
+                match b {
+                    ContentBlock::Text { text } => {
+                        s.push_str(text);
+                        s.push('\n');
+                    }
+                    ContentBlock::ToolResult { content, .. } => {
+                        for c in content {
+                            if let Some(txt) = c.as_text() {
+                                s.push_str(txt);
+                                s.push('\n');
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -120,7 +133,7 @@ fn routed(routes: &Arc<Vec<Route>>) -> CallModelFn {
             .or_else(|| routes.iter().find(|r| r.marker.is_empty()))
             .expect("a route for every request");
         let i = r.calls.fetch_add(1, Ordering::SeqCst);
-        let items: Vec<Result<StreamEvent, Error>> = r.turns[i.min(r.turns.len() - 1)]
+        let items: Vec<Result<StreamEvent, LlmError>> = r.turns[i.min(r.turns.len() - 1)]
             .iter()
             .cloned()
             .map(Ok)
@@ -168,14 +181,14 @@ fn opts(routes: &Arc<Vec<Route>>, agents: Vec<AgentDefinition>, tag: &str) -> Op
     Options {
         tools: Some(Vec::new()),
         disable_background_tasks: true,
-        permission_mode: mode::BYPASS.to_owned(),
+        permission_mode: PermissionMode::BypassPermissions,
         deps: QueryDeps {
             call_model: Some(routed(routes)),
             ..QueryDeps::default()
         },
         subagents: Some(SubagentOptions {
             agents,
-            artifacts_dir: scratch(tag),
+            artifacts_dir: Some(scratch(tag)),
             ..SubagentOptions::default()
         }),
         ..Options::default()
@@ -258,7 +271,7 @@ async fn child_tools_follow_allowlist_and_depth() {
     );
     o.tools = None;
     if let Some(sa) = &mut o.subagents {
-        sa.max_depth = 1;
+        sa.max_depth = Some(1);
     }
     go(o).await;
     assert_eq!(routes[1].tool_names(0), ["Read", "SendMessage"]);
@@ -396,8 +409,8 @@ async fn child_writes_a_transcript_sidechain() {
         route("ROLE-SCOUT", vec![text_turn("scout reply")]),
     ]);
     let mut o = opts(&routes, vec![def("scout", "ROLE-SCOUT")], "transcript-art");
-    o.transcript = Some(new_store(&dir));
-    o.session_id = "sess".into();
+    o.transcript = Some(Arc::new(TranscriptStore::open(&dir)));
+    o.session_id = Some("sess".into());
     go(o).await;
     let side = std::fs::read_to_string(dir.join("sess/subagents/agent-scout-1.jsonl"))
         .expect("the child's sidechain exists");
@@ -444,14 +457,14 @@ async fn plan_mode_spawns_only_read_only_agents() {
                 ..def("reader", "ROLE-READER")
             },
             AgentDefinition {
-                permission_mode: mode::PLAN.into(),
+                permission_mode: Some(PermissionMode::Plan),
                 ..def("planner", "ROLE-PLANNER")
             },
         ],
         "plan",
     );
     o.tools = None;
-    o.permission_mode = mode::PLAN.into();
+    o.permission_mode = PermissionMode::Plan;
     go(o).await;
     assert!(routes[0].text(1).contains("Tool call was not permitted"));
     assert_eq!(routes[1].calls(), 0);
@@ -492,8 +505,8 @@ impl Provider for Rec {
         &'a self,
         _: &'a Ctx,
         _: CompletionRequest,
-    ) -> BoxFuture<'a, Result<Completion, Error>> {
-        Box::pin(async { Err("not used".into()) })
+    ) -> BoxFuture<'a, Result<Completion, LlmError>> {
+        Box::pin(async { Err(LlmError::message("not used")) })
     }
 }
 
@@ -608,8 +621,8 @@ impl Provider for Routed {
         &'a self,
         _: &'a Ctx,
         _: CompletionRequest,
-    ) -> BoxFuture<'a, Result<Completion, Error>> {
-        Box::pin(async { Err("not used".into()) })
+    ) -> BoxFuture<'a, Result<Completion, LlmError>> {
+        Box::pin(async { Err(LlmError::message("not used")) })
     }
 }
 
@@ -620,7 +633,7 @@ async fn inheriting_child_uses_the_parent_model_without_its_prompt() {
     // The named model is the only way to reach the scripted routes.
     o.deps.call_model = None;
     o.models = fast_entry(Arc::new(Routed(routed(&routes))));
-    o.model = "fast".into();
+    o.model = Some("fast".into());
     go(o).await;
     assert_eq!((routes[0].calls(), routes[1].calls()), (2, 1));
     assert!(routes[0].system(0).iter().any(|s| s == "PROFILE-FAST"));
@@ -633,8 +646,8 @@ async fn subagent_start_hook_fires() {
     let mut reg = Registry::new();
     let seen = Arc::clone(&fired);
     reg.on(
-        hook::SUBAGENT_START,
-        hook::func(move |_ctx, ev| {
+        HookEventKind::SubagentStart,
+        hook_func(move |_ctx, ev| {
             seen.lock().expect("hook lock").push(ev.agent_type.clone());
             Box::pin(async { HookResult::default() })
         }),
@@ -658,7 +671,7 @@ async fn subagent_start_hook_fires() {
 #[tokio::test]
 async fn coordinator_runs_workers_in_order() {
     let echo: CallModelFn = Arc::new(|_ctx, req| {
-        let last = req.messages.last().map(|m| m.text()).unwrap_or_default();
+        let last = req.messages.last().map(Message::text).unwrap_or_default();
         futures::stream::iter(text_turn(&format!("did {last}")).into_iter().map(Ok)).boxed()
     });
     let o = Options {
@@ -671,7 +684,7 @@ async fn coordinator_runs_workers_in_order() {
         ..Options::default()
     };
     let cfg = CoordinatorConfig {
-        max_parallel: 2,
+        max_parallel: Some(2),
         ..CoordinatorConfig::default()
     };
     let tasks = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
@@ -690,9 +703,9 @@ async fn coordinator_runs_workers_in_order() {
         (
             sa.agents.len(),
             sa.agents[0].name.as_str(),
-            sa.default_agent.as_str()
+            sa.default_agent.as_deref()
         ),
-        (1, "worker", "worker")
+        (1, "worker", Some("worker"))
     );
     assert!(o.append_system_prompt[0].contains("Coordinator mode"));
 }

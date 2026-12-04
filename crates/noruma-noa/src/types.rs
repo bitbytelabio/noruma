@@ -53,7 +53,9 @@ where
                 1 => Ok(Some(Tier::T1)),
                 2 => Ok(Some(Tier::T2)),
                 3 => Ok(Some(Tier::T3)),
-                other => Err(E::custom(format!("invalid tier {other}: expected 1, 2, or 3"))),
+                other => Err(E::custom(format!(
+                    "invalid tier {other}: expected 1, 2, or 3"
+                ))),
             }
         }
 
@@ -63,7 +65,9 @@ where
                 1 => Ok(Some(Tier::T1)),
                 2 => Ok(Some(Tier::T2)),
                 3 => Ok(Some(Tier::T3)),
-                other => Err(E::custom(format!("invalid tier {other}: expected 1, 2, or 3"))),
+                other => Err(E::custom(format!(
+                    "invalid tier {other}: expected 1, 2, or 3"
+                ))),
             }
         }
 
@@ -1043,7 +1047,11 @@ mod tests {
         }
         assert!("bogus".parse::<NoaContentType>().is_err());
 
-        for (t, n, label) in [(Tier::T1, 1u8, "T1"), (Tier::T2, 2, "T2"), (Tier::T3, 3, "T3")] {
+        for (t, n, label) in [
+            (Tier::T1, 1u8, "T1"),
+            (Tier::T2, 2, "T2"),
+            (Tier::T3, 3, "T3"),
+        ] {
             assert_eq!(t.as_u8(), n);
             assert_eq!(t.as_i64(), i64::from(n));
             assert_eq!(t.label(), label);
@@ -1080,7 +1088,10 @@ mod tests {
         });
         let json = serde_json::to_string(&st).unwrap();
         assert!(json.contains("\"blocks\":["), "{json}");
-        assert!(json.contains("\"last_shown_by_tier\":{\"2\":100}"), "{json}");
+        assert!(
+            json.contains("\"last_shown_by_tier\":{\"2\":100}"),
+            "{json}"
+        );
         assert!(json.contains("\"block_id\":\"b1\""), "{json}");
         assert!(json.contains("\"tier\":2"), "{json}");
         assert!(json.contains("\"next_block_id\":1"), "{json}");

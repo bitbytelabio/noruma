@@ -14,6 +14,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::error::{NemoError, Result};
+
 /// Default SQLite pool size (WAL supports concurrent readers alongside one writer).
 pub const DEFAULT_SQLITE_MAX_CONNECTIONS: u32 = 5;
 /// Default PostgreSQL pool size.
@@ -71,15 +73,15 @@ impl fmt::Display for DbBackend {
 }
 
 impl FromStr for DbBackend {
-    type Err = String;
+    type Err = NemoError;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+    fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "sqlite" | "sqlite3" => Ok(DbBackend::Sqlite),
             "postgres" | "postgresql" | "pg" => Ok(DbBackend::Postgres),
-            other => Err(format!(
+            other => Err(NemoError::unsupported_backend(format!(
                 "unsupported nemo database backend {other:?} (expected \"sqlite\" or \"postgres\")"
-            )),
+            ))),
         }
     }
 }
@@ -144,15 +146,15 @@ pub enum ResolvedDatabase {
 }
 
 /// Validates a PostgreSQL schema identifier against `^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`.
-pub fn validate_pg_schema(schema: &str) -> Result<String, String> {
+pub fn validate_pg_schema(schema: &str) -> Result<String> {
     let trimmed = schema.trim();
     if trimmed.is_empty() {
         return Ok(DEFAULT_POSTGRES_SCHEMA.to_owned());
     }
     if !PG_SCHEMA_RE.is_match(trimmed) {
-        return Err(format!(
+        return Err(NemoError::invalid_config(format!(
             "invalid PostgreSQL schema {trimmed:?}: must match ^[a-zA-Z_][a-zA-Z0-9_]{{0,62}}$"
-        ));
+        )));
     }
     Ok(trimmed.to_owned())
 }
@@ -221,7 +223,7 @@ impl DatabaseConfig {
     }
 
     /// Resolves this configuration against `home` (`$NORUMA_HOME`) and optional `NEMO_DB_*` env vars.
-    pub fn resolve(&self, home: &Path, read_env: bool) -> Result<ResolvedDatabase, String> {
+    pub fn resolve(&self, home: &Path, read_env: bool) -> Result<ResolvedDatabase> {
         let env_backend = if read_env {
             env_opt("NEMO_DB_BACKEND", None)
                 .map(|v| DbBackend::from_str(&v))
@@ -326,9 +328,11 @@ impl DatabaseConfig {
     }
 }
 
-fn libpq_quote(val: &str) -> Result<String, String> {
+fn libpq_quote(val: &str) -> Result<String> {
     if val.contains('\0') {
-        return Err("postgres DSN component must not contain NUL bytes".to_owned());
+        return Err(NemoError::invalid_config(
+            "postgres DSN component must not contain NUL bytes",
+        ));
     }
     let mut out = String::with_capacity(val.len() + 2);
     out.push('\'');
@@ -342,13 +346,13 @@ fn libpq_quote(val: &str) -> Result<String, String> {
     Ok(out)
 }
 
-fn build_pg_dsn_from_components(cfg: &DatabaseConfig) -> Result<String, String> {
+fn build_pg_dsn_from_components(cfg: &DatabaseConfig) -> Result<String> {
     let host = cfg
         .host
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "postgres backend requires `url` or `host`".to_owned())?;
+        .ok_or_else(|| NemoError::invalid_config("postgres backend requires `url` or `host`"))?;
     let mut parts = vec![format!("host={}", libpq_quote(host)?)];
     if let Some(port) = cfg.port {
         parts.push(format!("port={port}"));

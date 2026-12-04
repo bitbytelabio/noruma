@@ -169,7 +169,7 @@ pub trait Compactor: Send + Sync {
     fn reactive<'a>(
         &'a self,
         ctx: &'a Ctx,
-        msgs: &[Message],
+        msgs: &'a [Message],
     ) -> BoxFuture<'a, Option<Vec<Message>>>;
     /// Whether a model error indicates context-window overflow.
     fn is_overflow(&self, err: &(dyn StdError + 'static)) -> bool;
@@ -646,7 +646,10 @@ impl Loop {
         if notes.is_empty() {
             return false;
         }
-        let joined: Vec<String> = notes.iter().map(noruma_tool::task::Notification::render).collect();
+        let joined: Vec<String> = notes
+            .iter()
+            .map(noruma_tool::task::Notification::render)
+            .collect();
         self.push(Message::user_text(joined.join("\n")), Usage::default());
         true
     }

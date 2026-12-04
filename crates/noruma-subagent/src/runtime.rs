@@ -7,15 +7,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use futures::future::BoxFuture;
-use noruma_harness::Inbox;
 use noruma_harness::query::ModeFn;
-use noruma_llm::context::Ctx;
+use noruma_harness::{Inbox, TerminalReason};
+use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::types::Usage;
+use noruma_permission::PermissionMode;
 use tokio::sync::Semaphore;
 
+use crate::error::Result;
+
 use super::definition::{AgentDefinition, Spawns};
-use super::discovery::{AgentDiscoveryOptions, discover_agents};
+use super::discovery::discover_agents;
 use super::options::SubagentOptions;
 use super::registry::{AgentInfo, AgentRegistry};
 use super::submit::SubmitSlot;
@@ -24,16 +26,15 @@ use super::submit::SubmitSlot;
 pub type ToolObserver = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Result of one child run.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChildOutcome {
     /// Final assistant text.
     pub text: String,
-    /// Terminal reason (`completed`, `max_turns`, `aborted_tools`, …; `error` for a stream
-    /// failure).
-    pub reason: String,
+    /// Why the child's run terminated.
+    pub reason: TerminalReason,
     pub error: Option<String>,
     pub usage: Usage,
-    pub turns: i64,
+    pub turns: usize,
 }
 
 /// A child conversation that can run several prompts in turn.
@@ -56,16 +57,16 @@ pub struct ChildSpec {
     pub definition: AgentDefinition,
     /// Complete system prompt (preamble, role, context, coop and completion sections).
     pub system_prompt: Vec<String>,
-    /// Model key selected for this child (`""` = the spawning session's current model, without
+    /// Model key selected for this child (`None` = the spawning session's current model, without
     /// model prompt).
-    pub model: String,
-    /// `""`, `low`, `medium` or `high`.
-    pub reasoning_effort: String,
+    pub model: Option<String>,
+    /// `None` = inherit/default, or `Some("low" | "medium" | "high")`.
+    pub reasoning_effort: Option<String>,
     /// Working directory override (an isolated worktree).
-    pub working_dir: Option<String>,
-    pub permission_mode: String,
-    /// 0 = inherit.
-    pub max_turns: i64,
+    pub working_dir: Option<PathBuf>,
+    pub permission_mode: PermissionMode,
+    /// Tool-turn budget (`None` = inherit).
+    pub max_turns: Option<usize>,
     pub max_duration: Option<Duration>,
     /// The child's depth (the main session is 0).
     pub depth: usize,
@@ -85,6 +86,7 @@ impl fmt::Debug for ChildSpec {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("working_dir", &self.working_dir)
             .field("permission_mode", &self.permission_mode)
+            .field("max_turns", &self.max_turns)
             .field("depth", &self.depth)
             .finish_non_exhaustive()
     }
@@ -96,7 +98,7 @@ pub trait ChildFactory: Send + Sync {
         &'a self,
         ctx: &'a Ctx,
         spec: ChildSpec,
-    ) -> BoxFuture<'a, Result<Box<dyn ChildSession>, String>>;
+    ) -> BoxFuture<'a, Result<Box<dyn ChildSession>>>;
 }
 
 /// State shared by every session of one root: definitions, the agent registry, the main
@@ -131,12 +133,13 @@ impl AgentTree {
     /// Validates host definitions, runs discovery (its `cwd` defaults to `cwd`), merges them
     /// (first name wins, host first) and resolves the default agent. Returns the tree and the
     /// warnings to surface. `models` are the keys a task or definition may select.
+    #[must_use]
     pub fn new(
         opts: SubagentOptions,
         mut models: Vec<String>,
         cwd: &Path,
         root_session_id: &str,
-    ) -> (Arc<AgentTree>, Vec<String>) {
+    ) -> (Arc<Self>, Vec<String>) {
         let mut warnings = Vec::new();
         let mut seen = HashSet::new();
         let mut definitions = Vec::new();
@@ -149,14 +152,12 @@ impl AgentTree {
             }
         }
         if let Some(disc) = &opts.discovery {
-            let disc = if disc.cwd.as_os_str().is_empty() {
-                AgentDiscoveryOptions {
-                    cwd: cwd.to_path_buf(),
-                    ..disc.clone()
-                }
-            } else {
-                disc.clone()
-            };
+            let mut disc = disc.clone();
+            if disc.cwd.as_deref().is_none_or(|p| p.as_os_str().is_empty())
+                && !cwd.as_os_str().is_empty()
+            {
+                disc.cwd = Some(cwd.to_path_buf());
+            }
             let found = discover_agents(&disc);
             warnings.extend(
                 found
@@ -171,31 +172,41 @@ impl AgentTree {
             }
         }
         definitions.sort_by(|a, b| a.name.cmp(&b.name));
-        let default_agent = match opts.default_agent.trim().to_lowercase() {
-            n if n.is_empty() => (definitions.len() == 1).then(|| definitions[0].name.clone()),
-            n if seen.contains(&n) => Some(n),
-            n => {
+        let default_agent = match opts
+            .default_agent
+            .as_deref()
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            None => (definitions.len() == 1).then(|| definitions[0].name.clone()),
+            Some(n) if seen.contains(&n) => Some(n),
+            Some(n) => {
                 warnings.push(format!("subagents: unknown default agent {n:?}; ignored"));
                 None
             }
         };
-        let artifacts_dir = if opts.artifacts_dir.as_os_str().is_empty() {
-            let sid = if root_session_id.is_empty() {
-                "default"
-            } else {
-                root_session_id
-            };
-            // Beside the session's task folder, which closing the session deletes.
-            std::env::temp_dir()
-                .join("norma")
-                .join(format!("{sid}-agents"))
-        } else {
-            opts.artifacts_dir.clone()
+        let artifacts_dir = match opts
+            .artifacts_dir
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            Some(dir) => dir.to_path_buf(),
+            None => {
+                let sid = if root_session_id.is_empty() {
+                    "default"
+                } else {
+                    root_session_id
+                };
+                // Beside the session's task folder, which closing the session deletes.
+                std::env::temp_dir()
+                    .join("norma")
+                    .join(format!("{sid}-agents"))
+            }
         };
         let registry = AgentRegistry::new(opts.max_idle_agents());
         models.sort();
         models.dedup();
-        let tree = Arc::new(AgentTree {
+        let tree = Arc::new(Self {
             opts,
             models,
             definitions,
@@ -209,6 +220,7 @@ impl AgentTree {
     }
 
     /// Transcript session id of the root session.
+    #[must_use]
     pub fn session_id(&self) -> String {
         self.root_session_id
             .lock()
@@ -218,28 +230,32 @@ impl AgentTree {
 
     /// Follows the root session to another transcript (e.g. after a resume).
     pub fn set_session_id(&self, session_id: &str) {
-        *self
-            .root_session_id
+        self.root_session_id
             .lock()
-            .expect("no code panics while holding the session id") = session_id.to_owned();
+            .expect("no code panics while holding the session id")
+            .replace_range(.., session_id);
     }
 
     /// The runtime configuration.
-    pub fn options(&self) -> &SubagentOptions {
+    #[must_use]
+    pub const fn options(&self) -> &SubagentOptions {
         &self.opts
     }
 
     /// Model keys a task or definition may select, sorted.
+    #[must_use]
     pub fn models(&self) -> &[String] {
         &self.models
     }
 
     /// Known definitions, sorted by name.
+    #[must_use]
     pub fn definitions(&self) -> &[AgentDefinition] {
         &self.definitions
     }
 
     /// Definition `name` (case-insensitive).
+    #[must_use]
     pub fn definition(&self, name: &str) -> Option<&AgentDefinition> {
         self.definitions
             .iter()
@@ -247,27 +263,32 @@ impl AgentTree {
     }
 
     /// Agent used when a task names none.
+    #[must_use]
     pub fn default_agent(&self) -> Option<&str> {
         self.default_agent.as_deref()
     }
 
     /// Maximum nesting depth.
-    pub fn max_depth(&self) -> usize {
+    #[must_use]
+    pub const fn max_depth(&self) -> usize {
         self.opts.max_depth()
     }
 
     /// Inbox of the main session (`SendMessage{to: "main"}`).
+    #[must_use]
     pub fn root_inbox(&self) -> Arc<Inbox> {
         Arc::clone(&self.root_inbox)
     }
 
     /// Every agent of the tree, in creation order.
+    #[must_use]
     pub fn list(&self) -> Vec<AgentInfo> {
         self.registry.list()
     }
 
     /// The agent registry.
-    pub fn registry(&self) -> &AgentRegistry {
+    #[must_use]
+    pub const fn registry(&self) -> &AgentRegistry {
         &self.registry
     }
 
@@ -307,6 +328,7 @@ impl fmt::Debug for Subagents {
 
 impl Subagents {
     /// The handle for a session at `depth` owned by `owner` (`main` or its agent id).
+    #[must_use]
     pub fn new(
         tree: &Arc<AgentTree>,
         factory: Arc<dyn ChildFactory>,
@@ -315,8 +337,8 @@ impl Subagents {
         spawns: Spawns,
         mode: ModeFn,
         background: bool,
-    ) -> Arc<Subagents> {
-        Arc::new(Subagents {
+    ) -> Arc<Self> {
+        Arc::new(Self {
             tree: Arc::downgrade(tree),
             factory,
             depth,
@@ -348,11 +370,14 @@ mod tests {
         }
     }
 
-    fn tree(agents: Vec<AgentDefinition>, default_agent: &str) -> (Arc<AgentTree>, Vec<String>) {
+    fn tree(
+        agents: Vec<AgentDefinition>,
+        default_agent: Option<&str>,
+    ) -> (Arc<AgentTree>, Vec<String>) {
         AgentTree::new(
             SubagentOptions {
                 agents,
-                default_agent: default_agent.into(),
+                default_agent: default_agent.map(str::to_owned),
                 ..SubagentOptions::default()
             },
             Vec::new(),
@@ -367,7 +392,7 @@ mod tests {
 
     #[test]
     fn host_defs_win_and_invalid_are_skipped_with_warnings() {
-        let (t, warnings) = tree(vec![def("A", "d"), def("main", "d")], "");
+        let (t, warnings) = tree(vec![def("A", "d"), def("main", "d")], None);
         assert_eq!(names(&t), ["a"]);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
@@ -379,7 +404,7 @@ mod tests {
 
     #[test]
     fn duplicate_host_name_first_wins_silently() {
-        let (t, warnings) = tree(vec![def("x", "first"), def("X", "second")], "");
+        let (t, warnings) = tree(vec![def("x", "first"), def("X", "second")], None);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(t.definitions().len(), 1);
         assert_eq!(t.definitions()[0].description, "first");
@@ -387,7 +412,7 @@ mod tests {
 
     #[test]
     fn definitions_sorted_by_name_and_lookup_case_insensitive() {
-        let (t, _) = tree(vec![def("b", "d"), def("a", "d")], "");
+        let (t, _) = tree(vec![def("b", "d"), def("a", "d")], None);
         assert_eq!(names(&t), ["a", "b"]);
         assert_eq!(t.definition("B").map(|d| d.name.as_str()), Some("b"));
         assert!(t.definition("zz").is_none());
@@ -396,15 +421,15 @@ mod tests {
     #[test]
     fn default_agent_resolution() {
         assert_eq!(
-            tree(vec![def("only", "d")], "").0.default_agent(),
+            tree(vec![def("only", "d")], None).0.default_agent(),
             Some("only")
         );
         let two = || vec![def("a", "d"), def("b", "d")];
-        assert_eq!(tree(two(), "").0.default_agent(), None);
-        let (t, warnings) = tree(two(), " B ");
+        assert_eq!(tree(two(), None).0.default_agent(), None);
+        let (t, warnings) = tree(two(), Some(" B "));
         assert_eq!(t.default_agent(), Some("b"));
         assert!(warnings.is_empty());
-        let (t, warnings) = tree(two(), "ghost");
+        let (t, warnings) = tree(two(), Some("ghost"));
         assert_eq!(t.default_agent(), None);
         assert_eq!(
             warnings,
@@ -414,7 +439,7 @@ mod tests {
 
     #[test]
     fn artifacts_dir_default_uses_session_id() {
-        let with_sid = |sid: &str, dir: PathBuf| {
+        let with_sid = |sid: &str, dir: Option<PathBuf>| {
             AgentTree::new(
                 SubagentOptions {
                     artifacts_dir: dir,
@@ -428,17 +453,17 @@ mod tests {
             .artifacts_dir
             .clone()
         };
-        assert!(with_sid("sid", PathBuf::new()).ends_with(Path::new("norma").join("sid-agents")));
-        assert!(with_sid("", PathBuf::new()).ends_with(Path::new("norma").join("default-agents")));
+        assert!(with_sid("sid", None).ends_with(Path::new("norma").join("sid-agents")));
+        assert!(with_sid("", None).ends_with(Path::new("norma").join("default-agents")));
         assert_eq!(
-            with_sid("sid", PathBuf::from("/x/y")),
+            with_sid("sid", Some(PathBuf::from("/x/y"))),
             PathBuf::from("/x/y")
         );
     }
 
     #[test]
     fn set_session_id_round_trip() {
-        let (t, _) = tree(Vec::new(), "");
+        let (t, _) = tree(Vec::new(), None);
         assert_eq!(t.session_id(), "s");
         t.set_session_id("other");
         assert_eq!(t.session_id(), "other");

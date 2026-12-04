@@ -7,17 +7,15 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use noruma_harness::Inbox;
-use noruma_harness::event::{
-    REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS, REASON_BLOCKING_LIMIT, REASON_COMPLETED,
-    REASON_HOOK_STOPPED, REASON_IMAGE_ERROR, REASON_MAX_TURNS, REASON_MODEL_ERROR,
-    REASON_PROMPT_TOO_LONG, REASON_STOP_HOOK_PREVENTED, REASON_TIMEOUT,
-};
+use noruma_harness::{Inbox, TerminalReason};
 use noruma_llm::context::Ctx;
 use noruma_llm::types::Usage;
+use noruma_permission::PermissionMode;
 use noruma_tool::schema::Schema;
 use noruma_tool::task::{ExternalSpec, ExternalTask, KIND_AGENT, Manager};
 use noruma_tool::tool::{EmitFn, ProgressInfo};
+
+use crate::error::Result;
 
 use super::definition::AgentDefinition;
 use super::isolation::{self, Worktree};
@@ -38,25 +36,25 @@ pub(crate) struct AgentReport {
     pub id: String,
     pub agent: String,
     pub status: AgentStatus,
-    pub reason: String,
-    pub turns: i64,
+    pub reason: &'static str,
+    pub turns: usize,
     pub usage: Usage,
-    pub output_path: String,
+    pub output_path: Option<PathBuf>,
     pub text: String,
     pub isolation_note: String,
 }
 
 impl AgentReport {
     /// `completed`, `failed` or `cancelled`.
-    pub fn status_word(&self) -> &'static str {
+    pub const fn status_word(&self) -> &'static str {
         match self.status {
             AgentStatus::Failed => "failed",
             AgentStatus::Cancelled => "cancelled",
-            _ => "completed",
+            AgentStatus::Running | AgentStatus::Idle | AgentStatus::Done => "completed",
         }
     }
 
-    pub fn ok(&self) -> bool {
+    pub const fn ok(&self) -> bool {
         matches!(self.status, AgentStatus::Idle | AgentStatus::Done)
     }
 
@@ -71,6 +69,7 @@ impl AgentReport {
         if !self.ok() {
             let _ = write!(b, " reason=\"{}\"", self.reason);
         }
+        let output_path = self.output_path.as_deref().unwrap_or(Path::new(""));
         let _ = writeln!(
             b,
             " resumable=\"{}\" turns=\"{}\" tokens_in=\"{}\" tokens_out=\"{}\" output=\"{}\">",
@@ -78,9 +77,9 @@ impl AgentReport {
             self.turns,
             self.usage.input_tokens,
             self.usage.output_tokens,
-            self.output_path
+            output_path.display()
         );
-        b.push_str(&truncate(&self.text, max_chars, &self.output_path));
+        b.push_str(&truncate(&self.text, max_chars, output_path));
         b.push('\n');
         if !self.isolation_note.is_empty() {
             b.push_str(&self.isolation_note);
@@ -92,22 +91,23 @@ impl AgentReport {
 
     /// The completion notification summary.
     pub fn summary(&self) -> String {
+        let output_path = self.output_path.as_deref().unwrap_or(Path::new(""));
         format!(
             "Agent {} ({}) {} after {} turns. Result:\n{}",
             self.id,
             self.agent,
             self.status_word(),
             self.turns,
-            truncate(&self.text, 2000, &self.output_path)
+            truncate(&self.text, 2000, output_path)
         )
     }
 }
 
 /// The first `max` characters of `s`, with a pointer to the full output when cut.
-pub(crate) fn truncate(s: &str, max: usize, path: &str) -> String {
+pub(crate) fn truncate(s: &str, max: usize, path: &Path) -> String {
     match s.char_indices().nth(max) {
         None => s.to_owned(),
-        Some((i, _)) => format!("{}\n…[truncated; full output: {path}]", &s[..i]),
+        Some((i, _)) => format!("{}\n…[truncated; full output: {}]", &s[..i], path.display()),
     }
 }
 
@@ -117,15 +117,15 @@ pub(crate) struct Launch {
     pub def: AgentDefinition,
     pub task: String,
     pub context: String,
-    /// Selected model key (`""` = inherit the spawning session's model).
-    pub model: String,
-    pub effort: String,
-    pub permission_mode: String,
+    /// Selected model key (`None` = inherit the spawning session's model).
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub permission_mode: PermissionMode,
     pub schema: Option<Schema>,
     pub isolated: bool,
     pub inbox: Arc<Inbox>,
     /// The spawning call's working directory (isolation source).
-    pub working_dir: String,
+    pub working_dir: Option<PathBuf>,
     /// Foreground progress callback.
     pub emit: Option<EmitFn>,
     /// The background task to complete (background runs only).
@@ -137,15 +137,21 @@ pub(crate) fn output_file(tree: &AgentTree, id: &str) -> PathBuf {
     tree.artifacts_dir.join(format!("{id}.md"))
 }
 
-fn early(id: &str, agent: &str, status: AgentStatus, reason: &str, text: String) -> AgentReport {
+fn early(
+    id: &str,
+    agent: &str,
+    status: AgentStatus,
+    reason: &'static str,
+    text: String,
+) -> AgentReport {
     AgentReport {
         id: id.to_owned(),
         agent: agent.to_owned(),
         status,
-        reason: reason.to_owned(),
+        reason,
         turns: 0,
         usage: Usage::default(),
-        output_path: String::new(),
+        output_path: None,
         text,
         isolation_note: String::new(),
     }
@@ -178,7 +184,11 @@ pub(crate) async fn run_one(
     let ext = l.ext.take();
     let finish_early = |r: AgentReport, ext: Option<ExternalTask>| {
         let outcome = ChildOutcome {
-            reason: r.reason.clone(),
+            reason: if r.status == AgentStatus::Cancelled {
+                TerminalReason::AbortedStreaming
+            } else {
+                TerminalReason::ModelError
+            },
             error: (r.status == AgentStatus::Failed).then(|| r.text.clone()),
             ..ChildOutcome::default()
         };
@@ -203,10 +213,11 @@ pub(crate) async fn run_one(
         );
     }
     let worktree = if l.isolated {
-        let iso = tree.opts.isolation.clone().unwrap_or_default();
+        let default_iso = super::options::IsolationOptions::default();
+        let iso = tree.opts.isolation.as_ref().unwrap_or(&default_iso);
         let sid = tree.session_id();
         let sid = if sid.is_empty() { "noruma" } else { &sid };
-        match isolation::setup(&iso, Path::new(&l.working_dir), &format!("{sid}-{}", l.id)).await {
+        match isolation::setup(iso, l.working_dir.as_deref(), &format!("{sid}-{}", l.id)).await {
             Ok(wt) => Some(wt),
             Err(e) => {
                 return finish_early(
@@ -225,16 +236,8 @@ pub(crate) async fn run_one(
         None
     };
     let log = start_log(tree, &l.id, &name, &l.task);
-    let output_path = log
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
     tree.registry
-        .update(&l.id, |i| i.output_path.clone_from(&output_path));
-    let slot = l.schema.clone().map(SubmitSlot::new);
-    if let Some(slot) = &slot {
-        tree.registry.set_slot(&l.id, Arc::clone(slot));
-    }
+        .update(&l.id, |i| i.output_path.clone_from(&log));
     let system_prompt = child_system_prompt(
         tree,
         &ChildPrompt {
@@ -246,20 +249,22 @@ pub(crate) async fn run_one(
             schema: l.schema.as_ref(),
         },
     );
-    let max_turns = if l.def.max_turns > 0 {
-        l.def.max_turns
-    } else {
-        tree.opts.max_turns
-    };
+    let slot = l.schema.map(SubmitSlot::new);
+    if let Some(slot) = &slot {
+        tree.registry.set_slot(&l.id, Arc::clone(slot));
+    }
+    let max_turns = l
+        .def
+        .max_turns
+        .filter(|&n| n > 0)
+        .or_else(|| tree.opts.max_turns.filter(|&n| n > 0));
     let spec = ChildSpec {
         agent_id: l.id.clone(),
-        definition: l.def.clone(),
+        definition: l.def,
         system_prompt,
         model: l.model,
         reasoning_effort: l.effort,
-        working_dir: worktree
-            .as_ref()
-            .map(|w| w.child_cwd.to_string_lossy().into_owned()),
+        working_dir: worktree.as_ref().map(|w| w.child_cwd.clone()),
         permission_mode: l.permission_mode,
         max_turns,
         max_duration: tree.opts.max_duration,
@@ -274,8 +279,8 @@ pub(crate) async fn run_one(
             if let Some(wt) = &worktree {
                 isolation::cleanup(wt).await;
             }
-            let mut r = early(&l.id, &name, AgentStatus::Failed, "error", e);
-            r.output_path.clone_from(&output_path);
+            let mut r = early(&l.id, &name, AgentStatus::Failed, "error", e.to_string());
+            r.output_path.clone_from(&log);
             write_result(log.as_deref(), &r);
             return finish_early(r, ext);
         }
@@ -320,7 +325,7 @@ pub(crate) async fn drive(tree: &AgentTree, ctx: &Ctx, mut d: Drive) -> AgentRep
         let mut n = 0;
         while n < MAX_SUBMIT_REMINDERS
             && !slot.is_filled()
-            && outcome.reason == REASON_COMPLETED
+            && outcome.reason == TerminalReason::Completed
             && outcome.error.is_none()
             && ctx.err().is_none()
         {
@@ -329,8 +334,8 @@ pub(crate) async fn drive(tree: &AgentTree, ctx: &Ctx, mut d: Drive) -> AgentRep
                 .session
                 .run(ctx, submit_reminder(n), Arc::clone(&observer))
                 .await;
-            outcome.usage.add(more.usage);
-            outcome.turns = outcome.turns.wrapping_add(more.turns);
+            outcome.usage += more.usage;
+            outcome.turns = outcome.turns.saturating_add(more.turns);
             outcome.text = more.text;
             outcome.reason = more.reason;
             outcome.error = more.error;
@@ -346,22 +351,19 @@ pub(crate) async fn drive(tree: &AgentTree, ctx: &Ctx, mut d: Drive) -> AgentRep
         isolation::cleanup(wt).await;
     }
     let text = result_text(&outcome, status, d.slot.is_some(), submitted.as_ref());
+    let reason = match outcome.reason {
+        TerminalReason::Completed if status == AgentStatus::Cancelled => "cancelled",
+        TerminalReason::Completed if outcome.error.is_some() => "error",
+        other => other.as_str(),
+    };
     let report = AgentReport {
         id: d.id.clone(),
         agent: d.agent,
         status,
-        reason: if outcome.reason.is_empty() {
-            status.as_str().to_owned()
-        } else {
-            outcome.reason.clone()
-        },
+        reason,
         turns: outcome.turns,
         usage: outcome.usage,
-        output_path: d
-            .log
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+        output_path: d.log.clone(),
         text,
         isolation_note: note,
     };
@@ -382,24 +384,11 @@ fn classify(
     submitted: Option<&Submitted>,
     isolated: bool,
 ) -> AgentStatus {
-    if ctx.err().is_some()
-        || o.reason == REASON_ABORTED_STREAMING
-        || o.reason == REASON_ABORTED_TOOLS
-    {
+    if ctx.err().is_some() || o.reason.is_aborted() {
         return AgentStatus::Cancelled;
     }
     if o.error.is_some()
-        || [
-            REASON_MODEL_ERROR,
-            REASON_PROMPT_TOO_LONG,
-            REASON_BLOCKING_LIMIT,
-            REASON_IMAGE_ERROR,
-            REASON_MAX_TURNS,
-            REASON_TIMEOUT,
-            REASON_STOP_HOOK_PREVENTED,
-            REASON_HOOK_STOPPED,
-        ]
-        .contains(&o.reason.as_str())
+        || o.reason != TerminalReason::Completed
         || matches!(submitted, Some(Submitted::Error(_)))
     {
         return AgentStatus::Failed;
@@ -497,16 +486,13 @@ fn start_log(tree: &AgentTree, id: &str, agent: &str, task: &str) -> Option<Path
 }
 
 /// Appends a resumed run's message to `{id}.md` and marks it running again.
-pub(crate) fn resume_log(path: &str, message: &str) -> Option<PathBuf> {
-    if path.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(path);
-    let body = fs::read_to_string(&path).ok()?;
+pub(crate) fn resume_log(path: Option<&Path>, message: &str) -> Option<PathBuf> {
+    let path = path.filter(|p| !p.as_os_str().is_empty())?;
+    let body = fs::read_to_string(path).ok()?;
     let mut body = set_status(&body, "running");
     let _ = write!(body, "\n## Message\n{message}\n\n## Activity\n");
-    match fs::write(&path, body) {
-        Ok(()) => Some(path),
+    match fs::write(path, body) {
+        Ok(()) => Some(path.to_path_buf()),
         Err(e) => {
             tracing::warn!("subagent: write {}: {e}", path.display());
             None
@@ -552,7 +538,7 @@ pub(crate) fn register_background(
     id: &str,
     command: String,
     description: String,
-) -> Result<(Ctx, ExternalTask), String> {
+) -> Result<(Ctx, ExternalTask)> {
     let (cctx, cancel) = tasks.root_ctx().with_cancel();
     let ext = tasks.register_external(ExternalSpec {
         id: id.to_owned(),
@@ -573,9 +559,9 @@ mod tests {
 
     #[test]
     fn truncates_on_char_boundary() {
-        assert_eq!(truncate("héllo", 10, "/p"), "héllo");
+        assert_eq!(truncate("héllo", 10, Path::new("/p")), "héllo");
         assert_eq!(
-            truncate("héllo", 2, "/p"),
+            truncate("héllo", 2, Path::new("/p")),
             "hé\n…[truncated; full output: /p]"
         );
     }
@@ -592,13 +578,13 @@ mod tests {
     fn classify_marks_unfinished_budget_and_hook_stops_failed() {
         let ctx = Ctx::background();
         for reason in [
-            REASON_MAX_TURNS,
-            REASON_TIMEOUT,
-            REASON_STOP_HOOK_PREVENTED,
-            REASON_HOOK_STOPPED,
+            TerminalReason::MaxTurns,
+            TerminalReason::Timeout,
+            TerminalReason::StopHookPrevented,
+            TerminalReason::HookStopped,
         ] {
             let o = ChildOutcome {
-                reason: reason.into(),
+                reason,
                 ..ChildOutcome::default()
             };
             assert_eq!(
@@ -613,7 +599,7 @@ mod tests {
             );
         }
         let ok = ChildOutcome {
-            reason: REASON_COMPLETED.into(),
+            reason: TerminalReason::Completed,
             ..ChildOutcome::default()
         };
         assert_eq!(classify(&ctx, &ok, None, true), AgentStatus::Done);

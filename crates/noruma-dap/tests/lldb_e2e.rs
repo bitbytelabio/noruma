@@ -54,7 +54,7 @@ impl Fixture {
                 },
             )]),
         };
-        let tool = DebugManager::new(opts, &dir.to_string_lossy()).tool();
+        let tool = DebugManager::new(opts, &dir).tool();
         Fixture {
             dir,
             program,
@@ -66,7 +66,7 @@ impl Fixture {
     async fn call(&self, input: Value) -> String {
         let raw = RawValue::from_string(input.to_string()).expect("raw json");
         let tc = ToolContext {
-            working_dir: self.dir.to_string_lossy().into_owned(),
+            working_dir: Some(self.dir.clone()),
             ..ToolContext::default()
         };
         let r = self

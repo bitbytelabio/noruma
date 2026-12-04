@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 /// Default minimum completed tool calls in a single primary turn before automatic capture triggers.
 pub const DEFAULT_MIN_TOOL_CALLS: usize = 5;
 /// Default maximum turns allowed for a detached background capture run.
-pub const DEFAULT_MAX_CAPTURE_TURNS: i64 = 4;
+pub const DEFAULT_MAX_CAPTURE_TURNS: usize = 4;
 
 /// Configuration mirroring OMP's `autolearn.*` settings (`enabled`, `autoContinue`, `minToolCalls`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,7 +24,7 @@ pub struct AutoLearnSettings {
     /// Minimum completed tool calls in a single primary turn before capture becomes eligible.
     pub min_tool_calls: usize,
     /// Turn cap for a detached background capture run (default 4).
-    pub max_capture_turns: i64,
+    pub max_capture_turns: usize,
     /// Isolated managed-skills directory (defaults to `$NORUMA_HOME/managed-skills`).
     pub managed_skills_dir: Option<PathBuf>,
 }
@@ -42,6 +42,7 @@ impl Default for AutoLearnSettings {
 }
 
 impl AutoLearnSettings {
+    #[must_use]
     pub fn resolved_managed_dir(&self) -> PathBuf {
         self.managed_skills_dir
             .clone()
@@ -57,12 +58,14 @@ pub struct LiveAutoLearnSettings {
 }
 
 impl LiveAutoLearnSettings {
+    #[must_use]
     pub fn new(settings: AutoLearnSettings) -> Self {
         Self {
             inner: Arc::new(RwLock::new(settings)),
         }
     }
 
+    #[must_use]
     pub fn snapshot(&self) -> AutoLearnSettings {
         self.inner.read().expect("autolearn settings lock").clone()
     }

@@ -2,17 +2,17 @@
 //! or in the background.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::{Arc, Weak};
 
 use futures::future::{Either, join_all};
 use noruma_harness::Inbox;
-use noruma_llm::context::{Ctx, Error};
+use noruma_llm::context::Ctx;
 use noruma_llm::types::Usage;
-use noruma_permission::pipeline::{self as permission, mode};
+use noruma_permission::{Decision, PermissionMode};
+use noruma_tool::input::decode;
 use noruma_tool::schema::{Schema, Value, any_strings, map, prop, s};
-use noruma_tool::tool::{
-    BoolFn, Spec, Tool, ToolContext, ToolResult, always, build, errorf, run_fn, text,
-};
+use noruma_tool::tool::{BoolFn, Spec, Tool, ToolContext, ToolResult, always, build, run_fn};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -48,7 +48,8 @@ struct TaskIn {
 ///
 /// Panics if the agent tree of `sa` was already dropped; sessions build their tools while
 /// holding it.
-pub fn new_agent_tool(sa: Arc<Subagents>) -> Tool {
+#[must_use]
+pub fn agent_tool(sa: Arc<Subagents>) -> Tool {
     let tree = sa
         .tree()
         .expect("the agent tree outlives the session building its tools");
@@ -61,11 +62,9 @@ pub fn new_agent_tool(sa: Arc<Subagents>) -> Tool {
         description: AGENT_DESCRIPTION.into(),
         prompt,
         schema: Some(schema),
-        read_only: read_only(weak),
+        read_only: Some(read_only(weak)),
         concurrent: always(),
-        permissions: Some(Arc::new(|_: &Ctx, _: &RawValue, _: &_| {
-            permission::allowed()
-        })),
+        permissions: Some(Arc::new(|_: &Ctx, _: &RawValue, _: &_| Decision::allow())),
         run: run_fn(move |ctx, input, tc| Box::pin(run_agent(Arc::clone(&sa), ctx, input, tc))),
         raw_input: false,
     })
@@ -159,12 +158,12 @@ fn input_schema(sa: &Subagents, tree: &AgentTree) -> Schema {
 
 /// Read-only iff every task resolves to a read-only agent and none is isolated, so plan mode
 /// can spawn read-only agents.
-fn read_only(tree: Weak<AgentTree>) -> Option<BoolFn> {
-    Some(Arc::new(move |input: &RawValue| {
+fn read_only(tree: Weak<AgentTree>) -> BoolFn {
+    Arc::new(move |input: &RawValue| {
         let Some(tree) = tree.upgrade() else {
             return false;
         };
-        let Ok(r#in) = serde_json::from_str::<AgentIn>(input.get()) else {
+        let Ok(r#in) = decode::<AgentIn>(input) else {
             return false;
         };
         !r#in.tasks.is_empty()
@@ -174,7 +173,7 @@ fn read_only(tree: Weak<AgentTree>) -> Option<BoolFn> {
                         .and_then(|n| tree.definition(&n))
                         .is_some_and(AgentDefinition::is_read_only)
             })
-    }))
+    })
 }
 
 fn resolve_name(tree: &AgentTree, agent: &str) -> Option<String> {
@@ -198,12 +197,26 @@ struct Item {
     def: AgentDefinition,
     name: Option<String>,
     task: String,
-    /// Selected model key (`""` = inherit the spawning session's model).
-    model: String,
-    effort: String,
+    /// Selected model key (`None` = inherit the spawning session's model).
+    model: Option<String>,
+    effort: Option<String>,
     schema: Option<Schema>,
     isolated: bool,
     background: bool,
+}
+
+struct PreflightErrors(Vec<String>);
+
+impl fmt::Display for PreflightErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, err) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str("\n")?;
+            }
+            write!(f, "Error: {err}")?;
+        }
+        Ok(())
+    }
 }
 
 /// Validates every task before any starts; all problems are reported together.
@@ -212,7 +225,7 @@ fn preflight(
     tree: &AgentTree,
     r#in: &AgentIn,
     has_tasks: bool,
-) -> Result<Vec<Item>, String> {
+) -> std::result::Result<Vec<Item>, PreflightErrors> {
     let mut errs = Vec::new();
     let available: Vec<&str> = tree
         .definitions()
@@ -231,7 +244,7 @@ fn preflight(
     } else {
         models.join(", ")
     };
-    let plan = (sa.mode)() == mode::PLAN;
+    let plan = (sa.mode)() == PermissionMode::Plan;
     if r#in.tasks.is_empty() {
         errs.push("tasks must contain at least one item".to_owned());
     }
@@ -308,23 +321,20 @@ fn preflight(
             continue;
         };
         let model = if model.is_empty() {
-            def.model
-                .iter()
-                .find(|m| models.contains(m))
-                .cloned()
-                .unwrap_or_default()
+            def.model.iter().find(|m| models.contains(m)).cloned()
         } else {
-            model.to_owned()
+            Some(model.to_owned())
         };
-        let effort = match if effort.is_empty() {
-            def.effort.as_str()
+        let eff = if effort.is_empty() {
+            def.effort.as_deref().unwrap_or("")
         } else {
             effort
-        } {
-            "lo" => "low",
-            "med" => "medium",
-            "hi" => "high",
-            _ => "",
+        };
+        let effort = match eff {
+            "lo" => Some("low".to_owned()),
+            "med" => Some("medium".to_owned()),
+            "hi" => Some("high".to_owned()),
+            _ => None,
         };
         items.push(Item {
             schema: schema.or_else(|| def.output.clone()),
@@ -332,7 +342,7 @@ fn preflight(
             name: (!name.is_empty()).then(|| name.to_owned()),
             task: t.task.clone(),
             model,
-            effort: effort.to_owned(),
+            effort,
             isolated: t.isolated,
             def,
         });
@@ -340,21 +350,16 @@ fn preflight(
     if errs.is_empty() {
         Ok(items)
     } else {
-        Err(errs
-            .iter()
-            .map(|e| format!("Error: {e}"))
-            .collect::<Vec<_>>()
-            .join("\n"))
+        Err(PreflightErrors(errs))
     }
 }
 
-fn permission_mode(sa: &Subagents, def: &AgentDefinition) -> String {
-    if (sa.mode)() == mode::PLAN {
-        mode::PLAN.into()
-    } else if !def.permission_mode.is_empty() {
-        def.permission_mode.clone()
+fn permission_mode(sa: &Subagents, def: &AgentDefinition) -> PermissionMode {
+    if (sa.mode)() == PermissionMode::Plan {
+        PermissionMode::Plan
     } else {
-        mode::BYPASS.into()
+        def.permission_mode
+            .unwrap_or(PermissionMode::BypassPermissions)
     }
 }
 
@@ -375,20 +380,20 @@ async fn run_agent(
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> noruma_tool::Result<ToolResult> {
     let Some(tree) = sa.tree() else {
-        return Ok(errorf(RUNTIME_CLOSED));
+        return Ok(ToolResult::error(RUNTIME_CLOSED));
     };
-    let r#in: AgentIn = match serde_json::from_str(input.get()) {
+    let r#in: AgentIn = match decode(input) {
         Ok(v) => v,
-        Err(e) => return Ok(errorf(format!("Error: invalid input: {e}"))),
+        Err(e) => return Ok(ToolResult::error(format!("Error: invalid input: {e}"))),
     };
     let tasks = tc.and_then(|tc| tc.tasks.clone());
     let items = match preflight(&sa, &tree, &r#in, tasks.is_some()) {
         Ok(items) => items,
-        Err(e) => return Ok(errorf(e)),
+        Err(e) => return Ok(ToolResult::error(e.to_string())),
     };
-    let working_dir = tc.map(|tc| tc.working_dir.clone()).unwrap_or_default();
+    let working_dir = tc.and_then(|tc| tc.working_dir.clone());
     let emit = tc.and_then(|tc| tc.emit.clone());
 
     let mut started = Vec::new();
@@ -440,22 +445,23 @@ async fn run_agent(
                     started.push(format!("{id} ({agent})"));
                 }
                 Err(e) => {
+                    let err_text = format!("could not start in background: {e}");
                     let r = AgentReport {
                         id: id.clone(),
                         agent,
                         status: AgentStatus::Failed,
-                        reason: "error".into(),
+                        reason: "error",
                         turns: 0,
                         usage: Usage::default(),
-                        output_path: String::new(),
-                        text: format!("could not start in background: {e}"),
+                        output_path: None,
+                        text: err_text.clone(),
                         isolation_note: String::new(),
                     };
                     tree.registry.finish(
                         &id,
                         r.status,
                         &ChildOutcome {
-                            error: Some(r.text.clone()),
+                            error: Some(err_text),
                             ..ChildOutcome::default()
                         },
                         None,
@@ -488,14 +494,20 @@ async fn run_agent(
     out.extend(reports.iter().map(|r| r.render(max)));
     let all_failed = started.is_empty() && reports.iter().all(|r| r.status == AgentStatus::Failed);
     let body = out.join("\n");
-    Ok(if all_failed { errorf(body) } else { text(body) })
+    Ok(if all_failed {
+        ToolResult::error(body)
+    } else {
+        ToolResult::text(body)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use futures::future::BoxFuture;
+    use noruma_llm::context::BoxFuture;
+
+    use crate::error::{Result, SubagentError};
 
     use super::super::definition::Spawns;
     use super::super::options::SubagentOptions;
@@ -509,26 +521,26 @@ mod tests {
             &'a self,
             _: &'a Ctx,
             _: ChildSpec,
-        ) -> BoxFuture<'a, Result<Box<dyn ChildSession>, String>> {
+        ) -> BoxFuture<'a, Result<Box<dyn ChildSession>>> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Err("not in this test".to_owned()) })
+            Box::pin(async { Err(SubagentError::message("not in this test")) })
         }
     }
 
     /// Records each child's permission mode and refuses to build it.
-    struct Modes(Arc<std::sync::Mutex<Vec<String>>>);
+    struct Modes(Arc<std::sync::Mutex<Vec<PermissionMode>>>);
 
     impl ChildFactory for Modes {
         fn create<'a>(
             &'a self,
             _: &'a Ctx,
             spec: ChildSpec,
-        ) -> BoxFuture<'a, Result<Box<dyn ChildSession>, String>> {
+        ) -> BoxFuture<'a, Result<Box<dyn ChildSession>>> {
             self.0
                 .lock()
                 .expect("modes lock")
                 .push(spec.permission_mode);
-            Box::pin(async { Err("refused".to_owned()) })
+            Box::pin(async { Err(SubagentError::message("refused")) })
         }
     }
 
@@ -539,7 +551,7 @@ mod tests {
                 name: "reader".into(),
                 description: "d".into(),
                 tools: vec!["Read".into()],
-                permission_mode: "acceptEdits".into(),
+                permission_mode: Some(PermissionMode::AcceptEdits),
                 ..AgentDefinition::default()
             },
             AgentDefinition {
@@ -551,8 +563,9 @@ mod tests {
         let (tree, _) = AgentTree::new(
             SubagentOptions {
                 agents: defs,
-                artifacts_dir: std::env::temp_dir()
-                    .join(format!("noruma-subagent-{}", uuid::Uuid::new_v4())),
+                artifacts_dir: Some(
+                    std::env::temp_dir().join(format!("noruma-subagent-{}", uuid::Uuid::new_v4())),
+                ),
                 ..SubagentOptions::default()
             },
             Vec::new(),
@@ -560,7 +573,7 @@ mod tests {
             "s",
         );
         let modes = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let current = Arc::new(std::sync::Mutex::new("plan".to_owned()));
+        let current = Arc::new(std::sync::Mutex::new(PermissionMode::Plan));
         let live = Arc::clone(&current);
         let sa = Subagents::new(
             &tree,
@@ -568,10 +581,10 @@ mod tests {
             0,
             "main",
             Spawns::All,
-            Arc::new(move || live.lock().expect("mode lock").clone()),
+            Arc::new(move || *live.lock().expect("mode lock")),
             false,
         );
-        let tool = new_agent_tool(sa);
+        let tool = agent_tool(sa);
         let one = RawValue::from_string(r#"{"tasks":[{"agent":"reader","task":"r"}]}"#.into())
             .expect("valid JSON");
         let both = RawValue::from_string(
@@ -585,13 +598,17 @@ mod tests {
             r.is_error && r.flatten().contains("status=\"failed\""),
             "{r:?}"
         );
-        *current.lock().expect("mode lock") = "default".into();
+        *current.lock().expect("mode lock") = PermissionMode::Default;
         tool.call(&Ctx::background(), &both, None)
             .await
             .expect("ok");
         assert_eq!(
             *modes.lock().expect("modes lock"),
-            ["plan", "acceptEdits", "bypassPermissions"]
+            [
+                PermissionMode::Plan,
+                PermissionMode::AcceptEdits,
+                PermissionMode::BypassPermissions,
+            ]
         );
     }
 
@@ -605,8 +622,9 @@ mod tests {
         let (tree, warnings) = AgentTree::new(
             SubagentOptions {
                 agents: vec![def],
-                artifacts_dir: std::env::temp_dir()
-                    .join(format!("noruma-subagent-{}", uuid::Uuid::new_v4())),
+                artifacts_dir: Some(
+                    std::env::temp_dir().join(format!("noruma-subagent-{}", uuid::Uuid::new_v4())),
+                ),
                 ..SubagentOptions::default()
             },
             Vec::new(),
@@ -621,10 +639,10 @@ mod tests {
             0,
             "main",
             Spawns::All,
-            Arc::new(|| "default".to_owned()),
+            Arc::new(|| PermissionMode::Default),
             false,
         );
-        let tool = new_agent_tool(sa);
+        let tool = agent_tool(sa);
         let input = RawValue::from_string(
             r#"{"tasks":[{"agent":"ghost","task":"a"},{"task":"b","name":"main"},{"agent":"scout","task":"c","effort":"max"}],"run_in_background":true}"#.into(),
         )

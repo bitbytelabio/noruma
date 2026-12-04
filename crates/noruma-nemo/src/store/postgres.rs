@@ -2,14 +2,16 @@
 //! mutating `search_path`, dedicated advisory lock for idempotent migrations, `TSVECTOR` + `GIN`
 //! `'simple'` full-text search, and transactional cascade deletes).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::str::FromStr as _;
 use std::time::Duration;
 
+use rustc_hash::FxHashSet;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow, PgSslMode};
 use sqlx::{AssertSqlSafe, Row as _};
 
 use crate::config::{DEFAULT_POSTGRES_SCHEMA, redact_dsn};
+use crate::error::{NemoError, Result, ResultExt as _};
 use crate::lexical::build_pg_tsquery;
 use crate::types::{
     AnnotationRow, BankStats, ConsolidatedFactRow, DiagnoseCheck, DiagnoseReport, EmbeddingRow,
@@ -39,22 +41,18 @@ impl PgNemoStore {
         max_connections: u32,
         acquire_timeout: Duration,
         auto_migrate: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self> {
         let opts = parse_pg_connect_options(dsn)?;
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(acquire_timeout)
             .connect_with(opts)
             .await
-            .map_err(|e| format!("connect nemo postgres ({}): {e}", redact_dsn(dsn)))?;
+            .with_ctx(format!("connect nemo postgres ({})", redact_dsn(dsn)))?;
         Self::from_pool(pool, schema, auto_migrate).await
     }
 
-    pub(crate) async fn from_pool(
-        pool: PgPool,
-        schema: &str,
-        auto_migrate: bool,
-    ) -> Result<Self, String> {
+    pub(crate) async fn from_pool(pool: PgPool, schema: &str, auto_migrate: bool) -> Result<Self> {
         let store = Self {
             pool,
             schema: schema.to_owned(),
@@ -69,28 +67,26 @@ impl PgNemoStore {
         format!("\"{}\".{table}", self.schema)
     }
 
-    async fn init_schema(&self) -> Result<(), String> {
+    async fn init_schema(&self) -> Result<()> {
         let mut tx = self
             .pool
             .begin()
             .await
-            .map_err(|e| format!("begin postgres tx for nemo schema: {e}"))?;
+            .with_ctx("begin postgres tx for nemo schema")?;
 
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(PG_NEMO_SCHEMA_LOCK_KEY)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("postgres nemo schema advisory lock: {e}"))?;
+            .with_ctx("postgres nemo schema advisory lock")?;
 
         self.apply_schema_locked(&mut tx).await?;
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("commit postgres nemo schema: {e}"))?;
+        tx.commit().await.with_ctx("commit postgres nemo schema")?;
         Ok(())
     }
 
-    async fn apply_schema_locked(&self, conn: &mut sqlx::PgConnection) -> Result<(), String> {
+    async fn apply_schema_locked(&self, conn: &mut sqlx::PgConnection) -> Result<()> {
         let s = &self.schema;
         let create_schema = if s != DEFAULT_POSTGRES_SCHEMA {
             format!("CREATE SCHEMA IF NOT EXISTS \"{s}\";\n")
@@ -308,11 +304,11 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         sqlx::raw_sql(AssertSqlSafe(ddl))
             .execute(&mut *conn)
             .await
-            .map_err(|e| format!("init postgres nemo schema \"{s}\": {e}"))?;
+            .with_ctx(format!("init postgres nemo schema \"{s}\""))?;
         Ok(())
     }
 
-    pub(crate) async fn insert_working(&self, row: &WorkingMemoryRow) -> Result<(), String> {
+    pub(crate) async fn insert_working(&self, row: &WorkingMemoryRow) -> Result<()> {
         let tbl = self.q("nemo_working_memory");
         let meta = serde_json::to_string(&row.metadata).unwrap_or_else(|_| "{}".to_owned());
         sqlx::query(AssertSqlSafe(format!(
@@ -349,7 +345,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(&row.superseded_by)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg insert working: {e}"))?;
+        .with_ctx("pg insert working")?;
         Ok(())
     }
 
@@ -357,7 +353,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         &self,
         bank: &str,
         id: &str,
-    ) -> Result<Option<WorkingMemoryRow>, String> {
+    ) -> Result<Option<WorkingMemoryRow>> {
         let tbl = self.q("nemo_working_memory");
         let row = sqlx::query(AssertSqlSafe(format!(
             "SELECT id, bank, content, source, channel, memory_type, importance, veracity,
@@ -368,8 +364,8 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("pg get working: {e}"))?;
-        row.as_ref().map(map_working_row).transpose()
+        .with_ctx("pg get working")?;
+        Ok(row.as_ref().map(map_working_row))
     }
 
     pub(crate) async fn list_working(
@@ -377,7 +373,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         bank: &str,
         include_invalidated: bool,
         channel: Option<&str>,
-    ) -> Result<Vec<WorkingMemoryRow>, String> {
+    ) -> Result<Vec<WorkingMemoryRow>> {
         let tbl = self.q("nemo_working_memory");
         let mut sql = format!(
             "SELECT id, bank, content, source, channel, memory_type, importance, veracity,
@@ -395,18 +391,15 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         if let Some(ch) = channel {
             q = q.bind(ch);
         }
-        let rows = q
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| format!("pg list working: {e}"))?;
-        rows.iter().map(map_working_row).collect()
+        let rows = q.fetch_all(&self.pool).await.with_ctx("pg list working")?;
+        Ok(rows.iter().map(map_working_row).collect())
     }
 
     pub(crate) async fn list_unconsolidated_working(
         &self,
         bank: &str,
         older_than_ms: Option<i64>,
-    ) -> Result<Vec<WorkingMemoryRow>, String> {
+    ) -> Result<Vec<WorkingMemoryRow>> {
         let tbl = self.q("nemo_working_memory");
         let rows = if let Some(cutoff) = older_than_ms {
             sqlx::query(AssertSqlSafe(format!(
@@ -432,8 +425,8 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .fetch_all(&self.pool)
             .await
         }
-        .map_err(|e| format!("pg list unconsolidated working: {e}"))?;
-        rows.iter().map(map_working_row).collect()
+        .with_ctx("pg list unconsolidated working")?;
+        Ok(rows.iter().map(map_working_row).collect())
     }
 
     pub(crate) async fn update_working(
@@ -443,7 +436,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         content: Option<&str>,
         importance: Option<f64>,
         updated_at: i64,
-    ) -> Result<bool, String> {
+    ) -> Result<bool> {
         let Some(existing) = self.get_working(bank, id).await? else {
             return Ok(false);
         };
@@ -459,7 +452,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(id)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg update working: {e}"))?;
+        .with_ctx("pg update working")?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -468,7 +461,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         bank: &str,
         ids: &[String],
         consolidated_at: i64,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -481,7 +474,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(ids)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg mark working consolidated: {e}"))?;
+        .with_ctx("pg mark working consolidated")?;
         Ok(())
     }
 
@@ -491,7 +484,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         id: &str,
         valid_until: i64,
         replacement_id: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool> {
         let tbl = self.q("nemo_working_memory");
         let res = sqlx::query(AssertSqlSafe(format!(
             "UPDATE {tbl} SET valid_until = $1, superseded_by = $2, updated_at = $1
@@ -503,32 +496,22 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(id)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg invalidate working: {e}"))?;
+        .with_ctx("pg invalidate working")?;
         Ok(res.rows_affected() > 0)
     }
 
-    pub(crate) async fn forget_working_cascade(
-        &self,
-        bank: &str,
-        id: &str,
-    ) -> Result<bool, String> {
+    pub(crate) async fn forget_working_cascade(&self, bank: &str, id: &str) -> Result<bool> {
         let mut tx = self
             .pool
             .begin()
             .await
-            .map_err(|e| format!("pg begin tx forget_working: {e}"))?;
+            .with_ctx("pg begin tx forget_working")?;
         let deleted = self.delete_working_cascade_tx(&mut tx, bank, id).await?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("pg commit forget_working: {e}"))?;
+        tx.commit().await.with_ctx("pg commit forget_working")?;
         Ok(deleted)
     }
 
-    pub(crate) async fn trim_expired_working(
-        &self,
-        bank: &str,
-        cutoff_ms: i64,
-    ) -> Result<usize, String> {
+    pub(crate) async fn trim_expired_working(&self, bank: &str, cutoff_ms: i64) -> Result<usize> {
         let tbl = self.q("nemo_working_memory");
         let ids: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT id FROM {tbl}
@@ -538,7 +521,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(cutoff_ms)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("pg select expired working: {e}"))?;
+        .with_ctx("pg select expired working")?;
         if ids.is_empty() {
             return Ok(0);
         }
@@ -546,16 +529,14 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .pool
             .begin()
             .await
-            .map_err(|e| format!("pg begin tx trim_expired: {e}"))?;
+            .with_ctx("pg begin tx trim_expired")?;
         let mut removed = 0usize;
         for id in &ids {
             if self.delete_working_cascade_tx(&mut tx, bank, id).await? {
                 removed += 1;
             }
         }
-        tx.commit()
-            .await
-            .map_err(|e| format!("pg commit trim_expired: {e}"))?;
+        tx.commit().await.with_ctx("pg commit trim_expired")?;
         Ok(removed)
     }
 
@@ -564,7 +545,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         bank: &str,
         id: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bool> {
         let tbl_w = self.q("nemo_working_memory");
         let res = sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM {tbl_w} WHERE bank = $1 AND id = $2"
@@ -573,7 +554,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(id)
         .execute(&mut **tx)
         .await
-        .map_err(|e| format!("pg delete working: {e}"))?;
+        .with_ctx("pg delete working")?;
         if res.rows_affected() == 0 {
             return Ok(false);
         }
@@ -586,7 +567,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(id)
         .execute(&mut **tx)
         .await
-        .map_err(|e| format!("pg cascade embeddings: {e}"))?;
+        .with_ctx("pg cascade embeddings")?;
 
         for tname in [
             "nemo_facts",
@@ -605,7 +586,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .bind(id)
             .execute(&mut **tx)
             .await
-            .map_err(|e| format!("pg cascade {tname}: {e}"))?;
+            .with_ctx(format!("pg cascade {tname}"))?;
         }
 
         let tbl_gists = self.q("nemo_gists");
@@ -617,7 +598,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(id)
         .fetch_all(&mut **tx)
         .await
-        .map_err(|e| format!("pg select gist ids: {e}"))?;
+        .with_ctx("pg select gist ids")?;
         if !gist_ids.is_empty() {
             sqlx::query(AssertSqlSafe(format!(
                 "DELETE FROM {tbl_edges} WHERE bank = $1 AND (src_id = ANY($2) OR dst_id = ANY($2))"
@@ -626,7 +607,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .bind(&gist_ids)
             .execute(&mut **tx)
             .await
-            .map_err(|e| format!("pg cascade gist edges: {e}"))?;
+            .with_ctx("pg cascade gist edges")?;
         }
         sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM {tbl_gists} WHERE bank = $1 AND memory_id = $2"
@@ -635,7 +616,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(id)
         .execute(&mut **tx)
         .await
-        .map_err(|e| format!("pg cascade gists: {e}"))?;
+        .with_ctx("pg cascade gists")?;
 
         sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM {tbl_edges} WHERE bank = $1 AND (src_id = $2 OR dst_id = $2)"
@@ -644,7 +625,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(id)
         .execute(&mut **tx)
         .await
-        .map_err(|e| format!("pg cascade memory edges: {e}"))?;
+        .with_ctx("pg cascade memory edges")?;
 
         let tbl_ann = self.q("nemo_annotations");
         sqlx::query(AssertSqlSafe(format!(
@@ -654,7 +635,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(id)
         .execute(&mut **tx)
         .await
-        .map_err(|e| format!("pg cascade annotations: {e}"))?;
+        .with_ctx("pg cascade annotations")?;
 
         Ok(true)
     }
@@ -665,7 +646,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         query: &str,
         synonyms: &HashMap<String, Vec<String>>,
         limit: usize,
-    ) -> Result<Vec<(String, f64)>, String> {
+    ) -> Result<Vec<(String, f64)>> {
         let Some(tsq) = build_pg_tsquery(query, synonyms) else {
             return Ok(Vec::new());
         };
@@ -682,14 +663,14 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(i64::try_from(limit).unwrap_or(64))
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("pg fts working: {e}"))?;
+        .with_ctx("pg fts working")?;
         Ok(rows
             .into_iter()
             .map(|r| (r.get::<String, _>("id"), r.get::<f64, _>("rank").max(0.0)))
             .collect())
     }
 
-    pub(crate) async fn insert_episodic(&self, row: &EpisodicMemoryRow) -> Result<(), String> {
+    pub(crate) async fn insert_episodic(&self, row: &EpisodicMemoryRow) -> Result<()> {
         let tbl = self.q("nemo_episodic_memory");
         let sids = serde_json::to_string(&row.source_ids).unwrap_or_else(|_| "[]".to_owned());
         let meta = serde_json::to_string(&row.metadata).unwrap_or_else(|_| "{}".to_owned());
@@ -727,7 +708,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(&row.superseded_by)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg insert episodic: {e}"))?;
+        .with_ctx("pg insert episodic")?;
         Ok(())
     }
 
@@ -735,7 +716,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         &self,
         bank: &str,
         id: &str,
-    ) -> Result<Option<EpisodicMemoryRow>, String> {
+    ) -> Result<Option<EpisodicMemoryRow>> {
         let tbl = self.q("nemo_episodic_memory");
         let row = sqlx::query(AssertSqlSafe(format!(
             "SELECT id, bank, content, summary, source, channel, tier, importance, veracity,
@@ -746,8 +727,8 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("pg get episodic: {e}"))?;
-        row.as_ref().map(map_episodic_row).transpose()
+        .with_ctx("pg get episodic")?;
+        Ok(row.as_ref().map(map_episodic_row))
     }
 
     pub(crate) async fn list_episodic(
@@ -755,7 +736,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         bank: &str,
         include_invalidated: bool,
         channel: Option<&str>,
-    ) -> Result<Vec<EpisodicMemoryRow>, String> {
+    ) -> Result<Vec<EpisodicMemoryRow>> {
         let tbl = self.q("nemo_episodic_memory");
         let mut sql = format!(
             "SELECT id, bank, content, summary, source, channel, tier, importance, veracity,
@@ -773,11 +754,8 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         if let Some(ch) = channel {
             q = q.bind(ch);
         }
-        let rows = q
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| format!("pg list episodic: {e}"))?;
-        rows.iter().map(map_episodic_row).collect()
+        let rows = q.fetch_all(&self.pool).await.with_ctx("pg list episodic")?;
+        Ok(rows.iter().map(map_episodic_row).collect())
     }
 
     pub(crate) async fn invalidate_episodic(
@@ -786,7 +764,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         id: &str,
         valid_until: i64,
         replacement_id: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool> {
         let tbl = self.q("nemo_episodic_memory");
         let res = sqlx::query(AssertSqlSafe(format!(
             "UPDATE {tbl} SET valid_until = $1, superseded_by = $2, updated_at = $1
@@ -798,7 +776,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(id)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg invalidate episodic: {e}"))?;
+        .with_ctx("pg invalidate episodic")?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -807,7 +785,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         bank: &str,
         tier2_cutoff_ms: i64,
         tier3_cutoff_ms: i64,
-    ) -> Result<usize, String> {
+    ) -> Result<usize> {
         let tbl = self.q("nemo_episodic_memory");
         let r3 = sqlx::query(AssertSqlSafe(format!(
             "UPDATE {tbl} SET tier = 3
@@ -817,7 +795,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(tier3_cutoff_ms)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg age tier 3: {e}"))?;
+        .with_ctx("pg age tier 3")?;
         let r2 = sqlx::query(AssertSqlSafe(format!(
             "UPDATE {tbl} SET tier = 2
              WHERE bank = $1 AND valid_until IS NULL AND tier < 2 AND created_at <= $2"
@@ -826,7 +804,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(tier2_cutoff_ms)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg age tier 2: {e}"))?;
+        .with_ctx("pg age tier 2")?;
         Ok(usize::try_from(r2.rows_affected() + r3.rows_affected()).unwrap_or(0))
     }
 
@@ -836,7 +814,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         query: &str,
         synonyms: &HashMap<String, Vec<String>>,
         limit: usize,
-    ) -> Result<Vec<(String, f64)>, String> {
+    ) -> Result<Vec<(String, f64)>> {
         let Some(tsq) = build_pg_tsquery(query, synonyms) else {
             return Ok(Vec::new());
         };
@@ -853,14 +831,14 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(i64::try_from(limit).unwrap_or(64))
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("pg fts episodic: {e}"))?;
+        .with_ctx("pg fts episodic")?;
         Ok(rows
             .into_iter()
             .map(|r| (r.get::<String, _>("id"), r.get::<f64, _>("rank").max(0.0)))
             .collect())
     }
 
-    pub(crate) async fn upsert_embedding(&self, row: &EmbeddingRow) -> Result<(), String> {
+    pub(crate) async fn upsert_embedding(&self, row: &EmbeddingRow) -> Result<()> {
         let tbl = self.q("nemo_memory_embeddings");
         let json = serde_json::to_string(&row.vector).unwrap_or_else(|_| "[]".to_owned());
         sqlx::query(AssertSqlSafe(format!(
@@ -882,11 +860,11 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(row.updated_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg upsert embedding: {e}"))?;
+        .with_ctx("pg upsert embedding")?;
         Ok(())
     }
 
-    pub(crate) async fn list_embeddings(&self, bank: &str) -> Result<Vec<EmbeddingRow>, String> {
+    pub(crate) async fn list_embeddings(&self, bank: &str) -> Result<Vec<EmbeddingRow>> {
         let tbl = self.q("nemo_memory_embeddings");
         let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT bank, memory_id, store_kind, model, dims, embedding_json, updated_at
@@ -895,7 +873,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(bank)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("pg list embeddings: {e}"))?;
+        .with_ctx("pg list embeddings")?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -918,7 +896,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         &self,
         bank: &str,
         expected_model: &str,
-    ) -> Result<Vec<(String, StoreKind)>, String> {
+    ) -> Result<Vec<(String, StoreKind)>> {
         let tbl = self.q("nemo_memory_embeddings");
         let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT memory_id, store_kind FROM {tbl} WHERE bank = $1 AND model != $2"
@@ -927,7 +905,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(expected_model)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("pg list mismatched embeddings: {e}"))?;
+        .with_ctx("pg list mismatched embeddings")?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -942,12 +920,12 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         &self,
         bank: &str,
         bundle: &ExtractedBundle,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         let mut tx = self
             .pool
             .begin()
             .await
-            .map_err(|e| format!("pg begin tx insert_extracted_bundle: {e}"))?;
+            .with_ctx("pg begin tx insert_extracted_bundle")?;
 
         let tbl_facts = self.q("nemo_facts");
         for f in &bundle.facts {
@@ -977,7 +955,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .bind(f.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("pg insert fact: {e}"))?;
+            .with_ctx("pg insert fact")?;
         }
         let tbl_triples = self.q("nemo_triples");
         for t in &bundle.triples {
@@ -1003,7 +981,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .bind(t.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("pg insert triple: {e}"))?;
+            .with_ctx("pg insert triple")?;
         }
         let tbl_prefs = self.q("nemo_preferences");
         for p in &bundle.preferences {
@@ -1027,7 +1005,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .bind(p.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("pg insert pref: {e}"))?;
+            .with_ctx("pg insert pref")?;
         }
         let tbl_inst = self.q("nemo_instructions");
         for inst in &bundle.instructions {
@@ -1051,7 +1029,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .bind(inst.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("pg insert instruction: {e}"))?;
+            .with_ctx("pg insert instruction")?;
         }
         let tbl_tl = self.q("nemo_timelines");
         for tl in &bundle.timelines {
@@ -1073,7 +1051,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .bind(tl.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("pg insert timeline: {e}"))?;
+            .with_ctx("pg insert timeline")?;
         }
         let tbl_kg = self.q("nemo_kg");
         for kg in &bundle.kg {
@@ -1099,15 +1077,15 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .bind(kg.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("pg insert kg: {e}"))?;
+            .with_ctx("pg insert kg")?;
         }
 
         tx.commit()
             .await
-            .map_err(|e| format!("pg commit insert_extracted_bundle: {e}"))
+            .with_ctx("pg commit insert_extracted_bundle")
     }
 
-    pub(crate) async fn get_fact(&self, bank: &str, id: &str) -> Result<Option<FactRow>, String> {
+    pub(crate) async fn get_fact(&self, bank: &str, id: &str) -> Result<Option<FactRow>> {
         let tbl = self.q("nemo_facts");
         let row = sqlx::query(AssertSqlSafe(format!(
             "SELECT id, bank, source_memory_id, subject, predicate, object, content, category, confidence, created_at
@@ -1117,11 +1095,11 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("pg get fact: {e}"))?;
+        .with_ctx("pg get fact")?;
         Ok(row.map(|r| map_fact_row(&r)))
     }
 
-    pub(crate) async fn list_facts(&self, bank: &str) -> Result<Vec<FactRow>, String> {
+    pub(crate) async fn list_facts(&self, bank: &str) -> Result<Vec<FactRow>> {
         let tbl = self.q("nemo_facts");
         let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT id, bank, source_memory_id, subject, predicate, object, content, category, confidence, created_at
@@ -1130,7 +1108,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(bank)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("pg list facts: {e}"))?;
+        .with_ctx("pg list facts")?;
         Ok(rows.iter().map(map_fact_row).collect())
     }
 
@@ -1140,7 +1118,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         query: &str,
         synonyms: &HashMap<String, Vec<String>>,
         limit: usize,
-    ) -> Result<Vec<(String, f64)>, String> {
+    ) -> Result<Vec<(String, f64)>> {
         let Some(tsq) = build_pg_tsquery(query, synonyms) else {
             return Ok(Vec::new());
         };
@@ -1157,17 +1135,14 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(i64::try_from(limit).unwrap_or(64))
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("pg fts facts: {e}"))?;
+        .with_ctx("pg fts facts")?;
         Ok(rows
             .into_iter()
             .map(|r| (r.get::<String, _>("id"), r.get::<f64, _>("rank").max(0.0)))
             .collect())
     }
 
-    pub(crate) async fn upsert_consolidated_fact(
-        &self,
-        row: &ConsolidatedFactRow,
-    ) -> Result<(), String> {
+    pub(crate) async fn upsert_consolidated_fact(&self, row: &ConsolidatedFactRow) -> Result<()> {
         let tbl = self.q("nemo_consolidated_facts");
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {tbl}
@@ -1191,14 +1166,14 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(row.updated_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg upsert consolidated fact: {e}"))?;
+        .with_ctx("pg upsert consolidated fact")?;
         Ok(())
     }
 
     pub(crate) async fn list_consolidated_facts(
         &self,
         bank: &str,
-    ) -> Result<Vec<ConsolidatedFactRow>, String> {
+    ) -> Result<Vec<ConsolidatedFactRow>> {
         let tbl = self.q("nemo_consolidated_facts");
         let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT id, bank, source_memory_id, subject, predicate, object, content, confidence, support_count, updated_at
@@ -1207,7 +1182,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(bank)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("pg list consolidated facts: {e}"))?;
+        .with_ctx("pg list consolidated facts")?;
         Ok(rows
             .into_iter()
             .map(|r| ConsolidatedFactRow {
@@ -1225,7 +1200,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .collect())
     }
 
-    pub(crate) async fn insert_gist(&self, row: &GistRow) -> Result<(), String> {
+    pub(crate) async fn insert_gist(&self, row: &GistRow) -> Result<()> {
         let tbl = self.q("nemo_gists");
         let parts = serde_json::to_string(&row.participants).unwrap_or_else(|_| "[]".to_owned());
         let locs = serde_json::to_string(&row.locations).unwrap_or_else(|_| "[]".to_owned());
@@ -1250,11 +1225,11 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(row.created_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg insert gist: {e}"))?;
+        .with_ctx("pg insert gist")?;
         Ok(())
     }
 
-    pub(crate) async fn insert_graph_edges(&self, edges: &[GraphEdgeRow]) -> Result<(), String> {
+    pub(crate) async fn insert_graph_edges(&self, edges: &[GraphEdgeRow]) -> Result<()> {
         if edges.is_empty() {
             return Ok(());
         }
@@ -1263,7 +1238,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .pool
             .begin()
             .await
-            .map_err(|e| format!("pg begin tx insert_graph_edges: {e}"))?;
+            .with_ctx("pg begin tx insert_graph_edges")?;
         for e in edges {
             let meta = serde_json::to_string(&e.metadata).unwrap_or_else(|_| "{}".to_owned());
             sqlx::query(AssertSqlSafe(format!(
@@ -1286,14 +1261,12 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .bind(e.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|err| format!("pg insert graph edge: {err}"))?;
+            .with_ctx("pg insert graph edge")?;
         }
-        tx.commit()
-            .await
-            .map_err(|e| format!("pg commit insert_graph_edges: {e}"))
+        tx.commit().await.with_ctx("pg commit insert_graph_edges")
     }
 
-    pub(crate) async fn list_gists(&self, bank: &str) -> Result<Vec<GistRow>, String> {
+    pub(crate) async fn list_gists(&self, bank: &str) -> Result<Vec<GistRow>> {
         let tbl = self.q("nemo_gists");
         let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT id, bank, memory_id, store_kind, participants_json, locations_json, time_scope, summary, created_at
@@ -1302,7 +1275,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(bank)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("pg list gists: {e}"))?;
+        .with_ctx("pg list gists")?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -1328,7 +1301,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         &self,
         bank: &str,
         node_ids: &[String],
-    ) -> Result<Vec<GraphEdgeRow>, String> {
+    ) -> Result<Vec<GraphEdgeRow>> {
         if node_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1342,7 +1315,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(node_ids)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("pg fetch edges: {e}"))?;
+        .with_ctx("pg fetch edges")?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -1363,7 +1336,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .collect())
     }
 
-    pub(crate) async fn insert_annotation(&self, row: &AnnotationRow) -> Result<(), String> {
+    pub(crate) async fn insert_annotation(&self, row: &AnnotationRow) -> Result<()> {
         let tbl = self.q("nemo_annotations");
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {tbl} (id, bank, memory_id, key, value, created_at)
@@ -1378,11 +1351,11 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(row.created_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg insert annotation: {e}"))?;
+        .with_ctx("pg insert annotation")?;
         Ok(())
     }
 
-    pub(crate) async fn list_annotations(&self, bank: &str) -> Result<Vec<AnnotationRow>, String> {
+    pub(crate) async fn list_annotations(&self, bank: &str) -> Result<Vec<AnnotationRow>> {
         let tbl = self.q("nemo_annotations");
         let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT id, bank, memory_id, key, value, created_at
@@ -1391,7 +1364,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(bank)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("pg list annotations: {e}"))?;
+        .with_ctx("pg list annotations")?;
         Ok(rows
             .into_iter()
             .map(|r| AnnotationRow {
@@ -1409,7 +1382,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         &self,
         bank: &str,
         key: &str,
-    ) -> Result<Option<ScratchpadEntry>, String> {
+    ) -> Result<Option<ScratchpadEntry>> {
         let tbl = self.q("nemo_scratchpad");
         let row = sqlx::query(AssertSqlSafe(format!(
             "SELECT bank, key, value, updated_at FROM {tbl} WHERE bank = $1 AND key = $2"
@@ -1418,7 +1391,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(key)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("pg scratchpad read: {e}"))?;
+        .with_ctx("pg scratchpad read")?;
         Ok(row.map(|r| ScratchpadEntry {
             bank: r.get("bank"),
             key: r.get("key"),
@@ -1427,7 +1400,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         }))
     }
 
-    pub(crate) async fn list_scratchpad(&self, bank: &str) -> Result<Vec<ScratchpadEntry>, String> {
+    pub(crate) async fn list_scratchpad(&self, bank: &str) -> Result<Vec<ScratchpadEntry>> {
         let tbl = self.q("nemo_scratchpad");
         let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT bank, key, value, updated_at FROM {tbl} WHERE bank = $1 ORDER BY key ASC"
@@ -1435,7 +1408,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(bank)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("pg list scratchpad: {e}"))?;
+        .with_ctx("pg list scratchpad")?;
         Ok(rows
             .into_iter()
             .map(|r| ScratchpadEntry {
@@ -1447,7 +1420,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .collect())
     }
 
-    pub(crate) async fn scratchpad_write(&self, entry: &ScratchpadEntry) -> Result<(), String> {
+    pub(crate) async fn scratchpad_write(&self, entry: &ScratchpadEntry) -> Result<()> {
         let tbl = self.q("nemo_scratchpad");
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {tbl} (bank, key, value, updated_at)
@@ -1462,15 +1435,11 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(entry.updated_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("pg scratchpad write: {e}"))?;
+        .with_ctx("pg scratchpad write")?;
         Ok(())
     }
 
-    pub(crate) async fn scratchpad_clear(
-        &self,
-        bank: &str,
-        key: Option<&str>,
-    ) -> Result<usize, String> {
+    pub(crate) async fn scratchpad_clear(&self, bank: &str, key: Option<&str>) -> Result<usize> {
         let tbl = self.q("nemo_scratchpad");
         let res = if let Some(k) = key {
             sqlx::query(AssertSqlSafe(format!(
@@ -1486,11 +1455,11 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
                 .execute(&self.pool)
                 .await
         }
-        .map_err(|e| format!("pg scratchpad clear: {e}"))?;
+        .with_ctx("pg scratchpad clear")?;
         Ok(usize::try_from(res.rows_affected()).unwrap_or(0))
     }
 
-    pub(crate) async fn list_banks(&self) -> Result<Vec<String>, String> {
+    pub(crate) async fn list_banks(&self) -> Result<Vec<String>> {
         let w = self.q("nemo_working_memory");
         let e = self.q("nemo_episodic_memory");
         let sp = self.q("nemo_scratchpad");
@@ -1502,16 +1471,12 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         )))
         .fetch_all(&self.pool)
         .await
-        .map_err(|err| format!("pg list banks: {err}"))?;
+        .with_ctx("pg list banks")?;
         Ok(rows)
     }
 
-    pub(crate) async fn clear_bank(&self, bank: &str) -> Result<(), String> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("pg begin tx clear_bank: {e}"))?;
+    pub(crate) async fn clear_bank(&self, bank: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.with_ctx("pg begin tx clear_bank")?;
         for tname in [
             "nemo_working_memory",
             "nemo_episodic_memory",
@@ -1533,18 +1498,12 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
                 .bind(bank)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("pg clear {tname}: {e}"))?;
+                .with_ctx(format!("pg clear {tname}"))?;
         }
-        tx.commit()
-            .await
-            .map_err(|e| format!("pg commit clear_bank: {e}"))
+        tx.commit().await.with_ctx("pg commit clear_bank")
     }
 
-    pub(crate) async fn stats(
-        &self,
-        bank: &str,
-        embedding_model: &str,
-    ) -> Result<BankStats, String> {
+    pub(crate) async fn stats(&self, bank: &str, embedding_model: &str) -> Result<BankStats> {
         let cnt = |tname: &'static str| async move {
             let tbl = self.q(tname);
             sqlx::query_scalar::<_, i64>(AssertSqlSafe(format!(
@@ -1553,7 +1512,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .bind(bank)
             .fetch_one(&self.pool)
             .await
-            .map_err(|e| format!("pg count {tname}: {e}"))
+            .with_ctx(format!("pg count {tname}"))
         };
         Ok(BankStats {
             bank: bank.to_owned(),
@@ -1575,14 +1534,14 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
     pub(crate) async fn diagnose(
         &self,
         expected_embedding_model: Option<&str>,
-    ) -> Result<DiagnoseReport, String> {
+    ) -> Result<DiagnoseReport> {
         let mut checks = Vec::new();
         let mut all_ok = true;
 
         let ping: i32 = sqlx::query_scalar("SELECT 1")
             .fetch_one(&self.pool)
             .await
-            .map_err(|e| format!("pg ping: {e}"))?;
+            .with_ctx("pg ping")?;
         let ping_ok = ping == 1;
         all_ok &= ping_ok;
         checks.push(DiagnoseCheck {
@@ -1592,13 +1551,13 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             detail: format!("schema={}", self.schema),
         });
 
-        let tables: HashSet<String> = sqlx::query_scalar(
+        let tables: FxHashSet<String> = sqlx::query_scalar(
             "SELECT table_name FROM information_schema.tables WHERE table_schema = $1",
         )
         .bind(&self.schema)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("pg inspect tables: {e}"))?
+        .with_ctx("pg inspect tables")?
         .into_iter()
         .collect();
 
@@ -1617,7 +1576,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             if !tables.contains(tbl) {
                 continue;
             }
-            let present: HashSet<String> = sqlx::query_scalar(
+            let present: FxHashSet<String> = sqlx::query_scalar(
                 "SELECT column_name FROM information_schema.columns
                  WHERE table_schema = $1 AND table_name = $2",
             )
@@ -1625,7 +1584,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .bind(tbl)
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| format!("pg inspect columns {tbl}: {e}"))?
+            .with_ctx(format!("pg inspect columns {tbl}"))?
             .into_iter()
             .collect();
             let missing: Vec<&str> = req_cols
@@ -1693,11 +1652,11 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
     }
 }
 
-fn parse_pg_connect_options(dsn: &str) -> Result<PgConnectOptions, String> {
+fn parse_pg_connect_options(dsn: &str) -> Result<PgConnectOptions> {
     let trimmed = dsn.trim();
     if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
         return PgConnectOptions::from_str(trimmed)
-            .map_err(|e| format!("parse postgres url ({}): {e}", redact_dsn(trimmed)));
+            .with_ctx(format!("parse postgres url ({})", redact_dsn(trimmed)));
     }
     let mut opts = PgConnectOptions::new();
     for pair in split_libpq_kv(trimmed)? {
@@ -1705,9 +1664,9 @@ fn parse_pg_connect_options(dsn: &str) -> Result<PgConnectOptions, String> {
         match k.to_ascii_lowercase().as_str() {
             "host" | "hostaddr" => opts = opts.host(&v),
             "port" => {
-                let p: u16 = v
-                    .parse()
-                    .map_err(|e| format!("invalid postgres port {v:?}: {e}"))?;
+                let p: u16 = v.parse().map_err(|e| {
+                    NemoError::invalid_config(format!("invalid postgres port {v:?}: {e}"))
+                })?;
                 opts = opts.port(p);
             }
             "user" => opts = opts.username(&v),
@@ -1721,7 +1680,11 @@ fn parse_pg_connect_options(dsn: &str) -> Result<PgConnectOptions, String> {
                     "require" => PgSslMode::Require,
                     "verify-ca" => PgSslMode::VerifyCa,
                     "verify-full" => PgSslMode::VerifyFull,
-                    other => return Err(format!("unsupported postgres sslmode {other:?}")),
+                    other => {
+                        return Err(NemoError::invalid_config(format!(
+                            "unsupported postgres sslmode {other:?}"
+                        )));
+                    }
                 };
                 opts = opts.ssl_mode(mode);
             }
@@ -1731,7 +1694,7 @@ fn parse_pg_connect_options(dsn: &str) -> Result<PgConnectOptions, String> {
     Ok(opts)
 }
 
-fn split_libpq_kv(raw: &str) -> Result<Vec<(String, String)>, String> {
+fn split_libpq_kv(raw: &str) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
@@ -1751,7 +1714,9 @@ fn split_libpq_kv(raw: &str) -> Result<Vec<(String, String)>, String> {
             i += 1;
         }
         if i >= chars.len() || chars[i] != '=' {
-            return Err(format!("invalid libpq dsn near {key:?}"));
+            return Err(NemoError::invalid_config(format!(
+                "invalid libpq dsn near {key:?}"
+            )));
         }
         i += 1;
         while i < chars.len() && chars[i].is_whitespace() {
@@ -1784,10 +1749,10 @@ fn split_libpq_kv(raw: &str) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-fn map_working_row(r: &PgRow) -> Result<WorkingMemoryRow, String> {
+fn map_working_row(r: &PgRow) -> WorkingMemoryRow {
     let ver: String = r.get("veracity");
     let meta: String = r.get("metadata_json");
-    Ok(WorkingMemoryRow {
+    WorkingMemoryRow {
         id: r.get("id"),
         bank: r.get("bank"),
         content: r.get("content"),
@@ -1802,14 +1767,14 @@ fn map_working_row(r: &PgRow) -> Result<WorkingMemoryRow, String> {
         consolidated_at: r.get("consolidated_at"),
         valid_until: r.get("valid_until"),
         superseded_by: r.get("superseded_by"),
-    })
+    }
 }
 
-fn map_episodic_row(r: &PgRow) -> Result<EpisodicMemoryRow, String> {
+fn map_episodic_row(r: &PgRow) -> EpisodicMemoryRow {
     let ver: String = r.get("veracity");
     let sids: String = r.get("source_ids_json");
     let meta: String = r.get("metadata_json");
-    Ok(EpisodicMemoryRow {
+    EpisodicMemoryRow {
         id: r.get("id"),
         bank: r.get("bank"),
         content: r.get("content"),
@@ -1825,7 +1790,7 @@ fn map_episodic_row(r: &PgRow) -> Result<EpisodicMemoryRow, String> {
         updated_at: r.get("updated_at"),
         valid_until: r.get("valid_until"),
         superseded_by: r.get("superseded_by"),
-    })
+    }
 }
 
 fn map_fact_row(r: &PgRow) -> FactRow {

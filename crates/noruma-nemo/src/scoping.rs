@@ -7,6 +7,7 @@ use noruma_memory::MemoryScope;
 use sha2::{Digest as _, Sha256};
 
 use crate::config::{DEFAULT_BANK, Scoping};
+use crate::error::{NemoError, Result};
 
 /// Derives a deterministic project bank identifier purely from `cwd` (`<slug>-<12-hex-sha256>`),
 /// matching OMP #2412 (independent of git root).
@@ -77,14 +78,13 @@ impl ScopedBanks {
     }
 
     /// Resolves the target bank for a write with optional `scope`.
-    pub fn write_bank(&self, scope: MemoryScope) -> Result<String, String> {
+    pub fn write_bank(&self, scope: MemoryScope) -> Result<String> {
         match (self.scoping, scope) {
             (Scoping::Global, _) => Ok(self.global_bank.clone()),
             (Scoping::PerProject, MemoryScope::Project) => Ok(self.project_bank.clone()),
-            (Scoping::PerProject, MemoryScope::Global) => Err(
-                "Global memory scope is unavailable under per-project scoping; set scoping to global or per-project-tagged."
-                    .to_owned(),
-            ),
+            (Scoping::PerProject, MemoryScope::Global) => Err(NemoError::invalid_config(
+                "Global memory scope is unavailable under per-project scoping; set scoping to global or per-project-tagged.",
+            )),
             (Scoping::PerProjectTagged, MemoryScope::Project) => Ok(self.project_bank.clone()),
             (Scoping::PerProjectTagged, MemoryScope::Global) => Ok(self.global_bank.clone()),
         }

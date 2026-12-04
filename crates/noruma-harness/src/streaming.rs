@@ -171,11 +171,8 @@ impl StreamExec {
                     Status::Yielded => continue,
                     Status::Completed => {}
                     Status::Queued | Status::Executing => {
-                        t.result = Some(ContentBlock::tool_result_text(
-                            t.tool_id.clone(),
-                            msg,
-                            true,
-                        ));
+                        t.result =
+                            Some(ContentBlock::tool_result_text(t.tool_id.clone(), msg, true));
                     }
                 }
                 t.status = Status::Yielded;

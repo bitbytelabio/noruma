@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::config::ResolvedDatabase;
+use crate::error::Result;
 use crate::types::{
     AnnotationRow, BankStats, ConsolidatedFactRow, DiagnoseReport, EmbeddingRow, EpisodicMemoryRow,
     ExtractedBundle, FactRow, GistRow, GraphEdgeRow, ScratchpadEntry, StoreKind, WorkingMemoryRow,
@@ -168,7 +169,7 @@ pub enum NemoStore {
 
 impl NemoStore {
     /// Connects to the resolved SQLite or PostgreSQL database and runs idempotent migrations.
-    pub async fn open(resolved: &ResolvedDatabase) -> Result<Self, String> {
+    pub async fn open(resolved: &ResolvedDatabase) -> Result<Self> {
         match resolved {
             ResolvedDatabase::Sqlite {
                 path,
@@ -192,7 +193,9 @@ impl NemoStore {
                 #[cfg(not(feature = "sqlite"))]
                 {
                     let _ = (path, url, max_connections, acquire_timeout, auto_migrate);
-                    Err("noruma-nemo was built without the `sqlite` feature".to_owned())
+                    Err(crate::error::NemoError::unsupported_backend(
+                        "noruma-nemo was built without the `sqlite` feature",
+                    ))
                 }
             }
             ResolvedDatabase::Postgres {
@@ -217,7 +220,9 @@ impl NemoStore {
                 #[cfg(not(feature = "postgres"))]
                 {
                     let _ = (dsn, schema, max_connections, acquire_timeout, auto_migrate);
-                    Err("noruma-nemo was built without the `postgres` feature".to_owned())
+                    Err(crate::error::NemoError::unsupported_backend(
+                        "noruma-nemo was built without the `postgres` feature",
+                    ))
                 }
             }
         }
@@ -225,10 +230,7 @@ impl NemoStore {
 
     /// Wraps an existing SQLite pool (useful for custom hosts or in-memory tests).
     #[cfg(feature = "sqlite")]
-    pub async fn from_sqlite_pool(
-        pool: sqlx::SqlitePool,
-        auto_migrate: bool,
-    ) -> Result<Self, String> {
+    pub async fn from_sqlite_pool(pool: sqlx::SqlitePool, auto_migrate: bool) -> Result<Self> {
         let s = sqlite::SqliteNemoStore::from_pool(pool, auto_migrate).await?;
         Ok(NemoStore::Sqlite(s))
     }
@@ -240,7 +242,7 @@ impl NemoStore {
         pool: sqlx::PgPool,
         schema: &str,
         auto_migrate: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self> {
         let validated = crate::config::validate_pg_schema(schema)?;
         let s = postgres::PgNemoStore::from_pool(pool, &validated, auto_migrate).await?;
         Ok(NemoStore::Postgres(s))
@@ -255,7 +257,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn insert_working(&self, row: &WorkingMemoryRow) -> Result<(), String> {
+    pub async fn insert_working(&self, row: &WorkingMemoryRow) -> Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.insert_working(row).await,
@@ -264,11 +266,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn get_working(
-        &self,
-        bank: &str,
-        id: &str,
-    ) -> Result<Option<WorkingMemoryRow>, String> {
+    pub async fn get_working(&self, bank: &str, id: &str) -> Result<Option<WorkingMemoryRow>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.get_working(bank, id).await,
@@ -282,7 +280,7 @@ impl NemoStore {
         bank: &str,
         include_invalidated: bool,
         channel: Option<&str>,
-    ) -> Result<Vec<WorkingMemoryRow>, String> {
+    ) -> Result<Vec<WorkingMemoryRow>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.list_working(bank, include_invalidated, channel).await,
@@ -295,7 +293,7 @@ impl NemoStore {
         &self,
         bank: &str,
         older_than_ms: Option<i64>,
-    ) -> Result<Vec<WorkingMemoryRow>, String> {
+    ) -> Result<Vec<WorkingMemoryRow>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.list_unconsolidated_working(bank, older_than_ms).await,
@@ -311,7 +309,7 @@ impl NemoStore {
         content: Option<&str>,
         importance: Option<f64>,
         updated_at: i64,
-    ) -> Result<bool, String> {
+    ) -> Result<bool> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => {
@@ -331,7 +329,7 @@ impl NemoStore {
         bank: &str,
         ids: &[String],
         consolidated_at: i64,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => {
@@ -352,7 +350,7 @@ impl NemoStore {
         id: &str,
         valid_until: i64,
         replacement_id: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => {
@@ -367,7 +365,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn forget_working_cascade(&self, bank: &str, id: &str) -> Result<bool, String> {
+    pub async fn forget_working_cascade(&self, bank: &str, id: &str) -> Result<bool> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.forget_working_cascade(bank, id).await,
@@ -376,7 +374,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn trim_expired_working(&self, bank: &str, cutoff_ms: i64) -> Result<usize, String> {
+    pub async fn trim_expired_working(&self, bank: &str, cutoff_ms: i64) -> Result<usize> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.trim_expired_working(bank, cutoff_ms).await,
@@ -391,7 +389,7 @@ impl NemoStore {
         query: &str,
         synonyms: &std::collections::HashMap<String, Vec<String>>,
         limit: usize,
-    ) -> Result<Vec<(String, f64)>, String> {
+    ) -> Result<Vec<(String, f64)>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.fts_search_working(bank, query, synonyms, limit).await,
@@ -400,7 +398,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn insert_episodic(&self, row: &EpisodicMemoryRow) -> Result<(), String> {
+    pub async fn insert_episodic(&self, row: &EpisodicMemoryRow) -> Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.insert_episodic(row).await,
@@ -409,11 +407,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn get_episodic(
-        &self,
-        bank: &str,
-        id: &str,
-    ) -> Result<Option<EpisodicMemoryRow>, String> {
+    pub async fn get_episodic(&self, bank: &str, id: &str) -> Result<Option<EpisodicMemoryRow>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.get_episodic(bank, id).await,
@@ -427,7 +421,7 @@ impl NemoStore {
         bank: &str,
         include_invalidated: bool,
         channel: Option<&str>,
-    ) -> Result<Vec<EpisodicMemoryRow>, String> {
+    ) -> Result<Vec<EpisodicMemoryRow>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.list_episodic(bank, include_invalidated, channel).await,
@@ -442,7 +436,7 @@ impl NemoStore {
         id: &str,
         valid_until: i64,
         replacement_id: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => {
@@ -462,7 +456,7 @@ impl NemoStore {
         bank: &str,
         tier2_cutoff_ms: i64,
         tier3_cutoff_ms: i64,
-    ) -> Result<usize, String> {
+    ) -> Result<usize> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => {
@@ -483,7 +477,7 @@ impl NemoStore {
         query: &str,
         synonyms: &std::collections::HashMap<String, Vec<String>>,
         limit: usize,
-    ) -> Result<Vec<(String, f64)>, String> {
+    ) -> Result<Vec<(String, f64)>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.fts_search_episodic(bank, query, synonyms, limit).await,
@@ -492,7 +486,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn upsert_embedding(&self, row: &EmbeddingRow) -> Result<(), String> {
+    pub async fn upsert_embedding(&self, row: &EmbeddingRow) -> Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.upsert_embedding(row).await,
@@ -501,7 +495,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn list_embeddings(&self, bank: &str) -> Result<Vec<EmbeddingRow>, String> {
+    pub async fn list_embeddings(&self, bank: &str) -> Result<Vec<EmbeddingRow>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.list_embeddings(bank).await,
@@ -514,7 +508,7 @@ impl NemoStore {
         &self,
         bank: &str,
         expected_model: &str,
-    ) -> Result<Vec<(String, StoreKind)>, String> {
+    ) -> Result<Vec<(String, StoreKind)>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => {
@@ -533,7 +527,7 @@ impl NemoStore {
         &self,
         bank: &str,
         bundle: &ExtractedBundle,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.insert_extracted_bundle(bank, bundle).await,
@@ -542,7 +536,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn get_fact(&self, bank: &str, id: &str) -> Result<Option<FactRow>, String> {
+    pub async fn get_fact(&self, bank: &str, id: &str) -> Result<Option<FactRow>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.get_fact(bank, id).await,
@@ -551,7 +545,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn list_facts(&self, bank: &str) -> Result<Vec<FactRow>, String> {
+    pub async fn list_facts(&self, bank: &str) -> Result<Vec<FactRow>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.list_facts(bank).await,
@@ -566,7 +560,7 @@ impl NemoStore {
         query: &str,
         synonyms: &std::collections::HashMap<String, Vec<String>>,
         limit: usize,
-    ) -> Result<Vec<(String, f64)>, String> {
+    ) -> Result<Vec<(String, f64)>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.fts_search_facts(bank, query, synonyms, limit).await,
@@ -575,7 +569,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn upsert_consolidated_fact(&self, row: &ConsolidatedFactRow) -> Result<(), String> {
+    pub async fn upsert_consolidated_fact(&self, row: &ConsolidatedFactRow) -> Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.upsert_consolidated_fact(row).await,
@@ -584,10 +578,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn list_consolidated_facts(
-        &self,
-        bank: &str,
-    ) -> Result<Vec<ConsolidatedFactRow>, String> {
+    pub async fn list_consolidated_facts(&self, bank: &str) -> Result<Vec<ConsolidatedFactRow>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.list_consolidated_facts(bank).await,
@@ -596,7 +587,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn insert_gist(&self, row: &GistRow) -> Result<(), String> {
+    pub async fn insert_gist(&self, row: &GistRow) -> Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.insert_gist(row).await,
@@ -605,7 +596,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn insert_graph_edges(&self, edges: &[GraphEdgeRow]) -> Result<(), String> {
+    pub async fn insert_graph_edges(&self, edges: &[GraphEdgeRow]) -> Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.insert_graph_edges(edges).await,
@@ -614,7 +605,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn list_gists(&self, bank: &str) -> Result<Vec<GistRow>, String> {
+    pub async fn list_gists(&self, bank: &str) -> Result<Vec<GistRow>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.list_gists(bank).await,
@@ -627,7 +618,7 @@ impl NemoStore {
         &self,
         bank: &str,
         node_ids: &[String],
-    ) -> Result<Vec<GraphEdgeRow>, String> {
+    ) -> Result<Vec<GraphEdgeRow>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.fetch_edges_for_nodes(bank, node_ids).await,
@@ -636,7 +627,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn insert_annotation(&self, row: &AnnotationRow) -> Result<(), String> {
+    pub async fn insert_annotation(&self, row: &AnnotationRow) -> Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.insert_annotation(row).await,
@@ -645,7 +636,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn list_annotations(&self, bank: &str) -> Result<Vec<AnnotationRow>, String> {
+    pub async fn list_annotations(&self, bank: &str) -> Result<Vec<AnnotationRow>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.list_annotations(bank).await,
@@ -654,11 +645,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn scratchpad_read(
-        &self,
-        bank: &str,
-        key: &str,
-    ) -> Result<Option<ScratchpadEntry>, String> {
+    pub async fn scratchpad_read(&self, bank: &str, key: &str) -> Result<Option<ScratchpadEntry>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.scratchpad_read(bank, key).await,
@@ -667,7 +654,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn list_scratchpad(&self, bank: &str) -> Result<Vec<ScratchpadEntry>, String> {
+    pub async fn list_scratchpad(&self, bank: &str) -> Result<Vec<ScratchpadEntry>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.list_scratchpad(bank).await,
@@ -676,7 +663,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn scratchpad_write(&self, entry: &ScratchpadEntry) -> Result<(), String> {
+    pub async fn scratchpad_write(&self, entry: &ScratchpadEntry) -> Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.scratchpad_write(entry).await,
@@ -685,7 +672,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn scratchpad_clear(&self, bank: &str, key: Option<&str>) -> Result<usize, String> {
+    pub async fn scratchpad_clear(&self, bank: &str, key: Option<&str>) -> Result<usize> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.scratchpad_clear(bank, key).await,
@@ -694,7 +681,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn list_banks(&self) -> Result<Vec<String>, String> {
+    pub async fn list_banks(&self) -> Result<Vec<String>> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.list_banks().await,
@@ -703,7 +690,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn clear_bank(&self, bank: &str) -> Result<(), String> {
+    pub async fn clear_bank(&self, bank: &str) -> Result<()> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.clear_bank(bank).await,
@@ -712,7 +699,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn stats(&self, bank: &str, embedding_model: &str) -> Result<BankStats, String> {
+    pub async fn stats(&self, bank: &str, embedding_model: &str) -> Result<BankStats> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.stats(bank, embedding_model).await,
@@ -721,10 +708,7 @@ impl NemoStore {
         }
     }
 
-    pub async fn diagnose(
-        &self,
-        expected_embedding_model: Option<&str>,
-    ) -> Result<DiagnoseReport, String> {
+    pub async fn diagnose(&self, expected_embedding_model: Option<&str>) -> Result<DiagnoseReport> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => s.diagnose(expected_embedding_model).await,

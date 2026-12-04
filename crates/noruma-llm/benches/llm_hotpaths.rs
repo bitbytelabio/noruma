@@ -100,5 +100,10 @@ fn bench_accumulator(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_sse_scanner, bench_ctx_chain, bench_accumulator);
+criterion_group!(
+    benches,
+    bench_sse_scanner,
+    bench_ctx_chain,
+    bench_accumulator
+);
 criterion_main!(benches);

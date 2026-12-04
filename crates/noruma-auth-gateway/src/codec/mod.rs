@@ -1,6 +1,6 @@
 //! Wire-protocol codecs translating Anthropic Messages, OpenAI Responses, and OpenAI Chat
 //! Completions to/from `noruma-llm`'s canonical [`CompletionRequest`] and
-//! [`StreamEvent`](noruma_llm::types::StreamEvent) types.
+//! [`StreamEvent`](noruma_llm::StreamEvent) types.
 
 pub mod anthropic;
 pub mod chat;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use http::header::{CONTENT_TYPE, HeaderName};
+use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue};
 use noruma_llm::CompletionRequest;
 use noruma_llm::context::CancelFn;
@@ -35,6 +35,7 @@ pub struct StreamDropGuard {
 }
 
 impl StreamDropGuard {
+    #[must_use]
     pub fn new(cancel: CancelFn, client_hold: Option<Arc<ClientScope>>) -> Self {
         StreamDropGuard {
             cancel,
@@ -50,6 +51,7 @@ impl Drop for StreamDropGuard {
 }
 
 /// Decodes a `data:<media_type>;base64,<payload>` URI into `(media_type, base64_data)`.
+#[must_use]
 pub fn decode_data_uri(uri: &str) -> Option<(String, String)> {
     let rest = uri.strip_prefix("data:")?;
     let (meta, data) = rest.split_once(',')?;
@@ -61,6 +63,7 @@ pub fn decode_data_uri(uri: &str) -> Option<(String, String)> {
 }
 
 /// Converts an OpenAI image URL or data URI into an Anthropic `image.source` JSON value.
+#[must_use]
 pub fn image_source_from_url(url: &str) -> Option<Value> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -80,11 +83,13 @@ pub fn image_source_from_url(url: &str) -> Option<Value> {
 }
 
 /// Strips any composite `|item_id` suffix from a Responses tool call id.
+#[must_use]
 pub fn wire_call_id(id: &str) -> &str {
     id.split_once('|').map_or(id, |(left, _)| left)
 }
 
 /// Builds an OpenAI-envelope JSON error response: `{"error":{"message","type"}}`.
+#[must_use]
 pub fn openai_error_response(status: u16, err_type: &str, message: &str) -> Response {
     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     let body = serde_json::to_string(&json!({
@@ -115,23 +120,21 @@ const PASSTHROUGH_HEADERS: &[&str] = &[
 ];
 
 /// Captures safe passthrough headers for unscoped requests (dropped for scoped clients).
+#[must_use]
 pub fn capture_passthrough_headers(headers: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, val) in headers {
-        let lower = name.as_str().to_ascii_lowercase();
-        let allowed =
-            PASSTHROUGH_HEADERS.contains(&lower.as_str()) || lower.starts_with("x-stainless-");
-        if allowed
-            && !val.as_bytes().is_empty()
-            && let Ok(hname) = HeaderName::from_bytes(lower.as_bytes())
-        {
-            out.append(hname, val.clone());
+        let s = name.as_str();
+        let allowed = PASSTHROUGH_HEADERS.contains(&s) || s.starts_with("x-stainless-");
+        if allowed && !val.as_bytes().is_empty() {
+            out.append(name.clone(), val.clone());
         }
     }
     out
 }
 
 /// Current Unix timestamp in seconds.
+#[must_use]
 pub fn now_unix_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -141,8 +144,8 @@ pub fn now_unix_secs() -> i64 {
 pub(crate) mod test_support {
     use axum::body::Body;
     use futures::StreamExt as _;
-    use noruma_llm::context::{BoxStream, Error};
-    use noruma_llm::types::{StreamEvent, Usage, se};
+    use noruma_llm::context::BoxStream;
+    use noruma_llm::{LlmError, Result as LlmResult, StreamEvent, Usage};
 
     /// One parsed SSE frame: optional `event:` name and the raw `data:` payload.
     pub(crate) struct Frame {
@@ -156,55 +159,46 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn ev(t: &'static str, text: &str) -> StreamEvent {
-        StreamEvent::text(t, text)
-    }
-
-    pub(crate) fn start(input_tokens: i64, cache_read_tokens: i64) -> StreamEvent {
-        StreamEvent {
+    pub(crate) fn start(input_tokens: u64, cache_read_tokens: u64) -> StreamEvent {
+        StreamEvent::MessageStart {
             usage: Usage {
                 input_tokens,
                 cache_read_tokens,
                 ..Usage::default()
             },
-            ..StreamEvent::of(se::MESSAGE_START)
         }
     }
 
-    pub(crate) fn delta(stop_reason: &str, output_tokens: i64) -> StreamEvent {
-        StreamEvent {
-            stop_reason: stop_reason.to_owned(),
+    pub(crate) fn delta(stop_reason: &str, output_tokens: u64) -> StreamEvent {
+        StreamEvent::MessageDelta {
+            stop_reason: (!stop_reason.is_empty()).then(|| stop_reason.to_owned()),
             usage: Usage {
                 output_tokens,
                 ..Usage::default()
             },
-            ..StreamEvent::of(se::MESSAGE_DELTA)
         }
     }
 
-    pub(crate) fn tool_start(index: i64, id: &str, name: &str) -> StreamEvent {
-        StreamEvent {
-            tool_index: index,
-            tool_id: id.to_owned(),
-            tool_name: name.to_owned(),
-            ..StreamEvent::of(se::TOOL_USE_START)
+    pub(crate) fn tool_start(index: usize, id: &str, name: &str) -> StreamEvent {
+        StreamEvent::ToolUseStart {
+            index,
+            id: id.to_owned(),
+            name: name.to_owned(),
         }
     }
 
-    pub(crate) fn tool_input(index: i64, json: &str) -> StreamEvent {
-        StreamEvent {
-            tool_index: index,
-            ..StreamEvent::text(se::TOOL_INPUT_JSON, json)
+    pub(crate) fn tool_input(index: usize, json: &str) -> StreamEvent {
+        StreamEvent::ToolInputJson {
+            index,
+            partial_json: json.to_owned(),
         }
     }
 
-    pub(crate) fn fail(msg: &str) -> Result<StreamEvent, Error> {
-        Err(Box::<dyn std::error::Error + Send + Sync>::from(
-            msg.to_owned(),
-        ))
+    pub(crate) fn fail(msg: &str) -> LlmResult<StreamEvent> {
+        Err(LlmError::message(msg))
     }
 
-    pub(crate) fn stream_of(items: Vec<Result<StreamEvent, Error>>) -> BoxStream<StreamEvent> {
+    pub(crate) fn stream_of(items: Vec<LlmResult<StreamEvent>>) -> BoxStream<StreamEvent> {
         futures::stream::iter(items).boxed()
     }
 
@@ -239,7 +233,8 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use noruma_llm::context::{Ctx, CtxError};
+    use http::header::HeaderName;
+    use noruma_llm::{Ctx, CtxError};
 
     use super::*;
 

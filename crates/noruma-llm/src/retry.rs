@@ -449,7 +449,11 @@ mod tests {
     }
 
     impl RoundTripper for Scripted {
-        fn round_trip<'a>(&'a self, _ctx: &'a Ctx, req: Request) -> BoxFuture<'a, Result<Response>> {
+        fn round_trip<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            req: Request,
+        ) -> BoxFuture<'a, Result<Response>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let tok = req
                 .header

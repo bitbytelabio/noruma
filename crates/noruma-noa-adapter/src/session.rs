@@ -1,26 +1,26 @@
-//! Port of `session.go` (the state the view and the Compress tool share) and `materialize.go`
-//! (noa switched off, state rebuilt from the transcript).
+//! Shared state for the NOA compactor and `Compress` tool, plus `materialize` and
+//! `rebuild_from_history`.
 
-use std::error::Error as StdError;
 use std::fmt;
 use std::mem;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use noruma_llm::types::{BLOCK_TOOL_RESULT, BLOCK_TOOL_USE, Message, ROLE_ASSISTANT, ROLE_USER};
-use noruma_noa::types::ROLE_USER as NOA_USER;
-use noruma_noa::types::{COMPRESS_TOOL_NAME, CT_TEXT, NUDGE_MESSAGE_ID};
+use noruma_llm::types::{ContentBlock, Message, Role};
+use noruma_noa::types::{COMPRESS_TOOL_NAME, NUDGE_MESSAGE_ID};
 use noruma_noa::{
     ApplyInput, ApplyResult, Archiver, CompressRange, CompressionState, Config, CoreMessage,
-    NudgeSections, ProcessTurnInput, RebuildInput, active_blocks, clone_state,
+    NoaContentType, NoaRole, NudgeSections, ProcessTurnInput, RebuildInput, active_blocks,
     create_initial_state, default_config, nudge_growth_floor, process_turn, projected_token_count,
     rebuild_state_from_log, render_nudge_text, run_prune_only, validate_config,
 };
 
-use super::compactor::estimate_messages;
-use super::guards::{DeadRangeTracker, bound_tool_copies};
-use super::project::{ReassembleOptions, Sidecar, project, reassemble};
-use super::storage::{
+use crate::compactor::estimate_messages;
+use crate::error::{NoaAdapterError, Result};
+use crate::guards::{DeadRangeTracker, bound_tool_copies};
+use crate::project::{ReassembleOptions, Sidecar, project, reassemble};
+use crate::storage::{
     InheritOptions, StateStore, inherit_state, join_path, new_file_archiver, new_reuse_archiver,
 };
 
@@ -29,59 +29,45 @@ pub type OnWarn = Arc<dyn Fn(&str) + Send + Sync>;
 /// Clock callback.
 pub type NowFn = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
-/// `Options`: one noa-managed session.
+/// Configures one NOA-managed session.
 #[derive(Clone, Default)]
 pub struct Options {
-    /// `ArchiveBaseDir`: where archives and state live. Required.
-    pub archive_base_dir: String,
-    /// `SessionID`: the subdirectory under `archive_base_dir`.
+    /// Directory where archives and state live. Required.
+    pub archive_base_dir: PathBuf,
+    /// Subdirectory under `archive_base_dir`.
     pub session_id: String,
-    /// `Config`: overrides the defaults (`None` is `default_config(model_context_limit)`).
+    /// Overrides the defaults (`None` uses `default_config(model_context_limit)`).
     pub config: Option<Config>,
-    /// `ModelContextLimit`: sizes the default config.
-    pub model_context_limit: i64,
-    /// `ParentSessionIDs`: ancestors to inherit a ledger from, nearest first.
+    /// Sizes the default config (`None` defaults to 200,000).
+    pub model_context_limit: Option<u64>,
+    /// Ancestors to inherit a ledger from, nearest first.
     pub parent_session_ids: Vec<String>,
-    /// `OnWarn`.
+    /// Non-fatal diagnostics callback.
     pub on_warn: Option<OnWarn>,
-    /// `Now` (`None` is the system clock).
+    /// Clock callback (`None` uses the system clock).
     pub now: Option<NowFn>,
 }
 
-/// `ErrNoArchiveDir`: `ArchiveBaseDir` is empty.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ErrNoArchiveDir;
-
-impl fmt::Display for ErrNoArchiveDir {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(
-            "noaadapter: ArchiveBaseDir is required — compression must not run without a durable place for the originals",
-        )
-    }
-}
-
-impl StdError for ErrNoArchiveDir {}
-
-/// The fields Go's `Session` guards with its mutex.
+/// Fields guarded by [`Session`]'s mutex.
 #[derive(Default)]
 struct Inner {
     state: CompressionState,
     last_view: Vec<CoreMessage>,
     sidecar: Option<Sidecar>,
-    last_token_count: i64,
-    last_sent_tokens: i64,
-    attempts: i64,
-    suppressed_at_tokens: i64,
+    last_token_count: u64,
+    last_sent_tokens: u64,
+    attempts: usize,
+    suppressed_at_tokens: u64,
     nudged_last_turn: bool,
-    last_truncated_count: i64,
-    provider_tokens: i64,
-    emergency_floor: i64,
+    last_truncated_count: usize,
+    provider_tokens: u64,
+    emergency_floor: u64,
     dead_range: DeadRangeTracker,
-    last_compress_at: i64,
-    provider_tokens_at: i64,
+    last_compress_at: u64,
+    provider_tokens_at: u64,
 }
 
-/// `Session`: the state the compactor and the Compress tool share.
+/// State shared between the harness [`crate::Compactor`] and the `Compress` tool.
 pub struct Session {
     mu: Mutex<Inner>,
     cfg: Config,
@@ -100,15 +86,14 @@ impl fmt::Debug for Session {
     }
 }
 
-/// `newSession`.
-pub(crate) fn new_session(o: Options) -> Result<Session, ErrNoArchiveDir> {
-    if o.archive_base_dir.is_empty() {
-        return Err(ErrNoArchiveDir);
+pub(crate) fn new_session(o: Options) -> Result<Session> {
+    if o.archive_base_dir.as_os_str().is_empty() {
+        return Err(NoaAdapterError::NoArchiveDir);
     }
     let mut cfg = o
         .config
-        .unwrap_or_else(|| default_config(o.model_context_limit));
-    if cfg.model_context_limit <= 0 {
+        .unwrap_or_else(|| default_config(o.model_context_limit.unwrap_or(0)));
+    if cfg.model_context_limit == 0 {
         cfg.model_context_limit = 200_000;
     }
     let now: NowFn = o.now.unwrap_or_else(|| Arc::new(Utc::now));
@@ -122,7 +107,7 @@ pub(crate) fn new_session(o: Options) -> Result<Session, ErrNoArchiveDir> {
         on_warn: o.on_warn,
         cfg,
     };
-    for w in validate_config(&s.cfg).unwrap_or_default() {
+    for w in validate_config(&s.cfg) {
         s.warn(&format!("config: {w}"));
     }
     let mut st = match s.store.load(&o.session_id, &root) {
@@ -135,9 +120,9 @@ pub(crate) fn new_session(o: Options) -> Result<Session, ErrNoArchiveDir> {
     if st.blocks().is_empty()
         && !o.parent_session_ids.is_empty()
         && let Some((inherited, from)) = inherit_state(&InheritOptions {
-            archive_base_dir: o.archive_base_dir.clone(),
-            session_id: o.session_id.clone(),
-            parent_ids: Some(o.parent_session_ids.clone()),
+            archive_base_dir: o.archive_base_dir,
+            session_id: o.session_id,
+            parent_ids: o.parent_session_ids,
         })
     {
         s.warn(&format!(
@@ -152,8 +137,6 @@ pub(crate) fn new_session(o: Options) -> Result<Session, ErrNoArchiveDir> {
 
 impl Session {
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        // INFALLIBLE: a poisoned lock means a panic mid-update, which Go would not survive
-        // either.
         self.mu
             .lock()
             .unwrap_or_else(|e| panic!("noaadapter: session lock: {e}"))
@@ -165,22 +148,23 @@ impl Session {
         }
     }
 
-    /// `ArchiveRoot`.
+    #[must_use]
     pub fn archive_root(&self) -> &str {
         &self.root
     }
 
-    /// `Config`: the resolved configuration.
+    #[must_use]
     pub fn config(&self) -> &Config {
         &self.cfg
     }
 
-    /// `State`: a copy of the current compression state.
+    #[must_use]
     pub fn state(&self) -> CompressionState {
-        clone_state(&self.lock().state)
+        self.lock().state.clone()
     }
 
-    /// `View`: the history projected for one request; `msgs` is never written back.
+    /// History projected for one request; `msgs` is never written back.
+    #[must_use]
     pub fn view(&self, msgs: &[Message]) -> Vec<Message> {
         let mut guard = self.lock();
         let s = &mut *guard;
@@ -203,7 +187,7 @@ impl Session {
         s.state = res.state;
         s.last_truncated_count = res.truncated_count;
 
-        let mut view = res.messages.unwrap_or_default();
+        let mut view = res.messages;
         s.nudged_last_turn = false;
         if let Some(n) = res.nudge
             && self.nudge_allowed(s, tokens)
@@ -211,8 +195,8 @@ impl Session {
             let (_voice, text) = render_nudge_text(&n, &NudgeSections::default());
             view.push(CoreMessage {
                 id: NUDGE_MESSAGE_ID.into(),
-                role: NOA_USER.into(),
-                content_type: CT_TEXT.into(),
+                role: NoaRole::User,
+                content_type: NoaContentType::Text,
                 text,
                 ..CoreMessage::default()
             });
@@ -220,7 +204,7 @@ impl Session {
         }
         let mut out = reassemble(&view, msgs, &sc, tagging(&mut s.state));
         let limit = cfg.model_context_limit;
-        let target = limit.wrapping_mul(7) / 10;
+        let target = limit.saturating_mul(7) / 10;
         if limit > 0 && estimate_messages(&out) > target {
             let state = &mut s.state;
             let (bounded, trimmed) = bound_tool_copies(view, target, |v| {
@@ -238,12 +222,12 @@ impl Session {
         out
     }
 
-    /// `nudgeAllowed`: the failure ladder; suppression lifts after a full cadence step.
-    fn nudge_allowed(&self, s: &mut Inner, token_count: i64) -> bool {
+    /// Failure ladder; suppression lifts after a full cadence step.
+    fn nudge_allowed(&self, s: &mut Inner, token_count: u64) -> bool {
         if s.attempts < self.cfg.max_compress_attempts {
             return true;
         }
-        if token_count.wrapping_sub(s.suppressed_at_tokens) >= nudge_growth_floor(&self.cfg) {
+        if token_count.saturating_sub(s.suppressed_at_tokens) >= nudge_growth_floor(&self.cfg) {
             s.attempts = 0;
             s.suppressed_at_tokens = 0;
             return true;
@@ -251,8 +235,7 @@ impl Session {
         false
     }
 
-    /// `notePriorTurnOutcome`: a real user turn resets the ladder; an ignored nudge counts as
-    /// a failure.
+    /// A real user turn resets the ladder; an ignored nudge counts as a failure.
     fn note_prior_turn_outcome(&self, s: &mut Inner, msgs: &[Message]) {
         let Some(last) = msgs.last() else { return };
         if is_real_user_turn(last) {
@@ -267,27 +250,23 @@ impl Session {
         }
     }
 
-    /// `resolveTokenCount`: the pruned view's size, raised to the provider's figure unless that
-    /// predates the latest compression.
-    fn resolve_token_count(&self, s: &Inner, cores: &[CoreMessage]) -> i64 {
+    /// Pruned view's size, raised to the provider's figure unless that predates the latest
+    /// compression.
+    fn resolve_token_count(&self, s: &Inner, cores: &[CoreMessage]) -> u64 {
         let est = estimate_projected_tokens(cores, &s.state, &self.cfg);
         let p = s.provider_tokens;
-        if p <= 0 || s.provider_tokens_at < s.last_compress_at {
+        if p == 0 || s.provider_tokens_at < s.last_compress_at {
             return est;
         }
         est.max(p)
     }
 
-    /// `applyCompression`: one Compress call against the shared state.
-    pub(crate) fn apply_compression(
-        &self,
-        ranges: Vec<CompressRange>,
-        call_id: &str,
-    ) -> ApplyResult {
+    /// Applies one `Compress` call against the shared state.
+    pub(crate) fn apply_compression(&self, ranges: &[CompressRange], call_id: &str) -> ApplyResult {
         let mut s = self.lock();
         let now = (self.now)();
         let res = noruma_noa::apply_compression(ApplyInput {
-            ranges: ranges.clone(),
+            ranges: ranges.to_vec(),
             messages: s.last_view.clone(),
             state: s.state.clone(),
             config: self.cfg.clone(),
@@ -297,7 +276,7 @@ impl Session {
             now: now.timestamp(),
             count_tokens: None,
         });
-        if res.blocks_created.as_ref().is_some_and(|b| !b.is_empty()) {
+        if !res.blocks_created.is_empty() {
             s.state = res.state.clone();
             s.attempts = 0;
             s.suppressed_at_tokens = 0;
@@ -308,24 +287,21 @@ impl Session {
             }
         } else {
             self.note_failed_attempt(&mut s);
-            s.dead_range.record(&ranges);
+            s.dead_range.record(ranges);
         }
         res
     }
 
-    /// `checkDeadRange`.
-    pub(crate) fn check_dead_range(&self, ranges: &[CompressRange]) -> String {
+    pub(crate) fn check_dead_range(&self, ranges: &[CompressRange]) -> Option<String> {
         let s = self.lock();
         s.dead_range.check(ranges, &s.state)
     }
 
-    /// `recordParseFailure`.
     pub(crate) fn record_parse_failure(&self) {
         let mut s = self.lock();
         self.note_failed_attempt(&mut s);
     }
 
-    /// `noteFailedAttempt`.
     fn note_failed_attempt(&self, s: &mut Inner) {
         s.attempts += 1;
         if s.attempts == self.cfg.max_compress_attempts {
@@ -333,52 +309,45 @@ impl Session {
         }
     }
 
-    /// `noteProviderTokens`.
-    pub(crate) fn note_provider_tokens(&self, n: i64) {
+    pub(crate) fn note_provider_tokens(&self, n: u64) {
         let mut s = self.lock();
         s.provider_tokens = n;
         s.provider_tokens_at = s.state.stats.compression_count;
     }
 
-    /// `setEmergencyFloor`.
-    pub(crate) fn set_emergency_floor(&self, n: i64) {
+    pub(crate) fn set_emergency_floor(&self, n: u64) {
         self.lock().emergency_floor = n;
     }
 
-    /// `tokensBefore`.
-    pub(crate) fn tokens_before(&self) -> i64 {
+    pub(crate) fn tokens_before(&self) -> u64 {
         self.lock().last_token_count
     }
 
-    /// `sentTokens`.
-    pub(crate) fn sent_tokens(&self) -> i64 {
+    pub(crate) fn sent_tokens(&self) -> u64 {
         self.lock().last_sent_tokens
     }
 
-    /// Test hook: the failure ladder's attempt count.
     #[cfg(test)]
-    pub(crate) fn attempts(&self) -> i64 {
+    pub(crate) fn attempts(&self) -> usize {
         self.lock().attempts
     }
 
-    /// Test hook: sets the provider anchor fields `defenses_test.go` writes directly.
     #[cfg(test)]
-    pub(crate) fn set_provider_anchor(&self, tokens: i64, at: i64, last_compress_at: i64) {
+    pub(crate) fn set_provider_anchor(&self, tokens: u64, at: u64, last_compress_at: u64) {
         let mut s = self.lock();
         s.provider_tokens = tokens;
         s.provider_tokens_at = at;
         s.last_compress_at = last_compress_at;
     }
 
-    /// Test hook: `resolveTokenCount` under the lock.
     #[cfg(test)]
-    pub(crate) fn resolve_for_test(&self, cores: &[CoreMessage]) -> i64 {
+    pub(crate) fn resolve_for_test(&self, cores: &[CoreMessage]) -> u64 {
         let s = self.lock();
         self.resolve_token_count(&s, cores)
     }
 }
 
-/// The view's reassembly options: ref tags on, first sightings frozen into `st`.
+/// View reassembly options: ref tags on, first sightings frozen into `st`.
 fn tagging(st: &mut CompressionState) -> ReassembleOptions<'_> {
     ReassembleOptions {
         state: Some(st),
@@ -386,42 +355,45 @@ fn tagging(st: &mut CompressionState) -> ReassembleOptions<'_> {
     }
 }
 
-/// `isRealUserTurn`: a user message with content and no tool result.
+/// A user message with content and no tool result.
 pub(crate) fn is_real_user_turn(m: &Message) -> bool {
-    m.role == ROLE_USER
-        && !m.blocks().iter().any(|b| b.r#type == BLOCK_TOOL_RESULT)
+    m.role == Role::User
         && !m.blocks().is_empty()
+        && !m
+            .blocks()
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolResult { .. }))
 }
 
-/// `lastAssistantCalledCompress`: whether the most recent assistant message called Compress.
+/// Whether the most recent assistant message called `Compress`.
 pub(crate) fn last_assistant_called_compress(msgs: &[Message]) -> bool {
     msgs.iter()
         .rev()
-        .find(|m| m.role == ROLE_ASSISTANT)
+        .find(|m| m.role == Role::Assistant)
         .is_some_and(|m| {
-            m.blocks()
-                .iter()
-                .any(|b| b.r#type == BLOCK_TOOL_USE && b.name == COMPRESS_TOOL_NAME)
+            m.blocks().iter().any(
+                |b| matches!(b, ContentBlock::ToolUse { name, .. } if name == COMPRESS_TOOL_NAME),
+            )
         })
 }
 
-/// `estimateProjectedTokens`: the size of the view that will be sent.
+/// Size of the view that will be sent.
 pub(crate) fn estimate_projected_tokens(
     cores: &[CoreMessage],
     state: &CompressionState,
     cfg: &Config,
-) -> i64 {
+) -> u64 {
     projected_token_count(cores, state, cfg, None)
 }
 
-/// `Materialize`: applies a session's compression state to `msgs` so the session can go on
-/// with noa off (no ref tags). Without active blocks `msgs` comes back as is; on error too.
+/// Applies a session's compression state to `msgs` so the session can go on with NOA off (no ref
+/// tags). Without active blocks `msgs` comes back as is; on error too.
 pub fn materialize(
     msgs: Vec<Message>,
     o: Options,
-) -> Result<Vec<Message>, (Vec<Message>, ErrNoArchiveDir)> {
-    if o.archive_base_dir.is_empty() {
-        return Err((msgs, ErrNoArchiveDir));
+) -> std::result::Result<Vec<Message>, (Vec<Message>, NoaAdapterError)> {
+    if o.archive_base_dir.as_os_str().is_empty() {
+        return Err((msgs, NoaAdapterError::NoArchiveDir));
     }
     let sess = match new_session(o) {
         Ok(s) => s,
@@ -434,16 +406,16 @@ pub fn materialize(
     let (cores, sc) = project(&msgs);
     let (pruned, _) = run_prune_only(&cores, state, sess.config());
     Ok(reassemble(
-        &pruned.unwrap_or_default(),
+        &pruned,
         &msgs,
         &sc,
         ReassembleOptions::default(),
     ))
 }
 
-/// `RebuildFromHistory`: state rebuilt by replaying the Compress calls in `msgs`, archives on
-/// disk adopted; the state is saved.
-pub fn rebuild_from_history(msgs: &[Message], o: Options) -> Result<Session, ErrNoArchiveDir> {
+/// Rebuilds state by replaying the `Compress` calls in `msgs`, adopting archives on disk, and
+/// saves the state.
+pub fn rebuild_from_history(msgs: &[Message], o: Options) -> Result<Session> {
     let session_id = o.session_id.clone();
     let sess = new_session(o)?;
     let (cores, _) = project(msgs);
@@ -458,10 +430,10 @@ pub fn rebuild_from_history(msgs: &[Message], o: Options) -> Result<Session, Err
         created_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
         now: now.timestamp(),
     });
-    for w in res.warnings.iter().flatten() {
+    for w in &res.warnings {
         sess.warn(&format!("rebuild: {w}"));
     }
-    sess.lock().state = clone_state(&res.state);
+    sess.lock().state = res.state.clone();
     if let Err(e) = sess.store.save(&res.state) {
         sess.warn(&format!("rebuild: state save failed: {e}"));
     }
@@ -470,15 +442,15 @@ pub fn rebuild_from_history(msgs: &[Message], o: Options) -> Result<Session, Err
 
 #[cfg(test)]
 mod tests {
-    use noruma_llm::types::{ContentBlock, empty_raw_json, text_block, user_text};
+    use noruma_llm::types::empty_raw_json;
 
     use super::*;
 
     const NOWHERE: &str = "/nonexistent/noa-x";
 
-    fn opts(config: Option<Config>, limit: i64) -> Options {
+    fn opts(config: Option<Config>, limit: Option<u64>) -> Options {
         Options {
-            archive_base_dir: NOWHERE.into(),
+            archive_base_dir: PathBuf::from(NOWHERE),
             session_id: "s".into(),
             config,
             model_context_limit: limit,
@@ -487,30 +459,28 @@ mod tests {
     }
 
     fn sess() -> Session {
-        new_session(opts(Some(default_config(20_000)), 0)).expect("session")
+        new_session(opts(Some(default_config(20_000)), None)).expect("session")
     }
 
     fn call(name: &str) -> Message {
         Message::new(
-            ROLE_ASSISTANT,
-            vec![ContentBlock {
-                r#type: BLOCK_TOOL_USE.into(),
+            Role::Assistant,
+            vec![ContentBlock::ToolUse {
                 id: "c".into(),
                 name: name.into(),
                 input: Some(empty_raw_json()),
-                ..ContentBlock::default()
+                thought_signature: String::new(),
             }],
         )
     }
 
     fn result(body: &str) -> Message {
         Message::new(
-            ROLE_USER,
-            vec![ContentBlock {
-                r#type: BLOCK_TOOL_RESULT.into(),
+            Role::User,
+            vec![ContentBlock::ToolResult {
                 tool_use_id: "c".into(),
-                content: vec![text_block(body)],
-                ..ContentBlock::default()
+                content: vec![ContentBlock::text(body)],
+                is_error: false,
             }],
         )
     }
@@ -518,7 +488,7 @@ mod tests {
     #[test]
     fn new_session_requires_dir() {
         let err = new_session(Options::default()).expect_err("no archive dir");
-        assert_eq!(err, ErrNoArchiveDir);
+        assert!(matches!(err, NoaAdapterError::NoArchiveDir));
         assert!(
             err.to_string()
                 .starts_with("noaadapter: ArchiveBaseDir is required — ")
@@ -533,9 +503,9 @@ mod tests {
                 .config()
                 .model_context_limit
         };
-        assert_eq!(limit(opts(Some(default_config(0)), 0)), 200_000);
-        assert_eq!(limit(opts(None, 50_000)), 50_000);
-        assert_eq!(limit(opts(None, 0)), 200_000);
+        assert_eq!(limit(opts(Some(default_config(0)), None)), 200_000);
+        assert_eq!(limit(opts(None, Some(50_000))), 50_000);
+        assert_eq!(limit(opts(None, None)), 200_000);
     }
 
     #[test]
@@ -548,7 +518,7 @@ mod tests {
             on_warn: Some(Arc::new(move |m: &str| {
                 sink.lock().expect("warn sink").push(m.to_owned());
             })),
-            ..opts(Some(cfg), 0)
+            ..opts(Some(cfg), None)
         };
         new_session(o).expect("session");
         let got = got.lock().expect("warn sink");
@@ -603,7 +573,7 @@ mod tests {
             (2, 5, true)
         );
 
-        s.note_prior_turn_outcome(&mut inner, &[user_text("next")]);
+        s.note_prior_turn_outcome(&mut inner, &[Message::user_text("next")]);
         assert_eq!(
             (
                 inner.attempts,
@@ -624,23 +594,26 @@ mod tests {
 
     #[test]
     fn materialize_paths() {
-        let msgs = vec![user_text("a"), call("Read"), result("b")];
+        let msgs = vec![Message::user_text("a"), call("Read"), result("b")];
         let (back, err) = materialize(msgs.clone(), Options::default()).expect_err("no dir");
-        assert_eq!(err, ErrNoArchiveDir);
+        assert!(matches!(err, NoaAdapterError::NoArchiveDir));
         assert_eq!(back, msgs);
-        assert_eq!(materialize(msgs.clone(), opts(None, 0)).expect("ok"), msgs);
+        assert_eq!(
+            materialize(msgs.clone(), opts(None, None)).expect("ok"),
+            msgs
+        );
     }
 
     #[test]
     fn view_does_not_mutate_input_and_bounds_copy() {
         let body = "compressible tool output. ".repeat(400);
-        let mut msgs = vec![user_text("the task")];
+        let mut msgs = vec![Message::user_text("the task")];
         for _ in 0..6 {
             msgs.push(call("Bash"));
             msgs.push(result(&body));
         }
         for _ in 0..6 {
-            msgs.push(user_text("recent. ".repeat(300)));
+            msgs.push(Message::user_text("recent. ".repeat(300)));
         }
         let before = msgs.clone();
         let s = sess();

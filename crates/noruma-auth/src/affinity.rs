@@ -330,10 +330,7 @@ mod tests {
     fn empty_prefix_matches_every_session() {
         let aff = Arc::new(Affinity::new());
         let _lease = aff.restrict(P, "", vec!["k".to_owned()]);
-        assert_eq!(
-            keys(aff.allowed(P, "anything")),
-            Some(vec!["k".to_owned()])
-        );
+        assert_eq!(keys(aff.allowed(P, "anything")), Some(vec!["k".to_owned()]));
         assert_eq!(keys(aff.allowed(P, "")), Some(vec!["k".to_owned()]));
     }
 

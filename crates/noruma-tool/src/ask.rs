@@ -120,11 +120,7 @@ struct OptionIn {
     description: String,
 }
 
-async fn run_ask(
-    ask: Option<AskUserFunc>,
-    ctx: &Ctx,
-    input: &RawValue,
-) -> Result<ToolResult> {
+async fn run_ask(ask: Option<AskUserFunc>, ctx: &Ctx, input: &RawValue) -> Result<ToolResult> {
     let r#in: AskIn = decode(input)?;
     let questions: Vec<Question> = r#in
         .questions

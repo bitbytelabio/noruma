@@ -7,13 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use noruma_llm::context::{BoxFuture, Ctx};
-use noruma_llm::types::user_text;
+use noruma_llm::types::Message;
 use noruma_memory::{LearnedLessonRequest, MemoryBackend as _, MemoryScope};
 use noruma_nemo::{
     DatabaseConfig, EditOp, EditRequest, EditStatus, EmbedInputKind, Embedder, HashedBowEmbedder,
     LlmMode, Nemo, NemoBackend, NemoConfig, RecallOptions, RecallRelevanceMode, RememberOptions,
     Scoping, Veracity, WeightsConfig, nemo_tools,
 };
+use noruma_permission::Behavior;
 use noruma_permission::pipeline::Context as PermCtx;
 use serde_json::value::RawValue;
 
@@ -45,7 +46,7 @@ impl Embedder for MockEmbedder {
         _ctx: &'a Ctx,
         texts: &'a [String],
         _kind: EmbedInputKind,
-    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, String>> {
+    ) -> BoxFuture<'a, noruma_nemo::Result<Vec<Vec<f32>>>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let out = texts
             .iter()
@@ -392,13 +393,13 @@ async fn scoped_tools_edit_read_uri_and_backend_lifecycle() {
         retain
             .check_permissions(&ctx, &proj_raw, &PermCtx::default())
             .behavior,
-        noruma_permission::pipeline::ALLOW
+        Behavior::Allow
     );
     assert_eq!(
         retain
             .check_permissions(&ctx, &glob_raw, &PermCtx::default())
             .behavior,
-        noruma_permission::pipeline::ASK
+        Behavior::Ask
     );
 
     let r1 = retain.call(&ctx, &proj_raw, None).await.unwrap();
@@ -548,7 +549,7 @@ async fn scoped_tools_edit_read_uri_and_backend_lifecycle() {
         .unwrap()
         .working_count;
     backend
-        .on_turn_complete(&ctx, vec![user_text("turn 1")])
+        .on_turn_complete(&ctx, vec![Message::user_text("turn 1")])
         .await
         .unwrap();
     assert_eq!(
@@ -559,7 +560,7 @@ async fn scoped_tools_edit_read_uri_and_backend_lifecycle() {
         before_count
     );
     backend
-        .on_turn_complete(&ctx, vec![user_text("turn 2")])
+        .on_turn_complete(&ctx, vec![Message::user_text("turn 2")])
         .await
         .unwrap();
     assert_eq!(

@@ -304,48 +304,50 @@ impl Pool {
     /// 16-token completion pinned specifically to that credential when `strict` is true.
     pub async fn check(&self, strict: bool) -> Result<Vec<CheckRow>> {
         let rows = self.0.store.list_all().await?;
-        let mut indexed: Vec<(usize, CheckRow)> = futures::stream::iter(rows.into_iter().enumerate())
-            .map(|(idx, row)| async move {
-                let account = Account::from(&row);
-                let mut detail = row.disabled_cause.clone().unwrap_or_default();
-                let mut ok = row.disabled_cause.is_none();
+        let mut indexed: Vec<(usize, CheckRow)> =
+            futures::stream::iter(rows.into_iter().enumerate())
+                .map(|(idx, row)| async move {
+                    let account = Account::from(&row);
+                    let mut detail = row.disabled_cause.clone().unwrap_or_default();
+                    let mut ok = row.disabled_cause.is_none();
 
-                if ok {
-                    match self.fetch_usage_detailed(row.provider, row.id).await {
-                        Ok(Some(_report)) => {}
-                        Ok(None) => {
-                            ok = false;
-                            detail = "usage endpoint unreachable".to_owned();
-                        }
-                        Err(err) => {
-                            ok = false;
-                            detail = err.to_string();
+                    if ok {
+                        match self.fetch_usage_detailed(row.provider, row.id).await {
+                            Ok(Some(_report)) => {}
+                            Ok(None) => {
+                                ok = false;
+                                detail = "usage endpoint unreachable".to_owned();
+                            }
+                            Err(err) => {
+                                ok = false;
+                                detail = err.to_string();
+                            }
                         }
                     }
-                }
-                if ok
-                    && strict
-                    && let Err(err) = self.ping(row.provider, row.id, &account.identity_key).await
-                {
-                    ok = false;
-                    detail = err.to_string();
-                }
-                (
-                    idx,
-                    CheckRow {
-                        id: row.id,
-                        provider: row.provider,
-                        identity_key: account.identity_key,
-                        email: account.email,
-                        org_name: account.org_name,
-                        ok,
-                        detail,
-                    },
-                )
-            })
-            .buffer_unordered(CHECK_CONCURRENCY)
-            .collect()
-            .await;
+                    if ok
+                        && strict
+                        && let Err(err) =
+                            self.ping(row.provider, row.id, &account.identity_key).await
+                    {
+                        ok = false;
+                        detail = err.to_string();
+                    }
+                    (
+                        idx,
+                        CheckRow {
+                            id: row.id,
+                            provider: row.provider,
+                            identity_key: account.identity_key,
+                            email: account.email,
+                            org_name: account.org_name,
+                            ok,
+                            detail,
+                        },
+                    )
+                })
+                .buffer_unordered(CHECK_CONCURRENCY)
+                .collect()
+                .await;
 
         indexed.sort_unstable_by_key(|(idx, _)| *idx);
         Ok(indexed.into_iter().map(|(_, row)| row).collect())
@@ -433,7 +435,11 @@ mod tests {
     #[test]
     fn auth_provider_round_trip_and_serde() {
         for (raw, prov, fmt) in [
-            ("anthropic", AuthProvider::Anthropic, ProviderFormat::Anthropic),
+            (
+                "anthropic",
+                AuthProvider::Anthropic,
+                ProviderFormat::Anthropic,
+            ),
             (
                 "openai-codex",
                 AuthProvider::OpenAiCodex,

@@ -2,6 +2,8 @@
 //! `input_type`, deterministic SHA-256 BoW fallback, optional local ONNX `fastembed`),
 //! process-wide provider-keyed query cache, and NaN/zero-pad-safe cosine similarity.
 
+use std::borrow::Borrow;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -9,10 +11,12 @@ use std::time::Duration;
 use lru::LruCache;
 use noruma_llm::context::{BoxFuture, Ctx};
 use reqwest::Client;
+use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::config::NemoConfig;
+use crate::error::{NemoError, Result, ResultExt as _};
 use crate::lexical::tokenize;
 
 const QUERY_CACHE_CAP: usize = 512;
@@ -39,18 +43,118 @@ pub trait Embedder: Send + Sync {
         ctx: &'a Ctx,
         texts: &'a [String],
         kind: EmbedInputKind,
-    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, String>>;
+    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>>>;
 }
 
-type QueryEmbedCacheKey = (String, String, String);
-type QueryEmbedCache = Mutex<LruCache<QueryEmbedCacheKey, Vec<f32>>>;
+trait QueryCacheKeyParts {
+    fn parts(&self) -> (&str, &str, &str);
+}
+
+impl PartialEq for dyn QueryCacheKeyParts + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn QueryCacheKeyParts + '_ {}
+
+impl Hash for dyn QueryCacheKeyParts + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+#[derive(Eq)]
+struct QueryEmbedCacheKey {
+    provider_id: String,
+    model: String,
+    query: String,
+}
+
+impl PartialEq for QueryEmbedCacheKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Hash for QueryEmbedCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl QueryCacheKeyParts for QueryEmbedCacheKey {
+    #[inline]
+    fn parts(&self) -> (&str, &str, &str) {
+        (&self.provider_id, &self.model, &self.query)
+    }
+}
+
+impl<'a> Borrow<dyn QueryCacheKeyParts + 'a> for QueryEmbedCacheKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn QueryCacheKeyParts + 'a) {
+        self
+    }
+}
+
+struct QueryEmbedCacheKeyRef<'a>(&'a str, &'a str, &'a str);
+
+impl QueryCacheKeyParts for QueryEmbedCacheKeyRef<'_> {
+    #[inline]
+    fn parts(&self) -> (&str, &str, &str) {
+        (self.0, self.1, self.2)
+    }
+}
+
+type QueryEmbedCache = Mutex<LruCache<QueryEmbedCacheKey, Arc<[f32]>, FxBuildHasher>>;
 
 /// Process-wide query embedding cache keyed by `(provider_id, model, query)`.
 static QUERY_EMBED_CACHE: LazyLock<QueryEmbedCache> = LazyLock::new(|| {
-    Mutex::new(LruCache::new(
+    Mutex::new(LruCache::with_hasher(
         NonZeroUsize::new(QUERY_CACHE_CAP).expect("non-zero cache capacity"),
+        FxBuildHasher,
     ))
 });
+
+/// Embeds a single recall query through `embedder`, returning a shared `Arc<[f32]>` from the
+/// process-wide provider-keyed query cache without cloning the dense vector on hits.
+pub(crate) async fn embed_query_cached_shared(
+    ctx: &Ctx,
+    embedder: &dyn Embedder,
+    query: &str,
+) -> Result<Arc<[f32]>> {
+    let provider_id = embedder.provider_id();
+    let model_name = embedder.model_name();
+    {
+        let key_ref = QueryEmbedCacheKeyRef(&provider_id, model_name, query);
+        let lookup: &dyn QueryCacheKeyParts = &key_ref;
+        if let Ok(mut cache) = QUERY_EMBED_CACHE.lock()
+            && let Some(hit) = cache.get(lookup)
+        {
+            return Ok(Arc::clone(hit));
+        }
+    }
+
+    let inputs = [query.to_owned()];
+    let mut vecs = embedder
+        .embed_batch(ctx, &inputs, EmbedInputKind::Query)
+        .await?;
+    let vec = vecs
+        .pop()
+        .ok_or_else(|| NemoError::message("embedder returned empty batch for query"))?;
+    let shared: Arc<[f32]> = Arc::from(vec);
+    if let Ok(mut cache) = QUERY_EMBED_CACHE.lock() {
+        cache.put(
+            QueryEmbedCacheKey {
+                provider_id,
+                model: model_name.to_owned(),
+                query: query.to_owned(),
+            },
+            Arc::clone(&shared),
+        );
+    }
+    Ok(shared)
+}
 
 /// Embeds a single recall query through `embedder`, consulting the process-wide provider-keyed
 /// query cache.
@@ -58,43 +162,92 @@ pub async fn embed_query_cached(
     ctx: &Ctx,
     embedder: &dyn Embedder,
     query: &str,
-) -> Result<Vec<f32>, String> {
-    let key = (
-        embedder.provider_id(),
-        embedder.model_name().to_owned(),
-        query.to_owned(),
-    );
-    if let Ok(mut cache) = QUERY_EMBED_CACHE.lock()
-        && let Some(hit) = cache.get(&key)
-    {
-        return Ok(hit.clone());
-    }
-    let inputs = vec![query.to_owned()];
-    let mut vecs = embedder
-        .embed_batch(ctx, &inputs, EmbedInputKind::Query)
-        .await?;
-    let vec = vecs
-        .pop()
-        .ok_or_else(|| "embedder returned empty batch for query".to_owned())?;
-    if let Ok(mut cache) = QUERY_EMBED_CACHE.lock() {
-        cache.put(key, vec.clone());
-    }
-    Ok(vec)
+) -> Result<Vec<f32>> {
+    embed_query_cached_shared(ctx, embedder, query)
+        .await
+        .map(|v| v.to_vec())
 }
 
 /// Computes cosine similarity consistently handling mismatched vector lengths as zero-padded and
 /// ignoring non-finite values (`NaN`/`Inf`), matching OMP v15.7.3.
+#[must_use]
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
-    let len = a.len().max(b.len());
-    if len == 0 {
+    let common = a.len().min(b.len());
+    if common == 0 {
         return 0.0;
     }
+
+    // 16-wide `f32` FMA accumulation (4x NEON `v4f32` / 2x AVX2 `v8f32` chains) breaks FP
+    // loop-carried dependencies and avoids per-element `f32 -> f64` widening and NaN/Inf
+    // branches. Any non-finite element, `f32` square overflow, or tiny-vector underflow falls
+    // back to the exact `f64` non-finite-safe path below.
+    let (a_chunks, a_rem) = a[..common].as_chunks::<16>();
+    let (b_chunks, b_rem) = b[..common].as_chunks::<16>();
+    let mut dot = [0.0f32; 16];
+    let mut na = [0.0f32; 16];
+    let mut nb = [0.0f32; 16];
+
+    for (ac, bc) in a_chunks.iter().zip(b_chunks) {
+        for lane in 0..16 {
+            let va = ac[lane];
+            let vb = bc[lane];
+            dot[lane] = va.mul_add(vb, dot[lane]);
+            na[lane] = va.mul_add(va, na[lane]);
+            nb[lane] = vb.mul_add(vb, nb[lane]);
+        }
+    }
+
+    let mut sum_dot = 0.0f64;
+    let mut sum_na = 0.0f64;
+    let mut sum_nb = 0.0f64;
+    for lane in 0..16 {
+        sum_dot += f64::from(dot[lane]);
+        sum_na += f64::from(na[lane]);
+        sum_nb += f64::from(nb[lane]);
+    }
+
+    for (&x, &y) in a_rem.iter().zip(b_rem) {
+        let va = f64::from(x);
+        let vb = f64::from(y);
+        sum_dot = va.mul_add(vb, sum_dot);
+        sum_na = va.mul_add(va, sum_na);
+        sum_nb = vb.mul_add(vb, sum_nb);
+    }
+    for &x in &a[common..] {
+        let va = f64::from(x);
+        sum_na = va.mul_add(va, sum_na);
+    }
+    for &y in &b[common..] {
+        let vb = f64::from(y);
+        sum_nb = vb.mul_add(vb, sum_nb);
+    }
+
+    if !(sum_na.is_finite() && sum_nb.is_finite() && sum_dot.is_finite())
+        || sum_na <= 0.0
+        || sum_nb <= 0.0
+    {
+        return cosine_similarity_exact_f64(a, b);
+    }
+    (sum_dot / (sum_na.sqrt() * sum_nb.sqrt())).clamp(-1.0, 1.0)
+}
+
+#[cold]
+fn cosine_similarity_exact_f64(a: &[f32], b: &[f32]) -> f64 {
+    let len = a.len().max(b.len());
     let mut dot = 0.0f64;
     let mut norm_a = 0.0f64;
     let mut norm_b = 0.0f64;
     for i in 0..len {
-        let va = a.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0) as f64;
-        let vb = b.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0) as f64;
+        let va = a
+            .get(i)
+            .copied()
+            .filter(|x| x.is_finite())
+            .map_or(0.0, f64::from);
+        let vb = b
+            .get(i)
+            .copied()
+            .filter(|x| x.is_finite())
+            .map_or(0.0, f64::from);
         dot += va * vb;
         norm_a += va * va;
         norm_b += vb * vb;
@@ -111,6 +264,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f64 {
 pub struct HashedBowEmbedder;
 
 impl HashedBowEmbedder {
+    #[must_use]
     pub fn embed_text(text: &str) -> Vec<f32> {
         let mut vec = vec![0.0f32; BOW_DIMS];
         let tokens = tokenize(text);
@@ -119,7 +273,7 @@ impl HashedBowEmbedder {
         }
         for tok in tokens {
             let digest = Sha256::digest(tok.as_bytes());
-            let idx = (u16::from_le_bytes([digest[0], digest[1]]) as usize) % BOW_DIMS;
+            let idx = usize::from(u16::from_le_bytes([digest[0], digest[1]])) % BOW_DIMS;
             let sign = if digest[2] & 1 == 0 { 1.0f32 } else { -1.0f32 };
             vec[idx] += sign;
         }
@@ -147,7 +301,7 @@ impl Embedder for HashedBowEmbedder {
         _ctx: &'a Ctx,
         texts: &'a [String],
         _kind: EmbedInputKind,
-    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, String>> {
+    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>>> {
         let out: Vec<Vec<f32>> = texts.iter().map(|t| Self::embed_text(t)).collect();
         Box::pin(async move { Ok(out) })
     }
@@ -186,6 +340,7 @@ struct OpenAiEmbedDatum {
 }
 
 impl HttpEmbedder {
+    #[must_use]
     pub fn new(
         api_url: impl Into<String>,
         api_key: Option<String>,
@@ -235,7 +390,7 @@ impl Embedder for HttpEmbedder {
         ctx: &'a Ctx,
         texts: &'a [String],
         kind: EmbedInputKind,
-    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, String>> {
+    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>>> {
         let inputs: Vec<String> = texts
             .iter()
             .map(|t| match (kind, &self.query_prefix) {
@@ -252,7 +407,7 @@ impl Embedder for HttpEmbedder {
                 return Ok(Vec::new());
             }
             if let Some(err) = ctx.err() {
-                return Err(format!("http embeddings cancelled: {err}"));
+                return Err(NemoError::Ctx(err).with_context("http embeddings cancelled"));
             }
             let body = OpenAiEmbedReq {
                 model: &self.model,
@@ -266,10 +421,10 @@ impl Embedder for HttpEmbedder {
             let resp = tokio::select! {
                 biased;
                 () = ctx.done() => {
-                    let msg = ctx.err().map_or_else(|| "context canceled".to_owned(), |e| e.to_string());
-                    return Err(format!("http embeddings cancelled: {msg}"));
+                    let err = ctx.err().unwrap_or(noruma_llm::CtxError::Canceled);
+                    return Err(NemoError::Ctx(err).with_context("http embeddings cancelled"));
                 }
-                res = req.send() => res.map_err(|e| format!("http embeddings request failed: {e}"))?,
+                res = req.send() => res.with_ctx("http embeddings request failed")?,
             };
             let status = resp.status();
             if !status.is_success() {
@@ -278,15 +433,17 @@ impl Embedder for HttpEmbedder {
                     () = ctx.done() => String::new(),
                     res = resp.text() => res.unwrap_or_default(),
                 };
-                return Err(format!("http embeddings returned {status}: {msg}"));
+                return Err(NemoError::message(format!(
+                    "http embeddings returned {status}: {msg}"
+                )));
             }
             let mut parsed: OpenAiEmbedResp = tokio::select! {
                 biased;
                 () = ctx.done() => {
-                    let msg = ctx.err().map_or_else(|| "context canceled".to_owned(), |e| e.to_string());
-                    return Err(format!("http embeddings cancelled: {msg}"));
+                    let err = ctx.err().unwrap_or(noruma_llm::CtxError::Canceled);
+                    return Err(NemoError::Ctx(err).with_context("http embeddings cancelled"));
                 }
-                res = resp.json() => res.map_err(|e| format!("decode http embeddings response: {e}"))?,
+                res = resp.json() => res.with_ctx("decode http embeddings response")?,
             };
             parsed.data.sort_by_key(|d| d.index);
             Ok(parsed.data.into_iter().map(|d| d.embedding).collect())
@@ -310,7 +467,7 @@ impl FastembedEmbedder {
         model_name: impl Into<String>,
         cache_dir: std::path::PathBuf,
         query_prefix: Option<String>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self> {
         let name = model_name.into();
         let _ = resolve_fastembed_model(&name)?;
         let is_e5 = name.to_ascii_lowercase().contains("e5");
@@ -327,7 +484,7 @@ impl FastembedEmbedder {
 }
 
 #[cfg(feature = "local-embeddings")]
-fn resolve_fastembed_model(name: &str) -> Result<fastembed::EmbeddingModel, String> {
+fn resolve_fastembed_model(name: &str) -> Result<fastembed::EmbeddingModel> {
     use fastembed::EmbeddingModel;
     match name.trim().to_ascii_lowercase().as_str() {
         "baai/bge-base-en-v1.5" | "fast-bge-base-en-v1.5" | "bge-base-en-v1.5" | "en" => {
@@ -345,7 +502,9 @@ fn resolve_fastembed_model(name: &str) -> Result<fastembed::EmbeddingModel, Stri
         "sentence-transformers/all-minilm-l6-v2" | "fast-all-minilm-l6-v2" | "all-minilm-l6-v2" => {
             Ok(EmbeddingModel::AllMiniLML6V2)
         }
-        other => Err(format!("unsupported local fastembed model {other:?}")),
+        other => Err(NemoError::invalid_config(format!(
+            "unsupported local fastembed model {other:?}"
+        ))),
     }
 }
 
@@ -368,7 +527,7 @@ impl Embedder for FastembedEmbedder {
         _ctx: &'a Ctx,
         texts: &'a [String],
         kind: EmbedInputKind,
-    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, String>> {
+    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>>> {
         let prepared: Vec<String> = texts
             .iter()
             .map(|t| match kind {
@@ -392,31 +551,32 @@ impl Embedder for FastembedEmbedder {
             tokio::task::spawn_blocking(move || {
                 let mut guard = inner
                     .lock()
-                    .map_err(|_| "fastembed mutex poisoned".to_owned())?;
+                    .map_err(|_| NemoError::message("fastembed mutex poisoned"))?;
                 if guard.is_none() {
                     let model = resolve_fastembed_model(&model_name)?;
                     let opts = fastembed::InitOptions::new(model)
                         .with_cache_dir(cache_dir)
                         .with_show_download_progress(false);
-                    let te = fastembed::TextEmbedding::try_new(opts)
-                        .map_err(|e| format!("init fastembed {model_name}: {e}"))?;
+                    let te = fastembed::TextEmbedding::try_new(opts).map_err(|e| {
+                        NemoError::message(format!("init fastembed {model_name}: {e}"))
+                    })?;
                     *guard = Some(te);
                 }
                 guard
                     .as_mut()
                     .expect("initialized above")
                     .embed(prepared, None)
-                    .map_err(|e| format!("fastembed embed: {e}"))
+                    .map_err(|e| NemoError::message(format!("fastembed embed: {e}")))
             })
             .await
-            .map_err(|e| format!("fastembed task join: {e}"))?
+            .map_err(|e| NemoError::message(format!("fastembed task join: {e}")))?
         })
     }
 }
 
 /// Builds the default [`Embedder`] from [`NemoConfig`] (returns `None` when `no_embeddings` is
 /// set or neither remote HTTP URL nor local ONNX feature is available).
-pub fn default_embedder_from_config(cfg: &NemoConfig) -> Result<Option<Arc<dyn Embedder>>, String> {
+pub fn default_embedder_from_config(cfg: &NemoConfig) -> Result<Option<Arc<dyn Embedder>>> {
     if cfg.no_embeddings {
         return Ok(None);
     }
@@ -471,6 +631,20 @@ mod tests {
         let c = vec![f32::INFINITY, 2.0];
         let d = vec![0.0, 2.0];
         assert!((cosine_similarity(&c, &d) - 1.0).abs() < 1e-6);
+
+        // Non-finite value in the mismatched tail must also be ignored cleanly.
+        let e = vec![1.0f32, 0.0];
+        let f = vec![1.0f32, 0.0, f32::INFINITY];
+        assert!((cosine_similarity(&e, &f) - 1.0).abs() < 1e-6);
+
+        assert_eq!(cosine_similarity(&[], &[1.0]), 0.0);
+        assert_eq!(cosine_similarity(&[0.0; 8], &[1.0; 8]), 0.0);
+
+        // Overflow (> 1e19) and underflow (< 1e-20) in f32 squares fall back cleanly to exact f64.
+        let huge = vec![1e30f32; 32];
+        assert!((cosine_similarity(&huge, &huge) - 1.0).abs() < 1e-6);
+        let tiny = vec![1e-30f32; 32];
+        assert!((cosine_similarity(&tiny, &tiny) - 1.0).abs() < 1e-6);
     }
 
     #[test]

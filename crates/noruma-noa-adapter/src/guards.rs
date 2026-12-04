@@ -4,39 +4,59 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-use noruma_noa::types::{COMPRESS_TOOL_NAME, CT_TOOL_RESULT, DEAD_REPEAT_REJECT};
-use noruma_noa::{CompressRange, CompressionState, CoreMessage, active_block_spans};
-use regex::Regex;
+use noruma_noa::types::{COMPRESS_TOOL_NAME, DEAD_REPEAT_REJECT};
+use noruma_noa::{
+    CompressRange, CompressionState, CoreMessage, NoaContentType, active_block_spans,
+};
+use regex::{Regex, RegexSet};
 
 const BOUND_MIN_RUNES: usize = 512;
 const BOUND_KEEP_RUNES: usize = 128;
 const BOUND_MARKER: &str = "\n[noa: tool result shortened for this request only; the full original is retained in the session history]\n";
 
+fn shorten_middle(text: &str, keep: usize) -> String {
+    let head_end = text
+        .char_indices()
+        .nth(keep)
+        .map_or(text.len(), |(idx, _)| idx);
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .nth(keep.saturating_sub(1))
+        .map_or(0, |(idx, _)| idx);
+    let mut out = String::with_capacity(head_end + BOUND_MARKER.len() + (text.len() - tail_start));
+    out.push_str(&text[..head_end]);
+    out.push_str(BOUND_MARKER);
+    out.push_str(&text[tail_start..]);
+    out
+}
+
 pub(crate) fn bound_tool_copies(
     view: Vec<CoreMessage>,
-    target: i64,
-    mut size: impl FnMut(&[CoreMessage]) -> i64,
-) -> (Vec<CoreMessage>, i64) {
+    target: u64,
+    mut size: impl FnMut(&[CoreMessage]) -> u64,
+) -> (Vec<CoreMessage>, usize) {
     let runes = |m: &CoreMessage| m.text.chars().count();
-    let mut candidates: Vec<usize> = (0..view.len())
-        .filter(|&i| {
-            let m = &view[i];
-            m.content_type == CT_TOOL_RESULT
-                && m.tool_name != COMPRESS_TOOL_NAME
-                && runes(m) > BOUND_MIN_RUNES
+    let mut candidates: Vec<(usize, usize)> = view
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            if m.content_type == NoaContentType::ToolResult && m.tool_name != COMPRESS_TOOL_NAME {
+                let n = runes(m);
+                (n > BOUND_MIN_RUNES).then_some((i, n))
+            } else {
+                None
+            }
         })
         .collect();
     if candidates.is_empty() || size(&view) <= target {
         return (view, 0);
     }
-    candidates.sort_by_key(|&i| std::cmp::Reverse(runes(&view[i])));
+    candidates.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     let mut out = view;
-    let mut trimmed = 0;
-    for i in candidates {
-        let r: Vec<char> = out[i].text.chars().collect();
-        let head: String = r[..BOUND_KEEP_RUNES].iter().collect();
-        let tail: String = r[r.len() - BOUND_KEEP_RUNES..].iter().collect();
-        out[i].text = format!("{head}{BOUND_MARKER}{tail}");
+    let mut trimmed = 0usize;
+    for (i, _) in candidates {
+        out[i].text = shorten_middle(&out[i].text, BOUND_KEEP_RUNES);
         trimmed += 1;
         if size(&out) <= target {
             break;
@@ -48,7 +68,7 @@ pub(crate) fn bound_tool_copies(
 /// Refuses repeated submissions of range sets that already failed.
 #[derive(Clone, Debug, Default)]
 pub struct DeadRangeTracker {
-    seen: HashMap<String, i64>,
+    seen: HashMap<String, usize>,
 }
 
 fn signature(ranges: &[CompressRange]) -> String {
@@ -67,15 +87,17 @@ fn signature(ranges: &[CompressRange]) -> String {
 }
 
 impl DeadRangeTracker {
+    #[must_use]
     pub fn new() -> DeadRangeTracker {
         DeadRangeTracker::default()
     }
 
-    pub fn check(&self, ranges: &[CompressRange], state: &CompressionState) -> String {
+    #[must_use]
+    pub fn check(&self, ranges: &[CompressRange], state: &CompressionState) -> Option<String> {
         if ranges.is_empty()
             || self.seen.get(&signature(ranges)).copied().unwrap_or(0) < DEAD_REPEAT_REJECT
         {
-            return String::new();
+            return None;
         }
         let mut b = format!(
             "This exact range set has already failed {DEAD_REPEAT_REJECT} times and will fail again — \
@@ -85,7 +107,15 @@ impl DeadRangeTracker {
         if !spans.is_empty() {
             let live: Vec<String> = spans
                 .iter()
-                .map(|s| format!("{}(T{})={}–{}", s.block_id, s.tier, s.start_ref, s.end_ref))
+                .map(|s| {
+                    format!(
+                        "{}(T{})={}–{}",
+                        s.block_id,
+                        s.tier.as_u8(),
+                        s.start_ref,
+                        s.end_ref
+                    )
+                })
                 .collect();
             let _ = write!(
                 b,
@@ -94,7 +124,7 @@ impl DeadRangeTracker {
             );
         }
         b.push_str("\nOtherwise use the refs shown in the <noa-ref> tags of the current context.");
-        b
+        Some(b)
     }
 
     pub fn record(&mut self, ranges: &[CompressRange]) {
@@ -110,12 +140,12 @@ impl DeadRangeTracker {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct OverflowState {
-    learned_window: i64,
+    learned_window: u64,
     armed: bool,
 }
 
 impl OverflowState {
-    pub(crate) fn arm(&mut self, configured: i64) {
+    pub(crate) fn arm(&mut self, configured: u64) {
         self.armed = true;
         if self.learned_window == 0 {
             self.learned_window = configured;
@@ -126,44 +156,53 @@ impl OverflowState {
         self.armed = false;
     }
 
-    pub(crate) fn armed_floor(&self) -> i64 {
-        if !self.armed || self.learned_window <= 0 {
+    pub(crate) fn armed_floor(&self) -> u64 {
+        if !self.armed || self.learned_window == 0 {
             return 0;
         }
-        (self.learned_window as f64 * 0.95) as i64
+        (self.learned_window as f64 * 0.95) as u64
     }
 
-    pub(crate) fn learn(&mut self, window: i64) {
-        if window > 0 {
-            self.learned_window = window;
+    pub(crate) fn learn(&mut self, window: Option<u64>) {
+        if let Some(w) = window
+            && w > 0
+        {
+            self.learned_window = w;
         }
     }
 }
 
-static WINDOW_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [
-        r"(?i)maximum context length is (\d+)",
-        r"(?i)context (?:window|length) (?:of|is) (\d+)",
-        r"(?i)max(?:imum)?[ _-]?tokens?[^0-9]{0,20}(\d{4,})",
-        r"(?i)limit(?:ed)? to (\d{4,}) tokens",
-    ]
-    .iter()
-    .map(|p| Regex::new(p).unwrap_or_else(|e| panic!("regex compile({p}): {e}")))
-    .collect()
+const WINDOW_PATTERN_SRCS: [&str; 4] = [
+    r"(?i)maximum context length is (\d+)",
+    r"(?i)context (?:window|length) (?:of|is) (\d+)",
+    r"(?i)max(?:imum)?[ _-]?tokens?[^0-9]{0,20}(\d{4,})",
+    r"(?i)limit(?:ed)? to (\d{4,}) tokens",
+];
+
+static WINDOW_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new(WINDOW_PATTERN_SRCS).expect("fixed overflow window RegexSet compiles")
 });
 
-/// Extracts the context window reported in an overflow error message, or 0.
-pub fn parse_overflow_window(msg: &str) -> i64 {
-    for re in WINDOW_PATTERNS.iter() {
-        if let Some(c) = re.captures(msg)
+static WINDOW_PATTERNS: LazyLock<[Regex; 4]> = LazyLock::new(|| {
+    WINDOW_PATTERN_SRCS.map(|p| Regex::new(p).expect("fixed overflow window regex compiles"))
+});
+
+/// Extracts the context window reported in an overflow error message, if present.
+#[must_use]
+pub fn parse_overflow_window(msg: &str) -> Option<u64> {
+    if !WINDOW_SET.is_match(msg) {
+        return None;
+    }
+    for idx in WINDOW_SET.matches(msg) {
+        if let Some(c) = WINDOW_PATTERNS[idx].captures(msg)
             && let Some(m) = c.get(1)
-            && let Ok(n) = m.as_str().parse::<i64>()
+            && let Ok(n) = m.as_str().parse::<u64>()
             && n > 0
         {
-            return n;
+            return Some(n);
         }
     }
-    0
+    None
 }
 
 #[cfg(test)]
@@ -172,7 +211,7 @@ mod tests {
 
     fn big(tool: &str, n: usize) -> CoreMessage {
         CoreMessage {
-            content_type: CT_TOOL_RESULT.into(),
+            content_type: NoaContentType::ToolResult,
             tool_name: tool.into(),
             text: "é".repeat(n),
             ..CoreMessage::default()
@@ -186,7 +225,7 @@ mod tests {
             big(COMPRESS_TOOL_NAME, 5000),
             big("Bash", 2000),
         ];
-        let total = |v: &[CoreMessage]| v.iter().map(|m| m.text.chars().count() as i64).sum();
+        let total = |v: &[CoreMessage]| v.iter().map(|m| m.text.chars().count() as u64).sum();
         let (out, n) = bound_tool_copies(view, 5000 + 600 + 400, total);
         assert_eq!(n, 1);
         assert_eq!(out[1].text.chars().count(), 5000);
@@ -208,7 +247,7 @@ mod tests {
     fn overflow_floor() {
         let mut o = OverflowState::default();
         assert_eq!(o.armed_floor(), 0);
-        o.learn(128_000);
+        o.learn(Some(128_000));
         o.arm(200_000);
         assert_eq!(o.armed_floor(), 121_600);
         o.disarm();

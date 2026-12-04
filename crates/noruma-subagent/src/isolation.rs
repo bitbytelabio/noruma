@@ -11,6 +11,8 @@ use noruma_llm::noruma_home;
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
 
+use crate::error::{Result, SubagentError};
+
 use super::options::IsolationOptions;
 
 /// A live worktree.
@@ -23,7 +25,7 @@ pub(crate) struct Worktree {
 }
 
 /// Runs `git -C dir args…`, feeding `stdin`; returns stdout, or an error carrying stderr.
-async fn git(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>, String> {
+async fn git(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
@@ -37,27 +39,33 @@ async fn git(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>,
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    let mut child = cmd.spawn().map_err(|source| SubagentError::GitIo {
+        args: args.join(" "),
+        source,
+    })?;
     if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
         pipe.write_all(input)
             .await
-            .map_err(|e| format!("git {}: write stdin: {e}", args.join(" ")))?;
+            .map_err(|source| SubagentError::GitIo {
+                args: format!("{} (write stdin)", args.join(" ")),
+                source,
+            })?;
         drop(pipe);
     }
     let out = child
         .wait_with_output()
         .await
-        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+        .map_err(|source| SubagentError::GitIo {
+            args: args.join(" "),
+            source,
+        })?;
     if out.status.success() {
         Ok(out.stdout)
     } else {
-        Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
+        Err(SubagentError::GitCommand {
+            args: args.join(" "),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        })
     }
 }
 
@@ -66,27 +74,31 @@ async fn git(dir: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>,
 /// patch is taken against.
 pub(crate) async fn setup(
     opts: &IsolationOptions,
-    cwd: &Path,
+    cwd: Option<&Path>,
     name: &str,
-) -> Result<Worktree, String> {
-    let cwd = if cwd.as_os_str().is_empty() {
-        std::env::current_dir().map_err(|e| format!("isolated: current dir: {e}"))?
-    } else {
-        cwd.to_path_buf()
+) -> Result<Worktree> {
+    let cwd = match cwd.filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_dir()
+            .map_err(|e| SubagentError::message(format!("isolated: current dir: {e}")))?,
     };
     let cwd = cwd.canonicalize().unwrap_or(cwd);
-    let not_repo = || format!("isolated: {} is not inside a git repository", cwd.display());
     let top = git(&cwd, &["rev-parse", "--show-toplevel"], None)
         .await
-        .map_err(|_| not_repo())?;
+        .map_err(|_| SubagentError::NotAGitRepo { path: cwd.clone() })?;
     let root = PathBuf::from(String::from_utf8_lossy(&top).trim());
-    let root = root.canonicalize().map_err(|_| not_repo())?;
-    let base = if opts.worktree_dir.as_os_str().is_empty() {
-        noruma_home().join("wt")
-    } else {
-        opts.worktree_dir.clone()
+    let root = root
+        .canonicalize()
+        .map_err(|_| SubagentError::NotAGitRepo { path: cwd.clone() })?;
+    let base = match opts
+        .worktree_dir
+        .as_deref()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        Some(d) => d.to_path_buf(),
+        None => noruma_home().join("wt"),
     };
-    fs::create_dir_all(&base).map_err(|e| format!("isolated: mkdir {}: {e}", base.display()))?;
+    fs::create_dir_all(&base).map_err(|e| SubagentError::path_io("isolated: mkdir", &base, e))?;
     let dir = base.join(name);
     let dir_s = dir.to_string_lossy().into_owned();
     git(
@@ -108,7 +120,7 @@ pub(crate) async fn setup(
     Ok(wt)
 }
 
-async fn seed(wt: &Worktree) -> Result<(), String> {
+async fn seed(wt: &Worktree) -> Result<()> {
     let diff = git(&wt.repo_root, &["diff", "--binary", "HEAD"], None).await?;
     if !diff.is_empty() {
         git(&wt.dir, &["apply", "--whitespace=nowarn", "-"], Some(&diff)).await?;
@@ -121,7 +133,7 @@ async fn seed(wt: &Worktree) -> Result<(), String> {
     .await?;
     // A trailing `/` marks an untracked nested repository, which the baseline cannot hold.
     let paths = untracked
-        .split(|b| *b == 0)
+        .split(|&b| b == 0)
         .filter(|r| !r.is_empty() && !r.ends_with(b"/"));
     for rel in paths {
         let rel = PathBuf::from(String::from_utf8_lossy(rel).into_owned());
@@ -150,16 +162,16 @@ async fn seed(wt: &Worktree) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_entry(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_entry(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| SubagentError::path_io("mkdir", parent, e))?;
     }
-    let meta = fs::symlink_metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
+    let meta = fs::symlink_metadata(src).map_err(|e| SubagentError::path_io("stat", src, e))?;
     #[cfg(unix)]
     if meta.file_type().is_symlink() {
-        let target = fs::read_link(src).map_err(|e| format!("readlink {}: {e}", src.display()))?;
+        let target = fs::read_link(src).map_err(|e| SubagentError::path_io("readlink", src, e))?;
         return std::os::unix::fs::symlink(target, dst)
-            .map_err(|e| format!("symlink {}: {e}", dst.display()));
+            .map_err(|e| SubagentError::path_io("symlink", dst, e));
     }
     if meta.is_dir() {
         tracing::warn!("isolation: skipping untracked directory {}", src.display());
@@ -167,7 +179,7 @@ fn copy_entry(src: &Path, dst: &Path) -> Result<(), String> {
     }
     fs::copy(src, dst)
         .map(|_| ())
-        .map_err(|e| format!("copy {}: {e}", src.display()))
+        .map_err(|e| SubagentError::path_io("copy", src, e))
 }
 
 type RepoLocks = Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
@@ -237,13 +249,16 @@ pub(crate) async fn finalize(
             {
                 return format!("[isolation] changes already present in {root}; patch: {path}");
             }
-            let first = e
-                .split_once(": ")
-                .map_or(e.as_str(), |(_, rest)| rest)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_owned();
+            let other_msg;
+            let first = match &e {
+                SubagentError::GitCommand { stderr, .. } => {
+                    stderr.lines().next().unwrap_or_default()
+                }
+                other => {
+                    other_msg = other.to_string();
+                    other_msg.lines().next().unwrap_or_default()
+                }
+            };
             format!("[isolation] patch NOT applied ({first}); patch: {path}")
         }
     }
@@ -325,10 +340,10 @@ mod tests {
         sh(&nested, &["init", "-q"]);
         fs::write(nested.join("lib.txt"), "dep\n").expect("write");
         let opts = IsolationOptions {
-            worktree_dir: root.parent().expect("parent").join("wt"),
+            worktree_dir: Some(root.parent().expect("parent").join("wt")),
             apply: true,
         };
-        let wt = setup(&opts, &root.join("src"), "s-scout-1")
+        let wt = setup(&opts, Some(&root.join("src")), "s-scout-1")
             .await
             .expect("setup");
         assert_eq!(wt.child_cwd, wt.dir.join("src"));
@@ -351,7 +366,7 @@ mod tests {
         cleanup(&wt).await;
         assert!(!wt.dir.exists());
 
-        let wt = setup(&opts, &root, "s-scout-2").await.expect("setup");
+        let wt = setup(&opts, Some(&root), "s-scout-2").await.expect("setup");
         fs::write(wt.dir.join("src/a.txt"), "agent edit\n").expect("write");
         fs::write(root.join("src/a.txt"), "conflicting root edit\n").expect("write");
         let patch = root.parent().expect("parent").join("art/scout-2.patch");
@@ -367,10 +382,14 @@ mod tests {
     async fn not_a_repo() {
         let dir = std::env::temp_dir().join(format!("noruma-subagent-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).expect("mkdir");
-        let err = setup(&IsolationOptions::default(), &dir, "x")
+        let err = setup(&IsolationOptions::default(), Some(&dir), "x")
             .await
             .expect_err("not a repo");
-        assert!(err.contains("is not inside a git repository"), "{err}");
+        assert!(matches!(err, SubagentError::NotAGitRepo { .. }));
+        assert!(
+            err.to_string().contains("is not inside a git repository"),
+            "{err}"
+        );
         fs::remove_dir_all(dir).expect("cleanup");
     }
 }

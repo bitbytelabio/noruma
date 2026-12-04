@@ -56,8 +56,7 @@ impl GatewayConfig {
                 return Err(GatewayError::io(format!("read {}", path.display()), err));
             }
         };
-        toml::from_str(&text)
-            .map_err(|e| GatewayError::config_parse(path.display().to_string(), e))
+        toml::from_str(&text).map_err(|e| GatewayError::config_parse(path.display().to_string(), e))
     }
 
     /// Resolves effective [`DatabaseConfig`] with precedence: `file < env < cli`.

@@ -5,20 +5,19 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::StreamExt as _;
-use noruma_harness::Inbox;
-use noruma_harness::event::{KIND_RESULT, KIND_TOOL_USE};
+use noruma_harness::{Event, Inbox};
 use noruma_llm::context::{BoxFuture, Ctx};
+use noruma_llm::types::ContentBlock;
 use noruma_skill::skill::Registry as Skills;
 use noruma_subagent::{
-    AgentTree, ChildFactory, ChildOutcome, ChildSession, ChildSpec, Spawns, SubmitSlot,
-    ToolObserver, normalize_tool_name,
+    AgentTree, ChildFactory, ChildOutcome, ChildSession, ChildSpec, Spawns, SubagentError,
+    SubmitSlot, ToolObserver, normalize_tool_name,
 };
 use noruma_tool::deferred::UnlockSet;
 use noruma_tool::sys::OsSys;
 use noruma_tool::todo::TodoStore;
-use noruma_transcript::transcript::session_id_from;
 
-use super::agentcore::{LiveModel, Options, Session, lock_model};
+use crate::agentcore::{LiveModel, Options, Session, lock_model};
 
 /// What a child session knows about its place in the tree.
 pub(crate) struct ChildLink {
@@ -48,12 +47,9 @@ impl ChildFactory for SessionFactory {
         &'a self,
         ctx: &'a Ctx,
         mut spec: ChildSpec,
-    ) -> BoxFuture<'a, Result<Box<dyn ChildSession>, String>> {
+    ) -> BoxFuture<'a, noruma_subagent::Result<Box<dyn ChildSession>>> {
         Box::pin(async move {
-            let tree = self
-                .tree
-                .upgrade()
-                .ok_or_else(|| "subagent runtime closed".to_owned())?;
+            let tree = self.tree.upgrade().ok_or(SubagentError::RuntimeClosed)?;
             if let Some(starter) = self
                 .base
                 .hooks
@@ -64,9 +60,10 @@ impl ChildFactory for SessionFactory {
                     .fire_subagent_start(ctx, &spec.definition.name)
                     .await;
             }
-            let sid = session_id_from(ctx);
-            if !sid.is_empty() {
-                spec.transcript_session_id = sid;
+            if let Some(sid) = ctx.session_id()
+                && !sid.is_empty()
+            {
+                spec.transcript_session_id = sid.to_owned();
             }
             let opts = child_options(self, &spec, &tree);
             let link = ChildLink {
@@ -94,13 +91,11 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
         let live = lock_model(&f.model);
         (live.key.clone(), live.switched)
     };
-    let key = if spec.model.is_empty() {
-        inherited.as_str()
-    } else {
-        spec.model.as_str()
-    };
+    let spec_model = spec.model.as_deref().filter(|s| !s.is_empty());
+    let key = spec_model.unwrap_or(inherited.as_str());
+    let base_model = base.model.as_deref().unwrap_or("");
     // `base` is the build-time snapshot: after a switch its provider and call_model are stale.
-    if (key != base.model || switched)
+    if (key != base_model || switched)
         && let Some(e) = base.models.get(key)
     {
         o.provider = Some(Arc::clone(&e.provider));
@@ -113,15 +108,15 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
     if !key.is_empty() {
         key.clone_into(&mut o.edit.selector);
     }
-    // Only an explicit selection brings the model's prompt; an empty key keeps `o.provider`.
-    o.model = if !spec.model.is_empty() && !def.disable_model_prompt {
-        spec.model.clone()
+    // Only an explicit selection brings the model's prompt; `None` keeps `o.provider`.
+    o.model = if !def.disable_model_prompt {
+        spec_model.map(str::to_owned)
     } else {
-        String::new()
+        None
     };
     o.system_prompt.clone_from(&spec.system_prompt);
     o.append_system_prompt = Vec::new();
-    o.dynamic_boundary = 0;
+    o.dynamic_boundary = None;
     if !def.tools.is_empty() {
         // A definition narrows the spawning session's allowlist; it never widens it.
         let tools = match &base.tool_allowlist {
@@ -138,7 +133,7 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
         };
         o.tool_allowlist = Some(tools);
     }
-    o.permission_mode.clone_from(&spec.permission_mode);
+    o.permission_mode = spec.permission_mode;
     o.plan = None;
     o.ask_user = None;
     o.memory = None;
@@ -164,18 +159,18 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
     } else {
         None
     };
-    o.token_budget = 0;
-    if spec.max_turns > 0 {
-        o.max_turns = spec.max_turns;
+    o.token_budget = None;
+    if let Some(turns) = spec.max_turns.filter(|&n| n > 0) {
+        o.max_turns = Some(turns);
     }
     o.max_duration = spec.max_duration.or(base.max_duration);
     if let Some(wd) = &spec.working_dir {
-        o.working_dir.clone_from(wd);
+        o.working_dir = Some(wd.clone());
     }
-    if !spec.reasoning_effort.is_empty() {
-        o.reasoning_effort.clone_from(&spec.reasoning_effort);
+    if let Some(effort) = spec.reasoning_effort.as_deref().filter(|s| !s.is_empty()) {
+        o.reasoning_effort = Some(effort.to_owned());
     }
-    o.session_id = format!("{}.{}", spec.transcript_session_id, spec.agent_id);
+    o.session_id = Some(format!("{}.{}", spec.transcript_session_id, spec.agent_id));
     o.disable_background_tasks = base.disable_background_tasks || !f.background;
     if let Some(make) = &tree.options().child_compactor {
         o.compactor = Some(make(&spec.agent_id, spec.depth));
@@ -203,28 +198,19 @@ impl ChildSession for SessionChild {
         Box::pin(async move {
             let mut out = ChildOutcome::default();
             let mut events = self.0.prompt(ctx, input).await;
-            while let Some(item) = events.next().await {
-                match item {
-                    Err(e) => {
-                        out.error = Some(e.to_string());
-                        out.reason = "error".into();
-                        break;
+            while let Some(ev) = events.next().await {
+                match ev {
+                    Event::ToolUse(ContentBlock::ToolUse { name, .. }) => {
+                        on_tool(&name);
                     }
-                    Ok(ev) if ev.kind == KIND_TOOL_USE => {
-                        if let Some(b) = &ev.tool_use {
-                            on_tool(&b.name);
-                        }
+                    Event::Result(t) => {
+                        out.text = t.text;
+                        out.reason = t.reason;
+                        out.error = t.err.map(|e| e.to_string());
+                        out.usage = t.usage;
+                        out.turns = t.turns;
                     }
-                    Ok(ev) if ev.kind == KIND_RESULT => {
-                        if let Some(t) = ev.terminal {
-                            out.text = t.text;
-                            out.reason = t.reason.to_string();
-                            out.error = t.err.map(|e| e.to_string());
-                            out.usage = t.usage;
-                            out.turns = t.turns;
-                        }
-                    }
-                    Ok(_) => {}
+                    _ => {}
                 }
             }
             out
@@ -232,22 +218,24 @@ impl ChildSession for SessionChild {
     }
 
     fn close(&mut self) {
-        let _ = self.0.close();
+        self.0.close();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::time::Duration;
 
     use noruma_compaction::compaction::Config;
     use noruma_harness::Compactor;
-    use noruma_llm::context::{BoxStream, Error, errorf};
+    use noruma_llm::context::BoxStream;
+    use noruma_llm::error::LlmError;
     use noruma_llm::provider::Completion;
     use noruma_llm::types::{CompletionRequest, Message, StreamEvent};
     use noruma_llm::{ModelEntry, Provider};
+    use noruma_permission::PermissionMode;
     use noruma_subagent::{AgentDefinition, SubagentOptions};
     use noruma_tool::deferred::UnlockSet;
     use noruma_ttsr::{Settings as TtsrSettings, TtsrManager};
@@ -262,17 +250,19 @@ mod tests {
             &'a self,
             _: &'a Ctx,
             msgs: Vec<Message>,
-            _: i64,
+            _: u64,
         ) -> BoxFuture<'a, Vec<Message>> {
             Box::pin(async move { msgs })
         }
+
         fn reactive<'a>(
             &'a self,
             _: &'a Ctx,
-            msgs: Vec<Message>,
-        ) -> BoxFuture<'a, (Vec<Message>, bool)> {
-            Box::pin(async move { (msgs, false) })
+            _: &'a [Message],
+        ) -> BoxFuture<'a, Option<Vec<Message>>> {
+            Box::pin(async { None })
         }
+
         fn is_overflow(&self, _: &(dyn std::error::Error + 'static)) -> bool {
             false
         }
@@ -281,7 +271,7 @@ mod tests {
     fn factory(base: Options, background: bool) -> SessionFactory {
         SessionFactory {
             model: Arc::new(Mutex::new(LiveModel {
-                key: base.model.clone(),
+                key: base.model.clone().unwrap_or_default(),
                 switched: false,
             })),
             base,
@@ -300,11 +290,11 @@ mod tests {
             agent_id: "scout-1".into(),
             definition: def,
             system_prompt: vec!["role".into()],
-            model: String::new(),
-            reasoning_effort: String::new(),
+            model: None,
+            reasoning_effort: None,
             working_dir: None,
-            permission_mode: "bypassPermissions".into(),
-            max_turns: 0,
+            permission_mode: PermissionMode::BypassPermissions,
+            max_turns: None,
             max_duration: None,
             depth: 1,
             inbox: Inbox::new(),
@@ -326,15 +316,15 @@ mod tests {
         let base = Options {
             system_prompt: vec!["host".into()],
             append_system_prompt: vec!["extra".into()],
-            dynamic_boundary: 2,
+            dynamic_boundary: Some(2),
             plan: Some(PlanOptions::default()),
             ask_user: Some(Arc::new(|_, _| Box::pin(async { Default::default() }))),
             memory: Some(MemoryOptions::default()),
             autolearn: Some(AutoLearnOptions::default()),
             skills_discovery: Some(Default::default()),
             unlock_set: Some(UnlockSet::new(&["x"])),
-            token_budget: 9,
-            permission_mode: "plan".into(),
+            token_budget: Some(9),
+            permission_mode: PermissionMode::Plan,
             ..Options::default()
         };
         let o = child_options(
@@ -349,42 +339,43 @@ mod tests {
         assert!(o.skills_discovery.is_none());
         assert!(o.unlock_set.is_none());
         assert!(o.skills.is_none());
-        assert_eq!(o.token_budget, 0);
+        assert_eq!(o.token_budget, None);
         assert!(o.append_system_prompt.is_empty());
-        assert_eq!(o.dynamic_boundary, 0);
+        assert_eq!(o.dynamic_boundary, None);
         assert_eq!(o.system_prompt, ["role"]);
-        assert_eq!(o.permission_mode, "bypassPermissions");
+        assert_eq!(o.permission_mode, PermissionMode::BypassPermissions);
     }
 
     #[test]
     fn child_options_session_id_and_working_dir() {
         let base = Options {
-            working_dir: "/base".into(),
-            reasoning_effort: "low".into(),
+            working_dir: Some(PathBuf::from("/base")),
+            reasoning_effort: Some("low".into()),
             ..Options::default()
         };
         let f = factory(base, true);
         let t = tree(SubagentOptions::default());
         let mut s = spec(def("scout", &[]));
         let o = child_options(&f, &s, &t);
-        assert_eq!(o.session_id, "root.scout-1");
-        assert_eq!(o.working_dir, "/base");
+        assert_eq!(o.session_id.as_deref(), Some("root.scout-1"));
+        assert_eq!(o.working_dir.as_deref(), Some(Path::new("/base")));
         assert_eq!(
-            o.reasoning_effort, "low",
+            o.reasoning_effort.as_deref(),
+            Some("low"),
             "empty spec effort keeps the base"
         );
 
-        s.working_dir = Some("/wt".into());
-        s.reasoning_effort = "high".into();
+        s.working_dir = Some(PathBuf::from("/wt"));
+        s.reasoning_effort = Some("high".into());
         let o = child_options(&f, &s, &t);
-        assert_eq!(o.working_dir, "/wt");
-        assert_eq!(o.reasoning_effort, "high");
+        assert_eq!(o.working_dir.as_deref(), Some(Path::new("/wt")));
+        assert_eq!(o.reasoning_effort.as_deref(), Some("high"));
     }
 
     #[test]
     fn child_options_limits() {
         let base = Options {
-            max_turns: 10,
+            max_turns: Some(10),
             max_duration: Some(Duration::from_secs(5)),
             ..Options::default()
         };
@@ -392,13 +383,13 @@ mod tests {
         let t = tree(SubagentOptions::default());
         let mut s = spec(def("scout", &[]));
         let o = child_options(&f, &s, &t);
-        assert_eq!(o.max_turns, 10);
+        assert_eq!(o.max_turns, Some(10));
         assert_eq!(o.max_duration, Some(Duration::from_secs(5)));
 
-        s.max_turns = 3;
+        s.max_turns = Some(3);
         s.max_duration = Some(Duration::from_secs(1));
         let o = child_options(&f, &s, &t);
-        assert_eq!(o.max_turns, 3);
+        assert_eq!(o.max_turns, Some(3));
         assert_eq!(o.max_duration, Some(Duration::from_secs(1)));
     }
 
@@ -558,8 +549,8 @@ mod tests {
             &'a self,
             _: &'a Ctx,
             _: CompletionRequest,
-        ) -> BoxFuture<'a, Result<Completion, Error>> {
-            Box::pin(async { Err(errorf("unused")) })
+        ) -> BoxFuture<'a, Result<Completion, LlmError>> {
+            Box::pin(async { Err(LlmError::message("unused")) })
         }
     }
 
@@ -573,7 +564,7 @@ mod tests {
         let mut base = Options {
             provider: Some(Arc::clone(&a)),
             models: HashMap::from([("a".to_owned(), entry(&a)), ("b".to_owned(), entry(&b))]),
-            model: "a".into(),
+            model: Some("a".into()),
             ..Options::default()
         };
         base.deps.call_model = Some(Arc::new(|_, _| futures::stream::empty().boxed()));
@@ -586,17 +577,17 @@ mod tests {
         let mut s = spec(def("scout", &[]));
         let o = child_options(&f, &s, &t);
         assert!(Arc::ptr_eq(o.provider.as_ref().expect("provider"), &b));
-        assert_eq!(o.model, "", "inheriting brings no model prompt");
+        assert_eq!(o.model, None, "inheriting brings no model prompt");
 
         assert!(
             o.deps.call_model.is_none(),
             "the parent dropped it on switch"
         );
 
-        s.model = "a".into();
+        s.model = Some("a".into());
         let o = child_options(&f, &s, &t);
         assert!(Arc::ptr_eq(o.provider.as_ref().expect("provider"), &a));
-        assert_eq!(o.model, "a");
+        assert_eq!(o.model.as_deref(), Some("a"));
         assert!(
             o.deps.call_model.is_none(),
             "a switch back to the start model drops the injected call_model too"

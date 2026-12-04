@@ -91,7 +91,10 @@ impl fmt::Debug for ProviderConfig {
             .field("format", &self.format)
             .field("base_url", &self.base_url)
             .field("model", &self.model)
-            .field("has_api_key", &self.api_key.as_deref().is_some_and(|k| !k.is_empty()))
+            .field(
+                "has_api_key",
+                &self.api_key.as_deref().is_some_and(|k| !k.is_empty()),
+            )
             .field("has_credentials", &self.credentials.is_some())
             .finish_non_exhaustive()
     }

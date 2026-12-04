@@ -44,7 +44,9 @@ impl Accumulator {
                 if self.text_buf.is_none() {
                     self.flush_thinking();
                 }
-                self.text_buf.get_or_insert_with(String::new).push_str(&text);
+                self.text_buf
+                    .get_or_insert_with(String::new)
+                    .push_str(&text);
             }
             StreamEvent::ThinkingDelta(text) => {
                 if self.think_buf.is_none() {

@@ -106,8 +106,7 @@ impl Controller {
     }
 
     pub(crate) fn approve(&self) {
-        self.mode
-            .store(encode_mode(self.target), Ordering::Release);
+        self.mode.store(encode_mode(self.target), Ordering::Release);
     }
 }
 

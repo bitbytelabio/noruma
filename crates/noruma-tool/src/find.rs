@@ -468,7 +468,9 @@ async fn run_find(
     let r#in: FindIn = decode(input)?;
     let query = r#in.query.trim();
     if query.is_empty() {
-        return Ok(error_result("Error: `query` must be a non-empty description"));
+        return Ok(error_result(
+            "Error: `query` must be a non-empty description",
+        ));
     }
     let started = Instant::now();
     let kws = keywords(query, &r#in.grep_keywords);

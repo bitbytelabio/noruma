@@ -232,11 +232,7 @@ struct WaitIn {
     timeout_seconds: i64,
 }
 
-async fn run_wait(
-    ctx: &Ctx,
-    input: &RawValue,
-    tc: Option<&ToolContext>,
-) -> Result<ToolResult> {
+async fn run_wait(ctx: &Ctx, input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
     let r#in: WaitIn = decode_lenient(input);
     let Some(tasks) = tc.and_then(|tc| tc.tasks.as_ref()) else {
         return Ok(error_result(NOT_ENABLED));

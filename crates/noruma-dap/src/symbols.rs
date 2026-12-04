@@ -6,6 +6,8 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer};
 use serde_json::Value;
 
+use crate::error::{DapError, Result};
+
 pub const FORMAT: &str = "noruma-symbols/1";
 
 /// One function from the IDB, `[start, end)` in static (IDB) addresses.
@@ -45,7 +47,7 @@ pub struct StaticRef {
     pub address: u64,
 }
 
-fn de_addr<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+fn de_addr<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
     let v = Value::deserialize(d)?;
     match &v {
         Value::Number(n) => n
@@ -106,20 +108,22 @@ pub fn fmt_slide(slide: i128) -> String {
 
 impl SymbolMap {
     /// Parses a map document; `module` overrides the map's own module name.
-    pub fn parse(text: &str, module: Option<&str>) -> Result<SymbolMap, String> {
-        let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    pub fn parse(text: &str, module: Option<&str>) -> Result<SymbolMap> {
+        let v: Value = serde_json::from_str(text).map_err(|e| DapError::Symbol(e.to_string()))?;
         let format = v.get("format").and_then(Value::as_str).unwrap_or("");
         if format != FORMAT {
-            return Err(format!(
+            return Err(DapError::Symbol(format!(
                 "unsupported symbol map format '{format}' (expected {FORMAT})"
-            ));
+            )));
         }
-        let m: MapIn = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        let m: MapIn = serde_json::from_value(v).map_err(|e| DapError::Symbol(e.to_string()))?;
         let module = module
             .filter(|s| !s.is_empty())
             .map_or(m.module, str::to_owned);
         if module.is_empty() {
-            return Err("symbol map has no module; pass module".into());
+            return Err(DapError::Symbol(
+                "symbol map has no module; pass module".into(),
+            ));
         }
         let mut functions: Vec<Func> = m
             .functions
@@ -188,12 +192,14 @@ impl SymbolStore {
     }
 
     /// Parses `ida:[<module>!]<target>[+<off>]`; `Ok(None)` for text without the prefix.
-    pub fn parse_ref(&self, text: &str) -> Result<Option<StaticRef>, String> {
+    pub fn parse_ref(&self, text: &str) -> Result<Option<StaticRef>> {
         let Some(rest) = text.trim().strip_prefix("ida:") else {
             return Ok(None);
         };
         if self.maps.is_empty() {
-            return Err("no IDA symbol map loaded; run load_symbols first".into());
+            return Err(DapError::Symbol(
+                "no IDA symbol map loaded; run load_symbols first".into(),
+            ));
         }
         let (module, rest) = match rest.split_once('!') {
             Some((m, r)) => (Some(m.to_lowercase()), r),
@@ -209,10 +215,13 @@ impl SymbolStore {
         if let Some(m) = &module
             && !self.maps.contains_key(m)
         {
-            return Err(format!("no symbol map loaded for module '{m}'"));
+            return Err(DapError::Symbol(format!(
+                "no symbol map loaded for module '{m}'"
+            )));
         }
         let (module, base) = if target.starts_with("0x") || target.starts_with("0X") {
-            let addr = parse_num(target).ok_or_else(|| format!("bad address '{target}'"))?;
+            let addr = parse_num(target)
+                .ok_or_else(|| DapError::Symbol(format!("bad address '{target}'")))?;
             match module {
                 Some(m) => (m, addr),
                 None => {
@@ -222,7 +231,9 @@ impl SymbolStore {
                         .find(|(_, map)| map.contains(addr))
                         .map(|(k, _)| k.clone())
                         .ok_or_else(|| {
-                            format!("static address 0x{addr:x} is outside every loaded symbol map; qualify as ida:<module>!0x{addr:x}")
+                            DapError::Symbol(format!(
+                                "static address 0x{addr:x} is outside every loaded symbol map; qualify as ida:<module>!0x{addr:x}"
+                            ))
                         })?;
                     (m, addr)
                 }
@@ -230,10 +241,9 @@ impl SymbolStore {
         } else {
             match module {
                 Some(m) => {
-                    let addr =
-                        self.maps[&m].by_name.get(target).copied().ok_or_else(|| {
-                            format!("unknown IDA name '{target}' in module '{m}'")
-                        })?;
+                    let addr = self.maps[&m].by_name.get(target).copied().ok_or_else(|| {
+                        DapError::Symbol(format!("unknown IDA name '{target}' in module '{m}'"))
+                    })?;
                     (m, addr)
                 }
                 None => {
@@ -243,23 +253,25 @@ impl SymbolStore {
                         .filter_map(|(k, map)| map.by_name.get(target).map(|a| (k, *a)))
                         .collect();
                     match hits.as_slice() {
-                        [] => return Err(format!("unknown IDA name '{target}'")),
+                        [] => return Err(DapError::Symbol(format!("unknown IDA name '{target}'"))),
                         [(k, a)] => ((*k).clone(), *a),
                         _ => {
                             let mods: Vec<&str> = hits
                                 .iter()
                                 .map(|(k, _)| self.maps[*k].module.as_str())
                                 .collect();
-                            return Err(format!(
+                            return Err(DapError::Symbol(format!(
                                 "ambiguous name '{target}' in modules {}; qualify as ida:<module>!{target}",
                                 mods.join(", ")
-                            ));
+                            )));
                         }
                     }
                 }
             }
         };
-        let address = base.checked_add(off).ok_or("address overflow")?;
+        let address = base
+            .checked_add(off)
+            .ok_or_else(|| DapError::Symbol("address overflow".into()))?;
         Ok(Some(StaticRef { module, address }))
     }
 
@@ -306,13 +318,13 @@ pub fn describe_runtime(
 }
 
 /// Runtime address of `st` under `slide`, as `0x..`. Fails if the result falls outside `u64`.
-pub fn runtime_of(st: u64, slide: i128) -> Result<String, String> {
+pub fn runtime_of(st: u64, slide: i128) -> Result<String> {
     let raw = i128::from(st) + slide;
     let addr = u64::try_from(raw).map_err(|_| {
-        format!(
+        DapError::Symbol(format!(
             "runtime address out of 64-bit range (static 0x{st:x} with slide {})",
             fmt_slide(slide)
-        )
+        ))
     })?;
     Ok(format!("0x{addr:x}"))
 }
@@ -351,7 +363,7 @@ mod tests {
         assert_eq!(m.by_name["g_config"], 0x1_0000_8000);
         let err = SymbolMap::parse(r#"{"format":"x/2","imagebase":0}"#, None).unwrap_err();
         assert_eq!(
-            err,
+            err.to_string(),
             "unsupported symbol map format 'x/2' (expected noruma-symbols/1)"
         );
     }
@@ -382,13 +394,14 @@ mod tests {
             0x1_0000_8010
         );
         assert_eq!(
-            s.parse_ref("ida:nope").unwrap_err(),
+            s.parse_ref("ida:nope").unwrap_err().to_string(),
             "unknown IDA name 'nope'"
         );
         assert!(
             SymbolStore::default()
                 .parse_ref("ida:x")
                 .unwrap_err()
+                .to_string()
                 .contains("run load_symbols first")
         );
     }
@@ -400,7 +413,7 @@ mod tests {
             SymbolMap::parse(&MAP.replace("\"target\"", "\"libother\""), None).expect("valid map"),
         );
         assert_eq!(
-            s.parse_ref("ida:_target_fn").unwrap_err(),
+            s.parse_ref("ida:_target_fn").unwrap_err().to_string(),
             "ambiguous name '_target_fn' in modules libother, target; qualify as ida:<module>!_target_fn"
         );
         assert!(s.parse_ref("ida:libother!_target_fn").is_ok());

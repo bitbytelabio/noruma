@@ -6,13 +6,14 @@ use std::time::Duration;
 
 use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::provider::Provider;
-use noruma_llm::types::{CompletionRequest, user_text};
+use noruma_llm::types::{CompletionRequest, Message};
 use regex::Regex;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::config::{LlmMode, NemoConfig};
+use crate::error::{NemoError, Result, ResultExt as _};
 use crate::lexical::{extract_entities, is_stopword};
 use crate::types::{
     ExtractedBundle, FactRow, InstructionRow, KgRow, PreferenceRow, TimelineRow, TripleRow,
@@ -52,11 +53,8 @@ static INST_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Optional custom async text-generation callback (`prompt, max_tokens, temperature -> text`).
-pub type LlmCallback = Arc<
-    dyn for<'a> Fn(&'a Ctx, String, i64, f64) -> BoxFuture<'a, Result<String, String>>
-        + Send
-        + Sync,
->;
+pub type LlmCallback =
+    Arc<dyn for<'a> Fn(&'a Ctx, String, u32, f64) -> BoxFuture<'a, Result<String>> + Send + Sync>;
 
 fn default_llm_http_client() -> Client {
     Client::builder()
@@ -121,28 +119,28 @@ impl LlmClient {
         &self,
         ctx: &Ctx,
         prompt: String,
-        max_tokens: i64,
+        max_tokens: u32,
         temperature: f64,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         match self.mode {
-            LlmMode::None => Err("nemo llm_mode is none".to_owned()),
+            LlmMode::None => Err(NemoError::invalid_config("nemo llm_mode is none")),
             LlmMode::Host => {
                 if let Some(cb) = &self.callback {
                     return cb(ctx, prompt, max_tokens, temperature).await;
                 }
                 let Some(provider) = &self.provider else {
-                    return Err("no host LLM provider configured".to_owned());
+                    return Err(NemoError::invalid_config("no host LLM provider configured"));
                 };
                 let req = CompletionRequest {
-                    messages: vec![user_text(prompt)],
-                    max_tokens,
+                    messages: vec![Message::user_text(prompt)],
+                    max_tokens: (max_tokens > 0).then_some(max_tokens),
                     temperature: Some(temperature),
                     ..CompletionRequest::default()
                 };
                 let resp = provider
                     .complete(ctx, req)
                     .await
-                    .map_err(|e| format!("host llm complete: {e}"))?;
+                    .with_ctx("host llm complete")?;
                 Ok(resp.message.text())
             }
             LlmMode::Remote => self.call_remote(ctx, prompt, max_tokens, temperature).await,
@@ -153,20 +151,20 @@ impl LlmClient {
         &self,
         ctx: &Ctx,
         prompt: String,
-        max_tokens: i64,
+        max_tokens: u32,
         temperature: f64,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         if let Some(err) = ctx.err() {
-            return Err(format!("remote llm cancelled: {err}"));
+            return Err(NemoError::Ctx(err).with_context("remote llm cancelled"));
         }
         let base = self
             .remote_base_url
             .as_deref()
-            .ok_or_else(|| "remote llm requires llm_base_url".to_owned())?;
+            .ok_or_else(|| NemoError::invalid_config("remote llm requires llm_base_url"))?;
         let model = self
             .remote_model
             .as_deref()
-            .ok_or_else(|| "remote llm requires llm_model".to_owned())?;
+            .ok_or_else(|| NemoError::invalid_config("remote llm requires llm_model"))?;
         let trimmed = base.trim_end_matches('/');
         let endpoint = if trimmed.ends_with("/chat/completions") {
             trimmed.to_owned()
@@ -178,7 +176,7 @@ impl LlmClient {
         struct Req<'a> {
             model: &'a str,
             messages: Vec<Msg>,
-            max_tokens: i64,
+            max_tokens: u32,
             temperature: f64,
         }
         #[derive(Serialize)]
@@ -216,10 +214,10 @@ impl LlmClient {
         let resp = tokio::select! {
             biased;
             () = ctx.done() => {
-                let msg = ctx.err().map_or_else(|| "context canceled".to_owned(), |e| e.to_string());
-                return Err(format!("remote llm cancelled: {msg}"));
+                let err = ctx.err().unwrap_or(noruma_llm::CtxError::Canceled);
+                return Err(NemoError::Ctx(err).with_context("remote llm cancelled"));
             }
-            res = req.send() => res.map_err(|e| format!("remote llm request: {e}"))?,
+            res = req.send() => res.with_ctx("remote llm request")?,
         };
         let status = resp.status();
         if !status.is_success() {
@@ -228,15 +226,17 @@ impl LlmClient {
                 () = ctx.done() => String::new(),
                 res = resp.text() => res.unwrap_or_default(),
             };
-            return Err(format!("remote llm returned {status}: {txt}"));
+            return Err(NemoError::message(format!(
+                "remote llm returned {status}: {txt}"
+            )));
         }
         let parsed: Resp = tokio::select! {
             biased;
             () = ctx.done() => {
-                let msg = ctx.err().map_or_else(|| "context canceled".to_owned(), |e| e.to_string());
-                return Err(format!("remote llm cancelled: {msg}"));
+                let err = ctx.err().unwrap_or(noruma_llm::CtxError::Canceled);
+                return Err(NemoError::Ctx(err).with_context("remote llm cancelled"));
             }
-            res = resp.json() => res.map_err(|e| format!("decode remote llm response: {e}"))?,
+            res = resp.json() => res.with_ctx("decode remote llm response")?,
         };
         Ok(parsed
             .choices
@@ -810,8 +810,10 @@ mod tests {
         assert_eq!(b.facts[0].content, "from llm");
 
         let content = "Redis cache tuning notes for later";
-        for reply in [Err("down".to_owned()), Ok("not json".to_owned())] {
-            let llm = host_client(llm_cb(move |_| reply.clone()));
+        for reply in [Err("down"), Ok("not json")] {
+            let llm = host_client(llm_cb(move |_| {
+                reply.map(str::to_owned).map_err(NemoError::message)
+            }));
             let b = extract_structured(&ctx, &llm, None, "bank", "wm", content, 0).await;
             assert_eq!(b.facts.len(), 1);
             assert!(b.facts[0].id.starts_with("fact_"));
@@ -832,9 +834,10 @@ mod tests {
             (Ok(""), false),
             (Err("boom"), false),
         ] {
-            let reply = reply.map(str::to_owned).map_err(str::to_owned);
             let label = format!("{reply:?}");
-            let llm = host_client(llm_cb(move |_| reply.clone()));
+            let llm = host_client(llm_cb(move |_| {
+                reply.map(str::to_owned).map_err(NemoError::message)
+            }));
             assert_eq!(
                 judge_candidate_relevance(&ctx, &llm, "q", "c").await,
                 want,
@@ -854,8 +857,11 @@ mod tests {
         let none = LlmClient::from_config(&mem_cfg(), None, None);
         assert!(!none.is_available());
         assert_eq!(
-            none.complete(&ctx, "p".into(), 1, 0.0).await,
-            Err("nemo llm_mode is none".to_owned())
+            none.complete(&ctx, "p".into(), 1, 0.0)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "nemo llm_mode is none"
         );
 
         let host_cfg = NemoConfig {
@@ -865,8 +871,11 @@ mod tests {
         let host = LlmClient::from_config(&host_cfg, None, None);
         assert!(!host.is_available());
         assert_eq!(
-            host.complete(&ctx, "p".into(), 1, 0.0).await,
-            Err("no host LLM provider configured".to_owned())
+            host.complete(&ctx, "p".into(), 1, 0.0)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "no host LLM provider configured"
         );
 
         let remote = |base: Option<&str>, model: Option<&str>| {
@@ -884,14 +893,18 @@ mod tests {
         assert_eq!(
             remote(None, Some("m"))
                 .complete(&ctx, "p".into(), 1, 0.0)
-                .await,
-            Err("remote llm requires llm_base_url".to_owned())
+                .await
+                .unwrap_err()
+                .to_string(),
+            "remote llm requires llm_base_url"
         );
         assert_eq!(
             remote(Some("http://x"), None)
                 .complete(&ctx, "p".into(), 1, 0.0)
-                .await,
-            Err("remote llm requires llm_model".to_owned())
+                .await
+                .unwrap_err()
+                .to_string(),
+            "remote llm requires llm_model"
         );
     }
 }

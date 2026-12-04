@@ -3,20 +3,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use noruma_llm::boundary::{last_boundary_index, pair_tool_blocks};
-use noruma_llm::types::{
-    BLOCK_IMAGE, BLOCK_REDACTED_THINKING, BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT,
-    BLOCK_TOOL_USE, ContentBlock, Message, ROLE_ASSISTANT, ROLE_USER, text_block,
-};
-use noruma_noa::types::ROLE_ASSISTANT as NOA_ASSISTANT;
-use noruma_noa::types::ROLE_USER as NOA_USER;
-use noruma_noa::types::{
-    CT_REASONING, CT_TEXT, CT_TOOL_CALL, CT_TOOL_RESULT, NUDGE_MESSAGE_ID, ROLE_TOOL,
-    SUMMARY_ID_PREFIX, TRUNCATION_MARKER,
-};
-use noruma_noa::{CompressionState, CoreMessage};
+use noruma_llm::types::{ContentBlock, Message, Role};
+use noruma_noa::types::{NUDGE_MESSAGE_ID, SUMMARY_ID_PREFIX, TRUNCATION_MARKER};
+use noruma_noa::{CompressionState, CoreMessage, NoaContentType, NoaRole};
 use serde_json::value::RawValue;
 
-use super::identity::{ClusterCounter, derive_message_id, strip_ref_tag, tagged};
+use crate::identity::{ClusterCounter, derive_message_id, strip_ref_tag, tagged};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Origin {
@@ -24,7 +16,7 @@ pub struct Origin {
     pub blk_idx: usize,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sidecar {
     pub signatures: BTreeMap<String, String>,
     pub origins: HashMap<String, Origin>,
@@ -32,15 +24,14 @@ pub struct Sidecar {
 }
 
 fn after_boundary(msgs: &[Message]) -> &[Message] {
-    let i = last_boundary_index(msgs);
-    if i >= 0 {
-        &msgs[i as usize + 1..]
-    } else {
-        msgs
+    match last_boundary_index(msgs) {
+        Some(i) => &msgs[i + 1..],
+        None => msgs,
     }
 }
 
 /// Flattens `msgs` (after the last compact boundary) into NOA's [`CoreMessage`] list.
+#[must_use]
 pub fn project(msgs: &[Message]) -> (Vec<CoreMessage>, Sidecar) {
     let msgs = after_boundary(msgs);
     let mut sc = Sidecar::default();
@@ -49,8 +40,8 @@ pub fn project(msgs: &[Message]) -> (Vec<CoreMessage>, Sidecar) {
 
     let mut tool_names: HashMap<&str, &str> = HashMap::new();
     for b in msgs.iter().flat_map(Message::blocks) {
-        if b.r#type == BLOCK_TOOL_USE {
-            tool_names.insert(&b.id, &b.name);
+        if let ContentBlock::ToolUse { id, name, .. } = b {
+            tool_names.insert(id.as_str(), name.as_str());
         }
     }
 
@@ -60,8 +51,8 @@ pub fn project(msgs: &[Message]) -> (Vec<CoreMessage>, Sidecar) {
                 continue;
             };
             core.id = cc.next(&derive_message_id(
-                &core.role,
-                &core.content_type,
+                core.role,
+                core.content_type,
                 &core.text,
                 &core.tool_call_id,
                 &core.tool_name,
@@ -73,11 +64,14 @@ pub fn project(msgs: &[Message]) -> (Vec<CoreMessage>, Sidecar) {
                     blk_idx: bi,
                 },
             );
-            if b.r#type == BLOCK_THINKING {
-                sc.signatures.insert(core.id.clone(), b.signature.clone());
-            }
-            if b.r#type == BLOCK_TOOL_RESULT && b.is_error {
-                sc.tool_result_is_error.insert(core.id.clone(), true);
+            match b {
+                ContentBlock::Thinking { signature, .. } => {
+                    sc.signatures.insert(core.id.clone(), signature.clone());
+                }
+                ContentBlock::ToolResult { is_error: true, .. } => {
+                    sc.tool_result_is_error.insert(core.id.clone(), true);
+                }
+                _ => {}
             }
             out.push(core);
         }
@@ -85,58 +79,72 @@ pub fn project(msgs: &[Message]) -> (Vec<CoreMessage>, Sidecar) {
     (out, sc)
 }
 
-fn core(role: &str, ct: &str, text: String) -> CoreMessage {
+fn core(role: NoaRole, content_type: NoaContentType, text: String) -> CoreMessage {
     CoreMessage {
-        role: role.to_owned(),
-        content_type: ct.to_owned(),
+        role,
+        content_type,
         text,
         ..CoreMessage::default()
     }
 }
 
 fn project_block(
-    role: &str,
+    role: &Role,
     b: &ContentBlock,
     tool_names: &HashMap<&str, &str>,
 ) -> Option<CoreMessage> {
-    match b.r#type.as_str() {
-        BLOCK_TEXT => Some(if role == ROLE_USER {
-            core(NOA_USER, CT_TEXT, strip_ref_tag(&b.text))
+    match b {
+        ContentBlock::Text { text } => Some(if *role == Role::User {
+            core(NoaRole::User, NoaContentType::Text, strip_ref_tag(text))
         } else {
-            core(NOA_ASSISTANT, CT_TEXT, b.text.clone())
+            core(NoaRole::Assistant, NoaContentType::Text, text.clone())
         }),
-        BLOCK_THINKING => Some(core(NOA_ASSISTANT, CT_REASONING, b.thinking.clone())),
-        BLOCK_REDACTED_THINKING => Some(core(NOA_ASSISTANT, CT_REASONING, b.data.clone())),
-        BLOCK_IMAGE => Some(core(
-            if role == ROLE_USER {
-                NOA_USER
+        ContentBlock::Thinking { thinking, .. } => Some(core(
+            NoaRole::Assistant,
+            NoaContentType::Reasoning,
+            thinking.clone(),
+        )),
+        ContentBlock::RedactedThinking { data } => Some(core(
+            NoaRole::Assistant,
+            NoaContentType::Reasoning,
+            data.clone(),
+        )),
+        ContentBlock::Image { .. } => Some(core(
+            if *role == Role::User {
+                NoaRole::User
             } else {
-                NOA_ASSISTANT
+                NoaRole::Assistant
             },
-            CT_TEXT,
+            NoaContentType::Text,
             "[image]".to_owned(),
         )),
-        BLOCK_TOOL_USE => Some(CoreMessage {
-            tool_name: b.name.clone(),
-            tool_call_id: b.id.clone(),
+        ContentBlock::ToolUse {
+            id, name, input, ..
+        } => Some(CoreMessage {
+            tool_name: name.clone(),
+            tool_call_id: id.clone(),
             ..core(
-                NOA_ASSISTANT,
-                CT_TOOL_CALL,
-                b.input
+                NoaRole::Assistant,
+                NoaContentType::ToolCall,
+                input
                     .as_deref()
                     .map(|r| r.get().to_owned())
                     .unwrap_or_default(),
             )
         }),
-        BLOCK_TOOL_RESULT => Some(CoreMessage {
-            tool_call_id: b.tool_use_id.clone(),
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            ..
+        } => Some(CoreMessage {
+            tool_call_id: tool_use_id.clone(),
             tool_name: tool_names
-                .get(b.tool_use_id.as_str())
+                .get(tool_use_id.as_str())
                 .map_or_else(String::new, |s| (*s).to_owned()),
             ..core(
-                ROLE_TOOL,
-                CT_TOOL_RESULT,
-                strip_ref_tag(&flatten_tool_result(&b.content)),
+                NoaRole::Tool,
+                NoaContentType::ToolResult,
+                strip_ref_tag(&flatten_tool_result(content)),
             )
         }),
         _ => None,
@@ -146,8 +154,8 @@ fn project_block(
 fn flatten_tool_result(blocks: &[ContentBlock]) -> String {
     let parts: Vec<&str> = blocks
         .iter()
-        .filter(|b| b.r#type == BLOCK_TEXT && !b.text.is_empty())
-        .map(|b| b.text.as_str())
+        .filter_map(ContentBlock::as_text)
+        .filter(|t| !t.is_empty())
         .collect();
     parts.join("\n")
 }
@@ -159,6 +167,7 @@ pub struct ReassembleOptions<'a> {
 }
 
 /// Rebuilds host messages from a projected, pruned view.
+#[must_use]
 pub fn reassemble(
     cores: &[CoreMessage],
     originals: &[Message],
@@ -171,7 +180,7 @@ pub fn reassemble(
     while i < cores.len() {
         let c = &cores[i];
         if is_synthetic(c) {
-            out.push(Message::new(ROLE_USER, vec![text_block(c.text.clone())]));
+            out.push(Message::new(Role::User, vec![ContentBlock::text(&c.text)]));
             i += 1;
             continue;
         }
@@ -179,8 +188,8 @@ pub fn reassemble(
             Some(o) if o.msg_idx < originals.len() => *o,
             _ => {
                 out.push(Message::new(
-                    role_to_llm(&c.role),
-                    vec![text_block(c.text.clone())],
+                    role_to_llm(c.role),
+                    vec![ContentBlock::text(&c.text)],
                 ));
                 i += 1;
                 continue;
@@ -226,35 +235,43 @@ fn rebuild_block(
     sc: &Sidecar,
     opts: &mut ReassembleOptions<'_>,
 ) -> ContentBlock {
-    match b.r#type.as_str() {
-        BLOCK_TEXT => {
-            let body = if opts.tag && c.role == NOA_USER {
+    match &mut b {
+        ContentBlock::Text { text } => {
+            *text = if opts.tag && c.role == NoaRole::User {
                 tagged(&c.text, c, opts.state.as_deref_mut())
             } else {
                 c.text.clone()
             };
-            b.text = body;
         }
-        BLOCK_THINKING => {
-            if b.signature.is_empty() {
-                b.thinking.clone_from(&c.text);
+        ContentBlock::Thinking {
+            thinking,
+            signature,
+        } => {
+            if signature.is_empty() {
+                thinking.clone_from(&c.text);
             }
-            b.signature = sc.signatures.get(&c.id).cloned().unwrap_or_default();
+            *signature = sc.signatures.get(&c.id).cloned().unwrap_or_default();
         }
-        BLOCK_TOOL_USE => {
-            let orig_raw = b.input.as_deref().map_or("", RawValue::get);
+        ContentBlock::ToolUse {
+            input,
+            thought_signature,
+            ..
+        } => {
+            let orig_raw = input.as_deref().map_or("", RawValue::get);
             if c.text != orig_raw
                 && let Ok(raw) = RawValue::from_string(c.text.clone())
             {
-                b.input = Some(raw);
-                b.thought_signature.clear();
+                *input = Some(raw);
+                thought_signature.clear();
             }
         }
-        BLOCK_TOOL_RESULT => {
+        ContentBlock::ToolResult {
+            content, is_error, ..
+        } => {
             let non_text: Vec<ContentBlock> = if !c.text.contains(TRUNCATION_MARKER) {
-                b.content
+                content
                     .iter()
-                    .filter(|cb| cb.r#type != BLOCK_TEXT)
+                    .filter(|cb| !matches!(cb, ContentBlock::Text { .. }))
                     .cloned()
                     .collect()
             } else {
@@ -267,11 +284,11 @@ fn rebuild_block(
             };
             let mut new_content = Vec::with_capacity(1 + non_text.len());
             if !body.is_empty() || non_text.is_empty() {
-                new_content.push(text_block(body));
+                new_content.push(ContentBlock::text(body));
             }
             new_content.extend(non_text);
-            b.content = new_content;
-            b.is_error = sc.tool_result_is_error.get(&c.id).copied().unwrap_or(false);
+            *content = new_content;
+            *is_error = sc.tool_result_is_error.get(&c.id).copied().unwrap_or(false);
         }
         _ => {}
     }
@@ -282,11 +299,10 @@ fn is_synthetic(c: &CoreMessage) -> bool {
     c.id.starts_with(SUMMARY_ID_PREFIX) || c.id == NUDGE_MESSAGE_ID
 }
 
-fn role_to_llm(r: &str) -> &'static str {
-    if r == NOA_ASSISTANT {
-        ROLE_ASSISTANT
-    } else {
-        ROLE_USER
+const fn role_to_llm(r: NoaRole) -> Role {
+    match r {
+        NoaRole::Assistant => Role::Assistant,
+        NoaRole::User | NoaRole::Tool => Role::User,
     }
 }
 
@@ -296,11 +312,13 @@ fn drop_empty(msgs: Vec<Message>) -> Vec<Message> {
             if m.blocks().is_empty() {
                 return false;
             }
-            if m.role == ROLE_ASSISTANT && m.text().is_empty() && m.tool_uses().is_none() {
-                return m
-                    .blocks()
-                    .iter()
-                    .any(|b| b.r#type == BLOCK_THINKING || b.r#type == BLOCK_IMAGE);
+            if m.role == Role::Assistant && m.text().is_empty() && !m.has_tool_uses() {
+                return m.blocks().iter().any(|b| {
+                    matches!(
+                        b,
+                        ContentBlock::Thinking { .. } | ContentBlock::Image { .. }
+                    )
+                });
             }
             true
         })

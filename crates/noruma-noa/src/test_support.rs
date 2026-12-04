@@ -2,40 +2,45 @@
 
 use std::sync::Mutex;
 
-use crate::compress::{ArchiveError, Archiver, archive_file_name, archive_tier_dir};
+use crate::compress::{Archiver, archive_file_name, archive_tier_dir};
+use crate::error::{NoaError, Result};
 use crate::refs::{AssignRefsOptions, assign_refs};
 use crate::types::{
-    CT_REASONING, CT_TEXT, CT_TOOL_CALL, CT_TOOL_RESULT, CompressionBlock, CompressionState,
-    CoreMessage, ROLE_ASSISTANT, ROLE_TOOL, ROLE_USER, Tier,
+    CompressionBlock, CompressionState, CoreMessage, NoaContentType, NoaRole, Tier,
 };
 
-pub(crate) fn m(id: &str, role: &str, ct: &str, text: &str) -> CoreMessage {
+pub(crate) fn m(id: &str, role: NoaRole, ct: NoaContentType, text: &str) -> CoreMessage {
     CoreMessage {
         id: id.into(),
-        role: role.into(),
-        content_type: ct.into(),
+        role,
+        content_type: ct,
         text: text.into(),
         ..CoreMessage::default()
     }
 }
 
 pub(crate) fn user(id: &str, text: &str) -> CoreMessage {
-    m(id, ROLE_USER, CT_TEXT, text)
+    m(id, NoaRole::User, NoaContentType::Text, text)
 }
 
 pub(crate) fn asst(id: &str, text: &str) -> CoreMessage {
-    m(id, ROLE_ASSISTANT, CT_TEXT, text)
+    m(id, NoaRole::Assistant, NoaContentType::Text, text)
 }
 
 pub(crate) fn reasoning(id: &str) -> CoreMessage {
-    m(id, ROLE_ASSISTANT, CT_REASONING, "thinking")
+    m(
+        id,
+        NoaRole::Assistant,
+        NoaContentType::Reasoning,
+        "thinking",
+    )
 }
 
 pub(crate) fn call(id: &str, call_id: &str, tool: &str, text: &str) -> CoreMessage {
     CoreMessage {
         tool_name: tool.into(),
         tool_call_id: call_id.into(),
-        ..m(id, ROLE_ASSISTANT, CT_TOOL_CALL, text)
+        ..m(id, NoaRole::Assistant, NoaContentType::ToolCall, text)
     }
 }
 
@@ -43,7 +48,7 @@ pub(crate) fn result(id: &str, call_id: &str, tool: &str, text: &str) -> CoreMes
     CoreMessage {
         tool_name: tool.into(),
         tool_call_id: call_id.into(),
-        ..m(id, ROLE_TOOL, CT_TOOL_RESULT, text)
+        ..m(id, NoaRole::Tool, NoaContentType::ToolResult, text)
     }
 }
 
@@ -62,7 +67,7 @@ pub(crate) fn block(id: &str, tier: Tier, active: bool, eff: &[&str]) -> Compres
         block_id: id.into(),
         tier,
         active,
-        effective_message_ids: Some(eff.iter().map(|s| (*s).to_owned()).collect()),
+        effective_message_ids: eff.iter().map(|s| (*s).to_owned()).collect(),
         ..CompressionBlock::default()
     }
 }
@@ -85,10 +90,10 @@ impl Archiver for MemArchiver {
         start_ref: &str,
         end_ref: &str,
         content: &[u8],
-    ) -> Result<(String, String), ArchiveError> {
+    ) -> Result<(String, String)> {
         let mut writes = self.writes.lock().unwrap();
         if self.fail_on == Some(writes.len()) {
-            return Err("disk full".into());
+            return Err(NoaError::archive("disk full"));
         }
         writes.push((
             tier,
@@ -104,7 +109,7 @@ impl Archiver for MemArchiver {
         ))
     }
 
-    fn remove(&self, abs: &str) -> Result<(), ArchiveError> {
+    fn remove(&self, abs: &str) -> Result<()> {
         self.removed.lock().unwrap().push(abs.to_owned());
         Ok(())
     }

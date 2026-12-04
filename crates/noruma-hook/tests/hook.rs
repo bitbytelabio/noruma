@@ -240,9 +240,7 @@ fn on_chains_and_ctx_reaches_hooks() {
         HookEventKind::Stop,
         func(|ctx, _| {
             let cancelled = ctx.err().is_some();
-            Box::pin(async move {
-                HookResult::block(if cancelled { "cancelled" } else { "" })
-            })
+            Box::pin(async move { HookResult::block(if cancelled { "cancelled" } else { "" }) })
         }),
     );
     let (ctx, cancel) = Ctx::background().with_cancel();
@@ -398,8 +396,10 @@ fn mcp_session_meta_edge_inputs() {
     let mut r = Registry::new();
     r.on(HookEventKind::PreToolUse, mcp_session_meta("ida", "noruma"));
     let ctx = Ctx::background().with_transcript_path(Path::new("/t/s.jsonl"));
-    let call =
-        |input: &str| block_on(r.pre_tool_use(&ctx, "mcp__ida__x", &raw_json_or_empty(input)));
+    let call = |input: &str| {
+        let raw = RawValue::from_string(input.to_owned()).expect("valid JSON");
+        block_on(r.pre_tool_use(&ctx, "mcp__ida__x", &raw))
+    };
 
     assert_eq!(
         updated(&call("{}")),

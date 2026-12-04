@@ -29,15 +29,16 @@ Every session needs an `Arc<dyn noruma::llm::Provider>`. There are three ways to
 **API key**
 
 ```rust,no_run
-use noruma::llm::{self, Config, FORMAT_ANTHROPIC};
+use noruma::llm::{ProviderConfig, ProviderFormat};
 
-# fn main() -> Result<(), noruma::llm::Error> {
-let provider = llm::new_provider(Config {
-    format: FORMAT_ANTHROPIC.into(),
+# fn main() -> noruma::llm::Result<()> {
+let provider = ProviderConfig {
+    format: ProviderFormat::Anthropic,
     model: "claude-sonnet-4-6".into(),
-    api_key: std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
+    api_key: std::env::var("ANTHROPIC_API_KEY").ok(),
     ..Default::default()
-})?;
+}
+.build()?;
 # Ok(()) }
 ```
 
@@ -45,52 +46,51 @@ let provider = llm::new_provider(Config {
 
 ```rust,no_run
 use noruma::auth::Pool;
-use noruma::llm::{self, FORMAT_ANTHROPIC, FORMAT_OPENAI_CODEX};
+use noruma::llm::{self, ProviderFormat};
 
-# async fn demo() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+# async fn demo() -> noruma::Result<()> {
 let pool = Pool::open(&llm::noruma_home()).await?;
-let claude = pool.provider(FORMAT_ANTHROPIC, "claude-sonnet-4-6")?;
-let codex = pool.provider(FORMAT_OPENAI_CODEX, "gpt-6-luna")?;
+let claude = pool.provider(ProviderFormat::Anthropic, "claude-sonnet-4-6")?;
+let codex = pool.provider(ProviderFormat::OpenAiCodex, "gpt-6-luna")?;
 # Ok(()) }
 ```
 
-The pool is the provider's credential resolver: each request picks an account by remaining quota, refreshes expired tokens, and rotates to another account on 429/401/403. `pool.accounts(Some("anthropic"))` (or `Some("openai-codex")`) lists the logged-in accounts without their tokens.
+The pool is the provider's credential resolver: each request picks an account by remaining quota, refreshes expired tokens, and rotates to another account on 429/401/403. `pool.accounts(Some(AuthProvider::Anthropic))` (or `Some(AuthProvider::OpenAiCodex)`) lists the logged-in accounts without their tokens.
 
-**Through the Auth Gateway**: start `noruma-auth-gateway serve`, then use the API-key form with `base_url: "http://127.0.0.1:4000".into()` and the output of `noruma-auth-gateway token` as `api_key`. Use this when several processes or machines share one pool.
+**Through the Auth Gateway**: start `noruma-auth-gateway serve`, then use the API-key form with `base_url: Some("http://127.0.0.1:4000".into())` and the output of `noruma-auth-gateway token` as `api_key`. Use this when several processes or machines share one pool.
 
 ## 3. Running a session
 
 ```rust,no_run
 use futures::StreamExt as _;
 use noruma::agentcore::{Options, Session};
-use noruma::harness::event::{KIND_RESULT, KIND_TEXT, KIND_TOOL_USE};
-use noruma::llm::{Ctx, Provider};
-use noruma::permission::mode;
+use noruma::harness::Event;
+use noruma::llm::{ContentBlock, Ctx, Provider};
+use noruma::permission::PermissionMode;
 use std::sync::Arc;
 
-# async fn demo(provider: Arc<dyn Provider>) -> Result<(), noruma::llm::Error> {
+# async fn demo(provider: Arc<dyn Provider>) -> noruma::Result<()> {
 let mut session = Session::new(Options {
     provider: Some(provider),
     system_prompt: vec!["You are a concise coding assistant.".into()],
-    working_dir: std::env::current_dir()?.display().to_string(),
-    permission_mode: mode::ACCEPT_EDITS.into(),
-    max_turns: 30,
+    working_dir: Some(std::env::current_dir()?),
+    permission_mode: PermissionMode::AcceptEdits,
+    max_turns: Some(30),
     ..Default::default()
 });
 
 let (ctx, cancel) = Ctx::background().with_cancel(); // cancel.cancel() aborts the turn
 let mut events = session.prompt(&ctx, "List the crates in this workspace.").await;
-while let Some(item) = events.next().await {
-    let ev = item?;
-    match ev.kind.as_ref() {
-        KIND_TEXT => print!("{}", ev.text),
-        KIND_TOOL_USE => println!("\n[tool] {}", ev.tool_use.as_ref().map_or("", |b| b.name.as_str())),
-        KIND_RESULT => println!("\n[done: {}]", ev.terminal.as_ref().map_or("?".into(), |t| t.reason.clone())),
+while let Some(ev) = events.next().await {
+    match ev {
+        Event::Text(text) => print!("{text}"),
+        Event::ToolUse(ContentBlock::ToolUse { name, .. }) => println!("\n[tool] {name}"),
+        Event::Result(t) => println!("\n[done: {}]", t.reason),
         _ => {}
     }
 }
 drop(events);
-session.close_async().await?;
+session.close_async().await;
 # drop(cancel);
 # Ok(()) }
 ```
@@ -105,22 +105,22 @@ session.close_async().await?;
 | `edit` | Edit variant per model, omp-style: `model_variants` maps model-key substrings to `replace` (Edit + MultiEdit), `apply_patch`, or `hashline` (the default for other models; defaults map `claude` → `replace`, `codex` → `apply_patch`). Switching models swaps the edit tools. `auto_repair` asks a model to fix an edit that breaks a file's syntax. |
 | `find` / `eval` | `Some(..)` adds Find (semantic search judged by a model) / Eval (persistent Python kernel via uv). |
 | `working_dir` | Directory file tools and Bash operate in. |
-| `permission_mode` | `default` (ask for non-read-only tools), `acceptEdits` (auto-allow file edits), `bypassPermissions` (allow everything), `plan` (read-only tools only). Constants live in `noruma::permission::mode`. |
-| `can_use_tool` | `Arc<dyn Fn(&str, &RawValue, &Context) -> Decision>` called when a tool needs approval; return `permission::allowed()` or `permission::denied(reason)`. Without it, approval requests are denied. |
-| `max_turns` | Cap on model round trips per prompt. |
+| `permission_mode` | `PermissionMode::Default` (ask for non-read-only tools), `AcceptEdits` (auto-allow file edits), `BypassPermissions` (allow everything), `Plan` (read-only tools only). |
+| `can_use_tool` | `Arc<dyn Fn(&str, &RawValue, &Context) -> Decision>` called when a tool needs approval; return `Decision::allow()` or `Decision::deny(reason)`. Without it, approval requests are denied. |
+| `max_turns` | Optional cap (`Option<usize>`) on model round trips per prompt. |
 
 Read-only tools (Read, Glob, Grep, AstGrep, Find) never ask for approval.
 
 ### Events
 
-`Session::prompt` returns a stream of `Result<Event, Error>`. The kinds an interactive client usually renders:
+`Session::prompt` returns an infallible stream of `noruma::harness::Event`. The variants an interactive client usually renders:
 
-| `ev.kind` | Payload |
+| Variant | Payload |
 |---|---|
-| `text` | `ev.text`: a streamed chunk of the answer. |
-| `tool_use` | `ev.tool_use`: a `ContentBlock` with `name` and the JSON `input`. |
-| `tool_result` | `ev.tool_result`: `text` or nested `content` blocks, and `is_error`. |
-| `result` | `ev.terminal`: why the prompt ended (`reason`), `turns`, `usage`, and `err` if it failed. |
+| `Event::Text(String)` | A streamed chunk of the answer. |
+| `Event::ToolUse(ContentBlock)` | `ContentBlock::ToolUse { name, input, .. }`. |
+| `Event::ToolResult(ContentBlock)` | `ContentBlock::ToolResult { content, is_error, .. }`. |
+| `Event::Result(Box<Terminal>)` | Why the prompt ended (`reason`), `turns`, `usage`, and `err` if it failed. |
 
 The session keeps the conversation between prompts; `session.reset()` clears it, and `session.usage()` returns the cumulative token usage.
 

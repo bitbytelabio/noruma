@@ -15,9 +15,7 @@ use noruma_llm::types::{Message, Usage};
 use serde::Deserialize;
 
 use crate::error::{Result, TranscriptError};
-use crate::transcript::{
-    Record, RecordKind, Resumed, SessionInfo, lock, preview_of, push_rules,
-};
+use crate::transcript::{Record, RecordKind, Resumed, SessionInfo, lock, preview_of, push_rules};
 
 const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 const TAIL_CHUNK: usize = 64 * 1024;
@@ -586,7 +584,11 @@ mod tests {
     #[test]
     fn list_skips_non_jsonl_dirs_empty_and_corrupt_chains() {
         let t = tmp();
-        let ok = line(&rec("u1", RecordKind::Message, Some(Message::user_text("hi"))));
+        let ok = line(&rec(
+            "u1",
+            RecordKind::Message,
+            Some(Message::user_text("hi")),
+        ));
         write(&t.0.join("x.txt"), &format!("{ok}\n"));
         fs::create_dir_all(t.0.join("d.jsonl")).unwrap();
         write(&t.0.join("e.jsonl"), "");
@@ -621,7 +623,11 @@ mod tests {
         let recs = [
             first,
             rec("u2", RecordKind::Boundary, None),
-            rec("u3", RecordKind::Message, Some(Message::assistant_text("a"))),
+            rec(
+                "u3",
+                RecordKind::Message,
+                Some(Message::assistant_text("a")),
+            ),
             rec("u4", RecordKind::Boundary, None),
             last.clone(),
         ];

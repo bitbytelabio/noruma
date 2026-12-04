@@ -389,7 +389,11 @@ impl ModelCatalog {
 
     /// Lists served models for providers currently having at least one enabled stored account,
     /// filtered by `allow` (e.g. a scoped client's model/account grants).
-    pub fn list_served<F>(&self, enabled_providers: &HashSet<AuthProvider>, allow: F) -> Vec<ModelEntry>
+    pub fn list_served<F>(
+        &self,
+        enabled_providers: &HashSet<AuthProvider>,
+        allow: F,
+    ) -> Vec<ModelEntry>
     where
         F: Fn(AuthProvider, &str) -> bool,
     {
@@ -418,10 +422,7 @@ impl ModelCatalog {
         if let Some((provider_raw, id)) = trimmed.split_once('/') {
             let provider = provider_raw.trim().parse::<AuthProvider>().ok()?;
             let id = id.trim();
-            if id.is_empty()
-                || !enabled_providers.contains(&provider)
-                || !allow(provider, id)
-            {
+            if id.is_empty() || !enabled_providers.contains(&provider) || !allow(provider, id) {
                 return None;
             }
             if let Some(found) = self
@@ -505,15 +506,17 @@ mod tests {
     #[test]
     fn resolves_explicit_bare_and_prefix_models() {
         let catalog = ModelCatalog::default();
-        let enabled: HashSet<AuthProvider> =
-            [AuthProvider::Anthropic, AuthProvider::OpenAiCodex]
-                .into_iter()
-                .collect();
+        let enabled: HashSet<AuthProvider> = [AuthProvider::Anthropic, AuthProvider::OpenAiCodex]
+            .into_iter()
+            .collect();
 
         let m = catalog
             .resolve("claude-sonnet-4-6", &enabled, |_, _| true)
             .expect("table hit");
-        assert_eq!((m.provider, m.id.as_str()), (AuthProvider::Anthropic, "claude-sonnet-4-6"));
+        assert_eq!(
+            (m.provider, m.id.as_str()),
+            (AuthProvider::Anthropic, "claude-sonnet-4-6")
+        );
 
         let m = catalog
             .resolve("openai-codex/gpt-5.1-codex", &enabled, |_, _| true)

@@ -12,19 +12,19 @@ use noruma_autolearn::{
     AUTOLEARN_CAPTURE_REFUSED, AUTOLEARN_NUDGE_AUTOCONTINUE, AutoLearnSettings,
     LiveAutoLearnSettings,
 };
-use noruma_harness::QueryDeps;
-use noruma_harness::event::KIND_RESULT;
 use noruma_harness::query::CallModelFn;
-use noruma_llm::context::{Ctx, Error};
-use noruma_llm::types::{CompletionRequest, StreamEvent, se};
+use noruma_harness::{Event, QueryDeps};
+use noruma_llm::context::Ctx;
+use noruma_llm::error::LlmError;
+use noruma_llm::types::{CompletionRequest, ContentBlock, StreamEvent, Usage};
 use noruma_memory::MemoryBackend as _;
 use noruma_nemo::{
     DatabaseConfig, LlmMode, Nemo, NemoBackend, NemoConfig, RememberOptions, Scoping, Veracity,
 };
-use noruma_permission::pipeline::mode;
+use noruma_permission::{Decision, PermissionMode};
 use noruma_skill::{SkillDiscoveryOptions, SkillDiscoverySources};
 use noruma_tool::schema::{map, s};
-use noruma_tool::tool::{Spec, build, run_fn, text};
+use noruma_tool::tool::{Spec, build, constant, run_fn, text};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -41,30 +41,33 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn text_turn(body: &str) -> Vec<StreamEvent> {
     vec![
-        StreamEvent::text(se::TEXT_DELTA, body),
-        StreamEvent {
-            stop_reason: "end_turn".into(),
-            ..StreamEvent::of(se::MESSAGE_DELTA)
+        StreamEvent::TextDelta(body.into()),
+        StreamEvent::MessageDelta {
+            stop_reason: Some("end_turn".into()),
+            usage: Usage::default(),
         },
-        StreamEvent::of(se::MESSAGE_STOP),
+        StreamEvent::MessageStop,
     ]
 }
 
 fn tool_turn(calls: &[(&str, &str, &str)]) -> Vec<StreamEvent> {
     let mut evs = Vec::new();
-    for (id, name, input) in calls {
-        evs.push(StreamEvent {
-            tool_id: (*id).into(),
-            tool_name: (*name).into(),
-            ..StreamEvent::of(se::TOOL_USE_START)
+    for (idx, (id, name, input)) in calls.iter().enumerate() {
+        evs.push(StreamEvent::ToolUseStart {
+            index: idx,
+            id: (*id).into(),
+            name: (*name).into(),
         });
-        evs.push(StreamEvent::text(se::TOOL_INPUT_JSON, *input));
+        evs.push(StreamEvent::ToolInputJson {
+            index: idx,
+            partial_json: (*input).into(),
+        });
     }
-    evs.push(StreamEvent {
-        stop_reason: "tool_use".into(),
-        ..StreamEvent::of(se::MESSAGE_DELTA)
+    evs.push(StreamEvent::MessageDelta {
+        stop_reason: Some("tool_use".into()),
+        usage: Usage::default(),
     });
-    evs.push(StreamEvent::of(se::MESSAGE_STOP));
+    evs.push(StreamEvent::MessageStop);
     evs
 }
 
@@ -77,7 +80,7 @@ fn scripted_model(
     let f: CallModelFn = Arc::new(move |_ctx, req| {
         r.lock().unwrap().push(req);
         let i = idx.fetch_add(1, Ordering::SeqCst).min(turns.len() - 1);
-        let items: Vec<Result<StreamEvent, Error>> = turns[i].iter().cloned().map(Ok).collect();
+        let items: Vec<Result<StreamEvent, LlmError>> = turns[i].iter().cloned().map(Ok).collect();
         futures::stream::iter(items).boxed()
     });
     (f, reqs)
@@ -106,7 +109,7 @@ async fn end_to_end_nemo_first_turn_recall_autoretain_and_prompt_cache_autolearn
     };
     let nemo = Nemo::open(cfg).await.expect("open nemo");
     let ctx = Ctx::background();
-    let backend = Arc::new(NemoBackend::new(nemo.clone(), Some(proj.clone())));
+    let backend = Arc::new(NemoBackend::new(nemo, Some(proj.clone())));
     backend
         .state()
         .remember_scoped(
@@ -130,9 +133,9 @@ async fn end_to_end_nemo_first_turn_recall_autoretain_and_prompt_cache_autolearn
         description: "Test probe tool.".into(),
         prompt: String::new(),
         schema: Some(map([("type", s("object"))])),
-        read_only: Some(Arc::new(|_| true)),
-        concurrent: Some(Arc::new(|_| true)),
-        permissions: Some(Arc::new(|_, _, _| noruma_permission::pipeline::allowed())),
+        read_only: constant(true),
+        concurrent: constant(true),
+        permissions: Some(Arc::new(|_, _, _| Decision::allow())),
         run: run_fn(move |_, _, _| {
             pr.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(text("probe-ok")) })
@@ -167,8 +170,8 @@ async fn end_to_end_nemo_first_turn_recall_autoretain_and_prompt_cache_autolearn
     let mut session = Session::new(Options {
         system_prompt: vec!["You are a coding agent.".into()],
         tools: Some(vec![probe_tool]),
-        permission_mode: mode::BYPASS.into(),
-        working_dir: proj.display().to_string(),
+        permission_mode: PermissionMode::BypassPermissions,
+        working_dir: Some(proj.clone()),
         disable_background_tasks: true,
         memory: Some(MemoryOptions {
             backend: Some(Arc::clone(&backend) as Arc<dyn noruma_memory::MemoryBackend>),
@@ -209,11 +212,8 @@ async fn end_to_end_nemo_first_turn_recall_autoretain_and_prompt_cache_autolearn
             .prompt(&ctx, "How do SQLite migrations run in this repo?")
             .await;
         let mut final_text = String::new();
-        while let Some(item) = evs.next().await {
-            let ev = item.expect("event");
-            if ev.kind == KIND_RESULT
-                && let Some(t) = ev.terminal
-            {
+        while let Some(ev) = evs.next().await {
+            if let Event::Result(t) = ev {
                 final_text = t.text;
             }
         }
@@ -272,8 +272,12 @@ async fn end_to_end_nemo_first_turn_recall_autoretain_and_prompt_cache_autolearn
         .unwrap()
         .blocks()
         .iter()
-        .flat_map(|b| b.content.iter())
-        .map(|b| b.text.as_str())
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { content, .. } => Some(content),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(ContentBlock::as_text)
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
@@ -310,7 +314,7 @@ async fn end_to_end_nemo_first_turn_recall_autoretain_and_prompt_cache_autolearn
         "expected manage_skill to hot-refresh active skills"
     );
 
-    session.close_async().await.unwrap();
+    session.close_async().await;
     let _ = fs::remove_dir_all(&root);
 }
 

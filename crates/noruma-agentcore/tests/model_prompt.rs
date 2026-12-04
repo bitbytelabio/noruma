@@ -3,27 +3,27 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
 use noruma_agentcore::{ModelEntry, Options, Session};
 use noruma_harness::QueryDeps;
 use noruma_llm::Provider;
-use noruma_llm::context::{BoxFuture, BoxStream, Ctx, Error};
+use noruma_llm::context::{BoxFuture, BoxStream, Ctx};
+use noruma_llm::error::LlmError;
 use noruma_llm::provider::Completion;
-use noruma_llm::types::{CompletionRequest, StreamEvent, se};
-use noruma_transcript::transcript::new_store;
+use noruma_llm::types::{CompletionRequest, StreamEvent, Usage};
+use noruma_transcript::Store as TranscriptStore;
 
 fn text_turn(t: &str) -> Vec<StreamEvent> {
     vec![
-        StreamEvent::text(se::TEXT_DELTA, t),
-        StreamEvent {
-            stop_reason: "end_turn".into(),
-            ..StreamEvent::of(se::MESSAGE_DELTA)
+        StreamEvent::TextDelta(t.into()),
+        StreamEvent::MessageDelta {
+            stop_reason: Some("end_turn".into()),
+            usage: Usage::default(),
         },
-        StreamEvent::of(se::MESSAGE_STOP),
+        StreamEvent::MessageStop,
     ]
 }
 
@@ -56,8 +56,8 @@ impl Provider for Rec {
         &'a self,
         _: &'a Ctx,
         _: CompletionRequest,
-    ) -> BoxFuture<'a, Result<Completion, Error>> {
-        Box::pin(async { Err("not used".into()) })
+    ) -> BoxFuture<'a, Result<Completion, LlmError>> {
+        Box::pin(async { Err(LlmError::message("not used")) })
     }
 }
 
@@ -83,11 +83,11 @@ fn opts(a: &Arc<Rec>, b: &Arc<Rec>, dir: &Path) -> Options {
             ("a".to_owned(), entry(a, "PROFILE-A")),
             ("b".to_owned(), entry(b, "PROFILE-B")),
         ]),
-        model: "a".into(),
+        model: Some("a".into()),
         system_prompt: vec!["host".into()],
-        dynamic_boundary: 1,
-        transcript: Some(new_store(dir)),
-        session_id: "s1".into(),
+        dynamic_boundary: Some(1),
+        transcript: Some(Arc::new(TranscriptStore::open(dir))),
+        session_id: Some("s1".into()),
         tools: Some(Vec::new()),
         disable_background_tasks: true,
         ..Options::default()
@@ -96,9 +96,7 @@ fn opts(a: &Arc<Rec>, b: &Arc<Rec>, dir: &Path) -> Options {
 
 async fn prompt(s: &mut Session, input: &str) {
     let mut events = s.prompt(&Ctx::background(), input).await;
-    while let Some(ev) = events.next().await {
-        ev.expect("prompt event");
-    }
+    while events.next().await.is_some() {}
 }
 
 fn has_profile(req: &CompletionRequest) -> bool {
@@ -115,7 +113,8 @@ async fn model_prompt_follows_switch_and_resume() {
     let req = a.last();
     assert_eq!(req.system, ["host", "PROFILE-A"]);
     assert_eq!(
-        req.dynamic_boundary, 2,
+        req.dynamic_boundary,
+        Some(2),
         "the model prompt stays in the cached prefix"
     );
 
@@ -128,14 +127,14 @@ async fn model_prompt_follows_switch_and_resume() {
 
     assert!(s.set_model("zzz").is_err());
     assert_eq!(s.model(), "b");
-    s.close().expect("close");
+    s.close();
 
     let mut resumed = Session::new(opts(&a, &b, &dir));
     resumed.resume("s1").await.expect("resume");
     assert_eq!(resumed.model(), "b");
     prompt(&mut resumed, "three").await;
     assert_eq!((a.calls(), b.calls()), (1, 2));
-    resumed.close().expect("close");
+    resumed.close();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -159,14 +158,14 @@ async fn resume_on_the_same_model_keeps_injected_call_model() {
     };
     let mut s = Session::new(with_hook());
     prompt(&mut s, "one").await;
-    s.close().expect("close");
+    s.close();
     let mut resumed = Session::new(with_hook());
     resumed.resume("s1").await.expect("resume");
     assert_eq!(resumed.model(), "a");
     prompt(&mut resumed, "two").await;
     assert_eq!(injected.load(Ordering::SeqCst), 2);
     assert_eq!(a.calls(), 0, "the injected call_model still wins");
-    resumed.close().expect("close");
+    resumed.close();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -181,8 +180,8 @@ async fn global_switch_drops_model_prompts() {
     prompt(&mut s, "one").await;
     let req = a.last();
     assert!(!has_profile(&req), "{:?}", req.system);
-    assert_eq!(req.dynamic_boundary, 1);
-    s.close().expect("close");
+    assert_eq!(req.dynamic_boundary, Some(1));
+    s.close();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -197,7 +196,7 @@ async fn unknown_initial_model_falls_back_to_provider() {
     let warnings = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&warnings);
     let mut s = Session::new(Options {
-        model: "ghost".into(),
+        model: Some("ghost".into()),
         provider: Some(Arc::clone(&plain) as Arc<dyn Provider>),
         on_warn: Some(Arc::new(move |w: &str| {
             seen.lock().expect("warnings lock").push(w.to_owned());
@@ -216,6 +215,6 @@ async fn unknown_initial_model_falls_back_to_provider() {
             .any(|w| w.contains("unknown model \"ghost\"")),
         "{warnings:?}"
     );
-    s.close().expect("close");
+    s.close();
     let _ = std::fs::remove_dir_all(&dir);
 }

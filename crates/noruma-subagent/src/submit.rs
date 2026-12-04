@@ -3,10 +3,10 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use noruma_llm::context::Ctx;
+use noruma_tool::input::decode_lenient;
 use noruma_tool::schema::{Schema, Value, map, prop, s, validate_input};
 use noruma_tool::tool::{
-    Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, constant, errorf, run_fn,
-    text,
+    Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, constant, run_fn,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -41,8 +41,9 @@ pub struct SubmitSlot {
 
 impl SubmitSlot {
     /// A slot validating `data` against `schema`.
-    pub fn new(schema: Schema) -> Arc<SubmitSlot> {
-        Arc::new(SubmitSlot {
+    #[must_use]
+    pub fn new(schema: Schema) -> Arc<Self> {
+        Arc::new(Self {
             schema,
             state: Mutex::default(),
         })
@@ -55,6 +56,7 @@ impl SubmitSlot {
     }
 
     /// Removes and returns the submission, resetting the retry counter when one was taken.
+    #[must_use]
     pub fn take(&self) -> Option<Submitted> {
         let mut st = self.lock();
         let out = st.submitted.take();
@@ -70,6 +72,7 @@ impl SubmitSlot {
     }
 
     /// The `SubmitResult` tool writing into this slot.
+    #[must_use]
     pub fn tool(self: &Arc<Self>) -> Tool {
         let slot = Arc::clone(self);
         build(Spec {
@@ -101,16 +104,16 @@ impl SubmitSlot {
     }
 
     fn submit(&self, input: &RawValue) -> ToolResult {
-        let r#in: SubmitIn = serde_json::from_str(input.get()).unwrap_or_default();
+        let r#in: SubmitIn = decode_lenient(input);
         let data = r#in.data.filter(|d| !d.is_null());
         let error = r#in.error.filter(|e| !e.trim().is_empty());
         match (data, error) {
             (Some(_), Some(_)) | (None, None) => {
-                errorf("Error: pass exactly one of `data` or `error`.")
+                ToolResult::error("Error: pass exactly one of `data` or `error`.")
             }
             (None, Some(e)) => {
                 self.lock().submitted = Some(Submitted::Error(e));
-                text("Error recorded. End your turn now.")
+                ToolResult::text("Error recorded. End your turn now.")
             }
             (Some(data), None) => match validate_input(Some(&self.schema), &data.to_string()) {
                 Ok(()) => {
@@ -118,7 +121,7 @@ impl SubmitSlot {
                         data,
                         schema_overridden: false,
                     });
-                    text("Result recorded. End your turn now.")
+                    ToolResult::text("Result recorded. End your turn now.")
                 }
                 Err(e) => {
                     let mut st = self.lock();
@@ -128,11 +131,11 @@ impl SubmitSlot {
                             data,
                             schema_overridden: true,
                         });
-                        return text(
+                        return ToolResult::text(
                             "Result recorded despite schema errors (retry budget exhausted). End your turn now.",
                         );
                     }
-                    errorf(format!(
+                    ToolResult::error(format!(
                         "Error: data does not match the output schema: {e}. Fix it and call SubmitResult again ({} of {MAX_ATTEMPTS} attempts used).",
                         st.failed_attempts
                     ))

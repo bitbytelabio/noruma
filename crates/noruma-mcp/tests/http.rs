@@ -1,7 +1,6 @@
 //! End-to-end Streamable HTTP integration tests against a real local `axum` MCP 2.0 server.
 
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -15,8 +14,8 @@ use axum::{Json, Router};
 use futures::stream;
 use noruma_llm::context::{Ctx, HttpClient};
 use noruma_llm::provider::ReqwestTransport;
-use noruma_mcp::http::{HttpConfig, new_http_client};
-use noruma_mcp::mcp::ClientConfig;
+use noruma_mcp::http::HttpConfig;
+use noruma_mcp::mcp::{Client, ClientConfig};
 use noruma_mcp::protocol::{
     NegotiatedProtocol, PROTOCOL_VERSION_2_0, SubscriptionEvent, SubscriptionFilter, error_code,
     header, meta_key,
@@ -165,8 +164,8 @@ async fn mcp_handler(
                 let ev = ev.clone();
                 async move {
                     match step {
-                        0 => Some((Ok::<Event, Infallible>(Event::default().data(ack)), (1, g))),
-                        1 => Some((Ok::<Event, Infallible>(Event::default().data(ev)), (2, g))),
+                        0 => Some((Ok::<Event, !>(Event::default().data(ack)), (1, g))),
+                        1 => Some((Ok::<Event, !>(Event::default().data(ev)), (2, g))),
                         _ => {
                             // Keep stream open until client disconnects.
                             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -208,7 +207,7 @@ async fn streamable_http_roundtrip_and_subscription_disconnect() {
         .expect("reqwest client");
     let mut headers = HeaderMap::new();
     headers.insert("x-api-key", "secret".parse().unwrap());
-    let client = new_http_client(
+    let client = Client::connect_http(
         &Ctx::background(),
         HttpConfig {
             server: "edge".into(),

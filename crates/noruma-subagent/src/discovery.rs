@@ -1,6 +1,7 @@
 //! File discovery of agent definitions (`<dir>/agents/*.md`) across noruma, omp and Claude Code
 //! layouts.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use noruma_llm::noruma_home;
 use super::definition::{AgentDefinition, parse_agent};
 
 /// Which directory layouts discovery reads.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AgentSources {
     /// `.noruma/agents` and `<noruma home>/agents`.
     pub native: bool,
@@ -22,7 +23,7 @@ pub struct AgentSources {
 
 impl Default for AgentSources {
     fn default() -> Self {
-        AgentSources {
+        Self {
             native: true,
             omp: true,
             claude: true,
@@ -31,11 +32,11 @@ impl Default for AgentSources {
 }
 
 /// Where to look for agent files.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentDiscoveryOptions {
-    /// Project directory; it and every ancestor are searched, nearest first. Empty defaults to
+    /// Project directory; it and every ancestor are searched, nearest first. `None` defaults to
     /// the session's working directory.
-    pub cwd: PathBuf,
+    pub cwd: Option<PathBuf>,
     /// User-level noruma home (`None` = [`noruma_home()`]).
     pub user_dir: Option<PathBuf>,
     /// Home directory for omp and Claude Code user agents (`None` = the OS home).
@@ -56,10 +57,11 @@ pub struct AgentDiscoveryResult {
 /// Reads agent files. Precedence, highest first: each ancestor of `cwd` (nearest first) with
 /// `.noruma/agents`, `.omp/agents`, `.claude/agents`; then the noruma home's `agents`; then
 /// `~/.omp/agent/agents`; then `~/.claude/agents`. The first definition of a name wins.
+#[must_use]
 pub fn discover_agents(opts: &AgentDiscoveryOptions) -> AgentDiscoveryResult {
     let src = opts.sources;
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut cur = Some(opts.cwd.as_path()).filter(|p| !p.as_os_str().is_empty());
+    let mut cur = opts.cwd.as_deref().filter(|p| !p.as_os_str().is_empty());
     while let Some(p) = cur {
         if src.native {
             dirs.push(p.join(".noruma").join("agents"));
@@ -73,16 +75,28 @@ pub fn discover_agents(opts: &AgentDiscoveryOptions) -> AgentDiscoveryResult {
         cur = p.parent();
     }
     if src.native {
-        let user = opts.user_dir.clone().unwrap_or_else(noruma_home);
-        dirs.push(user.join("agents"));
+        let user = match &opts.user_dir {
+            Some(d) => d.join("agents"),
+            None => noruma_home().join("agents"),
+        };
+        dirs.push(user);
     }
-    let home = opts.home_dir.clone().or_else(dirs::home_dir);
-    if let Some(home) = home {
-        if src.omp {
-            dirs.push(home.join(".omp").join("agent").join("agents"));
-        }
-        if src.claude {
-            dirs.push(home.join(".claude").join("agents"));
+    if src.omp || src.claude {
+        let os_home;
+        let home = match &opts.home_dir {
+            Some(h) => Some(h.as_path()),
+            None => {
+                os_home = dirs::home_dir();
+                os_home.as_deref()
+            }
+        };
+        if let Some(home) = home {
+            if src.omp {
+                dirs.push(home.join(".omp").join("agent").join("agents"));
+            }
+            if src.claude {
+                dirs.push(home.join(".claude").join("agents"));
+            }
         }
     }
 
@@ -92,8 +106,7 @@ pub fn discover_agents(opts: &AgentDiscoveryOptions) -> AgentDiscoveryResult {
         for path in md_files(&dir) {
             let stem = path
                 .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or(Cow::Borrowed(""), std::ffi::OsStr::to_string_lossy);
             let text = match fs::read_to_string(&path) {
                 Ok(t) => t,
                 Err(e) => {
@@ -107,7 +120,7 @@ pub fn discover_agents(opts: &AgentDiscoveryOptions) -> AgentDiscoveryResult {
                         out.agents.push(def);
                     }
                 }
-                Err(e) => out.warnings.push(e),
+                Err(e) => out.warnings.push(e.to_string()),
             }
         }
     }
@@ -154,7 +167,7 @@ mod tests {
         write(&home.join(".claude/agents"), "plan", "home-claude");
         fs::write(child.join(".noruma/agents/bad.md"), "---\nname: x\n---\n").expect("write");
         let r = discover_agents(&AgentDiscoveryOptions {
-            cwd: child,
+            cwd: Some(child),
             user_dir: Some(home.join("noruma")),
             home_dir: Some(home),
             sources: AgentSources::default(),

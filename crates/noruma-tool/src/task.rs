@@ -491,7 +491,10 @@ impl Manager {
             let mut st = lock(&self.inner.mu);
             match st.tasks.get(&spec.id) {
                 Some((t, _)) if lock(t).status == TASK_RUNNING => {
-                    return Err(ToolError::Task(format!("task {:?} is still running", spec.id)));
+                    return Err(ToolError::Task(format!(
+                        "task {:?} is still running",
+                        spec.id
+                    )));
                 }
                 Some(_) => {}
                 None => st.order.push(spec.id.clone()),
@@ -912,10 +915,9 @@ pub fn with_env(sys: &dyn Sys, extra: &[String]) -> Vec<(String, String)> {
 }
 
 pub(crate) fn tail_file(path: &Path, max_bytes: Option<usize>) -> Result<String> {
-    let max_bytes = max_bytes
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_MAX_OUTPUT) as u64;
-    let mut f = fs::File::open(path).map_err(|e| ToolError::Task(sys::path_error("open", path, &e)))?;
+    let max_bytes = max_bytes.filter(|&n| n > 0).unwrap_or(DEFAULT_MAX_OUTPUT) as u64;
+    let mut f =
+        fs::File::open(path).map_err(|e| ToolError::Task(sys::path_error("open", path, &e)))?;
     let size = f
         .metadata()
         .map_err(|e| ToolError::Task(sys::path_error("stat", path, &e)))?

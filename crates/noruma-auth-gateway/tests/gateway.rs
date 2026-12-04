@@ -9,8 +9,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
-use noruma_auth::store::{PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX, now_ms};
-use noruma_auth::{OAuthCredential, Pool, PoolOptions};
+use noruma_auth::store::now_ms;
+use noruma_auth::{AuthProvider, OAuthCredential, Pool, PoolOptions};
 use noruma_auth_gateway::token::sha256_hex;
 use noruma_auth_gateway::{ClientTable, GatewayState, ModelCatalog, build_router};
 use serde_json::{Value, json};
@@ -58,7 +58,7 @@ async fn anthropic_messages_handler(
     if let Some(&code) = mock.force_status.lock().unwrap().get(&token) {
         return (
             StatusCode::from_u16(code).unwrap(),
-            [("retry-after", "30")],
+            [("retry-after", "30"), ("x-should-retry", "false")],
             Json(json!({
                 "type": "error",
                 "error": { "type": "rate_limit_error", "message": "rate limited" }
@@ -222,7 +222,7 @@ async fn spawn_gateway(seed_two_anthropic: bool) -> TestEnv {
     let far_future = now_ms() + 86_400_000;
     pool.store()
         .upsert(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             &OAuthCredential {
                 access: "sk-ant-oat01-account-a".into(),
                 refresh: "ref-a".into(),
@@ -239,7 +239,7 @@ async fn spawn_gateway(seed_two_anthropic: bool) -> TestEnv {
     if seed_two_anthropic {
         pool.store()
             .upsert(
-                PROVIDER_ANTHROPIC,
+                AuthProvider::Anthropic,
                 &OAuthCredential {
                     access: "sk-ant-oat01-account-b".into(),
                     refresh: "ref-b".into(),
@@ -257,7 +257,7 @@ async fn spawn_gateway(seed_two_anthropic: bool) -> TestEnv {
     let codex_jwt = make_codex_jwt("acct-codex-123");
     pool.store()
         .upsert(
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             &OAuthCredential {
                 access: codex_jwt,
                 refresh: "ref-codex".into(),
@@ -478,7 +478,7 @@ async fn rotation_switches_to_account_b_when_account_a_returns_429() {
     let first = env
         .pool
         .resolve(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             "claude-sonnet-4-6",
             "rotation-sess-1",
             false,

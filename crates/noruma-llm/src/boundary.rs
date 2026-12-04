@@ -38,7 +38,10 @@ pub fn boundary_message(meta: &BoundaryMeta) -> Message {
     let payload = serde_json::to_string(meta)
         .ok()
         .and_then(|s| RawValue::from_string(s).ok());
-    Message::new(Role::User, vec![ContentBlock::CompactBoundary { input: payload }])
+    Message::new(
+        Role::User,
+        vec![ContentBlock::CompactBoundary { input: payload }],
+    )
 }
 
 /// Parses boundary metadata from the object form or legacy bare integer pre-token count.

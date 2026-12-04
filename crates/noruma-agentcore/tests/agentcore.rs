@@ -1,10 +1,11 @@
-//! Behavior of the public session API the recorded cases cannot reach: the real hook registry
-//! stored as the session's runner, a consumer that drops the prompt stream, context values
-//! crossing into tools and the model, provider error types surviving `run`, the environment
-//! switch for background tasks (against the Go oracle), WebFetch options reaching the tool over a
-//! real socket, Go's crash when the built-in compaction has no provider, `run` closing its
-//! session when the host drops it mid-flight, and a dropped session keeping its background tasks.
+//! Behavior of the public session API: the real hook registry stored as the session's runner,
+//! a consumer that drops the prompt stream, context values crossing into tools and the model,
+//! provider error types surviving `run`, the environment switch for background tasks, WebFetch
+//! options reaching the tool over a real socket, built-in compaction without a provider, `run`
+//! closing its session when the host drops it mid-flight, and a dropped session keeping its
+//! background tasks.
 
+use std::error::Error as StdError;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -18,13 +19,13 @@ use futures::StreamExt as _;
 use noruma_agentcore::{Options, Session, run};
 use noruma_compaction::Config as CompactionConfig;
 use noruma_dap::DebugOptions;
-use noruma_harness::QueryDeps;
-use noruma_harness::event::{KIND_RESULT, KIND_TOOL_RESULT, KIND_TOOL_USE};
 use noruma_harness::query::CallModelFn;
-use noruma_hook::hook::{self, HookResult, Registry};
-use noruma_llm::context::{Ctx, Error, find_in_chain};
-use noruma_llm::types::{StreamEvent, se};
-use noruma_permission::pipeline::{allowed, mode};
+use noruma_harness::{Event, QueryDeps};
+use noruma_hook::{HookEventKind, HookResult, Registry, func as hook_func};
+use noruma_llm::context::Ctx;
+use noruma_llm::error::LlmError;
+use noruma_llm::types::{ContentBlock, StreamEvent, Usage};
+use noruma_permission::{Decision, PermissionMode};
 use noruma_tool::schema::{map, s};
 use noruma_tool::sys::Sys;
 use noruma_tool::tool::{self as tool, Spec, run_fn, text};
@@ -33,28 +34,31 @@ use serde::Deserialize;
 
 fn tool_turn(id: &str, name: &str, input: &str) -> Vec<StreamEvent> {
     vec![
-        StreamEvent {
-            tool_id: id.into(),
-            tool_name: name.into(),
-            ..StreamEvent::of(se::TOOL_USE_START)
+        StreamEvent::ToolUseStart {
+            index: 0,
+            id: id.into(),
+            name: name.into(),
         },
-        StreamEvent::text(se::TOOL_INPUT_JSON, input),
-        StreamEvent {
-            stop_reason: "tool_use".into(),
-            ..StreamEvent::of(se::MESSAGE_DELTA)
+        StreamEvent::ToolInputJson {
+            index: 0,
+            partial_json: input.into(),
         },
-        StreamEvent::of(se::MESSAGE_STOP),
+        StreamEvent::MessageDelta {
+            stop_reason: Some("tool_use".into()),
+            usage: Usage::default(),
+        },
+        StreamEvent::MessageStop,
     ]
 }
 
 fn text_turn(t: &str) -> Vec<StreamEvent> {
     vec![
-        StreamEvent::text(se::TEXT_DELTA, t),
-        StreamEvent {
-            stop_reason: "end_turn".into(),
-            ..StreamEvent::of(se::MESSAGE_DELTA)
+        StreamEvent::TextDelta(t.into()),
+        StreamEvent::MessageDelta {
+            stop_reason: Some("end_turn".into()),
+            usage: Usage::default(),
         },
-        StreamEvent::of(se::MESSAGE_STOP),
+        StreamEvent::MessageStop,
     ]
 }
 
@@ -63,7 +67,7 @@ fn scripted(turns: Vec<Vec<StreamEvent>>) -> CallModelFn {
     let n = AtomicUsize::new(0);
     Arc::new(move |_ctx, _req| {
         let i = n.fetch_add(1, Ordering::SeqCst).min(turns.len() - 1);
-        let items: Vec<Result<StreamEvent, Error>> = turns[i].iter().cloned().map(Ok).collect();
+        let items: Vec<Result<StreamEvent, LlmError>> = turns[i].iter().cloned().map(Ok).collect();
         futures::stream::iter(items).boxed()
     })
 }
@@ -72,7 +76,7 @@ fn quiet(call_model: CallModelFn) -> Options {
     Options {
         tools: Some(Vec::new()),
         disable_background_tasks: true,
-        permission_mode: mode::BYPASS.to_owned(),
+        permission_mode: PermissionMode::BypassPermissions,
         deps: QueryDeps {
             call_model: Some(call_model),
             ..QueryDeps::default()
@@ -81,32 +85,37 @@ fn quiet(call_model: CallModelFn) -> Options {
     }
 }
 
-async fn drain(s: &mut Session, input: &str) -> Vec<String> {
+async fn drain(s: &mut Session, input: &str) -> Vec<&'static str> {
     let mut kinds = Vec::new();
     let mut events = s.prompt(&Ctx::background(), input).await;
     while let Some(ev) = events.next().await {
-        kinds.push(
-            ev.map(|e| e.kind.to_string())
-                .unwrap_or_else(|e| e.to_string()),
-        );
+        kinds.push(ev.kind());
     }
     kinds
 }
 
-// Trap 17: the session stores the runner as `Arc<dyn HookRunner>`; the real hook registry must
-// still be found as a `hookFirer`, firing SessionStart once per conversation and appending the
-// UserPromptSubmit context.
+fn find_in_chain<'a, T: StdError + 'static>(
+    mut err: &'a (dyn StdError + 'static),
+) -> Option<&'a T> {
+    loop {
+        if let Some(found) = err.downcast_ref::<T>() {
+            return Some(found);
+        }
+        err = err.source()?;
+    }
+}
+
 #[tokio::test]
 async fn hook_registry_fires_through_the_stored_runner() {
-    let fired: Arc<Mutex<Vec<String>>> = Arc::default();
+    let fired: Arc<Mutex<Vec<HookEventKind>>> = Arc::default();
     let mut reg = Registry::new();
-    for t in [hook::SESSION_START, hook::USER_PROMPT_SUBMIT] {
+    for kind in [HookEventKind::SessionStart, HookEventKind::UserPromptSubmit] {
         let fired = Arc::clone(&fired);
         reg.on(
-            t,
-            hook::func(move |_ctx, ev| {
-                fired.lock().unwrap().push(ev.r#type.clone());
-                let additional_context = if ev.r#type == hook::USER_PROMPT_SUBMIT {
+            kind,
+            hook_func(move |_ctx, ev| {
+                fired.lock().unwrap().push(ev.kind);
+                let additional_context = if ev.kind == HookEventKind::UserPromptSubmit {
                     "from hook".to_owned()
                 } else {
                     String::new()
@@ -128,7 +137,11 @@ async fn hook_registry_fires_through_the_stored_runner() {
     drain(&mut s, "p2").await;
     assert_eq!(
         *fired.lock().unwrap(),
-        ["SessionStart", "UserPromptSubmit", "UserPromptSubmit"],
+        [
+            HookEventKind::SessionStart,
+            HookEventKind::UserPromptSubmit,
+            HookEventKind::UserPromptSubmit
+        ],
         "SessionStart fires only while the conversation is empty"
     );
     assert_eq!(
@@ -145,8 +158,6 @@ async fn hook_registry_fires_through_the_stored_runner() {
     );
 }
 
-// Traps 1 and 2: a consumer that stops early keeps only the user message (the state update
-// waits for the result event), and the session takes the next prompt normally.
 #[tokio::test]
 async fn dropped_prompt_stream_keeps_only_the_user_message() {
     let echo = tool::build(Spec {
@@ -156,7 +167,7 @@ async fn dropped_prompt_stream_keeps_only_the_user_message() {
         schema: Some(map([("type", s("object"))])),
         read_only: None,
         concurrent: None,
-        permissions: Some(Arc::new(|_: &Ctx, _: &_, _: &_| allowed())),
+        permissions: Some(Arc::new(|_: &Ctx, _: &_, _: &_| Decision::allow())),
         run: run_fn(|_ctx, _input, _tc| Box::pin(async { Ok(text("echoed")) })),
         raw_input: false,
     });
@@ -171,7 +182,7 @@ async fn dropped_prompt_stream_keeps_only_the_user_message() {
     {
         let mut events = s.prompt(&Ctx::background(), "first").await;
         while let Some(ev) = events.next().await {
-            if ev.unwrap().kind == KIND_TOOL_USE {
+            if matches!(ev, Event::ToolUse(_)) {
                 break;
             }
         }
@@ -179,7 +190,7 @@ async fn dropped_prompt_stream_keeps_only_the_user_message() {
     assert_eq!(s.messages().len(), 1);
     assert_eq!(s.messages()[0].text(), "first");
     let kinds = drain(&mut s, "second").await;
-    assert_eq!(kinds.last().map(String::as_str), Some(KIND_RESULT));
+    assert_eq!(kinds.last().copied(), Some("result"));
     assert!(
         s.messages().len() >= 3,
         "the second run's result replaced the history"
@@ -189,7 +200,6 @@ async fn dropped_prompt_stream_keeps_only_the_user_message() {
 #[derive(Clone, Debug, PartialEq)]
 struct Marker(&'static str);
 
-// Trap 3: a context value the host sets reaches the tools and the model through the session.
 #[tokio::test]
 async fn context_values_reach_tools_and_the_model() {
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -201,12 +211,12 @@ async fn context_values_reach_tools_and_the_model() {
         schema: Some(map([("type", s("object"))])),
         read_only: None,
         concurrent: None,
-        permissions: Some(Arc::new(|_: &Ctx, _: &_, _: &_| allowed())),
+        permissions: Some(Arc::new(|_: &Ctx, _: &_, _: &_| Decision::allow())),
         run: run_fn(move |ctx, _input, _tc| {
             tool_seen
                 .lock()
                 .unwrap()
-                .push(format!("tool:{:?}", ctx.value::<Marker>()));
+                .push(format!("tool:{:?}", ctx.extension::<Marker>()));
             Box::pin(async { Ok(text("ok")) })
         }),
         raw_input: false,
@@ -217,14 +227,14 @@ async fn context_values_reach_tools_and_the_model() {
         model_seen
             .lock()
             .unwrap()
-            .push(format!("model:{:?}", ctx.value::<Marker>()));
+            .push(format!("model:{:?}", ctx.extension::<Marker>()));
         inner(ctx, req)
     });
     let mut s = Session::new(Options {
         tools: Some(vec![probe]),
         ..quiet(call_model)
     });
-    let ctx = Ctx::background().with_value(Marker("host"));
+    let ctx = Ctx::background().with_extension(Marker("host"));
     let mut events = s.prompt(&ctx, "go").await;
     while events.next().await.is_some() {}
     drop(events);
@@ -249,23 +259,18 @@ impl std::fmt::Display for GatewayError {
 
 impl std::error::Error for GatewayError {}
 
-// Trap 4: `errors.As` on Run's error finds the provider's own error type, next to the text
-// streamed before it.
 #[tokio::test]
 async fn run_keeps_the_provider_error_type_and_the_text() {
     let call_model: CallModelFn = Arc::new(|_ctx, _req| {
-        let items: Vec<Result<StreamEvent, Error>> = vec![
-            Ok(StreamEvent::text(se::TEXT_DELTA, "partial")),
-            Err(Box::new(GatewayError(529))),
+        let items: Vec<Result<StreamEvent, LlmError>> = vec![
+            Ok(StreamEvent::TextDelta("partial".into())),
+            Err(LlmError::external(GatewayError(529))),
         ];
         futures::stream::iter(items).boxed()
     });
     let (text, err) = run(&Ctx::background(), quiet(call_model), "go").await;
     let err = err.expect("the model error ends the run");
-    assert_eq!(
-        find_in_chain::<GatewayError>(err.as_ref()).map(|e| e.0),
-        Some(529)
-    );
+    assert_eq!(find_in_chain::<GatewayError>(&err).map(|e| e.0), Some(529));
     assert!(
         text.is_empty() || text == "partial",
         "text is the terminal text: {text:?}"
@@ -298,8 +303,6 @@ struct EnvCase {
     tools: Option<Vec<String>>,
 }
 
-// `NewSession` reads AGENT_CORE_DISABLE_BACKGROUND_TASKS: each value against the Go oracle
-// (`.ref/oracle/agentcore`, the tool names the first request offers).
 #[tokio::test]
 async fn background_task_env_switch() {
     let fixture = include_str!("fixtures/background_env.jsonl");
@@ -320,7 +323,7 @@ async fn background_task_env_switch() {
         };
         let mut s = Session::new_with(opts, &EnvSys(case.env.clone()));
         drain(&mut s, "tools?").await;
-        s.close().unwrap();
+        s.close();
         assert_eq!(
             *names.lock().unwrap(),
             case.tools.unwrap_or_default(),
@@ -368,11 +371,12 @@ async fn fetch(opts: Options, url: &str) -> (bool, String) {
     let mut events = s.prompt(&Ctx::background(), "fetch").await;
     let mut out = (false, String::new());
     while let Some(ev) = events.next().await {
-        let ev = ev.unwrap();
-        if ev.kind == KIND_TOOL_RESULT {
-            let b = ev.tool_result.unwrap();
-            let txt: String = b.content.iter().map(|c| c.text.as_str()).collect();
-            out = (b.is_error, txt);
+        if let Event::ToolResult(ContentBlock::ToolResult {
+            content, is_error, ..
+        }) = ev
+        {
+            let txt: String = content.iter().filter_map(ContentBlock::as_text).collect();
+            out = (is_error, txt);
         }
     }
     out
@@ -387,7 +391,7 @@ impl CloneWith for Options {
         let mut o = self.clone();
         o.tools = Some(Vec::new());
         o.disable_background_tasks = true;
-        o.permission_mode = mode::BYPASS.to_owned();
+        o.permission_mode = PermissionMode::BypassPermissions;
         o.deps = QueryDeps {
             call_model: Some(call_model),
             ..QueryDeps::default()
@@ -445,8 +449,6 @@ async fn web_fetch_options_reach_the_tool() {
     assert_eq!(hits.load(Ordering::SeqCst), before);
 }
 
-// `compaction.ProviderSummarizer(nil, ...)`: a session with Compaction and no Provider crashes
-// once a summary is needed, as Go's nil interface call does.
 #[tokio::test]
 #[should_panic(expected = "nil pointer dereference")]
 async fn compaction_without_a_provider_crashes_like_go() {
@@ -462,7 +464,6 @@ async fn compaction_without_a_provider_crashes_like_go() {
     drain(&mut s, "again").await;
 }
 
-// `Options::debug` adds the Debug tool even when the host passes its own (empty) tool list.
 #[tokio::test]
 async fn debug_options_expose_the_debug_tool() {
     let call_model = scripted(vec![
@@ -476,15 +477,16 @@ async fn debug_options_expose_the_debug_tool() {
     let mut events = s.prompt(&Ctx::background(), "debug").await;
     let mut result = None;
     while let Some(ev) = events.next().await {
-        let ev = ev.unwrap();
-        if ev.kind == KIND_TOOL_RESULT {
-            let b = ev.tool_result.unwrap();
-            let txt: String = b.content.iter().map(|c| c.text.as_str()).collect();
-            result = Some((b.is_error, txt));
+        if let Event::ToolResult(ContentBlock::ToolResult {
+            content, is_error, ..
+        }) = ev
+        {
+            let txt: String = content.iter().filter_map(ContentBlock::as_text).collect();
+            result = Some((is_error, txt));
         }
     }
     drop(events);
-    s.close().unwrap();
+    s.close();
     assert_eq!(result, Some((false, "No debug sessions.".to_owned())));
 }
 
@@ -568,14 +570,18 @@ fn background_sleep(output: Arc<Mutex<String>>, then: CallModelFn) -> CallModelF
         if n.fetch_add(1, Ordering::SeqCst) == 0 {
             return start(ctx, req);
         }
-        let results = req
-            .messages
-            .iter()
-            .flat_map(|m| m.blocks())
-            .flat_map(|b| &b.content);
-        for c in results {
-            if let Some((_, rest)) = c.text.split_once("Output file: ") {
-                *output.lock().unwrap() = rest.lines().next().unwrap_or_default().to_owned();
+        for m in &req.messages {
+            for b in m.blocks() {
+                if let ContentBlock::ToolResult { content, .. } = b {
+                    for c in content {
+                        if let Some(txt) = c.as_text()
+                            && let Some((_, rest)) = txt.split_once("Output file: ")
+                        {
+                            *output.lock().unwrap() =
+                                rest.lines().next().unwrap_or_default().to_owned();
+                        }
+                    }
+                }
             }
         }
         then(ctx, req)
@@ -587,7 +593,7 @@ fn with_tasks(dir: &Path, call_model: CallModelFn) -> Options {
     Options {
         tools: None,
         disable_background_tasks: false,
-        working_dir: dir.to_string_lossy().into_owned(),
+        working_dir: Some(dir.to_path_buf()),
         ..quiet(call_model)
     }
 }
@@ -600,9 +606,6 @@ fn task_dir(output: &Mutex<String>) -> PathBuf {
     dir.to_path_buf()
 }
 
-// Go's `defer s.Close()` in Run: a host that gives up on `run` (a timeout drops its future
-// while the model is still answering, as a cancelled context makes Go's Run return) gets the
-// background task killed and its folder removed.
 #[tokio::test]
 async fn dropped_run_closes_its_session() {
     let scratch = Scratch::new("dropped-run");
@@ -623,12 +626,10 @@ async fn dropped_run_closes_its_session() {
     assert!(gone(&pid), "the background sleep {pid} outlived run");
     assert!(
         !tasks.parent().unwrap().exists(),
-        "Close removes the session's task folder {tasks:?}"
+        "close removes the session's task folder {tasks:?}"
     );
 }
 
-// Go's NewSession has no finalizer: a session the host drops without Close leaves its
-// background tasks running and their folder in place (only `run` closes its own session).
 #[tokio::test]
 async fn dropped_session_keeps_its_background_tasks() {
     let scratch = Scratch::new("dropped-session");
@@ -639,7 +640,7 @@ async fn dropped_session_keeps_its_background_tasks() {
         background_sleep(Arc::clone(&output), done),
     ));
     let kinds = drain(&mut s, "start").await;
-    assert_eq!(kinds.last().map(String::as_str), Some(KIND_RESULT));
+    assert_eq!(kinds.last().copied(), Some("result"));
     drop(s);
     let pid = scratch.pid();
     let tasks = task_dir(&output);
@@ -657,8 +658,6 @@ async fn dropped_session_keeps_its_background_tasks() {
     std::fs::remove_dir_all(tasks.parent().unwrap()).unwrap();
 }
 
-// A leading `/skill:<name> [args]` loads a manual-only skill the model cannot see; an unknown
-// name warns and goes through as plain text.
 #[tokio::test]
 async fn slash_skill_injects_manual_skill() {
     let warnings: Arc<Mutex<Vec<String>>> = Arc::default();

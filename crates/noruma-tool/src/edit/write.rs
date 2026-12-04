@@ -191,9 +191,7 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
     // Phase 1: execute pure deletions first (so replacing a file `f` with `f/child` succeeds).
     for w in files.iter().filter(|w| w.after.is_none()) {
         let clean = sys::clean(&w.path);
-        if let Err(e) =
-            std::fs::remove_file(&w.path).map_err(|e| path_io("remove", &w.path, e))
-        {
+        if let Err(e) = std::fs::remove_file(&w.path).map_err(|e| path_io("remove", &w.path, e)) {
             rollback(&rollback_log, &touched);
             return Err(e);
         }
@@ -214,9 +212,7 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
                 && std::fs::symlink_metadata(d).is_ok()
                 && !sys::stat(d).is_ok_and(|info| info.is_dir)
             {
-                if let Err(e) =
-                    std::fs::remove_file(d).map_err(|e| path_io("remove", d, e))
-                {
+                if let Err(e) = std::fs::remove_file(d).map_err(|e| path_io("remove", d, e)) {
                     rollback(&rollback_log, &touched);
                     return Err(e);
                 }
@@ -244,9 +240,7 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
             {
                 continue;
             }
-            if let Err(e) =
-                std::fs::remove_file(src).map_err(|e| path_io("remove", src, e))
-            {
+            if let Err(e) = std::fs::remove_file(src).map_err(|e| path_io("remove", src, e)) {
                 rollback(&rollback_log, &touched);
                 return Err(e);
             }

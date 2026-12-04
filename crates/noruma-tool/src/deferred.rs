@@ -8,10 +8,8 @@ use std::sync::{Arc, RwLock, Weak};
 
 use noruma_llm::context::Ctx;
 use noruma_llm::types::{RawJson, empty_raw_json};
-use noruma_permission::pipeline::{
-    self as permission, Context as PermissionContext, Decision,
-};
 use noruma_permission::Behavior;
+use noruma_permission::pipeline::{self as permission, Context as PermissionContext, Decision};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -185,7 +183,12 @@ fn search(
     );
     for t in &matches {
         let schema = serde_json::to_string(&t.input_schema()).unwrap_or_default();
-        let _ = writeln!(b, "\n## {}\n{}\nparams schema: {schema}", t.name(), t.description());
+        let _ = writeln!(
+            b,
+            "\n## {}\n{}\nparams schema: {schema}",
+            t.name(),
+            t.description()
+        );
     }
     text(b)
 }

@@ -129,8 +129,10 @@ pub(crate) fn child_system_prompt(tree: &AgentTree, c: &ChildPrompt<'_>) -> Vec<
 mod tests {
     use std::sync::Arc;
 
-    use futures::future::BoxFuture;
-    use noruma_llm::context::Ctx;
+    use noruma_llm::context::{BoxFuture, Ctx};
+    use noruma_permission::PermissionMode;
+
+    use crate::error::{Result, SubagentError};
 
     use super::super::definition::Spawns;
     use super::super::options::{IsolationOptions, SubagentOptions};
@@ -144,8 +146,8 @@ mod tests {
             &'a self,
             _: &'a Ctx,
             _: ChildSpec,
-        ) -> BoxFuture<'a, Result<Box<dyn ChildSession>, String>> {
-            Box::pin(async { Err("refused".to_owned()) })
+        ) -> BoxFuture<'a, Result<Box<dyn ChildSession>>> {
+            Box::pin(async { Err(SubagentError::message("refused")) })
         }
     }
 
@@ -180,7 +182,7 @@ mod tests {
             0,
             "main",
             spawns,
-            Arc::new(|| "default".to_owned()),
+            Arc::new(|| PermissionMode::Default),
             background,
         );
         agent_prompt(&sa, &tree)

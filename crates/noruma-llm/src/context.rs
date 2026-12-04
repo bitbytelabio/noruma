@@ -28,7 +28,8 @@ pub use crate::error::{CtxError, HttpStatusError, LlmError, Result, UrlError};
 
 /// A pinned, boxed pull stream. A terminal error is yielded as the last item; nothing runs until
 /// the consumer polls, and dropping the stream cancels it.
-pub type BoxStream<T, E = LlmError> = futures::stream::BoxStream<'static, std::result::Result<T, E>>;
+pub type BoxStream<T, E = LlmError> =
+    futures::stream::BoxStream<'static, std::result::Result<T, E>>;
 
 // ---------------------------------------------------------------- context
 

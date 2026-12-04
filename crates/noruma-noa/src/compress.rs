@@ -1,41 +1,35 @@
-//! Ports `compress.go`, `archive.go` and `RebuildStateFromLog` (`rebuild.go`): turning a
-//! Compress call into blocks and archives, and replaying the calls from the log.
+//! Compression execution, durable archive rendering, and state replay from message logs.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::error::Error;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use super::boundaries::{
-    BOUNDARY_BLOCK, BOUNDARY_MESSAGE, BoundaryNotFoundError, NOT_FOUND_CONSUMED, NOT_FOUND_INVALID,
-    NOT_FOUND_UNKNOWN, ResolveContext, ResolvedRange, apply_pair_boundary_adjustments, decide_tier,
-    is_terminal_rewrite, nested_active_blocks, range_message_ids, resolve_boundaries, withdraw_in,
+    BoundaryKind, BoundaryNotFoundKind, ResolveContext, ResolvedRange,
+    apply_pair_boundary_adjustments, decide_tier, is_terminal_rewrite, nested_active_blocks,
+    range_message_ids, resolve_boundaries, withdraw_in,
 };
+use super::error::{NoaError, Result};
 use super::panel::panel_block_count;
 use super::parse::parse_compress_args;
 use super::pipeline::{ProcessTurnInput, process_turn};
 use super::recommend::compute_protected_refs;
 use super::refs::{
-    active_blocks, allocate_block_id, block_id_from_summary_id, clone_state,
-    collect_protected_tool_call_ids, covered_set, ensure_maps, find_block, find_block_mut,
-    highest_used_index, index_to_ref, is_message_protected_with_pairing, ref_to_index,
+    active_blocks, block_id_from_summary_id, collect_protected_tool_call_ids, covered_set,
+    ensure_maps, find_block, find_block_mut, highest_used_index, index_to_ref,
+    is_message_protected_with_pairing, ref_to_index,
 };
 use super::tokenize::{count_message_tokens, counter};
 use super::types::{
-    BLOCKED_REF, COMPRESS_TOOL_NAME, CT_REASONING, CT_TOOL_CALL, CT_TOOL_RESULT, CompressionBlock,
-    CompressionState, Config, CoreMessage, MAX_REF_INDEX, MessageRefMap, Tier, TokenCountFn,
-    create_initial_state, nil_if_empty, rune_len, sl,
+    BLOCKED_REF, COMPRESS_TOOL_NAME, CompressionBlock, CompressionState, Config, CoreMessage,
+    MAX_REF_INDEX, MessageRefMap, NoaContentType, Tier, TokenCountFn, de_null_default,
 };
 
-/// The error an [`Archiver`] returns.
-pub type ArchiveError = Box<dyn Error + Send + Sync>;
-
-/// Mirrors `Archiver`: the host's durable storage for a block's originals.
+/// Host-provided durable storage for a block's original content.
 pub trait Archiver {
-    /// Stores `content` atomically; returns the absolute path and the path relative to the
-    /// archive root.
+    /// Stores `content` atomically; returns `(absolute_path, relative_path)`.
     fn write(
         &self,
         tier: Tier,
@@ -43,53 +37,100 @@ pub trait Archiver {
         start_ref: &str,
         end_ref: &str,
         content: &[u8],
-    ) -> Result<(String, String), ArchiveError>;
+    ) -> Result<(String, String)>;
+
     /// Deletes an archive (rollback of a failed batch).
-    fn remove(&self, abs: &str) -> Result<(), ArchiveError>;
+    fn remove(&self, abs: &str) -> Result<()>;
 }
 
-/// Mirrors `ArchiveEntry`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// One entry inside an [`ArchiveRenderInput`] (either a consumed child block or a raw message).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArchiveEntry {
-    #[serde(rename = "Block")]
+    #[serde(alias = "Block")]
     pub block: Option<Box<CompressionBlock>>,
-    #[serde(rename = "Message")]
+    #[serde(alias = "Message")]
     pub message: Option<Box<CoreMessage>>,
-    #[serde(rename = "Ref")]
+    #[serde(alias = "Ref", deserialize_with = "de_null_default")]
     pub r#ref: String,
 }
 
-/// Mirrors `ArchiveRenderInput`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Parameters for [`render_archive`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArchiveRenderInput {
-    #[serde(rename = "BlockID")]
+    #[serde(alias = "BlockID", deserialize_with = "de_null_default")]
     pub block_id: String,
-    #[serde(rename = "Tier")]
+    #[serde(alias = "Tier", deserialize_with = "de_null_default")]
     pub tier: Tier,
-    #[serde(rename = "SessionID")]
+    #[serde(alias = "SessionID", deserialize_with = "de_null_default")]
     pub session_id: String,
-    #[serde(rename = "CreatedAt")]
+    #[serde(alias = "CreatedAt", deserialize_with = "de_null_default")]
     pub created_at: String,
-    #[serde(rename = "StartRef")]
+    #[serde(alias = "StartRef", deserialize_with = "de_null_default")]
     pub start_ref: String,
-    #[serde(rename = "EndRef")]
+    #[serde(alias = "EndRef", deserialize_with = "de_null_default")]
     pub end_ref: String,
-    #[serde(rename = "Topic")]
+    #[serde(alias = "Topic", deserialize_with = "de_null_default")]
     pub topic: String,
-    #[serde(rename = "Summary")]
+    #[serde(alias = "Summary", deserialize_with = "de_null_default")]
     pub summary: String,
-    #[serde(rename = "Entries")]
-    pub entries: Option<Vec<ArchiveEntry>>,
-    #[serde(rename = "OriginalTokens")]
-    pub original_tokens: i64,
+    #[serde(alias = "Entries", deserialize_with = "de_null_default")]
+    pub entries: Vec<ArchiveEntry>,
+    #[serde(alias = "OriginalTokens", deserialize_with = "de_null_default")]
+    pub original_tokens: u64,
 }
 
-/// Renders the markdown of one archive file, content verbatim.
+enum BorrowedArchiveEntry<'a> {
+    Block(&'a CompressionBlock),
+    Message(&'a CoreMessage, &'a str),
+}
+
+struct ArchiveRenderParts<'a> {
+    block_id: &'a str,
+    tier: Tier,
+    session_id: &'a str,
+    created_at: &'a str,
+    start_ref: &'a str,
+    end_ref: &'a str,
+    topic: &'a str,
+    summary: &'a str,
+    entries: &'a [BorrowedArchiveEntry<'a>],
+    original_tokens: u64,
+}
+
+/// Renders the markdown of one archive file with verbatim original content.
+#[must_use]
 pub fn render_archive(input: &ArchiveRenderInput) -> String {
+    let entries: Vec<BorrowedArchiveEntry<'_>> = input
+        .entries
+        .iter()
+        .filter_map(|e| {
+            if let Some(blk) = &e.block {
+                Some(BorrowedArchiveEntry::Block(blk))
+            } else {
+                e.message
+                    .as_deref()
+                    .map(|m| BorrowedArchiveEntry::Message(m, e.r#ref.as_str()))
+            }
+        })
+        .collect();
+    render_archive_parts(&ArchiveRenderParts {
+        block_id: &input.block_id,
+        tier: input.tier,
+        session_id: &input.session_id,
+        created_at: &input.created_at,
+        start_ref: &input.start_ref,
+        end_ref: &input.end_ref,
+        topic: &input.topic,
+        summary: &input.summary,
+        entries: &entries,
+        original_tokens: input.original_tokens,
+    })
+}
+
+fn render_archive_parts(input: &ArchiveRenderParts<'_>) -> String {
     let mut b = String::new();
-    let entries = sl(&input.entries);
     b.push_str("---\n");
     let _ = writeln!(b, "block: {}", input.block_id);
     let _ = writeln!(b, "tier: {}", input.tier);
@@ -100,13 +141,12 @@ pub fn render_archive(input: &ArchiveRenderInput) -> String {
         let _ = writeln!(b, "created: {}", input.created_at);
     }
     let _ = writeln!(b, "range: {}-{}", input.start_ref, input.end_ref);
-    let mut msg_count = 0;
+    let mut msg_count = 0usize;
     let mut consumed = Vec::new();
-    for e in entries {
-        if let Some(blk) = &e.block {
-            consumed.push(blk.block_id.as_str());
-        } else if e.message.is_some() {
-            msg_count += 1;
+    for e in input.entries {
+        match e {
+            BorrowedArchiveEntry::Block(blk) => consumed.push(blk.block_id.as_str()),
+            BorrowedArchiveEntry::Message(_, _) => msg_count += 1,
         }
     }
     if !consumed.is_empty() {
@@ -137,11 +177,10 @@ pub fn render_archive(input: &ArchiveRenderInput) -> String {
     }
     b.push_str("---\n\n");
     let level = if consumed.is_empty() { "##" } else { "###" };
-    for e in entries {
-        if let Some(blk) = &e.block {
-            write_block_entry(&mut b, blk);
-        } else if let Some(m) = &e.message {
-            write_message_entry(&mut b, m, &e.r#ref, level);
+    for e in input.entries {
+        match e {
+            BorrowedArchiveEntry::Block(blk) => write_block_entry(&mut b, blk),
+            BorrowedArchiveEntry::Message(m, r) => write_message_entry(&mut b, m, r, level),
         }
     }
     b
@@ -162,12 +201,16 @@ fn write_block_entry(b: &mut String, blk: &CompressionBlock) {
         b.push_str("\n\n");
     }
     if !blk.archive_rel.is_empty() {
-        let link = if blk.archive_rel.contains('/') {
-            format!("../{}", blk.archive_rel)
+        let prefix = if blk.archive_rel.contains('/') {
+            "../"
         } else {
-            blk.archive_rel.clone()
+            ""
         };
-        let _ = writeln!(b, "> Child archive: [`{}`]({link})", blk.archive_rel);
+        let _ = writeln!(
+            b,
+            "> Child archive: [`{}`]({prefix}{})",
+            blk.archive_rel, blk.archive_rel
+        );
     }
     if !blk.archive_path.is_empty() {
         let _ = writeln!(b, "> Absolute path: `{}`", blk.archive_path);
@@ -177,13 +220,13 @@ fn write_block_entry(b: &mut String, blk: &CompressionBlock) {
 
 fn write_message_entry(b: &mut String, m: &CoreMessage, r: &str, level: &str) {
     let label = if r.is_empty() { "(unaddressed)" } else { r };
-    match m.content_type.as_str() {
-        CT_REASONING => {
+    match m.content_type {
+        NoaContentType::Reasoning => {
             let _ = write!(b, "{level} {label} · {} · thinking\n\n", m.role);
             b.push_str(&m.text);
             b.push_str("\n\n");
         }
-        CT_TOOL_CALL => {
+        NoaContentType::ToolCall => {
             let _ = write!(
                 b,
                 "{level} {label} · {} · tool_use · {}\n\n",
@@ -191,7 +234,7 @@ fn write_message_entry(b: &mut String, m: &CoreMessage, r: &str, level: &str) {
             );
             write_fenced(b, &m.text, "json");
         }
-        CT_TOOL_RESULT => {
+        NoaContentType::ToolResult => {
             let name = if m.tool_name.is_empty() {
                 "tool"
             } else {
@@ -200,7 +243,7 @@ fn write_message_entry(b: &mut String, m: &CoreMessage, r: &str, level: &str) {
             let _ = write!(b, "{level} {label} · tool_result · {name}\n\n");
             write_fenced(b, &m.text, "");
         }
-        _ => {
+        NoaContentType::Text => {
             let _ = write!(b, "{level} {label} · {}\n\n", m.role);
             b.push_str(&m.text);
             b.push_str("\n\n");
@@ -209,7 +252,7 @@ fn write_message_entry(b: &mut String, m: &CoreMessage, r: &str, level: &str) {
 }
 
 fn write_fenced(b: &mut String, body: &str, lang: &str) {
-    let mut fence = "```".to_owned();
+    let mut fence = String::from("```");
     while body.contains(&fence) {
         fence.push('`');
     }
@@ -224,33 +267,35 @@ fn write_fenced(b: &mut String, body: &str, lang: &str) {
     b.push_str("\n\n");
 }
 
-/// Mirrors `ArchiveFileName`.
+/// Formats the markdown filename for an archived compression block.
+#[must_use]
 pub fn archive_file_name(block_id: &str, start_ref: &str, end_ref: &str) -> String {
     format!("{block_id}_{start_ref}-{end_ref}.md")
 }
 
-/// Mirrors `ArchiveTierDir`.
+/// Formats the subdirectory name for a given compression tier (`tier1`, `tier2`, `tier3`).
+#[must_use]
 pub fn archive_tier_dir(t: Tier) -> String {
     format!("tier{t}")
 }
 
-/// Mirrors `CompressRange`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// One requested compression range parsed from a Compress tool call.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CompressRange {
-    #[serde(rename = "StartRef")]
+    #[serde(alias = "StartRef", deserialize_with = "de_null_default")]
     pub start_ref: String,
-    #[serde(rename = "EndRef")]
+    #[serde(alias = "EndRef", deserialize_with = "de_null_default")]
     pub end_ref: String,
-    #[serde(rename = "Summary")]
+    #[serde(alias = "Summary", deserialize_with = "de_null_default")]
     pub summary: String,
-    #[serde(rename = "Topic")]
+    #[serde(alias = "Topic", deserialize_with = "de_null_default")]
     pub topic: String,
-    #[serde(rename = "SummaryMaxChars")]
+    #[serde(alias = "SummaryMaxChars")]
     pub summary_max_chars: Option<i64>,
 }
 
-/// Mirrors `ApplyInput`.
+/// Input to [`apply_compression`].
 #[derive(Clone, Default)]
 pub struct ApplyInput {
     pub ranges: Vec<CompressRange>,
@@ -264,32 +309,33 @@ pub struct ApplyInput {
     pub count_tokens: Option<TokenCountFn>,
 }
 
-/// Mirrors `ApplyResult`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Outcome of [`apply_compression`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApplyResult {
-    #[serde(rename = "State")]
+    #[serde(alias = "State", deserialize_with = "de_null_default")]
     pub state: CompressionState,
-    #[serde(rename = "BlocksCreated")]
-    pub blocks_created: Option<Vec<CompressionBlock>>,
-    #[serde(rename = "TokensCompressed")]
-    pub tokens_compressed: i64,
-    #[serde(rename = "Errors")]
-    pub errors: Option<Vec<String>>,
-    #[serde(rename = "Warnings")]
-    pub warnings: Option<Vec<String>>,
-    #[serde(rename = "SurvivingBlockIDs")]
-    pub surviving_block_ids: Option<Vec<String>>,
+    #[serde(alias = "BlocksCreated", deserialize_with = "de_null_default")]
+    pub blocks_created: Vec<CompressionBlock>,
+    #[serde(alias = "TokensCompressed", deserialize_with = "de_null_default")]
+    pub tokens_compressed: u64,
+    #[serde(alias = "Errors", deserialize_with = "de_null_default")]
+    pub errors: Vec<String>,
+    #[serde(alias = "Warnings", deserialize_with = "de_null_default")]
+    pub warnings: Vec<String>,
+    #[serde(alias = "SurvivingBlockIDs", deserialize_with = "de_null_default")]
+    pub surviving_block_ids: Vec<String>,
 }
 
 struct RangeEntry<'a> {
     req: &'a CompressRange,
-    resolved: Result<ResolvedRange, BoundaryNotFoundError>,
+    resolved: Result<ResolvedRange>,
     skipped: bool,
 }
 
-/// Mirrors `ApplyCompression`: resolve, overlap check, atomic size gate, build in memory,
-/// write every archive, then commit.
+/// Executes a Compress batch atomically: resolve, overlap check, size gate, in-memory block
+/// assembly, durable archive persistence (with rollback on error), and state commit.
+#[must_use]
 pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
     ensure_maps(&mut input.state);
     let mut errors = Vec::new();
@@ -297,32 +343,37 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
     let mut surviving = Vec::new();
     let finish = |state, errors, warnings, surviving| ApplyResult {
         state,
-        errors: nil_if_empty(errors),
-        warnings: nil_if_empty(warnings),
-        surviving_block_ids: nil_if_empty(surviving),
+        errors,
+        warnings,
+        surviving_block_ids: surviving,
         ..ApplyResult::default()
     };
     if input.ranges.is_empty() {
         return finish(input.state, errors, warnings, surviving);
     }
-    let Some(archiver) = input.archiver.clone() else {
+    let Some(archiver) = input.archiver.take() else {
         errors.push("internal: no archiver configured; refusing to compress without a durable copy of the originals".to_owned());
         return finish(input.state, errors, warnings, surviving);
     };
-    let count = input.count_tokens.clone();
 
     // Stage A: resolve.
-    let (mut unknown, mut consumed, mut resolvable) = (0i64, 0i64, 0i64);
+    let (mut unknown, mut consumed, mut resolvable) = (0usize, 0usize, 0usize);
     let mut entries: Vec<RangeEntry<'_>> = Vec::with_capacity(input.ranges.len());
     for r in &input.ranges {
-        let rr = resolve_boundaries(&r.start_ref, &r.end_ref, &input.messages, &input.state);
-        match &rr {
+        let mut rr = resolve_boundaries(&r.start_ref, &r.end_ref, &input.messages, &input.state);
+        match &mut rr {
             Ok(ok) => {
                 resolvable += 1;
-                warnings.extend(sl(&ok.warnings).iter().cloned());
+                warnings.append(&mut ok.warnings);
             }
-            Err(e) if e.kind == NOT_FOUND_UNKNOWN || e.kind == NOT_FOUND_INVALID => unknown += 1,
-            Err(e) if e.kind == NOT_FOUND_CONSUMED => consumed += 1,
+            Err(NoaError::BoundaryNotFound {
+                kind: BoundaryNotFoundKind::Unknown | BoundaryNotFoundKind::Invalid,
+                ..
+            }) => unknown += 1,
+            Err(NoaError::BoundaryNotFound {
+                kind: BoundaryNotFoundKind::Consumed,
+                ..
+            }) => consumed += 1,
             Err(_) => {}
         }
         entries.push(RangeEntry {
@@ -336,15 +387,14 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
     let mut order: Vec<usize> = (0..entries.len())
         .filter(|&i| entries[i].resolved.is_ok())
         .collect();
-    let start_of = |e: &RangeEntry<'_>| e.resolved.as_ref().map(|r| r.start_index).unwrap_or(0);
-    order.sort_by_key(|&i| start_of(&entries[i]));
-    let mut accepted_max = -1i64;
+    order.sort_by_key(|&i| entries[i].resolved.as_ref().map_or(0, |r| r.start_index));
+    let mut accepted_max: Option<usize> = None;
     for i in order {
-        let (si, ei) = match &entries[i].resolved {
-            Ok(r) => (r.start_index, r.end_index),
-            Err(_) => continue,
+        let Ok(r) = &entries[i].resolved else {
+            continue;
         };
-        if si <= accepted_max {
+        let (si, ei) = (r.start_index, r.end_index);
+        if accepted_max.is_some_and(|max| si <= max) {
             entries[i].skipped = true;
             warnings.push(format!(
                 "Skipped range ({}..{}) — overlaps an earlier range in the batch; the earlier range takes precedence. Keep ranges disjoint.",
@@ -352,9 +402,7 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
             ));
             continue;
         }
-        if ei > accepted_max {
-            accepted_max = ei;
-        }
+        accepted_max = Some(accepted_max.map_or(ei, |max| max.max(ei)));
     }
 
     // Stage C: the atomic size gate.
@@ -364,16 +412,13 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
     }
 
     // Stage D: build every block in memory.
-    let mut working = clone_state(&input.state);
-    let pre_existing: HashSet<String> = covered_set(&input.state)
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let mut working = input.state.clone();
+    let pre_existing = covered_set(&input.state);
     let mut built: Vec<(CompressionBlock, String)> = Vec::new();
-    for e in &entries {
-        let resolved = match &e.resolved {
+    for e in entries {
+        let resolved = match e.resolved {
             Err(err) => {
-                errors.push(err.msg.clone());
+                errors.push(err.to_string());
                 continue;
             }
             Ok(_) if e.skipped => continue,
@@ -384,27 +429,28 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
             resolved,
             &mut working,
             &input,
-            count.as_ref(),
+            input.count_tokens.as_ref(),
             &pre_existing,
         );
         warnings.extend(out.warnings);
-        for id in sl(&out.surviving) {
-            if !surviving.contains(id) {
-                surviving.push(id.clone());
+        for id in out.surviving {
+            if !surviving.contains(&id) {
+                surviving.push(id);
             }
         }
         match out.result {
             Ok(b) => built.push(b),
-            Err(msg) => errors.push(msg),
+            Err(err) => errors.push(err.to_string()),
         }
     }
+    drop(pre_existing);
     if built.is_empty() {
         return finish(input.state, errors, warnings, surviving);
     }
 
     // Stage E: persist; any failure rolls the batch back.
-    let mut written: Vec<String> = Vec::new();
-    for (b, content) in &mut built {
+    for idx in 0..built.len() {
+        let (b, content) = &mut built[idx];
         match archiver.write(
             b.tier,
             &b.block_id,
@@ -413,22 +459,21 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
             content.as_bytes(),
         ) {
             Ok((abs, rel)) => {
-                b.archive_path = abs.clone();
+                b.archive_path = abs;
                 b.archive_rel = rel;
-                written.push(abs);
             }
             Err(err) => {
-                for p in &written {
-                    let _ = archiver.remove(p);
+                let failed_id = b.block_id.clone();
+                for (prev, _) in &built[..idx] {
+                    let _ = archiver.remove(&prev.archive_path);
                 }
                 errors.push(format!(
-                    "Failed to archive {}: {err}. No blocks were created — the originals must be on disk before they leave the context.",
-                    b.block_id
+                    "Failed to archive {failed_id}: {err}. No blocks were created — the originals must be on disk before they leave the context."
                 ));
                 return ApplyResult {
                     state: input.state,
-                    errors: nil_if_empty(errors),
-                    warnings: nil_if_empty(warnings),
+                    errors,
+                    warnings,
                     ..ApplyResult::default()
                 };
             }
@@ -437,11 +482,11 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
 
     // Stage F: commit.
     let mut created = Vec::with_capacity(built.len());
-    let mut tokens = 0i64;
+    let mut tokens = 0u64;
     for (b, _) in built {
-        working.blocks.get_or_insert_with(Vec::new).push(b.clone());
-        tokens = tokens.wrapping_add(b.compressed_tokens);
-        for id in b.direct_blocks() {
+        working.blocks.push(b.clone());
+        tokens = tokens.saturating_add(b.compressed_tokens);
+        for id in &b.direct_block_ids {
             if let Some(cb) = find_block_mut(&mut working, id) {
                 cb.active = false;
             }
@@ -451,53 +496,53 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
     working.stats.compression_count = working
         .stats
         .compression_count
-        .wrapping_add(created.len() as i64);
-    working.stats.tokens_compressed = working.stats.tokens_compressed.wrapping_add(tokens);
+        .saturating_add(created.len() as u64);
+    working.stats.tokens_compressed = working.stats.tokens_compressed.saturating_add(tokens);
     working.nudge.last_per_message_nudge_tokens = 0;
     working.nudge.last_nudge_shown_tokens = 0;
-    working.nudge.last_shown_by_tier = BTreeMap::new();
+    working.nudge.last_shown_by_tier.clear();
     ApplyResult {
         state: working,
-        blocks_created: Some(created),
+        blocks_created: created,
         tokens_compressed: tokens,
-        errors: nil_if_empty(errors),
-        warnings: nil_if_empty(warnings),
-        surviving_block_ids: nil_if_empty(surviving),
+        errors,
+        warnings,
+        surviving_block_ids: surviving,
     }
 }
 
-/// Mirrors `checkSizeGate`: `Some(message)` when the batch is rejected.
+/// Returns `Some(message)` when the batch fails the atomic size gate.
 fn check_size_gate(
     entries: &[RangeEntry<'_>],
     input: &ApplyInput,
-    unknown: i64,
-    consumed: i64,
-    resolvable: i64,
+    unknown: usize,
+    consumed: usize,
+    resolvable: usize,
 ) -> Option<String> {
     let min_chars = input.config.compress.min_compress_range;
-    if min_chars <= 0 {
+    if min_chars == 0 {
         return None;
     }
-    let mut total = 0i64;
+    let mut total = 0usize;
     let mut has_block = false;
     for e in entries.iter().filter(|e| !e.skipped) {
         let Ok(r) = &e.resolved else {
             continue;
         };
-        if r.kind == BOUNDARY_BLOCK {
+        if r.kind == BoundaryKind::Block {
             has_block = true;
             continue;
         }
-        for id in sl(&r.message_ids) {
+        for id in &r.message_ids {
             if let Some(m) = find_message(&input.messages, id) {
-                total = total.wrapping_add(rune_len(&m.text));
+                total = total.saturating_add(m.text.chars().count());
             }
         }
     }
     if has_block || total >= min_chars {
         return None;
     }
-    let n_ranges = input.ranges.len() as i64;
+    let n_ranges = input.ranges.len();
     if resolvable == 0 && consumed == 0 && unknown > 0 {
         return Some(format!(
             "None of the {n_ranges} requested range(s) resolved — every ref is unknown to this session. Refs are per-session snapshots, assigned once when a message is first rendered; no compression reassigns them, so an unknown ref cannot have come from an earlier compression here. Use the refs shown in the <noa-ref> tags of the current context. {}",
@@ -520,13 +565,13 @@ fn check_size_gate(
     ))
 }
 
-fn ref_gate_diagnostics(state: &CompressionState, requested: i64, unknown: i64) -> String {
+fn ref_gate_diagnostics(state: &CompressionState, requested: usize, unknown: usize) -> String {
     let highest = highest_used_index(&state.message_refs);
     format!(
         "[diagnostics: session highest ref={}, unknown ranges in request={unknown}/{requested}, session history={} compression(s), {} block(s)]",
         index_to_ref(highest.max(1)),
         state.stats.compression_count,
-        state.blocks().len()
+        state.blocks.len()
     )
 }
 
@@ -543,115 +588,103 @@ pub(crate) fn find_message<'a>(msgs: &'a [CoreMessage], id: &str) -> Option<&'a 
 }
 
 struct Built {
-    result: Result<(CompressionBlock, String), String>,
+    result: Result<(CompressionBlock, String)>,
     warnings: Vec<String>,
-    surviving: Option<Vec<String>>,
+    surviving: Vec<String>,
 }
 
-/// Mirrors `buildBlock`: one resolved range into a block and its archive, in memory.
+/// Turns one resolved range into a compression block and its rendered archive markdown in memory.
 fn build_block(
     req: &CompressRange,
-    r: &ResolvedRange,
+    mut r: ResolvedRange,
     state: &mut CompressionState,
     input: &ApplyInput,
     count: Option<&TokenCountFn>,
-    pre_existing: &HashSet<String>,
+    pre_existing: &HashSet<&str>,
 ) -> Built {
     let msgs = &input.messages;
     let cfg = &input.config;
     let mut warnings = Vec::new();
 
     // (1) Pair widening for message ranges.
-    let (mut start, mut end) = (r.start_index, r.end_index);
-    let mut message_ids = r.message_ids.clone();
-    let mut nested = r.nested_block_ids.clone();
-    if r.kind == BOUNDARY_MESSAGE {
-        let (ns, ne) = apply_pair_boundary_adjustments(start, end, msgs);
-        if ns != start || ne != end {
-            (start, end) = (ns, ne);
-            message_ids = range_message_ids(msgs, start, end);
+    if r.kind == BoundaryKind::Message {
+        let (ns, ne) = apply_pair_boundary_adjustments(r.start_index, r.end_index, msgs);
+        if ns != r.start_index || ne != r.end_index {
+            r.start_index = ns;
+            r.end_index = ne;
+            r.message_ids = range_message_ids(msgs, ns, ne);
             let rc = ResolveContext::new(msgs, state);
-            nested = nested_active_blocks(&rc, start, end);
+            r.nested_block_ids = nested_active_blocks(&rc, ns, ne);
         }
     }
-    let adjusted = ResolvedRange {
-        start_index: start,
-        end_index: end,
-        kind: r.kind.clone(),
-        message_ids: message_ids.clone(),
-        nested_block_ids: nested,
-        warnings: None,
-    };
 
     // (2) The tier.
-    let tier = decide_tier(&adjusted, state, cfg);
-    let surviving = tier.surviving_block_ids.clone();
-    let fail = |warnings, msg: String| Built {
-        result: Err(msg),
-        warnings,
-        surviving: surviving.clone(),
-    };
+    let mut tier = decide_tier(&r, state, cfg);
+    let surviving = std::mem::take(&mut tier.surviving_block_ids);
 
     // (3) Effective coverage.
-    let mut effective: HashSet<String> = sl(&message_ids).iter().cloned().collect();
-    let mut consumed_blocks = Vec::new();
-    for id in sl(&tier.consumed_block_ids) {
+    let mut effective: HashSet<&str> = r.message_ids.iter().map(String::as_str).collect();
+    let mut consumed_blocks: Vec<&CompressionBlock> =
+        Vec::with_capacity(tier.consumed_block_ids.len());
+    for id in &tier.consumed_block_ids {
         if let Some(b) = find_block(state, id) {
-            effective.extend(b.effective().iter().cloned());
-            consumed_blocks.push(b.clone());
+            effective.extend(b.effective_message_ids.iter().map(String::as_str));
+            consumed_blocks.push(b);
         }
     }
-    let mut direct: HashSet<String> = effective
+    let mut direct: HashSet<&str> = effective
         .iter()
+        .copied()
         .filter(|id| !pre_existing.contains(*id))
-        .cloned()
         .collect();
 
     // (4) Hard protection and the other half of protected exchanges.
     let protected_calls = collect_protected_tool_call_ids(msgs, cfg);
-    let hard: Vec<String> = direct
+    let hard: Vec<&str> = direct
         .iter()
+        .copied()
         .filter(|id| {
             find_message(msgs, id)
                 .is_some_and(|m| is_message_protected_with_pairing(m, cfg, &protected_calls))
         })
-        .cloned()
         .collect();
-    for id in &hard {
+    for id in hard {
         direct.remove(id);
         effective.remove(id);
     }
 
     // (5) The soft protected zone.
     let protected_refs = compute_protected_refs(msgs, state, cfg);
-    let mut hit = Vec::new();
-    let soft: Vec<String> = direct
+    let mut hit: Vec<&str> = Vec::new();
+    let soft: Vec<&str> = direct
         .iter()
+        .copied()
         .filter(|id| {
             state
                 .message_refs
                 .by_raw
                 .get(*id)
-                .is_some_and(|r| protected_refs.get(r).copied().unwrap_or(false))
+                .is_some_and(|ref_str| protected_refs.contains(ref_str.as_str()))
         })
-        .cloned()
         .collect();
     for id in soft {
-        hit.push(state.message_refs.by_raw[&id].clone());
-        direct.remove(&id);
-        effective.remove(&id);
+        hit.push(state.message_refs.by_raw[id].as_str());
+        direct.remove(id);
+        effective.remove(id);
     }
     if !hit.is_empty() {
-        hit.sort();
+        hit.sort_unstable();
         if direct.is_empty() && consumed_blocks.is_empty() {
-            return fail(
-                warnings,
-                format!(
-                    "Range is entirely within the protected zone (the last {} messages and/or the most recent user message): {}. Adjust startId/endId to older messages.",
-                    cfg.preserve_recent_messages,
-                    hit.join(", ")
-                ),
+            let msg = format!(
+                "Range is entirely within the protected zone (the last {} messages and/or the most recent user message): {}. Adjust startId/endId to older messages.",
+                cfg.preserve_recent_messages,
+                hit.join(", ")
             );
+            return Built {
+                result: Err(NoaError::invalid_input(msg)),
+                warnings,
+                surviving,
+            };
         }
         warnings.push(format!(
             "Excluded {} protected message(s) {} from compression range (recent/last-user zone).",
@@ -661,12 +694,19 @@ fn build_block(
     }
 
     // (6) Turn integrity.
-    if let Some(withdrawn) = withdraw_in(msgs, &mut direct) {
+    let withdrawn = withdraw_in(msgs, &mut direct);
+    if !withdrawn.is_empty() {
         for id in &withdrawn {
-            effective.remove(id);
+            effective.remove(id.as_str());
         }
         if direct.is_empty() && consumed_blocks.is_empty() {
-            return fail(warnings, "Range would split a turn at the protected-zone boundary: a visible tool-call must keep its reasoning run (strict-echo providers reject a rebuilt request that lost it). Shrink the range to end before the turn starts, or wait until the whole turn ages out of the protected zone.".to_owned());
+            return Built {
+                result: Err(NoaError::invalid_input(
+                    "Range would split a turn at the protected-zone boundary: a visible tool-call must keep its reasoning run (strict-echo providers reject a rebuilt request that lost it). Shrink the range to end before the turn starts, or wait until the whole turn ages out of the protected zone.",
+                )),
+                warnings,
+                surviving,
+            };
         }
         warnings.push(format!(
             "Withdrew {} message(s) to keep turn(s) intact (a visible tool-call would have lost its reasoning run).",
@@ -675,70 +715,92 @@ fn build_block(
     }
 
     // (7) Nothing new.
-    if r.kind != BOUNDARY_BLOCK && direct.is_empty() && !consumed_blocks.is_empty() {
-        return fail(
-            warnings,
-            format!(
-                "Range contains no new content — it is already covered by blocks {}..{}. To consolidate them, pass their block ids as startId/endId instead.",
-                consumed_blocks[0].block_id,
-                consumed_blocks[consumed_blocks.len() - 1].block_id
-            ),
+    if r.kind != BoundaryKind::Block && direct.is_empty() && !consumed_blocks.is_empty() {
+        let msg = format!(
+            "Range contains no new content — it is already covered by blocks {}..{}. To consolidate them, pass their block ids as startId/endId instead.",
+            consumed_blocks[0].block_id,
+            consumed_blocks[consumed_blocks.len() - 1].block_id
         );
+        return Built {
+            result: Err(NoaError::invalid_input(msg)),
+            warnings,
+            surviving,
+        };
     }
 
     // (8) The terminal-tier guard.
-    if is_terminal_rewrite(&tier, direct.len() as i64, cfg) {
+    if is_terminal_rewrite(&tier, direct.len(), cfg) {
         let m = cfg.tiers.max_tier;
-        return fail(
-            warnings,
-            format!(
+        return Built {
+            result: Err(NoaError::invalid_input(format!(
                 "Tier {m} is the terminal layer — re-summarizing T{m} blocks into another T{m} block reclaims nothing. Compress a lower tier, or include new uncompressed messages in the range."
-            ),
-        );
+            ))),
+            warnings,
+            surviving,
+        };
     }
 
     // (9) Summary validation.
-    if let Err(msg) = validate_summary(req, cfg, direct.len(), consumed_blocks.len()) {
-        return fail(warnings, msg);
+    if let Err(err) = validate_summary(req, cfg, direct.len(), consumed_blocks.len()) {
+        return Built {
+            result: Err(err),
+            warnings,
+            surviving,
+        };
     }
 
     // (10) Assemble.
     let count_fn = counter(count);
-    let mut compressed = 0i64;
+    let mut compressed = 0u64;
     for id in &direct {
         if let Some(m) = find_message(msgs, id) {
-            compressed = compressed.wrapping_add(count_message_tokens(m, count));
+            compressed = compressed.saturating_add(count_message_tokens(m, count));
         }
     }
     for b in &consumed_blocks {
-        compressed = compressed.wrapping_add(count_fn(&b.summary));
+        compressed = compressed.saturating_add(count_fn(&b.summary));
     }
     let eff_ids = sorted_by_ref(&effective, &state.message_refs);
     let direct_ids = sorted_by_ref(&direct, &state.message_refs);
-    let (mut start_ref, mut end_ref) = ref_span(&eff_ids, &state.message_refs);
-    if start_ref.is_empty() {
-        (start_ref, end_ref) = (req.start_ref.clone(), req.end_ref.clone());
-    }
-    let block_id = allocate_block_id(state);
-    let content = super::compress::render_archive(&ArchiveRenderInput {
-        block_id: block_id.clone(),
+    let (start_ref, end_ref) = match ref_span(&eff_ids, &state.message_refs) {
+        (lo, hi) if !lo.is_empty() => (lo.to_owned(), hi.to_owned()),
+        _ => (req.start_ref.clone(), req.end_ref.clone()),
+    };
+    let next_id = state.next_block_id.max(1);
+    let block_id = format!("b{next_id}");
+    let entries = archive_entries_borrowed(
+        msgs,
+        r.start_index,
+        r.end_index,
+        &direct,
+        &consumed_blocks,
+        state,
+    );
+    let content = render_archive_parts(&ArchiveRenderParts {
+        block_id: &block_id,
         tier: tier.output_tier,
-        session_id: state.session_id.clone(),
-        created_at: input.created_at.clone(),
-        start_ref: start_ref.clone(),
-        end_ref: end_ref.clone(),
-        topic: req.topic.clone(),
-        summary: req.summary.clone(),
-        entries: archive_entries(msgs, start, end, &direct, &consumed_blocks, state),
+        session_id: &state.session_id,
+        created_at: &input.created_at,
+        start_ref: &start_ref,
+        end_ref: &end_ref,
+        topic: &req.topic,
+        summary: &req.summary,
+        entries: &entries,
         original_tokens: compressed,
     });
+    drop(entries);
+    drop(consumed_blocks);
+    drop(direct);
+    drop(effective);
+    state.next_block_id = next_id.wrapping_add(1);
+
     let blk = CompressionBlock {
         block_id,
         tier: tier.output_tier,
         topic: req.topic.clone(),
         summary: req.summary.clone(),
-        direct_message_ids: Some(direct_ids),
-        effective_message_ids: Some(eff_ids),
+        direct_message_ids: direct_ids,
+        effective_message_ids: eff_ids,
         direct_block_ids: tier.consumed_block_ids,
         compressed_tokens: compressed,
         start_ref,
@@ -755,103 +817,95 @@ fn build_block(
     }
 }
 
-/// Mirrors `validateSummary`.
 fn validate_summary(
     req: &CompressRange,
     cfg: &Config,
     direct: usize,
     consumed: usize,
-) -> Result<(), String> {
+) -> Result<()> {
     let s = req.summary.trim();
     if s.is_empty() {
-        return Err(
-            "Summary is empty — provide a meaningful summary of the compressed range.".to_owned(),
-        );
+        return Err(NoaError::invalid_input(
+            "Summary is empty — provide a meaningful summary of the compressed range.",
+        ));
     }
-    let n = rune_len(s);
+    let n = s.chars().count();
     if n < cfg.compress.min_summary_length {
-        return Err(format!(
+        return Err(NoaError::invalid_input(format!(
             "Summary too short ({n} chars, min {}). A summary this brief cannot stand in for the content it replaces.",
             cfg.compress.min_summary_length
-        ));
+        )));
     }
-    let max_chars = match req.summary_max_chars {
-        Some(m) if m > 0 => m,
-        _ => cfg.compress.max_summary_length,
-    };
+    let max_chars = req
+        .summary_max_chars
+        .and_then(|m| usize::try_from(m).ok())
+        .filter(|&m| m > 0)
+        .unwrap_or(cfg.compress.max_summary_length);
     if n > max_chars {
-        return Err(format!(
+        return Err(NoaError::invalid_input(format!(
             "Summary too long ({n} chars, max {max_chars}). Strip noise — keep critical paths, decisions, errors, and code references. Or pass summaryMaxChars to increase the limit — don't lose critical info just to fit."
-        ));
+        )));
     }
     if direct == 0 && consumed == 0 {
-        return Err("Range contains no compressible messages — all are already covered by active blocks or protected.".to_owned());
+        return Err(NoaError::invalid_input(
+            "Range contains no compressible messages — all are already covered by active blocks or protected.",
+        ));
     }
     Ok(())
 }
 
-/// Mirrors `archiveEntries`: the range in view order.
-fn archive_entries(
-    msgs: &[CoreMessage],
-    start: i64,
-    end: i64,
-    direct: &HashSet<String>,
-    consumed: &[CompressionBlock],
-    state: &CompressionState,
-) -> Option<Vec<ArchiveEntry>> {
-    let by_id: HashMap<&str, &CompressionBlock> =
-        consumed.iter().map(|b| (b.block_id.as_str(), b)).collect();
+fn archive_entries_borrowed<'a>(
+    msgs: &'a [CoreMessage],
+    start: usize,
+    end: usize,
+    direct: &HashSet<&str>,
+    consumed: &[&'a CompressionBlock],
+    state: &'a CompressionState,
+) -> Vec<BorrowedArchiveEntry<'a>> {
+    let by_id: HashMap<&str, &'a CompressionBlock> =
+        consumed.iter().map(|&b| (b.block_id.as_str(), b)).collect();
+    let end = end.min(msgs.len().saturating_sub(1));
+    if start > end || msgs.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    let mut i = start;
-    while i <= end && i < msgs.len() as i64 {
-        let m = &msgs[i as usize];
-        i += 1;
+    for m in &msgs[start..=end] {
         if let Some(bid) = block_id_from_summary_id(&m.id) {
-            if let Some(b) = by_id.get(bid) {
-                out.push(ArchiveEntry {
-                    block: Some(Box::new((*b).clone())),
-                    ..ArchiveEntry::default()
-                });
+            if let Some(&b) = by_id.get(bid) {
+                out.push(BorrowedArchiveEntry::Block(b));
             }
             continue;
         }
-        if !direct.contains(&m.id) {
+        if !direct.contains(m.id.as_str()) {
             continue;
         }
-        out.push(ArchiveEntry {
-            message: Some(Box::new(m.clone())),
-            r#ref: state
-                .message_refs
-                .by_raw
-                .get(&m.id)
-                .cloned()
-                .unwrap_or_default(),
-            ..ArchiveEntry::default()
-        });
+        let r = state
+            .message_refs
+            .by_raw
+            .get(&m.id)
+            .map_or("", String::as_str);
+        out.push(BorrowedArchiveEntry::Message(m, r));
     }
-    nil_if_empty(out)
-}
-
-/// Mirrors `sortedByRef`. Go starts from a map's random order, so ids of equal rank (no ref)
-/// would come out in any order; the port puts them in id order (ADR-024).
-fn sorted_by_ref(set: &HashSet<String>, refs: &MessageRefMap) -> Vec<String> {
-    let mut out: Vec<String> = set.iter().cloned().collect();
-    out.sort();
-    out.sort_by_key(|id| ref_index_of(id, refs));
     out
 }
 
-fn ref_index_of(id: &str, refs: &MessageRefMap) -> i64 {
+fn sorted_by_ref(set: &HashSet<&str>, refs: &MessageRefMap) -> Vec<String> {
+    let mut out: Vec<&str> = set.iter().copied().collect();
+    out.sort_unstable();
+    out.sort_by_key(|id| ref_index_of(id, refs));
+    out.into_iter().map(str::to_owned).collect()
+}
+
+fn ref_index_of(id: &str, refs: &MessageRefMap) -> usize {
     match refs.by_raw.get(id) {
         Some(r) if r != BLOCKED_REF => ref_to_index(r).unwrap_or(MAX_REF_INDEX + 1),
         _ => MAX_REF_INDEX + 1,
     }
 }
 
-/// Mirrors `refSpan`: the block's actual coverage.
-fn ref_span(ids: &[String], refs: &MessageRefMap) -> (String, String) {
-    let (mut lo, mut hi) = (String::new(), String::new());
-    let (mut lo_n, mut hi_n) = (MAX_REF_INDEX + 1, -1);
+fn ref_span<'a>(ids: &[String], refs: &'a MessageRefMap) -> (&'a str, &'a str) {
+    let (mut lo, mut hi) = ("", "");
+    let (mut lo_n, mut hi_n) = (usize::MAX, 0usize);
     for id in ids {
         let Some(r) = refs.by_raw.get(id).filter(|r| *r != BLOCKED_REF) else {
             continue;
@@ -860,16 +914,16 @@ fn ref_span(ids: &[String], refs: &MessageRefMap) -> (String, String) {
             continue;
         };
         if n < lo_n {
-            (lo_n, lo) = (n, r.clone());
+            (lo_n, lo) = (n, r.as_str());
         }
-        if n > hi_n {
-            (hi_n, hi) = (n, r.clone());
+        if n >= hi_n {
+            (hi_n, hi) = (n, r.as_str());
         }
     }
     (lo, hi)
 }
 
-/// Mirrors `RebuildInput`.
+/// Input to [`rebuild_state_from_log`].
 #[derive(Clone, Default)]
 pub struct RebuildInput {
     pub messages: Vec<CoreMessage>,
@@ -882,38 +936,39 @@ pub struct RebuildInput {
     pub now: i64,
 }
 
-/// Mirrors `RebuildResult`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+/// Output of [`rebuild_state_from_log`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RebuildResult {
-    #[serde(rename = "State")]
+    #[serde(alias = "State", deserialize_with = "de_null_default")]
     pub state: CompressionState,
-    #[serde(rename = "Replayed")]
-    pub replayed: i64,
-    #[serde(rename = "Skipped")]
-    pub skipped: i64,
-    #[serde(rename = "Warnings")]
-    pub warnings: Option<Vec<String>>,
+    #[serde(alias = "Replayed", deserialize_with = "de_null_default")]
+    pub replayed: usize,
+    #[serde(alias = "Skipped", deserialize_with = "de_null_default")]
+    pub skipped: usize,
+    #[serde(alias = "Warnings", deserialize_with = "de_null_default")]
+    pub warnings: Vec<String>,
 }
 
-/// Mirrors `RebuildStateFromLog`: replays each successful Compress call against the view as it
-/// was at that point.
+/// Replays each successful Compress tool call in `input.messages` against the view at that point.
+#[must_use]
 pub fn rebuild_state_from_log(input: &RebuildInput) -> RebuildResult {
-    let mut state = create_initial_state(&input.session_id, &input.archive_root);
-    let (mut replayed, mut skipped) = (0, 0);
+    let mut state = CompressionState::new(&input.session_id, &input.archive_root);
+    let (mut replayed, mut skipped) = (0usize, 0usize);
     let mut warnings = Vec::new();
-    let is_compress = |m: &CoreMessage, ct: &str| {
+    let is_compress = |m: &CoreMessage, ct: NoaContentType| {
         m.content_type == ct && m.tool_name == COMPRESS_TOOL_NAME && !m.tool_call_id.is_empty()
     };
     let mut succeeded: HashMap<&str, bool> = HashMap::new();
     for m in input
         .messages
         .iter()
-        .filter(|m| is_compress(m, CT_TOOL_RESULT))
+        .filter(|m| is_compress(m, NoaContentType::ToolResult))
     {
         succeeded.insert(&m.tool_call_id, panel_block_count(&m.text) > 0);
     }
     for (i, m) in input.messages.iter().enumerate() {
-        if !is_compress(m, CT_TOOL_CALL) {
+        if !is_compress(m, NoaContentType::ToolCall) {
             continue;
         }
         if !succeeded
@@ -925,8 +980,7 @@ pub fn rebuild_state_from_log(input: &RebuildInput) -> RebuildResult {
             continue;
         }
         let parsed = parse_compress_args(&m.text);
-        let ranges = parsed.ranges.unwrap_or_default();
-        if ranges.is_empty() {
+        if parsed.ranges.is_empty() {
             skipped += 1;
             continue;
         }
@@ -938,8 +992,8 @@ pub fn rebuild_state_from_log(input: &RebuildInput) -> RebuildResult {
             count_tokens: input.count_tokens.clone(),
         });
         let applied = apply_compression(ApplyInput {
-            ranges,
-            messages: turn.messages.unwrap_or_default(),
+            ranges: parsed.ranges,
+            messages: turn.messages,
             state: turn.state,
             config: input.config.clone(),
             call_id: m.tool_call_id.clone(),
@@ -948,9 +1002,9 @@ pub fn rebuild_state_from_log(input: &RebuildInput) -> RebuildResult {
             now: input.now,
             count_tokens: input.count_tokens.clone(),
         });
-        if applied.errors.is_some() || applied.blocks_created.is_none() {
+        if !applied.errors.is_empty() || applied.blocks_created.is_empty() {
             skipped += 1;
-            warnings.extend(applied.errors.unwrap_or_default());
+            warnings.extend(applied.errors);
             continue;
         }
         state = applied.state;
@@ -960,21 +1014,23 @@ pub fn rebuild_state_from_log(input: &RebuildInput) -> RebuildResult {
         state,
         replayed,
         skipped,
-        warnings: nil_if_empty(warnings),
+        warnings,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::prune::render_summary_message;
     use crate::test_support::{
         MemArchiver, asst, block, call, m, reasoning, refs_for, result, user,
     };
-    use crate::types::{CT_TEXT, ROLE_USER, default_config};
+    use crate::types::NoaRole;
 
     fn cfg() -> Config {
-        let mut c = default_config(200_000);
+        let mut c = Config::new(200_000);
         c.preserve_recent_messages = 0;
         c.preserve_recent_tokens = 0;
         c
@@ -992,7 +1048,7 @@ mod tests {
             token_count: 0,
             count_tokens: None,
         });
-        (t.messages.unwrap_or_default(), t.state)
+        (t.messages, t.state)
     }
 
     fn summary() -> String {
@@ -1029,10 +1085,7 @@ mod tests {
     }
 
     fn first_error(r: &ApplyResult) -> &str {
-        r.errors
-            .as_deref()
-            .and_then(<[String]>::first)
-            .map_or("", String::as_str)
+        r.errors.first().map_or("", String::as_str)
     }
 
     fn bulk(n: usize, chars: usize) -> Vec<CoreMessage> {
@@ -1047,14 +1100,14 @@ mod tests {
             archive_file_name("b1", "m00001", "m00009"),
             "b1_m00001-m00009.md"
         );
-        assert_eq!(archive_tier_dir(2), "tier2");
+        assert_eq!(archive_tier_dir(Tier::T2), "tier2");
     }
 
     #[test]
     fn render_archive_front_matter() {
         let base = ArchiveRenderInput {
             block_id: "b3".into(),
-            tier: 2,
+            tier: Tier::T2,
             start_ref: "m00001".into(),
             end_ref: "m00009".into(),
             summary: "line1\nline2".into(),
@@ -1084,10 +1137,10 @@ mod tests {
             archive_path: "/abs".into(),
             start_ref: "m00001".into(),
             end_ref: "m00002".into(),
-            ..block(id, 1, false, &[])
+            ..block(id, Tier::T1, false, &[])
         };
         let with_blocks = ArchiveRenderInput {
-            entries: Some(vec![
+            entries: vec![
                 ArchiveEntry {
                     block: Some(Box::new(child("tier1/b1.md", "b1"))),
                     ..ArchiveEntry::default()
@@ -1101,7 +1154,7 @@ mod tests {
                     r#ref: "m00003".into(),
                     ..ArchiveEntry::default()
                 },
-            ]),
+            ],
             ..base
         };
         let out = render_archive(&with_blocks);
@@ -1122,12 +1175,12 @@ mod tests {
             ..ArchiveEntry::default()
         };
         let out = render_archive(&ArchiveRenderInput {
-            entries: Some(vec![
+            entries: vec![
                 entry(user("u", "hi"), ""),
                 entry(reasoning("r"), "m00001"),
                 entry(call("c", "X", "Bash", "{\"cmd\":\"ls\"}"), "m00002"),
                 entry(result("t", "X", "", "out\n"), "m00003"),
-            ]),
+            ],
             ..ArchiveRenderInput::default()
         });
         assert!(out.contains("## (unaddressed) · user\n\nhi\n\n"));
@@ -1150,18 +1203,22 @@ mod tests {
 
     #[test]
     fn validate_summary_rules() {
-        let c = default_config(200_000);
+        let c = Config::new(200_000);
         let req = |s: &str, max: Option<i64>| CompressRange {
             summary: s.into(),
             summary_max_chars: max,
             ..CompressRange::default()
         };
+        let err = validate_summary(&req("  ", None), &c, 1, 0).unwrap_err();
+        assert_matches!(err, NoaError::InvalidInput(_));
         assert_eq!(
-            validate_summary(&req("  ", None), &c, 1, 0).unwrap_err(),
+            err.to_string(),
             "Summary is empty — provide a meaningful summary of the compressed range."
         );
         assert_eq!(
-            validate_summary(&req(&"s".repeat(49), None), &c, 1, 0).unwrap_err(),
+            validate_summary(&req(&"s".repeat(49), None), &c, 1, 0)
+                .unwrap_err()
+                .to_string(),
             "Summary too short (49 chars, min 50). A summary this brief cannot stand in for the content it replaces."
         );
         assert!(validate_summary(&req(&"s".repeat(50), None), &c, 1, 0).is_ok());
@@ -1169,11 +1226,13 @@ mod tests {
         assert!(
             validate_summary(&req(&"s".repeat(20_001), None), &c, 1, 0)
                 .unwrap_err()
+                .to_string()
                 .starts_with("Summary too long (20001 chars, max 20000). ")
         );
         assert!(
             validate_summary(&req(&"s".repeat(101), Some(100)), &c, 1, 0)
                 .unwrap_err()
+                .to_string()
                 .starts_with("Summary too long (101 chars, max 100). ")
         );
         for fallback in [Some(0), Some(-5)] {
@@ -1181,7 +1240,9 @@ mod tests {
             assert!(validate_summary(&req(&"s".repeat(20_001), fallback), &c, 1, 0).is_err());
         }
         assert_eq!(
-            validate_summary(&req(&"s".repeat(50), None), &c, 0, 0).unwrap_err(),
+            validate_summary(&req(&"s".repeat(50), None), &c, 0, 0)
+                .unwrap_err()
+                .to_string(),
             "Range contains no compressible messages — all are already covered by active blocks or protected."
         );
         assert!(validate_summary(&req(&"s".repeat(50), None), &c, 0, 1).is_ok());
@@ -1193,20 +1254,11 @@ mod tests {
         refs.by_raw.insert("b".into(), "m00002".into());
         refs.by_raw.insert("a".into(), "m00005".into());
         refs.by_raw.insert("p".into(), BLOCKED_REF.into());
-        let set: HashSet<String> = ["x", "b", "a", "p", "c"]
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
+        let set: HashSet<&str> = ["x", "b", "a", "p", "c"].into_iter().collect();
         let sorted = sorted_by_ref(&set, &refs);
         assert_eq!(sorted, ["b", "a", "c", "p", "x"]);
-        assert_eq!(
-            ref_span(&sorted, &refs),
-            ("m00002".to_owned(), "m00005".to_owned())
-        );
-        assert_eq!(
-            ref_span(&["p".to_owned()], &refs),
-            (String::new(), String::new())
-        );
+        assert_eq!(ref_span(&sorted, &refs), ("m00002", "m00005"));
+        assert_eq!(ref_span(&["p".to_owned()], &refs), ("", ""));
     }
 
     #[test]
@@ -1214,7 +1266,8 @@ mod tests {
         let (msgs, st) = view(&bulk(2, 10), CompressionState::default(), &cfg());
         let r = apply(vec![], msgs.clone(), st.clone(), cfg(), &Arc::default());
         assert_eq!(r.state, st);
-        assert_eq!((r.blocks_created, r.errors), (None, None));
+        assert!(r.blocks_created.is_empty());
+        assert!(r.errors.is_empty());
 
         let r = apply_compression(ApplyInput {
             ranges: vec![rng("m00001", "m00002")],
@@ -1253,11 +1306,8 @@ mod tests {
             no_gate,
             &Arc::default(),
         );
-        assert_eq!(
-            r.errors,
-            Some(vec!["m00099 does not exist in this session".to_owned()])
-        );
-        assert_eq!(r.blocks_created, None);
+        assert_eq!(r.errors, vec!["m00099 does not exist in this session"]);
+        assert!(r.blocks_created.is_empty());
     }
 
     #[test]
@@ -1289,7 +1339,7 @@ mod tests {
         let (msgs, st) = view(&orig, CompressionState::default(), &no_gate);
         let arch = Arc::new(MemArchiver::default());
         let first = apply(vec![rng("m00002", "m00003")], msgs, st, no_gate, &arch);
-        assert_eq!(first.errors, None);
+        assert!(first.errors.is_empty());
 
         let (msgs, st) = view(&orig, first.state, &cfg());
         let r = apply(vec![rng("m00002", "m00002")], msgs, st, cfg(), &arch);
@@ -1309,19 +1359,18 @@ mod tests {
         let (msgs, mut st) = view(&orig, CompressionState::default(), &cfg());
         st.nudge.last_per_message_nudge_tokens = 9;
         st.nudge.last_nudge_shown_tokens = 9;
-        st.nudge.last_shown_by_tier.insert(2, 9);
+        st.nudge.last_shown_by_tier.insert(Tier::T2, 9);
         let arch = Arc::new(MemArchiver::default());
         let r = apply(vec![rng("m00002", "m00003")], msgs, st, cfg(), &arch);
-        assert_eq!(r.errors, None);
-        let created = r.blocks_created.unwrap();
-        assert_eq!(created.len(), 1);
-        let b = &created[0];
-        assert_eq!((b.block_id.as_str(), b.tier), ("b1", 1));
+        assert!(r.errors.is_empty());
+        assert_eq!(r.blocks_created.len(), 1);
+        let b = &r.blocks_created[0];
+        assert_eq!((b.block_id.as_str(), b.tier), ("b1", Tier::T1));
         assert_eq!(
             (b.start_ref.as_str(), b.end_ref.as_str()),
             ("m00002", "m00003")
         );
-        let want_ids = Some(vec!["a1".to_owned(), "a2".to_owned()]);
+        let want_ids = vec!["a1".to_owned(), "a2".to_owned()];
         assert_eq!(b.direct_message_ids, want_ids);
         assert_eq!(b.effective_message_ids, want_ids);
         assert_eq!(b.compressed_tokens, 1500);
@@ -1340,14 +1389,14 @@ mod tests {
         assert_eq!(s.nudge.last_per_message_nudge_tokens, 0);
         assert_eq!(s.nudge.last_nudge_shown_tokens, 0);
         assert!(s.nudge.last_shown_by_tier.is_empty());
-        assert_eq!(s.blocks(), &created[..]);
+        assert_eq!(s.blocks, r.blocks_created);
 
         let writes = arch.writes.lock().unwrap();
         assert_eq!(writes.len(), 1);
         let (tier, id, start, end, content) = &writes[0];
         assert_eq!(
             (*tier, id.as_str(), start.as_str(), end.as_str()),
-            (1, "b1", "m00002", "m00003")
+            (Tier::T1, "b1", "m00002", "m00003")
         );
         assert!(String::from_utf8_lossy(content).contains("# Archive b1 · Tier 1 · m00002–m00003"));
     }
@@ -1364,15 +1413,19 @@ mod tests {
             c,
             &Arc::default(),
         );
-        let created = r.blocks_created.unwrap();
-        assert_eq!(created.len(), 1);
+        assert_eq!(r.blocks_created.len(), 1);
         assert_eq!(
-            (created[0].start_ref.as_str(), created[0].end_ref.as_str()),
+            (
+                r.blocks_created[0].start_ref.as_str(),
+                r.blocks_created[0].end_ref.as_str()
+            ),
             ("m00001", "m00004")
         );
         assert_eq!(
             r.warnings,
-            Some(vec!["Skipped range (m00003..m00006) — overlaps an earlier range in the batch; the earlier range takes precedence. Keep ranges disjoint.".to_owned()])
+            vec![
+                "Skipped range (m00003..m00006) — overlaps an earlier range in the batch; the earlier range takes precedence. Keep ranges disjoint."
+            ]
         );
     }
 
@@ -1393,7 +1446,7 @@ mod tests {
             &arch,
         );
         assert_eq!(*arch.removed.lock().unwrap(), ["/mem/b1_m00001-m00002.md"]);
-        assert_eq!(r.blocks_created, None);
+        assert!(r.blocks_created.is_empty());
         assert_eq!(r.state, st);
         let e = first_error(&r);
         assert!(e.starts_with("Failed to archive b2: "), "{e}");
@@ -1423,13 +1476,12 @@ mod tests {
         let r = apply(vec![rng("m00003", "m00006")], msgs, st, c, &Arc::default());
         assert_eq!(
             r.warnings,
-            Some(vec!["Excluded 2 protected message(s) m00005, m00006 from compression range (recent/last-user zone).".to_owned()])
+            vec![
+                "Excluded 2 protected message(s) m00005, m00006 from compression range (recent/last-user zone)."
+            ]
         );
-        let b = &r.blocks_created.unwrap()[0];
-        assert_eq!(
-            b.direct_message_ids,
-            Some(vec!["a3".to_owned(), "a4".to_owned()])
-        );
+        let b = &r.blocks_created[0];
+        assert_eq!(b.direct_message_ids, vec!["a3", "a4"]);
         assert_eq!(
             (b.start_ref.as_str(), b.end_ref.as_str()),
             ("m00003", "m00004")
@@ -1449,11 +1501,8 @@ mod tests {
         let (msgs, st) = view(&orig, CompressionState::default(), &c);
         assert_eq!(st.message_refs.by_raw["cc"], BLOCKED_REF);
         let r = apply(vec![rng("m00001", "m00003")], msgs, st, c, &Arc::default());
-        let b = &r.blocks_created.unwrap()[0];
-        assert_eq!(
-            b.direct_message_ids,
-            Some(vec!["a1".to_owned(), "a2".to_owned()])
-        );
+        let b = &r.blocks_created[0];
+        assert_eq!(b.direct_message_ids, vec!["a1", "a2"]);
     }
 
     #[test]
@@ -1472,25 +1521,22 @@ mod tests {
             no_gate,
             &arch,
         );
-        assert_eq!(first.blocks_created.as_ref().map(Vec::len), Some(2));
+        assert_eq!(first.blocks_created.len(), 2);
 
         let (msgs, st) = view(&orig, first.state, &cfg());
         let r = apply(vec![rng("b1", "b2")], msgs, st, cfg(), &arch);
-        assert_eq!(r.errors, None);
-        let b = &r.blocks_created.unwrap()[0];
-        assert_eq!((b.block_id.as_str(), b.tier), ("b3", 2));
-        assert_eq!(
-            b.direct_block_ids,
-            Some(vec!["b1".to_owned(), "b2".to_owned()])
-        );
+        assert!(r.errors.is_empty());
+        let b = &r.blocks_created[0];
+        assert_eq!((b.block_id.as_str(), b.tier), ("b3", Tier::T2));
+        assert_eq!(b.direct_block_ids, vec!["b1", "b2"]);
         assert_eq!(
             b.compressed_tokens,
             2 * crate::tokenize::default_count_tokens(&summary())
         );
-        assert_eq!(b.effective_message_ids.as_ref().map(Vec::len), Some(4));
+        assert_eq!(b.effective_message_ids.len(), 4);
         let active: Vec<(&str, bool)> = r
             .state
-            .blocks()
+            .blocks
             .iter()
             .map(|b| (b.block_id.as_str(), b.active))
             .collect();
@@ -1501,10 +1547,10 @@ mod tests {
     fn terminal_guard() {
         let t3 = CompressionBlock {
             summary: summary(),
-            ..block("b1", 3, true, &["a1"])
+            ..block("b1", Tier::T3, true, &["a1"])
         };
         let mut st = refs_for(&[user("u", "q"), asst("a1", "x"), asst("a2", "y")]);
-        st.blocks = Some(vec![t3.clone()]);
+        st.blocks = vec![t3.clone()];
         let msgs = vec![user("u", "q"), render_summary_message(&t3), asst("a2", "y")];
         let r = apply(vec![rng("b1", "b1")], msgs, st, cfg(), &Arc::default());
         assert_eq!(
@@ -1523,7 +1569,7 @@ mod tests {
         if let Some(t) = result_text {
             msgs.push(result("res", "c1", COMPRESS_TOOL_NAME, t));
         }
-        msgs.push(m("after", ROLE_USER, CT_TEXT, "next"));
+        msgs.push(m("after", NoaRole::User, NoaContentType::Text, "next"));
         msgs
     }
 
@@ -1551,10 +1597,10 @@ mod tests {
 
         let r = rebuild(log(&args, Some(ok)));
         assert_eq!((r.replayed, r.skipped), (1, 0));
-        assert_eq!(r.state.blocks().len(), 1);
-        assert_eq!(r.state.blocks()[0].compress_call_id, "c1");
+        assert_eq!(r.state.blocks.len(), 1);
+        assert_eq!(r.state.blocks[0].compress_call_id, "c1");
         assert_eq!(r.state.session_id, "s");
-        assert_eq!(r.warnings, None);
+        assert!(r.warnings.is_empty());
 
         let r = rebuild(log(&args, None));
         assert_eq!((r.replayed, r.skipped), (0, 1));
@@ -1569,10 +1615,37 @@ mod tests {
         .to_string();
         let r = rebuild(log(&bad, Some(ok)));
         assert_eq!((r.replayed, r.skipped), (0, 1));
+        assert_eq!(r.warnings, vec!["m00099 does not exist in this session"]);
+        assert!(r.state.blocks.is_empty());
+    }
+
+    #[test]
+    fn compress_structs_serde_snake_and_legacy() {
+        let entry = ArchiveEntry {
+            block: None,
+            message: Some(Box::new(user("u1", "hello"))),
+            r#ref: "m00001".into(),
+        };
+        let snake = serde_json::to_string(&entry).unwrap();
+        assert!(snake.contains("\"ref\":\"m00001\""), "{snake}");
+        assert_eq!(serde_json::from_str::<ArchiveEntry>(&snake).unwrap(), entry);
+
+        let legacy_entry = r#"{"Block":null,"Message":{"ID":"u1","Role":"user","ContentType":"text","Text":"hello"},"Ref":"m00001"}"#;
         assert_eq!(
-            r.warnings,
-            Some(vec!["m00099 does not exist in this session".to_owned()])
+            serde_json::from_str::<ArchiveEntry>(legacy_entry).unwrap(),
+            entry
         );
-        assert!(r.state.blocks().is_empty());
+
+        let legacy_apply = r#"{"State":null,"BlocksCreated":null,"TokensCompressed":42,"Errors":["oops"],"Warnings":null,"SurvivingBlockIDs":["b2"]}"#;
+        let ar: ApplyResult = serde_json::from_str(legacy_apply).unwrap();
+        assert_eq!(ar.tokens_compressed, 42);
+        assert_eq!(ar.errors, vec!["oops"]);
+        assert!(ar.warnings.is_empty());
+        assert_eq!(ar.surviving_block_ids, vec!["b2"]);
+
+        let legacy_rebuild = r#"{"State":null,"Replayed":2,"Skipped":1,"Warnings":null}"#;
+        let rr: RebuildResult = serde_json::from_str(legacy_rebuild).unwrap();
+        assert_eq!((rr.replayed, rr.skipped), (2, 1));
+        assert!(rr.warnings.is_empty());
     }
 }

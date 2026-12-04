@@ -73,7 +73,8 @@ fn resolve(
     resolver: &BlockResolver,
     options: ResolveBlockEditsOptions<'_>,
 ) -> HlResult<Vec<Edit>> {
-    resolve_block_edits(edits, text, PATH, Some(resolver), options).map(std::borrow::Cow::into_owned)
+    resolve_block_edits(edits, text, PATH, Some(resolver), options)
+        .map(std::borrow::Cow::into_owned)
 }
 
 // ── clipboard parsing ──

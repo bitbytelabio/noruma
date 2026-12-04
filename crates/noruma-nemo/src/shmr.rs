@@ -4,6 +4,7 @@
 //! [`Embedder`], falling back deterministically to [`HashedBowEmbedder`] (matching OMP v15.11.4).
 
 use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use noruma_llm::context::Ctx;
@@ -16,10 +17,10 @@ const CLUSTER_SIMILARITY_THRESHOLD: f64 = 0.45;
 
 /// Resolves embeddings for candidate items: reuses precomputed vectors when present, batch-embeds
 /// remaining texts via `embedder`, and falls back deterministically to `HashedBowEmbedder`.
-pub async fn resolve_vectors(
+pub async fn resolve_vectors<S: BuildHasher + Sync>(
     ctx: &Ctx,
     embedder: Option<&Arc<dyn Embedder>>,
-    precomputed: &HashMap<String, Vec<f32>>,
+    precomputed: &HashMap<String, Vec<f32>, S>,
     items: &[(String, String)],
 ) -> Vec<Vec<f32>> {
     let mut out: Vec<Option<Vec<f32>>> = vec![None; items.len()];
@@ -67,10 +68,10 @@ pub async fn resolve_vectors(
 }
 
 /// Clusters working-memory rows greedily by cosine similarity against cluster centroids.
-pub async fn cluster_working_memories(
+pub async fn cluster_working_memories<S: BuildHasher + Sync>(
     ctx: &Ctx,
     embedder: Option<&Arc<dyn Embedder>>,
-    precomputed: &HashMap<String, Vec<f32>>,
+    precomputed: &HashMap<String, Vec<f32>, S>,
     rows: &[WorkingMemoryRow],
 ) -> Vec<Vec<usize>> {
     if rows.is_empty() {

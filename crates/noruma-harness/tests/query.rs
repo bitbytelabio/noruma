@@ -11,8 +11,8 @@ use noruma_harness::{Compactor, Event, QueryDeps, QueryInput, Terminal, Terminal
 use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::error::LlmError;
 use noruma_llm::types::{ContentBlock, Message, StreamEvent, Usage};
-use noruma_permission::{Decision, PermissionMode};
 use noruma_permission::pipeline::Context;
+use noruma_permission::{Decision, PermissionMode};
 use noruma_tool::Result as ToolCallResult;
 use noruma_tool::registry::Registry;
 use noruma_tool::schema::{Schema, Value, any_strings, map, s};
@@ -158,7 +158,10 @@ impl Compactor for EmptyView {
 async fn iteration_backstop_ends_with_max_turns() {
     let calls = Arc::new(AtomicUsize::new(0));
     let model = scripted(
-        vec![vec![StreamEvent::TextDelta("x".into()), stop("end_turn", 1000)]],
+        vec![vec![
+            StreamEvent::TextDelta("x".into()),
+            stop("end_turn", 1000),
+        ]],
         Arc::clone(&calls),
     );
     let input = QueryInput {
@@ -537,7 +540,10 @@ async fn held_background_task_delays_stop() {
     let reqs = Requests::default();
     let model = recording(
         vec![
-            vec![StreamEvent::TextDelta("waiting".into()), stop("end_turn", 0)],
+            vec![
+                StreamEvent::TextDelta("waiting".into()),
+                stop("end_turn", 0),
+            ],
             vec![StreamEvent::TextDelta("final".into()), stop("end_turn", 0)],
         ],
         Arc::clone(&reqs),
@@ -568,7 +574,10 @@ async fn held_background_task_delays_stop() {
 async fn reasoning_effort_reaches_request() {
     let reqs = Requests::default();
     let model = recording(
-        vec![vec![StreamEvent::TextDelta("ok".into()), stop("end_turn", 0)]],
+        vec![vec![
+            StreamEvent::TextDelta("ok".into()),
+            stop("end_turn", 0),
+        ]],
         Arc::clone(&reqs),
     );
     let input = QueryInput {
@@ -600,7 +609,10 @@ async fn held_stop_ends_with_timeout_at_the_deadline() {
         .expect("register");
     let reqs = Requests::default();
     let model = recording(
-        vec![vec![StreamEvent::TextDelta("waiting".into()), stop("end_turn", 0)]],
+        vec![vec![
+            StreamEvent::TextDelta("waiting".into()),
+            stop("end_turn", 0),
+        ]],
         Arc::clone(&reqs),
     );
     let input = QueryInput {
@@ -650,7 +662,10 @@ fn multi_tool_model(calls: &[(&str, &str)]) -> CallModelFn {
     }
     first.push(stop("tool_use", 0));
     scripted(
-        vec![first, vec![StreamEvent::TextDelta("done".into()), stop("end_turn", 0)]],
+        vec![
+            first,
+            vec![StreamEvent::TextDelta("done".into()), stop("end_turn", 0)],
+        ],
         Arc::new(AtomicUsize::new(0)),
     )
 }

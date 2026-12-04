@@ -2,12 +2,11 @@
 
 use std::sync::{Arc, Weak};
 
-use noruma_llm::context::{Ctx, Error};
-use noruma_permission::pipeline as permission;
+use noruma_llm::context::Ctx;
+use noruma_permission::Decision;
+use noruma_tool::input::{decode, decode_lenient};
 use noruma_tool::schema::{Value, any_strings, map, prop, s};
-use noruma_tool::tool::{
-    BoolFn, Spec, Tool, ToolContext, ToolResult, always, build, errorf, run_fn, text,
-};
+use noruma_tool::tool::{BoolFn, Spec, Tool, ToolContext, ToolResult, always, build, run_fn};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -24,7 +23,8 @@ struct SendIn {
 }
 
 /// The `SendMessage` tool for the session behind `sa`.
-pub fn new_send_message_tool(sa: Arc<Subagents>) -> Tool {
+#[must_use]
+pub fn send_message_tool(sa: Arc<Subagents>) -> Tool {
     let mut props = vec![
         (
             "to",
@@ -50,26 +50,24 @@ pub fn new_send_message_tool(sa: Arc<Subagents>) -> Tool {
             ("properties", Value::Object(map(props))),
             ("required", any_strings(&["to", "message"])),
         ])),
-        read_only: read_only(Weak::clone(&sa.tree)),
+        read_only: Some(read_only(Weak::clone(&sa.tree))),
         concurrent: always(),
-        permissions: Some(Arc::new(|_: &Ctx, _: &RawValue, _: &_| {
-            permission::allowed()
-        })),
+        permissions: Some(Arc::new(|_: &Ctx, _: &RawValue, _: &_| Decision::allow())),
         run: run_fn(move |ctx, input, tc| Box::pin(run_send(Arc::clone(&sa), ctx, input, tc))),
         raw_input: false,
     })
 }
 
 /// Delivering to `main` or a running agent is read-only; resuming an idle agent is not.
-fn read_only(tree: Weak<AgentTree>) -> Option<BoolFn> {
-    Some(Arc::new(move |input: &RawValue| {
-        let r#in: SendIn = serde_json::from_str(input.get()).unwrap_or_default();
+fn read_only(tree: Weak<AgentTree>) -> BoolFn {
+    Arc::new(move |input: &RawValue| {
+        let r#in: SendIn = decode_lenient(input);
         let to = r#in.to.trim();
         to.eq_ignore_ascii_case("main")
             || tree
                 .upgrade()
                 .is_some_and(|t| t.registry.status(to) == Some(AgentStatus::Running))
-    }))
+    })
 }
 
 async fn run_send(
@@ -77,20 +75,20 @@ async fn run_send(
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> noruma_tool::Result<ToolResult> {
     let Some(tree) = sa.tree() else {
-        return Ok(errorf(RUNTIME_CLOSED));
+        return Ok(ToolResult::error(RUNTIME_CLOSED));
     };
-    let r#in: SendIn = match serde_json::from_str(input.get()) {
+    let r#in: SendIn = match decode(input) {
         Ok(v) => v,
-        Err(e) => return Ok(errorf(format!("Error: invalid input: {e}"))),
+        Err(e) => return Ok(ToolResult::error(format!("Error: invalid input: {e}"))),
     };
     let to = r#in.to.trim();
     if to.is_empty() || r#in.message.trim().is_empty() {
-        return Ok(errorf("Error: `to` and `message` are required"));
+        return Ok(ToolResult::error("Error: `to` and `message` are required"));
     }
     if to.eq_ignore_ascii_case(&sa.owner) {
-        return Ok(errorf("Error: cannot message yourself"));
+        return Ok(ToolResult::error("Error: cannot message yourself"));
     }
     let wrapped = format!(
         "<message from=\"{}\">\n{}\n</message>",
@@ -98,19 +96,19 @@ async fn run_send(
     );
     if to.eq_ignore_ascii_case("main") {
         tree.root_inbox().push(wrapped);
-        return Ok(text("Delivered to main."));
+        return Ok(ToolResult::text("Delivered to main."));
     }
     let tasks = tc.and_then(|tc| tc.tasks.clone());
     if r#in.run_in_background && !(sa.background && tasks.is_some()) {
-        return Ok(errorf(
+        return Ok(ToolResult::error(
             "Error: run_in_background requires background tasks (disabled for this session)",
         ));
     }
     let (session, info, slot) = match tree.registry.begin_resume(to) {
-        Err(msg) => return Ok(errorf(format!("Error: {msg}"))),
+        Err(e) => return Ok(ToolResult::error(format!("Error: {e}"))),
         Ok(Resume::Running(inbox)) => {
             inbox.push(wrapped);
-            return Ok(text(format!(
+            return Ok(ToolResult::text(format!(
                 "Delivered to {to} (running); it sees the message at its next turn boundary."
             )));
         }
@@ -135,7 +133,7 @@ async fn run_send(
             Ok(r) => r,
             Err(e) => {
                 tree.registry.restore(&info.id, session);
-                return Ok(errorf(format!(
+                return Ok(ToolResult::error(format!(
                     "Error: could not resume {} in background: {e}",
                     info.id
                 )));
@@ -145,7 +143,7 @@ async fn run_send(
             id: info.id.clone(),
             agent: info.agent.clone(),
             session,
-            log: resume_log(&info.output_path, &wrapped),
+            log: resume_log(info.output_path.as_deref(), &wrapped),
             input: wrapped,
             slot,
             worktree: None,
@@ -156,7 +154,7 @@ async fn run_send(
         tokio::spawn(async move {
             drive(&tree2, &cctx, d).await;
         });
-        return Ok(text(format!(
+        return Ok(ToolResult::text(format!(
             "Resumed {} in background; it reports with a <task-notification>.",
             info.id
         )));
@@ -165,7 +163,7 @@ async fn run_send(
         id: info.id.clone(),
         agent: info.agent.clone(),
         session,
-        log: resume_log(&info.output_path, &wrapped),
+        log: resume_log(info.output_path.as_deref(), &wrapped),
         input: wrapped,
         slot,
         worktree: None,
@@ -182,16 +180,19 @@ async fn run_send(
     drop(permit);
     let body = report.render(tree.opts.max_result_chars());
     Ok(if report.status == AgentStatus::Failed {
-        errorf(body)
+        ToolResult::error(body)
     } else {
-        text(body)
+        ToolResult::text(body)
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use futures::future::BoxFuture;
     use noruma_harness::Inbox;
+    use noruma_llm::context::BoxFuture;
+    use noruma_permission::PermissionMode;
+
+    use crate::error::{Result, SubagentError};
 
     use super::super::definition::Spawns;
     use super::super::options::SubagentOptions;
@@ -208,8 +209,8 @@ mod tests {
             &'a self,
             _: &'a Ctx,
             _: ChildSpec,
-        ) -> BoxFuture<'a, Result<Box<dyn ChildSession>, String>> {
-            Box::pin(async { Err("refused".to_owned()) })
+        ) -> BoxFuture<'a, Result<Box<dyn ChildSession>>> {
+            Box::pin(async { Err(SubagentError::message("refused")) })
         }
     }
 
@@ -241,10 +242,10 @@ mod tests {
             1,
             owner,
             Spawns::None,
-            Arc::new(|| "default".to_owned()),
+            Arc::new(|| PermissionMode::Default),
             background,
         );
-        (tree, new_send_message_tool(sa))
+        (tree, send_message_tool(sa))
     }
 
     fn raw(s: &str) -> Box<RawValue> {
@@ -354,10 +355,7 @@ mod tests {
             assert!(r.is_error);
             assert_eq!(
                 r.flatten(),
-                format!(
-                    "Error: agent \"w\" is {} and cannot be resumed",
-                    status.as_str()
-                )
+                format!("Error: agent \"w\" is {status} and cannot be resumed")
             );
         }
     }

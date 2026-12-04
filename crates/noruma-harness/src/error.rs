@@ -11,15 +11,15 @@ pub type Result<T, E = HarnessError> = std::result::Result<T, E>;
 #[non_exhaustive]
 pub enum HarnessError {
     /// Upstream LLM provider error.
-    #[error(transparent)]
+    #[error("{0}")]
     Llm(#[from] LlmError),
 
     /// Execution context cancellation or deadline exceeded.
-    #[error(transparent)]
+    #[error("{0}")]
     Ctx(#[from] CtxError),
 
     /// Tool execution error.
-    #[error(transparent)]
+    #[error("{0}")]
     Tool(#[from] ToolError),
 
     /// Generic harness error message.

@@ -16,19 +16,19 @@ pub struct BadPatternError;
 #[non_exhaustive]
 pub enum ToolError {
     /// Upstream LLM provider error (e.g. semantic `Find` judge or syntax auto-repair).
-    #[error(transparent)]
+    #[error("{0}")]
     Llm(#[from] noruma_llm::LlmError),
 
     /// Execution context cancellation or deadline exceeded.
-    #[error(transparent)]
+    #[error("{0}")]
     Ctx(#[from] noruma_llm::CtxError),
 
     /// Structural syntax search/rewrite error.
-    #[error(transparent)]
+    #[error("{0}")]
     Syntax(#[from] noruma_syntax::SyntaxError),
 
     /// I/O error.
-    #[error(transparent)]
+    #[error("{0}")]
     Io(#[from] std::io::Error),
 
     /// Filesystem I/O error attributed to an operation and path.
@@ -41,31 +41,31 @@ pub enum ToolError {
     },
 
     /// JSON encoding or decoding error.
-    #[error(transparent)]
+    #[error("{0}")]
     Json(#[from] serde_json::Error),
 
     /// Invalid shell glob pattern syntax.
-    #[error(transparent)]
+    #[error("{0}")]
     BadPattern(#[from] BadPatternError),
 
     /// Hashline edit pipeline error.
-    #[error(transparent)]
+    #[error("{0}")]
     Hashline(#[from] crate::edit::hashline::HashlineError),
 
     /// Unified/codex patch engine error.
-    #[error(transparent)]
+    #[error("{0}")]
     Patch(#[from] crate::edit::patch::PatchError),
 
     /// Exact/fuzzy string replace error.
-    #[error(transparent)]
+    #[error("{0}")]
     Replace(#[from] crate::edit::replace::ReplaceError),
 
     /// HTML5 parser error.
-    #[error(transparent)]
+    #[error("{0}")]
     HtmlParse(#[from] crate::html::parse::ParseError),
 
     /// Web search backend error.
-    #[error(transparent)]
+    #[error("{0}")]
     Search(#[from] crate::websearch::SearchError),
 
     /// Invalid tool arguments or schema mismatch.
@@ -97,7 +97,7 @@ pub enum ToolError {
     Message(String),
 
     /// Error returned by an external tool implementation (MCP, DAP, Nemo, Memory, etc.).
-    #[error(transparent)]
+    #[error("{0}")]
     External(#[from] Box<dyn StdError + Send + Sync + 'static>),
 }
 

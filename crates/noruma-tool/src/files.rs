@@ -660,11 +660,7 @@ async fn render_bytes(
     render_text(env, tc, &TextSource { snap_path }, &content, view, r#in)
 }
 
-async fn run_read(
-    env: &EditEnv,
-    input: &RawValue,
-    tc: Option<&ToolContext>,
-) -> Result<ToolResult> {
+async fn run_read(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
     let r#in: ReadIn = decode(input)?;
     if !resolve_path(tc, &r#in.file_path).exists()
         && let Some(parts) = split_delimited_path_entry(tc, &r#in.file_path)
@@ -755,7 +751,9 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
                     }
                 }
                 Some(kind) => match sys::read_file(&container)
-                    .map_err(|e| crate::error::ToolError::Document(sys::path_error("read", &container, &e)))
+                    .map_err(|e| {
+                        crate::error::ToolError::Document(sys::path_error("read", &container, &e))
+                    })
                     .and_then(|data| docs::member(kind, &data, &member))
                 {
                     Ok(bytes) => render_bytes(env, tc, shown, None, bytes, &view, r#in).await,
@@ -898,11 +896,7 @@ struct WriteIn {
     content: String,
 }
 
-fn run_write(
-    env: &EditEnv,
-    input: &RawValue,
-    tc: Option<&ToolContext>,
-) -> Result<ToolResult> {
+fn run_write(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
     let r#in: WriteIn = decode(input)?;
     let path = resolve_path(tc, &r#in.file_path);
     let mut existed = false;
@@ -1208,7 +1202,12 @@ mod tests {
                 .expect("insert");
             c.close().await.expect("close");
         }
-        let out = call(&read_tool(&env), &d, serde_json::json!({"file_path":"t.db"})).await;
+        let out = call(
+            &read_tool(&env),
+            &d,
+            serde_json::json!({"file_path":"t.db"}),
+        )
+        .await;
         assert_eq!(
             out.flatten(),
             "table users (2 rows)\n  CREATE TABLE users (id INTEGER, name TEXT)\n"

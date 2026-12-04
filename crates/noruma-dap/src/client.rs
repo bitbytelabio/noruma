@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::adapters::ResolvedAdapter;
+use crate::error::{DapError, Result};
 use crate::framing::{read_message, write_message};
 
 pub(crate) type Reader = Box<dyn AsyncBufRead + Send + Unpin>;
@@ -27,7 +28,7 @@ pub(crate) type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 /// Event callback: `(event name, body)`; `_closed` is sent once when the stream ends.
 pub(crate) type EventFn = Arc<dyn Fn(&str, &Value) + Send + Sync>;
 
-type Pending = HashMap<i64, oneshot::Sender<Result<Value, String>>>;
+type Pending = HashMap<i64, oneshot::Sender<Result<Value>>>;
 
 const STDERR_TAIL: usize = 8192;
 const OUTPUT_CAP: usize = 128 * 1024;
@@ -123,9 +124,9 @@ impl Client {
         command: &str,
         arguments: Value,
         limit: Duration,
-    ) -> Result<Value, String> {
+    ) -> Result<Value> {
         if let Some(r) = self.is_closed() {
-            return Err(r);
+            return Err(DapError::Transport(r));
         }
         let seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
@@ -133,7 +134,7 @@ impl Client {
         // The reader sets `closed` before draining `pending`; re-checking here closes the race.
         if let Some(r) = self.is_closed() {
             lock(&self.pending).remove(&seq);
-            return Err(r);
+            return Err(DapError::Transport(r));
         }
         let msg =
             json!({"seq": seq, "type": "request", "command": command, "arguments": arguments});
@@ -145,22 +146,33 @@ impl Client {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 lock(&self.pending).remove(&seq);
-                return Err(self.close_with(format!("DAP write failed: {e}")));
+                return Err(DapError::Transport(
+                    self.close_with(format!("DAP write failed: {e}")),
+                ));
             }
             Err(_) => {
                 lock(&self.pending).remove(&seq);
-                return Err(self.close_with("DAP write timed out".into()));
+                return Err(DapError::Transport(
+                    self.close_with("DAP write timed out".into()),
+                ));
             }
         }
         tokio::select! {
-            r = rx => r.unwrap_or_else(|_| Err(self.is_closed().unwrap_or_else(|| "DAP adapter closed".into()))),
+            r = rx => r.unwrap_or_else(|_| {
+                Err(DapError::Transport(
+                    self.is_closed().unwrap_or_else(|| "DAP adapter closed".into()),
+                ))
+            }),
             () = sleep(limit) => {
                 lock(&self.pending).remove(&seq);
-                Err(format!("DAP {command} timed out after {}s", limit.as_secs()))
+                Err(DapError::Timeout {
+                    command: command.to_owned(),
+                    secs: limit.as_secs(),
+                })
             }
             () = ctx.done() => {
                 lock(&self.pending).remove(&seq);
-                Err("cancelled".into())
+                Err(DapError::Canceled)
             }
         }
     }
@@ -173,7 +185,7 @@ impl Client {
         command: &str,
         arguments: Value,
         limit: Duration,
-    ) -> JoinHandle<Result<Value, String>> {
+    ) -> JoinHandle<Result<Value>> {
         let client = Arc::clone(self);
         let command = command.to_owned();
         tokio::spawn(async move { client.request(&ctx, &command, arguments, limit).await })
@@ -220,7 +232,7 @@ impl Client {
         drop(closed);
         let pending: Vec<_> = lock(&self.pending).drain().collect();
         for (_, tx) in pending {
-            let _ = tx.send(Err("DAP adapter killed".into()));
+            let _ = tx.send(Err(DapError::Transport("DAP adapter killed".into())));
         }
     }
 
@@ -228,7 +240,7 @@ impl Client {
         &self.output
     }
 
-    async fn respond(&self, req: &Value, result: Result<Value, String>) {
+    async fn respond(&self, req: &Value, result: Result<Value>) {
         let mut msg = json!({
             "seq": self.seq.fetch_add(1, Ordering::SeqCst),
             "type": "response",
@@ -242,7 +254,7 @@ impl Client {
             }
             Err(m) => {
                 msg["success"] = Value::Bool(false);
-                msg["message"] = Value::String(m);
+                msg["message"] = Value::String(m.to_string());
             }
         }
         let written = {
@@ -260,9 +272,11 @@ impl Client {
         }
     }
 
-    fn run_in_terminal(&self, arguments: &Value) -> Result<Value, String> {
+    fn run_in_terminal(&self, arguments: &Value) -> Result<Value> {
         if !self.allow_terminal.load(Ordering::SeqCst) {
-            return Err("runInTerminal is only accepted while launch or attach is pending".into());
+            return Err(DapError::ReverseRequest(
+                "runInTerminal is only accepted while launch or attach is pending".into(),
+            ));
         }
         let args: Vec<String> = arguments
             .get("args")
@@ -274,7 +288,9 @@ impl Client {
             })
             .unwrap_or_default();
         let Some((prog, rest)) = args.split_first() else {
-            return Err("runInTerminal requires args".into());
+            return Err(DapError::ReverseRequest(
+                "runInTerminal requires args".into(),
+            ));
         };
         let cwd = self
             .cwd
@@ -295,8 +311,12 @@ impl Client {
                 }
             }
         }
-        let mut child = cmd.spawn().map_err(|e| format!("runInTerminal: {e}"))?;
-        let pid = child.id().ok_or("runInTerminal: process exited")?;
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| DapError::ReverseRequest(format!("runInTerminal: {e}")))?;
+        let pid = child
+            .id()
+            .ok_or_else(|| DapError::ReverseRequest("runInTerminal: process exited".into()))?;
         lock(&self.extra_pids).push(pid);
         if let Some(out) = child.stdout.take() {
             drain_into(out, Arc::clone(&self.output));
@@ -340,12 +360,13 @@ async fn reader_loop(
                 let r = if msg.get("success").and_then(Value::as_bool) == Some(true) {
                     Ok(msg.get("body").cloned().unwrap_or(Value::Null))
                 } else {
-                    Err(msg
-                        .pointer("/body/error/format")
-                        .and_then(Value::as_str)
-                        .or_else(|| msg.get("message").and_then(Value::as_str))
-                        .unwrap_or("request failed")
-                        .to_owned())
+                    Err(DapError::AdapterResponse(
+                        msg.pointer("/body/error/format")
+                            .and_then(Value::as_str)
+                            .or_else(|| msg.get("message").and_then(Value::as_str))
+                            .unwrap_or("request failed")
+                            .to_owned(),
+                    ))
                 };
                 let _ = tx.send(r);
             }
@@ -364,7 +385,9 @@ async fn reader_loop(
                 let r = if command == "runInTerminal" {
                     c.run_in_terminal(msg.get("arguments").unwrap_or(&Value::Null))
                 } else {
-                    Err(format!("Unsupported DAP request: {command}"))
+                    Err(DapError::ReverseRequest(format!(
+                        "Unsupported DAP request: {command}"
+                    )))
                 };
                 c.respond(&msg, r).await;
             }
@@ -423,7 +446,7 @@ async fn reader_loop(
     }
     let pending: Vec<_> = lock(&c.pending).drain().collect();
     for (_, tx) in pending {
-        let _ = tx.send(Err(reason.clone()));
+        let _ = tx.send(Err(DapError::Transport(reason.clone())));
     }
     on_event("_closed", &Value::Null);
 }
@@ -504,17 +527,17 @@ pub(crate) async fn spawn(
     env: Vec<(String, String)>,
     on_event: EventFn,
     output: Arc<OutputBuffer>,
-) -> Result<Arc<Client>, String> {
+) -> Result<Arc<Client>> {
     let mode = a.spec.connect_mode.as_str();
     let mut args = a.spec.args.clone();
     let mut port = 0u16;
     let mut listener = None;
     match mode {
         "tcp" => {
-            let l = TcpListener::bind("127.0.0.1:0")
-                .await
-                .map_err(|e| format!("cannot reserve a port for '{}': {e}", a.id))?;
-            port = l.local_addr().map_err(|e| e.to_string())?.port();
+            let l = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
+                DapError::Adapter(format!("cannot reserve a port for '{}': {e}", a.id))
+            })?;
+            port = l.local_addr()?.port();
             drop(l);
             for arg in &mut args {
                 *arg = arg.replace("${port}", &port.to_string());
@@ -523,8 +546,8 @@ pub(crate) async fn spawn(
         "socket" => {
             let l = TcpListener::bind("127.0.0.1:0")
                 .await
-                .map_err(|e| format!("cannot listen for '{}': {e}", a.id))?;
-            port = l.local_addr().map_err(|e| e.to_string())?.port();
+                .map_err(|e| DapError::Adapter(format!("cannot listen for '{}': {e}", a.id)))?;
+            port = l.local_addr()?.port();
             args.push(format!("--client-addr=127.0.0.1:{port}"));
             listener = Some(l);
         }
@@ -542,13 +565,16 @@ pub(crate) async fn spawn(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| {
-            format!(
+            DapError::Adapter(format!(
                 "failed to start adapter '{}' ({}): {e}",
                 a.id,
                 a.path.display()
-            )
+            ))
         })?;
-    let stdout = child.stdout.take().ok_or("adapter stdout unavailable")?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| DapError::Transport("adapter stdout unavailable".into()))?;
     let (reader, writer): (Reader, Writer) = match mode {
         "tcp" => {
             let mut lines = BufReader::new(stdout);
@@ -570,7 +596,10 @@ pub(crate) async fn spawn(
             })
             .await;
             if seen != Ok(true) {
-                return Err(format!("{} did not report port {port} within 10s", a.id));
+                return Err(DapError::Adapter(format!(
+                    "{} did not report port {port} within 10s",
+                    a.id
+                )));
             }
             drain_into(lines, Arc::clone(&output));
             let deadline = Instant::now() + CONNECT_TIMEOUT;
@@ -578,7 +607,10 @@ pub(crate) async fn spawn(
                 match TcpStream::connect(("127.0.0.1", port)).await {
                     Ok(s) => break s,
                     Err(e) if Instant::now() >= deadline => {
-                        return Err(format!("cannot connect to {} on port {port}: {e}", a.id));
+                        return Err(DapError::Adapter(format!(
+                            "cannot connect to {} on port {port}: {e}",
+                            a.id
+                        )));
                     }
                     Err(_) => sleep(Duration::from_millis(50)).await,
                 }
@@ -587,17 +619,21 @@ pub(crate) async fn spawn(
             (Box::new(BufReader::new(r)), Box::new(w))
         }
         "socket" => {
-            let l = listener.ok_or("socket listener missing")?;
+            let l =
+                listener.ok_or_else(|| DapError::Transport("socket listener missing".into()))?;
             let (stream, _) = timeout(CONNECT_TIMEOUT, l.accept())
                 .await
-                .map_err(|_| format!("{} did not connect within 10000ms", a.id))?
-                .map_err(|e| format!("{}: accept failed: {e}", a.id))?;
+                .map_err(|_| DapError::Adapter(format!("{} did not connect within 10000ms", a.id)))?
+                .map_err(|e| DapError::Adapter(format!("{}: accept failed: {e}", a.id)))?;
             drain_into(stdout, Arc::clone(&output));
             let (r, w) = stream.into_split();
             (Box::new(BufReader::new(r)), Box::new(w))
         }
         _ => {
-            let stdin = child.stdin.take().ok_or("adapter stdin unavailable")?;
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| DapError::Transport("adapter stdin unavailable".into()))?;
             (Box::new(BufReader::new(stdout)), Box::new(stdin))
         }
     };

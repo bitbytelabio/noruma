@@ -19,9 +19,10 @@ Model Context Protocol (**MCP 2.0 / `2026-07-28`**) stdio, stateless Streamable 
 
 ## Main Types
 
+- `error::{McpError, Result}`
 - `mcp::{Client, ClientConfig, InputHandler, Subscription, InProcessTool, in_process_server, InProcessToolSpec, InProcessServer, tool_name}`
-- `stdio::{StdioConfig, connect_stdio, connect_stdio_with, new_stdio_client, new_stdio_client_with}`
-- `http::{HttpConfig, HeaderProvider, new_http_client}`
+- `stdio::{StdioConfig, connect_stdio, connect_stdio_with}`
+- `http::{HttpConfig, HeaderProvider, connect_http}`
 - `protocol::{PROTOCOL_VERSION_2_0, ProtocolMode, NegotiatedProtocol, DiscoverResult, ToolDef, CallToolResult, ...}`
 
 ## Usage
@@ -30,16 +31,12 @@ Model Context Protocol (**MCP 2.0 / `2026-07-28`**) stdio, stateless Streamable 
 
 ```rust,no_run
 use noruma_llm::context::Ctx;
-use noruma_mcp::stdio::{StdioConfig, connect_stdio};
+use noruma_mcp::{Client, Result, StdioConfig};
 
-# async fn example() -> Result<(), noruma_llm::context::Error> {
-let client = connect_stdio(
+# async fn example() -> Result<()> {
+let client = Client::connect_stdio(
     &Ctx::background(),
-    StdioConfig {
-        server: "my-server".into(),
-        command: "my-mcp-server".into(),
-        ..Default::default()
-    },
+    StdioConfig::new("my-server", "my-mcp-server"),
 )
 .await?;
 let tools = client.tools(&Ctx::background()).await?;
@@ -52,16 +49,12 @@ client.close()?;
 
 ```rust,no_run
 use noruma_llm::context::Ctx;
-use noruma_mcp::http::{HttpConfig, new_http_client};
+use noruma_mcp::{Client, HttpConfig, Result};
 
-# async fn example() -> Result<(), noruma_llm::context::Error> {
-let client = new_http_client(
+# async fn example() -> Result<()> {
+let client = Client::connect_http(
     &Ctx::background(),
-    HttpConfig {
-        server: "remote".into(),
-        endpoint: "https://mcp.example.com/mcp".into(),
-        ..Default::default()
-    },
+    HttpConfig::new("remote", "https://mcp.example.com/mcp"),
 )
 .await?;
 let tools = client.tools(&Ctx::background()).await?;

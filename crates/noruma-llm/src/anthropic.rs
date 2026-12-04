@@ -1172,8 +1172,7 @@ mod tests {
         let think = ContentBlock::thinking("only thinking", "valid-sig");
         let unsigned = ContentBlock::thinking("unsigned", "");
         let synthetic = ContentBlock::thinking("chat", "reasoning_content");
-        let responses_json =
-            ContentBlock::thinking("resp", r#"{"type":"reasoning","id":"rs_1"}"#);
+        let responses_json = ContentBlock::thinking("resp", r#"{"type":"reasoning","id":"rs_1"}"#);
         let msgs = vec![
             Message::user_text("hi"),
             Message::new(
@@ -1195,10 +1194,7 @@ mod tests {
             &[
                 Message::new(Role::Assistant, vec![ContentBlock::text("first")]),
                 Message::new(Role::User, vec![ContentBlock::text("")]),
-                Message::new(
-                    Role::Assistant,
-                    vec![think, ContentBlock::text("second")],
-                ),
+                Message::new(Role::Assistant, vec![think, ContentBlock::text("second")]),
             ],
             true,
         );
@@ -1224,7 +1220,11 @@ mod tests {
     }
 
     impl RoundTripper for ScriptedTransport {
-        fn round_trip<'a>(&'a self, _ctx: &'a Ctx, req: Request) -> BoxFuture<'a, Result<Response>> {
+        fn round_trip<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            req: Request,
+        ) -> BoxFuture<'a, Result<Response>> {
             self.seen.lock().unwrap().push(req);
             let (status, header, body) = self.replies.lock().unwrap().remove(0);
             let stream = futures::stream::once(async move { Ok(Bytes::from(body)) }).boxed();
@@ -1510,10 +1510,7 @@ mod tests {
         let req_adaptive = CompletionRequest {
             messages: vec![
                 Message::user_text("hi"),
-                Message::new(
-                    Role::Assistant,
-                    vec![think_block, ContentBlock::text("ok")],
-                ),
+                Message::new(Role::Assistant, vec![think_block, ContentBlock::text("ok")]),
                 Message::user_text("next"),
             ],
             thinking: Some("adaptive".into()),

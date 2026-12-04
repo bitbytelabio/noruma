@@ -2,16 +2,17 @@
 //! multiplied by veracity & degradation tier weights), preview clipping, and 5-minute Enhanced
 //! Recall Cache.
 
-use std::collections::HashMap;
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lru::LruCache;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::config::{NemoConfig, WeightsConfig};
 use crate::embeddings::cosine_similarity;
-use crate::lexical::lexical_coverage;
+use crate::error::{NemoError, Result};
+use crate::lexical::CompiledLexicalQuery;
 use crate::store::{NemoStore, now_ms};
 use crate::types::{EpisodicMemoryRow, RecallHit, RecallOptions, StoreKind, WorkingMemoryRow};
 
@@ -34,37 +35,38 @@ pub(crate) struct RecallCacheKey {
 
 struct CachedRecall {
     inserted_at: Instant,
-    hits: Vec<RecallHit>,
+    hits: Arc<[RecallHit]>,
 }
 
 /// 5-minute option-keyed cache for `recall_enhanced`, invalidated per bank on any mutation.
 pub(crate) struct EnhancedRecallCache {
-    inner: Mutex<LruCache<RecallCacheKey, CachedRecall>>,
+    inner: Mutex<LruCache<RecallCacheKey, CachedRecall, FxBuildHasher>>,
 }
 
 impl Default for EnhancedRecallCache {
     fn default() -> Self {
         Self {
-            inner: Mutex::new(LruCache::new(
+            inner: Mutex::new(LruCache::with_hasher(
                 NonZeroUsize::new(ENHANCED_CACHE_CAP).expect("non-zero cache capacity"),
+                FxBuildHasher,
             )),
         }
     }
 }
 
 impl EnhancedRecallCache {
-    pub(crate) fn get(&self, key: &RecallCacheKey) -> Option<Vec<RecallHit>> {
+    pub(crate) fn get(&self, key: &RecallCacheKey) -> Option<Arc<[RecallHit]>> {
         let mut g = self.inner.lock().expect("recall cache lock");
         if let Some(entry) = g.get(key) {
             if entry.inserted_at.elapsed() <= ENHANCED_CACHE_TTL {
-                return Some(entry.hits.clone());
+                return Some(Arc::clone(&entry.hits));
             }
             g.pop(key);
         }
         None
     }
 
-    pub(crate) fn put(&self, key: RecallCacheKey, hits: Vec<RecallHit>) {
+    pub(crate) fn put(&self, key: RecallCacheKey, hits: Arc<[RecallHit]>) {
         let mut g = self.inner.lock().expect("recall cache lock");
         g.put(
             key,
@@ -93,18 +95,86 @@ impl EnhancedRecallCache {
     }
 }
 
+/// Counts UTF-8 Unicode scalar values in `s` via a 64-byte SIMD-vectorizable leading-byte scan.
+#[inline]
+fn count_utf8_chars(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    let mut total = 0usize;
+    for block in bytes.chunks(64 * 255) {
+        let (chunks, rem) = block.as_chunks::<64>();
+        let mut acc = [0u8; 64];
+        for chunk in chunks {
+            for (a, &b) in acc.iter_mut().zip(chunk) {
+                *a += u8::from(b.cast_signed() >= -64);
+            }
+        }
+        total += acc.into_iter().map(usize::from).sum::<usize>();
+        for &b in rem {
+            total += usize::from(b.cast_signed() >= -64);
+        }
+    }
+    total
+}
+
 /// Clips content at `max_chars` (appending `…`), setting `(clipped, truncated, full_length)`.
 /// `max_chars == 0` disables clipping.
+#[must_use]
 pub fn clip_preview(content: &str, max_chars: usize) -> (String, bool, usize) {
-    let full_len = content.chars().count();
-    if max_chars == 0 || full_len <= max_chars {
+    if max_chars == 0 {
+        let full_len = if content.is_ascii() {
+            content.len()
+        } else {
+            count_utf8_chars(content)
+        };
         return (content.to_owned(), false, full_len);
     }
-    let clipped: String = content.chars().take(max_chars).collect();
-    (format!("{clipped}…"), true, full_len)
+
+    let bytes = content.as_bytes();
+    if bytes.len() <= max_chars {
+        let full_len = if content.is_ascii() {
+            bytes.len()
+        } else {
+            count_utf8_chars(content)
+        };
+        return (content.to_owned(), false, full_len);
+    }
+
+    let mut i = 0usize;
+    let mut chars = 0usize;
+    // 16 UTF-8 bytes contain at most 16 chars, so stepping in 16-byte SIMD chunks while
+    // `max_chars - chars >= 16` can never overshoot the cut point.
+    let (chunks16, _) = bytes.as_chunks::<16>();
+    for chunk in chunks16 {
+        if max_chars - chars < 16 {
+            break;
+        }
+        let mut c = 0u8;
+        for &b in chunk {
+            c += u8::from(b.cast_signed() >= -64);
+        }
+        chars += usize::from(c);
+        i += 16;
+    }
+
+    while i < bytes.len() {
+        if bytes[i].cast_signed() >= -64 {
+            if chars == max_chars {
+                let full_len = max_chars + count_utf8_chars(&content[i..]);
+                let mut out = String::with_capacity(i + '…'.len_utf8());
+                out.push_str(&content[..i]);
+                out.push('…');
+                return (out, true, full_len);
+            }
+            chars += 1;
+        }
+        i += 1;
+    }
+
+    (content.to_owned(), false, chars)
 }
 
 /// Computes exponential recency score in `(0.0, 1.0]` with a 7-day half-life.
+#[inline]
 pub(crate) fn recency_score(created_at_ms: i64, now: i64) -> f64 {
     let age = (now - created_at_ms).max(0) as f64;
     (-std::f64::consts::LN_2 * (age / RECENCY_HALF_LIFE_MS)).exp()
@@ -114,9 +184,10 @@ pub(crate) fn recency_score(created_at_ms: i64, now: i64) -> f64 {
 pub(crate) struct BankRecallData {
     pub working: Vec<WorkingMemoryRow>,
     pub episodic: Vec<EpisodicMemoryRow>,
-    pub embeddings: HashMap<(StoreKind, String), Vec<f32>>,
-    pub fts_working: HashMap<String, f64>,
-    pub fts_episodic: HashMap<String, f64>,
+    pub working_embeddings: FxHashMap<String, Vec<f32>>,
+    pub episodic_embeddings: FxHashMap<String, Vec<f32>>,
+    pub fts_working: FxHashMap<String, f64>,
+    pub fts_episodic: FxHashMap<String, f64>,
 }
 
 pub(crate) async fn load_bank_recall_data(
@@ -125,44 +196,58 @@ pub(crate) async fn load_bank_recall_data(
     bank: &str,
     query: &str,
     opts: &RecallOptions,
-) -> Result<BankRecallData, String> {
-    let working = store
-        .list_working(bank, opts.include_invalidated, opts.channel.as_deref())
-        .await?;
-    let episodic = store
-        .list_episodic(bank, opts.include_invalidated, opts.channel.as_deref())
-        .await?;
-
+) -> Result<BankRecallData> {
     let fts_limit = (opts.limit.max(8) * 8).min(256);
-    let fts_w_raw = store
-        .fts_search_working(bank, query, &cfg.synonyms, fts_limit)
-        .await
-        .unwrap_or_default();
-    let fts_e_raw = store
-        .fts_search_episodic(bank, query, &cfg.synonyms, fts_limit)
-        .await
-        .unwrap_or_default();
 
-    let embeddings = store
-        .list_embeddings(bank)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|e| ((e.store_kind, e.memory_id), e.vector))
-        .collect();
+    let (working, episodic, fts_w_raw, fts_e_raw, raw_embeddings) = tokio::try_join!(
+        store.list_working(bank, opts.include_invalidated, opts.channel.as_deref()),
+        store.list_episodic(bank, opts.include_invalidated, opts.channel.as_deref()),
+        async {
+            Ok::<_, NemoError>(
+                store
+                    .fts_search_working(bank, query, &cfg.synonyms, fts_limit)
+                    .await
+                    .unwrap_or_default(),
+            )
+        },
+        async {
+            Ok::<_, NemoError>(
+                store
+                    .fts_search_episodic(bank, query, &cfg.synonyms, fts_limit)
+                    .await
+                    .unwrap_or_default(),
+            )
+        },
+        async { Ok::<_, NemoError>(store.list_embeddings(bank).await.unwrap_or_default()) },
+    )?;
+
+    let mut working_embeddings = FxHashMap::default();
+    let mut episodic_embeddings = FxHashMap::default();
+    for e in raw_embeddings {
+        match e.store_kind {
+            StoreKind::Working => {
+                working_embeddings.insert(e.memory_id, e.vector);
+            }
+            StoreKind::Episodic => {
+                episodic_embeddings.insert(e.memory_id, e.vector);
+            }
+            StoreKind::Fact => {}
+        }
+    }
 
     Ok(BankRecallData {
         working,
         episodic,
-        embeddings,
+        working_embeddings,
+        episodic_embeddings,
         fts_working: normalize_score_map(fts_w_raw),
         fts_episodic: normalize_score_map(fts_e_raw),
     })
 }
 
-fn normalize_score_map(pairs: Vec<(String, f64)>) -> HashMap<String, f64> {
+fn normalize_score_map(pairs: Vec<(String, f64)>) -> FxHashMap<String, f64> {
     let max = pairs.iter().map(|(_, s)| *s).fold(0.0f64, f64::max);
-    let mut map = HashMap::with_capacity(pairs.len());
+    let mut map = FxHashMap::with_capacity_and_hasher(pairs.len(), FxBuildHasher);
     for (id, s) in pairs {
         let norm = if max > 0.0 {
             (s / max).clamp(0.0, 1.0)
@@ -177,32 +262,34 @@ fn normalize_score_map(pairs: Vec<(String, f64)>) -> HashMap<String, f64> {
     map
 }
 
-/// Computes the standard veracity/tier-weighted hybrid ranking over loaded working & episodic rows.
-pub(crate) fn rank_standard_hybrid(
+/// Computes the standard veracity/tier-weighted hybrid ranking over loaded working & episodic rows
+/// using a pre-compiled lexical query.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rank_standard_hybrid_compiled(
     data: &BankRecallData,
-    cfg: &NemoConfig,
     weights: &WeightsConfig,
-    query: &str,
+    query_non_empty: bool,
+    compiled_query: &CompiledLexicalQuery,
     query_vec: Option<&[f32]>,
     now: i64,
     preview_chars: usize,
 ) -> Vec<RecallHit> {
-    let mut hits = Vec::new();
+    let mut hits = Vec::with_capacity(data.working.len() + data.episodic.len());
     let has_dense = query_vec.is_some();
 
     for w in &data.working {
         let fts = data.fts_working.get(&w.id).copied().unwrap_or(0.0);
-        let lex = lexical_coverage(query, &w.content, &cfg.synonyms);
+        let lex = compiled_query.coverage(&w.content);
         let dense = query_vec
             .and_then(|qv| {
-                data.embeddings
-                    .get(&(StoreKind::Working, w.id.clone()))
+                data.working_embeddings
+                    .get(&w.id)
                     .map(|dv| cosine_similarity(qv, dv).max(0.0))
             })
             .unwrap_or(0.0);
 
         // Require at least some lexical or dense relevance signal when query is non-empty.
-        if !query.trim().is_empty() && fts <= 0.0 && lex <= 0.0 && dense < 0.25 {
+        if query_non_empty && fts <= 0.0 && lex <= 0.0 && dense < 0.25 {
             continue;
         }
 
@@ -235,23 +322,23 @@ pub(crate) fn rank_standard_hybrid(
     }
 
     for ep in &data.episodic {
-        let searchable = if ep.summary.is_empty() {
-            ep.content.as_str()
-        } else {
-            ep.summary.as_str()
-        };
         let fts = data.fts_episodic.get(&ep.id).copied().unwrap_or(0.0);
-        let lex = lexical_coverage(query, searchable, &cfg.synonyms)
-            .max(lexical_coverage(query, &ep.content, &cfg.synonyms) * 0.9);
+        let lex = if ep.summary.is_empty() {
+            compiled_query.coverage(&ep.content)
+        } else {
+            compiled_query
+                .coverage(&ep.summary)
+                .max(compiled_query.coverage(&ep.content) * 0.9)
+        };
         let dense = query_vec
             .and_then(|qv| {
-                data.embeddings
-                    .get(&(StoreKind::Episodic, ep.id.clone()))
+                data.episodic_embeddings
+                    .get(&ep.id)
                     .map(|dv| cosine_similarity(qv, dv).max(0.0))
             })
             .unwrap_or(0.0);
 
-        if !query.trim().is_empty() && fts <= 0.0 && lex <= 0.0 && dense < 0.25 {
+        if query_non_empty && fts <= 0.0 && lex <= 0.0 && dense < 0.25 {
             continue;
         }
 
@@ -297,6 +384,29 @@ pub(crate) fn rank_standard_hybrid(
     hits
 }
 
+/// Computes the standard veracity/tier-weighted hybrid ranking over loaded working & episodic rows.
+pub(crate) fn rank_standard_hybrid(
+    data: &BankRecallData,
+    cfg: &NemoConfig,
+    weights: &WeightsConfig,
+    query: &str,
+    query_vec: Option<&[f32]>,
+    now: i64,
+    preview_chars: usize,
+) -> Vec<RecallHit> {
+    let compiled_query = CompiledLexicalQuery::new(query, &cfg.synonyms);
+    let query_non_empty = !query.trim().is_empty();
+    rank_standard_hybrid_compiled(
+        data,
+        weights,
+        query_non_empty,
+        &compiled_query,
+        query_vec,
+        now,
+        preview_chars,
+    )
+}
+
 /// Runs standard hybrid recall for a single bank.
 pub(crate) async fn run_standard_recall(
     store: &NemoStore,
@@ -305,7 +415,7 @@ pub(crate) async fn run_standard_recall(
     query: &str,
     query_vec: Option<&[f32]>,
     opts: &RecallOptions,
-) -> Result<Vec<RecallHit>, String> {
+) -> Result<Vec<RecallHit>> {
     let data = load_bank_recall_data(store, cfg, bank, query, opts).await?;
     let weights = cfg.effective_weights();
     let now = opts.now_ms.unwrap_or_else(now_ms);
@@ -339,9 +449,10 @@ mod tests {
         BankRecallData {
             working,
             episodic,
-            embeddings: HashMap::new(),
-            fts_working: HashMap::new(),
-            fts_episodic: HashMap::new(),
+            working_embeddings: FxHashMap::default(),
+            episodic_embeddings: FxHashMap::default(),
+            fts_working: FxHashMap::default(),
+            fts_episodic: FxHashMap::default(),
         }
     }
 
@@ -382,6 +493,11 @@ mod tests {
         assert_eq!(clip_preview("héllo", 3), ("hél…".to_owned(), true, 5));
         assert_eq!(clip_preview("héllo", 5), ("héllo".to_owned(), false, 5));
         assert_eq!(clip_preview("héllo", 0), ("héllo".to_owned(), false, 5));
+        assert_eq!(clip_preview("hello", 3), ("hel…".to_owned(), true, 5));
+        assert_eq!(clip_preview("hello", 5), ("hello".to_owned(), false, 5));
+        assert_eq!(clip_preview("", 3), (String::new(), false, 0));
+        assert_eq!(clip_preview("é", 1), ("é".to_owned(), false, 1));
+        assert_eq!(clip_preview("éa", 1), ("é…".to_owned(), true, 2));
     }
 
     #[test]
@@ -414,8 +530,7 @@ mod tests {
         assert_eq!(hits[0].store_kind, StoreKind::Working);
         assert_eq!(hits[0].tier, None);
 
-        d.embeddings
-            .insert((StoreKind::Working, "w1".into()), vec![1.0, 0.0]);
+        d.working_embeddings.insert("w1".into(), vec![1.0, 0.0]);
         let hits = rank(&d, "redis", Some(&[1.0, 0.0]));
         // 0.35·1 + 0.30·1 + 0.15·0 + 0.10·1 + 0.10·0.8
         assert!((hits[0].score - 0.83).abs() < 1e-9, "{}", hits[0].score);
@@ -444,7 +559,7 @@ mod tests {
 
         // Dense-only relevance: cosine exactly 0.25 is kept, just below is dropped.
         let mut dense = data(vec![row("wd", "banana", 0.5, NOW)], vec![]);
-        dense.embeddings.insert((StoreKind::Working, "wd".into()), {
+        dense.working_embeddings.insert("wd".into(), {
             let mut v = vec![0.0f32; 16];
             v[0] = 1.0;
             v
@@ -484,8 +599,8 @@ mod tests {
     #[test]
     fn recall_cache_semantics() {
         let cache = EnhancedRecallCache::default();
-        cache.put(key("a", 8, 1), vec![hit("x")]);
-        cache.put(key("b", 8, 1), vec![hit("y")]);
+        cache.put(key("a", 8, 1), Arc::from([hit("x")]));
+        cache.put(key("b", 8, 1), Arc::from([hit("y")]));
         assert_eq!(cache.get(&key("a", 8, 1)).unwrap()[0].id, "x");
         assert!(cache.get(&key("a", 9, 1)).is_none());
         assert!(cache.get(&key("a", 8, 2)).is_none());
@@ -498,7 +613,7 @@ mod tests {
         assert!(cache.get(&key("b", 8, 1)).is_none());
 
         for i in 0..=ENHANCED_CACHE_CAP {
-            cache.put(key("c", i, 0), vec![]);
+            cache.put(key("c", i, 0), Arc::from([]));
         }
         assert!(cache.get(&key("c", 0, 0)).is_none());
         assert!(cache.get(&key("c", 1, 0)).is_some());

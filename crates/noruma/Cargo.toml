@@ -42,6 +42,7 @@ noruma-syntax.workspace = true
 noruma-tool.workspace = true
 noruma-transcript.workspace = true
 noruma-ttsr.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 futures.workspace = true

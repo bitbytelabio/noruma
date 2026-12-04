@@ -157,9 +157,7 @@ pub fn scoped_limits<'a>(
                 return report
                     .limits
                     .iter()
-                    .filter(|l| {
-                        l.scope.shared || active_tiers.iter().any(|t| std::ptr::eq(*t, *l))
-                    })
+                    .filter(|l| l.scope.shared || active_tiers.iter().any(|t| std::ptr::eq(*t, *l)))
                     .collect();
             }
             report
@@ -360,8 +358,8 @@ pub fn metrics(provider: AuthProvider, model: &str, candidate: &Candidate, now: 
             .is_some_and(|used| used >= RESERVE_USED_THRESHOLD)
     });
 
-    let priority_boost =
-        provider == AuthProvider::OpenAiCodex && has_codex_priority_boost(model, primary, secondary);
+    let priority_boost = provider == AuthProvider::OpenAiCodex
+        && has_codex_priority_boost(model, primary, secondary);
 
     let measured = primary.is_some() || secondary.is_some() || !scoped_slice.is_empty();
 
@@ -586,7 +584,13 @@ mod tests {
                 Some(9_000_000),
             ));
         }
-        candidate(id, AuthProvider::OpenAiCodex, order_pos, limits, blocked_until)
+        candidate(
+            id,
+            AuthProvider::OpenAiCodex,
+            order_pos,
+            limits,
+            blocked_until,
+        )
     }
 
     fn ids(candidates: Vec<Candidate>) -> Vec<i64> {
@@ -842,13 +846,21 @@ mod tests {
             ["openai-codex:spark:primary"]
         );
         assert_eq!(
-            limit_ids(scoped_limits(AuthProvider::OpenAiCodex, "gpt-5.3-codex", &r)),
+            limit_ids(scoped_limits(
+                AuthProvider::OpenAiCodex,
+                "gpt-5.3-codex",
+                &r
+            )),
             [codex::ID_PRIMARY, codex::ID_SECONDARY]
         );
 
         let r = report(AuthProvider::OpenAiCodex, vec![spend]);
         assert_eq!(
-            limit_ids(scoped_limits(AuthProvider::OpenAiCodex, "gpt-5.3-codex", &r)),
+            limit_ids(scoped_limits(
+                AuthProvider::OpenAiCodex,
+                "gpt-5.3-codex",
+                &r
+            )),
             [codex::ID_SPEND_CAP]
         );
     }

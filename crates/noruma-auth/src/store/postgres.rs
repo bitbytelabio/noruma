@@ -44,15 +44,13 @@ impl PgStore {
             .acquire_timeout(acquire_timeout)
             .connect_with(opts)
             .await
-            .map_err(|e| AuthError::database(format!("connect postgres ({}): {e}", redact_dsn(dsn))))?;
+            .map_err(|e| {
+                AuthError::database(format!("connect postgres ({}): {e}", redact_dsn(dsn)))
+            })?;
         Self::from_pool(pool, schema, auto_migrate).await
     }
 
-    pub(crate) async fn from_pool(
-        pool: PgPool,
-        schema: &str,
-        auto_migrate: bool,
-    ) -> Result<Self> {
+    pub(crate) async fn from_pool(pool: PgPool, schema: &str, auto_migrate: bool) -> Result<Self> {
         let store = PgStore {
             pool,
             schema: schema.to_owned(),
@@ -180,7 +178,9 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
 "
         );
 
-        sqlx::raw_sql(AssertSqlSafe(ddl)).execute(&mut *conn).await?;
+        sqlx::raw_sql(AssertSqlSafe(ddl))
+            .execute(&mut *conn)
+            .await?;
 
         let now = now_ms();
         let blocks = self.q("auth_credential_blocks");
@@ -805,9 +805,9 @@ fn parse_pg_connect_options(dsn: &str) -> Result<PgConnectOptions> {
         match k.to_ascii_lowercase().as_str() {
             "host" | "hostaddr" => opts = opts.host(&v),
             "port" => {
-                let port = v
-                    .parse::<u16>()
-                    .map_err(|_| AuthError::invalid_config(format!("invalid postgres port {v:?}")))?;
+                let port = v.parse::<u16>().map_err(|_| {
+                    AuthError::invalid_config(format!("invalid postgres port {v:?}"))
+                })?;
                 opts = opts.port(port);
             }
             "user" => opts = opts.username(&v),

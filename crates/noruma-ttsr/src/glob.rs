@@ -1,9 +1,19 @@
 //! Pure-Rust glob matching (`*`, `?`, `[...]`, `**`, `{a,b}`), path normalization,
 //! and conservative glob-shorthand detection for TTSR `condition` tokens.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 const MAX_BRACE_EXPANSIONS: usize = 64;
+
+/// Normalizes path separators to `/` (borrowing when already normalized).
+fn normalize_path_cow(path: &str) -> Cow<'_, str> {
+    let trimmed = path.trim();
+    if !trimmed.contains('\\') && !trimmed.starts_with("./") && !trimmed.contains("//") {
+        return Cow::Borrowed(trimmed);
+    }
+    Cow::Owned(normalize_path(trimmed))
+}
 
 /// Normalizes path separators to `/`, trims leading `./` segments, and collapses duplicate `/`.
 pub fn normalize_path(path: &str) -> String {
@@ -361,8 +371,142 @@ fn tok_matches(tok: &Tok, ch: char) -> bool {
     }
 }
 
-fn match_segment(pat: &str, text: &str) -> bool {
-    let toks = tokenize_segment(pat);
+#[derive(Clone, Debug)]
+struct CompiledPattern {
+    segments: Vec<Option<Vec<Tok>>>,
+    basename_only: bool,
+    rooted_or_globstar: bool,
+}
+
+/// Precompiled file glob avoiding repeated brace expansion and tokenization on hot paths.
+#[derive(Clone, Debug)]
+pub struct CompiledGlob {
+    patterns: Vec<CompiledPattern>,
+}
+
+impl CompiledGlob {
+    /// Compiles a file glob pattern once for repeated matching.
+    #[must_use]
+    pub fn compile(pattern: &str) -> Self {
+        let norm_pat = normalize_path(&normalize_brace_whitespace(pattern));
+        if norm_pat.is_empty() {
+            return Self {
+                patterns: Vec::new(),
+            };
+        }
+        let patterns = expand_braces(&norm_pat)
+            .into_iter()
+            .map(|pat| {
+                let basename_only = !pat.contains('/');
+                let rooted_or_globstar = pat.starts_with('/') || pat.starts_with("**/");
+                let segments = pat
+                    .split('/')
+                    .map(|seg| (seg != "**").then(|| tokenize_segment(seg)))
+                    .collect();
+                CompiledPattern {
+                    segments,
+                    basename_only,
+                    rooted_or_globstar,
+                }
+            })
+            .collect();
+        Self { patterns }
+    }
+
+    /// Returns `true` if `path` matches this compiled glob.
+    #[must_use]
+    pub fn is_match(&self, path: &str) -> bool {
+        if self.patterns.is_empty() {
+            return false;
+        }
+        let norm_path = normalize_path_cow(path);
+        if norm_path.is_empty() {
+            return false;
+        }
+        let basename = Path::new(norm_path.as_ref())
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let segs: Vec<&str> = norm_path.split('/').collect();
+        let trimmed_segs = norm_path
+            .strip_prefix('/')
+            .map(|s| s.trim_start_matches('/').split('/').collect::<Vec<_>>());
+
+        for pat in &self.patterns {
+            if pat.basename_only
+                && let Some(Some(toks)) = pat.segments.first()
+                && match_segment_toks(toks, &basename)
+            {
+                return true;
+            }
+            if match_compiled_segments(&pat.segments, &segs) {
+                return true;
+            }
+            if !pat.rooted_or_globstar
+                && let Some(t_segs) = &trimmed_segs
+                && match_compiled_segments_with_leading_globstar(&pat.segments, t_segs)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn match_compiled_segments(pat: &[Option<Vec<Tok>>], segs: &[&str]) -> bool {
+    let (pn, sn) = (pat.len(), segs.len());
+    let mut next = vec![false; sn + 1];
+    next[sn] = true;
+    for pi in (0..pn).rev() {
+        let mut cur = vec![false; sn + 1];
+        match &pat[pi] {
+            None => {
+                cur[sn] = next[sn];
+                for si in (0..sn).rev() {
+                    cur[si] = next[si] || cur[si + 1];
+                }
+            }
+            Some(toks) => {
+                for si in (0..sn).rev() {
+                    if next[si + 1] && match_segment_toks(toks, segs[si]) {
+                        cur[si] = true;
+                    }
+                }
+            }
+        }
+        next = cur;
+    }
+    next[0]
+}
+
+fn match_compiled_segments_with_leading_globstar(pat: &[Option<Vec<Tok>>], segs: &[&str]) -> bool {
+    let sn = segs.len();
+    let mut next = vec![false; sn + 1];
+    next[sn] = true;
+    for pi in (0..pat.len()).rev() {
+        let mut cur = vec![false; sn + 1];
+        match &pat[pi] {
+            None => {
+                cur[sn] = next[sn];
+                for si in (0..sn).rev() {
+                    cur[si] = next[si] || cur[si + 1];
+                }
+            }
+            Some(toks) => {
+                for si in (0..sn).rev() {
+                    if next[si + 1] && match_segment_toks(toks, segs[si]) {
+                        cur[si] = true;
+                    }
+                }
+            }
+        }
+        next = cur;
+    }
+    // Leading `**` matches 0..=sn prefix segments.
+    next.into_iter().any(|b| b)
+}
+
+fn match_segment_toks(toks: &[Tok], text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     let (mut ti, mut ci) = (0usize, 0usize);
     let mut star_ti: Option<usize> = None;
@@ -388,6 +532,11 @@ fn match_segment(pat: &str, text: &str) -> bool {
         ti += 1;
     }
     ti == toks.len()
+}
+
+fn match_segment(pat: &str, text: &str) -> bool {
+    let toks = tokenize_segment(pat);
+    match_segment_toks(&toks, text)
 }
 
 #[cfg(test)]

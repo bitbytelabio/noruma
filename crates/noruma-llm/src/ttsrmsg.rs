@@ -131,7 +131,10 @@ pub fn render_ttsr_tool_reminder(rules: &[TtsrBlockSpec<'_>]) -> String {
 /// Builds a [`Role::User`] message containing `<system-interrupt>` rule guidance.
 #[must_use]
 pub fn ttsr_interrupt_message(rules: &[TtsrBlockSpec<'_>]) -> Message {
-    Message::new(Role::User, vec![ContentBlock::text(render_ttsr_interrupt(rules))])
+    Message::new(
+        Role::User,
+        vec![ContentBlock::text(render_ttsr_interrupt(rules))],
+    )
 }
 
 /// Builds a [`Role::User`] message containing deferred prose `<system-reminder>` rule guidance.

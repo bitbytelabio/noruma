@@ -2,11 +2,14 @@
 
 use std::sync::Arc;
 
-use noruma_llm::context::{Ctx, Error, errorf as llm_errorf};
+use noruma_llm::context::Ctx;
 use noruma_memory::MemoryScope;
-use noruma_permission::pipeline::{self as permission, Context as PermissionContext};
+use noruma_permission::pipeline::{Context as PermissionContext, Decision};
+use noruma_tool::input::{decode, decode_lenient};
 use noruma_tool::schema::{Value, any_strings, map, prop, s};
-use noruma_tool::tool::{BoolFn, PermissionsFn, Spec, Tool, build, errorf, run_fn, text};
+use noruma_tool::tool::{
+    Spec, Tool, ToolResult, allow_read_only, always, build, constant, error_result, run_fn,
+};
 use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
@@ -17,6 +20,7 @@ use crate::types::{EditOp, EditRequest, EditStatus, RememberOptions, Veracity};
 
 /// Builds the full Nemo toolset bound to `state`:
 /// `recall`, `retain`, `reflect`, `memory_edit`, and `read_memory` (`memory://`).
+#[must_use]
 pub fn nemo_tools(state: Arc<NemoSessionState>) -> Vec<Tool> {
     vec![
         recall_tool(Arc::clone(&state)),
@@ -25,20 +29,6 @@ pub fn nemo_tools(state: Arc<NemoSessionState>) -> Vec<Tool> {
         memory_edit_tool(Arc::clone(&state)),
         read_memory_tool(state),
     ]
-}
-
-fn constant(v: bool) -> Option<BoolFn> {
-    Some(Arc::new(move |_: &RawValue| v))
-}
-
-fn allow() -> Option<PermissionsFn> {
-    Some(Arc::new(|_: &Ctx, _: &RawValue, _: &PermissionContext| {
-        permission::allowed()
-    }))
-}
-
-fn unmarshal<T: for<'de> Deserialize<'de>>(input: &RawValue) -> Result<T, Error> {
-    serde_json::from_str(input.get()).map_err(|e| llm_errorf(e.to_string()))
 }
 
 #[derive(Deserialize, Default)]
@@ -68,23 +58,23 @@ pub fn recall_tool(state: Arc<NemoSessionState>) -> Tool {
             ),
             ("required", any_strings(&["query"])),
         ])),
-        read_only: constant(true),
-        concurrent: constant(true),
-        permissions: allow(),
+        read_only: always(),
+        concurrent: always(),
+        permissions: allow_read_only(),
         run: run_fn(move |ctx, input, _| {
             let state = Arc::clone(&state);
             Box::pin(async move {
-                let a: RecallIn = unmarshal(input)?;
+                let a: RecallIn = decode(input)?;
                 if a.query.trim().is_empty() {
-                    return Ok(errorf("Error: query is required"));
+                    return Ok(error_result("Error: query is required"));
                 }
                 let limit = a
                     .limit
                     .unwrap_or_else(|| state.nemo().beam().config().recall_limit);
                 match state.recall_results_scoped(ctx, &a.query, limit, None).await {
-                    Ok(hits) if hits.is_empty() => Ok(text("No relevant memories found.")),
-                    Ok(hits) => Ok(text(state.format_scoped_recall_with_ids(&hits))),
-                    Err(e) => Ok(errorf(format!("Error recalling memories: {e}"))),
+                    Ok(hits) if hits.is_empty() => Ok(ToolResult::text("No relevant memories found.")),
+                    Ok(hits) => Ok(ToolResult::text(state.format_scoped_recall_with_ids(&hits))),
+                    Err(e) => Ok(error_result(format!("Error recalling memories: {e}"))),
                 }
             })
         }),
@@ -107,12 +97,10 @@ struct RetainIn {
 }
 
 fn retain_has_global_scope(input: &RawValue) -> bool {
-    serde_json::from_str::<RetainIn>(input.get()).is_ok_and(|a| {
-        a.items.iter().any(|it| {
-            it.scope
-                .as_deref()
-                .is_some_and(|sc| sc.trim().eq_ignore_ascii_case("global"))
-        })
+    decode_lenient::<RetainIn>(input).items.iter().any(|it| {
+        it.scope
+            .as_deref()
+            .is_some_and(|sc| sc.trim().eq_ignore_ascii_case("global"))
     })
 }
 
@@ -186,28 +174,28 @@ pub fn retain_tool(state: Arc<NemoSessionState>) -> Tool {
         permissions: Some(Arc::new(
             move |_: &Ctx, input: &RawValue, _: &PermissionContext| {
                 if always_global || retain_has_global_scope(input) {
-                    permission::ask_user("approve retaining global cross-project memory?")
+                    Decision::ask("approve retaining global cross-project memory?")
                 } else {
-                    permission::allowed()
+                    Decision::allow()
                 }
             },
         )),
         run: run_fn(move |ctx, input, _| {
             let state = Arc::clone(&state);
             Box::pin(async move {
-                let a: RetainIn = unmarshal(input)?;
+                let a: RetainIn = decode(input)?;
                 if a.items.is_empty() {
-                    return Ok(errorf("Error: items must contain at least one entry"));
+                    return Ok(error_result("Error: items must contain at least one entry"));
                 }
                 let mut stored = Vec::with_capacity(a.items.len());
                 for item in a.items {
                     if item.content.trim().is_empty() {
-                        return Ok(errorf("Error: each item requires non-empty content"));
+                        return Ok(error_result("Error: each item requires non-empty content"));
                     }
                     let scope = match item.scope.as_deref() {
                         Some(raw) => match MemoryScope::parse(raw) {
                             Ok(s) => s,
-                            Err(e) => return Ok(errorf(format!("Error: {e}"))),
+                            Err(e) => return Ok(error_result(format!("Error: {e}"))),
                         },
                         None => MemoryScope::Project,
                     };
@@ -243,10 +231,10 @@ pub fn retain_tool(state: Arc<NemoSessionState>) -> Tool {
                         .await
                     {
                         Ok((id, bank)) => stored.push(format!("{id} (bank: {bank})")),
-                        Err(e) => return Ok(errorf(format!("Error retaining memory: {e}"))),
+                        Err(e) => return Ok(error_result(format!("Error retaining memory: {e}"))),
                     }
                 }
-                Ok(text(format!(
+                Ok(ToolResult::text(format!(
                     "Retained {} memory item(s): {}",
                     stored.len(),
                     stored.join(", ")
@@ -282,15 +270,15 @@ pub fn reflect_tool(state: Arc<NemoSessionState>) -> Tool {
             ),
             ("required", any_strings(&["query"])),
         ])),
-        read_only: constant(true),
-        concurrent: constant(true),
-        permissions: allow(),
+        read_only: always(),
+        concurrent: always(),
+        permissions: allow_read_only(),
         run: run_fn(move |ctx, input, _| {
             let state = Arc::clone(&state);
             Box::pin(async move {
-                let a: ReflectIn = unmarshal(input)?;
+                let a: ReflectIn = decode(input)?;
                 if a.query.trim().is_empty() {
-                    return Ok(errorf("Error: query is required"));
+                    return Ok(error_result("Error: query is required"));
                 }
                 let effective_query = match a.context.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(c) => format!("{}\n\nAdditional context:\n{c}", a.query.trim()),
@@ -302,17 +290,17 @@ pub fn reflect_tool(state: Arc<NemoSessionState>) -> Tool {
                     .await
                 {
                     Ok(hits) if hits.is_empty() => {
-                        Ok(text("No relevant information found to reflect on."))
+                        Ok(ToolResult::text("No relevant information found to reflect on."))
                     }
                     Ok(hits) => {
                         let body = state.format_context_scoped(&hits, cfg.injection_token_limit);
                         if body.is_empty() {
-                            Ok(text("No relevant information found to reflect on."))
+                            Ok(ToolResult::text("No relevant information found to reflect on."))
                         } else {
-                            Ok(text(format!("Based on recalled memories:\n\n{body}")))
+                            Ok(ToolResult::text(format!("Based on recalled memories:\n\n{body}")))
                         }
                     }
-                    Err(e) => Ok(errorf(format!("Error reflecting on memories: {e}"))),
+                    Err(e) => Ok(error_result(format!("Error reflecting on memories: {e}"))),
                 }
             })
         }),
@@ -369,17 +357,17 @@ pub fn memory_edit_tool(state: Arc<NemoSessionState>) -> Tool {
         // Matches OMP: memory_edit uses read-level approval even though it mutates local DB.
         read_only: constant(false),
         concurrent: constant(false),
-        permissions: allow(),
+        permissions: allow_read_only(),
         run: run_fn(move |ctx, input, _| {
             let state = Arc::clone(&state);
             Box::pin(async move {
-                let a: EditIn = unmarshal(input)?;
+                let a: EditIn = decode(input)?;
                 let op = match a.op.trim().to_ascii_lowercase().as_str() {
                     "update" => EditOp::Update,
                     "forget" => EditOp::Forget,
                     "invalidate" => EditOp::Invalidate,
                     other => {
-                        return Ok(errorf(format!(
+                        return Ok(error_result(format!(
                             "Error: invalid op {other:?} (expected update, forget, or invalidate)"
                         )));
                     }
@@ -407,12 +395,12 @@ pub fn memory_edit_tool(state: Arc<NemoSessionState>) -> Tool {
                         };
                         let body = format!("[{status}] {}", res.message);
                         if matches!(res.status, EditStatus::NotFound | EditStatus::NotEditable) {
-                            Ok(errorf(body))
+                            Ok(error_result(body))
                         } else {
-                            Ok(text(body))
+                            Ok(ToolResult::text(body))
                         }
                     }
-                    Err(e) => Ok(errorf(format!("Error: {e}"))),
+                    Err(e) => Ok(error_result(format!("Error: {e}"))),
                 }
             })
         }),
@@ -446,16 +434,16 @@ pub fn read_memory_tool(state: Arc<NemoSessionState>) -> Tool {
             ),
             ("required", any_strings(&["uri"])),
         ])),
-        read_only: constant(true),
-        concurrent: constant(true),
-        permissions: allow(),
+        read_only: always(),
+        concurrent: always(),
+        permissions: allow_read_only(),
         run: run_fn(move |_, input, _| {
             let state = Arc::clone(&state);
             Box::pin(async move {
-                let a: ReadMemoryIn = unmarshal(input)?;
+                let a: ReadMemoryIn = decode(input)?;
                 match state.read_scoped_uri(&a.uri).await {
-                    Ok(doc) => Ok(text(doc.render_markdown())),
-                    Err(e) => Ok(errorf(format!("Error: {e}"))),
+                    Ok(doc) => Ok(ToolResult::text(doc.render_markdown())),
+                    Err(e) => Ok(error_result(format!("Error: {e}"))),
                 }
             })
         }),
@@ -660,7 +648,7 @@ mod tests {
     #[tokio::test]
     async fn global_scoping_requires_approval_for_retain_and_learn() {
         use noruma_memory::MemoryBackend as _;
-        use noruma_permission::pipeline::{ALLOW, ASK};
+        use noruma_permission::Behavior;
 
         let global_cfg = NemoConfig {
             scoping: Scoping::Global,
@@ -678,7 +666,7 @@ mod tests {
             global_retain
                 .check_permissions(&Ctx::background(), &input, &PermissionContext::default())
                 .behavior,
-            ASK
+            Behavior::Ask
         );
 
         let tagged_cfg = NemoConfig {
@@ -696,7 +684,7 @@ mod tests {
             tagged_retain
                 .check_permissions(&Ctx::background(), &input, &PermissionContext::default())
                 .behavior,
-            ALLOW
+            Behavior::Allow
         );
     }
 }

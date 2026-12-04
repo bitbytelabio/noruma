@@ -364,7 +364,11 @@ mod tests {
     }
 
     impl RoundTripper for CaptureTransport {
-        fn round_trip<'a>(&'a self, _ctx: &'a Ctx, req: Request) -> BoxFuture<'a, Result<Response>> {
+        fn round_trip<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            req: Request,
+        ) -> BoxFuture<'a, Result<Response>> {
             self.seen.lock().unwrap().push(req);
             let body = self.body.clone();
             let stream = futures::stream::once(async move { Ok(Bytes::from(body)) }).boxed();

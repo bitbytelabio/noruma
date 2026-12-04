@@ -25,9 +25,7 @@ pub use credentials::{
     CredentialResolver, KeyAttempt, ResolvedKey, is_anthropic_oauth_token, noruma_home,
 };
 pub use error::{CtxError, HttpStatusError, LlmError, Result, UrlError};
-pub use provider::{
-    Completion, ModelEntry, Provider, ProviderConfig, RetryPolicy,
-};
+pub use provider::{Completion, ModelEntry, Provider, ProviderConfig, RetryPolicy};
 pub use ratelimit::RateLimit;
 pub use types::{
     CompletionRequest, ContentBlock, JsonObject, MaxTokensField, Message, ProviderFormat, RawJson,

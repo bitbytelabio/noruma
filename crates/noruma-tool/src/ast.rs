@@ -181,7 +181,13 @@ fn run_ast_grep(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult
     for (rel, m) in hits.iter().skip(skip).take(PAGE) {
         let first = m.text.lines().next().unwrap_or_default();
         let cut = crate::helpers::char_safe_len(first, 200);
-        let _ = writeln!(out, "{rel}:{}:{}: {}", m.start_line, m.start_col, &first[..cut]);
+        let _ = writeln!(
+            out,
+            "{rel}:{}:{}: {}",
+            m.start_line,
+            m.start_col,
+            &first[..cut]
+        );
     }
     let _ = write!(out, "{total} matches in {file_count} files");
     if !issues.is_empty() {

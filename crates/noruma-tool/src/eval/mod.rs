@@ -497,11 +497,7 @@ fn preprocess(code: &str) -> (String, Vec<String>) {
     (out.join("\n"), pip)
 }
 
-async fn pip_install(
-    ctx: &Ctx,
-    python: &Path,
-    args: &str,
-) -> std::result::Result<String, String> {
+async fn pip_install(ctx: &Ctx, python: &Path, args: &str) -> std::result::Result<String, String> {
     let args: Vec<&str> = args.split_whitespace().collect();
     match uv_path() {
         Some(uv) => {
@@ -620,7 +616,11 @@ async fn run_eval(
     for args in pip {
         match pip_install(ctx, &k.python, &args).await {
             Ok(text) => out.push_str(&text),
-            Err(e) => return Ok(error_result(format!("{out}%pip install {args} failed: {e}"))),
+            Err(e) => {
+                return Ok(error_result(format!(
+                    "{out}%pip install {args} failed: {e}"
+                )));
+            }
         }
     }
     k.next_id += 1;

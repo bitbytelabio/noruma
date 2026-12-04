@@ -16,6 +16,7 @@ Review the turn that just completed:
 - If nothing is worth capturing, stop immediately without calling any tools."#;
 
 /// Renders the standing system-prompt guidance appended when `autolearn.enabled` is true.
+#[must_use]
 pub fn render_autolearn_guidance(managed_dir: &Path) -> String {
     let dir = managed_dir.display();
     format!(
@@ -28,6 +29,7 @@ Capture sparingly, specifically: skill requires reuse; prefer enhancing existing
 }
 
 /// Renders the model-facing prompt for `manage_skill`.
+#[must_use]
 pub fn render_manage_skill_prompt(managed_dir: &Path) -> String {
     let dir = managed_dir.display();
     format!(
@@ -44,6 +46,7 @@ No frontmatter in `body`; generated from `name` and `description`."
 }
 
 /// Renders the model-facing prompt for `learn`.
+#[must_use]
 pub fn render_learn_prompt(managed_dir: &Path, global_scope: bool) -> String {
     let dir = managed_dir.display();
     let global_clause = if global_scope {

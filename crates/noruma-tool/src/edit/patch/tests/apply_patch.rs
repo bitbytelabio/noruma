@@ -713,7 +713,11 @@ fn codex_apply_patch_rename_refuses_to_overwrite_an_existing_destination() {
     s.write("src.txt", "source\n");
     s.write("dst.txt", "destination\n");
     let err = s
-        .apply(&update_rename("src.txt", "dst.txt", "@@\n-source\n+source2"))
+        .apply(&update_rename(
+            "src.txt",
+            "dst.txt",
+            "@@\n-source\n+source2",
+        ))
         .expect_err("destination exists");
     assert!(matches!(err, PatchError::Apply(_)), "{err:?}");
     assert_eq!(s.read("src.txt"), "source\n");

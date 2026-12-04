@@ -1,7 +1,7 @@
-//! Port of `agentcore/agentcore.go`: the public entry point of the SDK. [`Session`] aggregates
-//! the provider, tools, permission policy and hooks into a stateful conversation whose
-//! [`Session::prompt`] streams the agent loop; [`run`] is the one-shot form. The SDK injects no
-//! system prompt of its own: the host controls it through [`Options::system_prompt`].
+//! Public entry point of the SDK. [`Session`] aggregates the provider, tools, permission
+//! policy and hooks into a stateful conversation whose [`Session::prompt`] streams the agent
+//! loop; [`run`] is the one-shot form. The SDK injects no system prompt of its own: the host
+//! controls it through [`Options::system_prompt`].
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local};
 use futures::StreamExt as _;
-use futures::lock::Mutex as AsyncMutex;
 use noruma_autolearn::{
     AutoLearnController, CaptureSnapshot, LiveAutoLearnSettings, ManagedSkillStore,
     RefreshSkillsFn, TurnEndSignal, learn_tool, manage_skill_tool, render_autolearn_guidance,
@@ -20,249 +19,243 @@ use noruma_compaction::compaction::{Compactor as Compaction, Config, PreCompacti
 use noruma_compaction::summarizer::provider_summarizer;
 use noruma_dap::{DebugManager, DebugOptions};
 use noruma_harness::Inbox;
-use noruma_harness::event::{
-    Event, KIND_RESULT, KIND_TOOL_RESULT, REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS,
-};
+use noruma_harness::event::Event;
 use noruma_harness::query::{
     Compactor, HookRunner, ModeFn, QueryDeps, QueryInput, Recorder, Settlement, TtsrRunner, query,
 };
 use noruma_llm::boundary::{BoundaryMeta, pair_tool_blocks};
-use noruma_llm::context::{BoxFuture, BoxStream, Ctx, Error, errorf};
+use noruma_llm::context::{BoxFuture, BoxStream, Ctx};
+use noruma_llm::error::LlmError;
 use noruma_llm::provider::{Completion, ModelEntry, Provider};
-use noruma_llm::types::{
-    BLOCK_THINKING, CompletionRequest, Message, ROLE_ASSISTANT, StreamEvent, Usage, user_text,
-};
+use noruma_llm::types::{CompletionRequest, ContentBlock, Message, Role, StreamEvent, Usage};
 use noruma_memory::{LocalBackend, LocalBackendOptions, MemoryBackend, Store as MemoryStore};
-use noruma_permission::pipeline::{CanUseTool, mode};
+use noruma_permission::PermissionMode;
+use noruma_permission::pipeline::CanUseTool;
 use noruma_plan::{Approver, Controller, tools as plan_tools};
 use noruma_skill::discovery::{SkillDiscoveryOptions, discover as discover_skills};
 use noruma_skill::skill::Registry as Skills;
 use noruma_subagent::{
-    AgentTree, Spawns, SubagentOptions, Subagents, new_agent_tool, new_send_message_tool,
-    normalize_tool_name,
+    AgentTree, Spawns, SubagentOptions, Subagents, agent_tool, normalize_tool_name,
+    send_message_tool,
 };
-use noruma_tool::ask::{AskUserFunc, new_ask_user_question};
-use noruma_tool::deferred::{UnlockSet, new_execute_extra_tool, new_search_extra_tools};
+use noruma_tool::ask::{AskUserFunc, ask_user_question_tool};
+use noruma_tool::deferred::{UnlockSet, execute_extra_tool, search_extra_tools_tool};
 use noruma_tool::edit::{EDIT_FAMILY, EditEnv, EditSettings, edit_tools};
-use noruma_tool::eval::{EvalHandle, EvalOptions, new_eval_with_handle};
-use noruma_tool::find::{FindOptions, new_find};
+use noruma_tool::eval::{EvalHandle, EvalOptions, eval_tool_with_handle};
+use noruma_tool::find::{FindOptions, find_tool};
 use noruma_tool::http::CheckRedirect;
 use noruma_tool::registry::{Registry, default_tools_with};
 use noruma_tool::sys::{OsSys, Sys};
 use noruma_tool::task::{Manager, background_tasks_disabled_with};
 use noruma_tool::task_tools::{
-    new_monitor, new_task_list, new_task_output, new_task_stop, new_wait,
+    monitor_tool, task_list_tool, task_output_tool, task_stop_tool, wait_tool,
 };
 use noruma_tool::todo::TodoStore;
 use noruma_tool::tool::Tool;
-use noruma_tool::webfetch::{WebFetchConfig, new_web_fetch};
-use noruma_tool::websearch::{WebSearchConfig, new_web_search};
-use noruma_transcript::transcript::{
-    Store as TranscriptStore, Writer, new_session_id, with_session_id, with_transcript_path,
-};
+use noruma_tool::webfetch::{WebFetchConfig, web_fetch_tool};
+use noruma_tool::websearch::{WebSearchConfig, web_search_tool};
+use noruma_transcript::transcript::{Store as TranscriptStore, Writer, generate_session_id};
 use noruma_ttsr::{
     ActiveRules, BucketOptions, DiscoveryOptions, Rule, Settings as TtsrSettings, TtsrManager,
     bucket_rules, discover as discover_rules, render_always_apply, render_rulebook,
 };
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use tracing::warn as log_warn;
 
-use super::subagent::{ChildLink, SessionFactory};
+use crate::error::{AgentError, Result};
+use crate::subagent::{ChildLink, SessionFactory};
 
-/// `Options.OnWarn`: receives configuration warnings during [`Session::new`].
+/// Receives configuration warnings during [`Session::new`].
 pub type OnWarn = Arc<dyn Fn(&str) + Send + Sync>;
-/// `Options.SystemReminderFunc`: extra `<system-reminder>` content, read before each prompt.
+/// Extra `<system-reminder>` content, read before each prompt.
 pub type ReminderFn = Arc<dyn Fn() -> String + Send + Sync>;
 /// Host callback reporting whether goal mode is currently active (used by `AutoLearnController`).
 pub type GoalModeFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// `Options`: configures a [`Session`] (FR-07). Go's zero value is [`Options::default`].
+/// Configures a [`Session`].
 #[derive(Clone, Default)]
 pub struct Options {
-    /// `Provider`: the LLM backend when `model` is empty.
+    /// The LLM backend when `model` is `None`.
     pub provider: Option<Arc<dyn Provider>>,
     /// Named models: providers plus their prompt segments. The one registry for this session and
     /// its subagents.
     pub models: HashMap<String, ModelEntry>,
-    /// Key of `models` the session starts on; `""` = `provider`, no model prompt.
-    pub model: String,
+    /// Key of `models` the session starts on; `None` = `provider`, no model prompt.
+    pub model: Option<String>,
     /// Turns off every model's prompt segments (this session and its subagents).
     pub disable_model_prompts: bool,
-    /// `SystemPrompt`: host-controlled system prompt segments.
+    /// Host-controlled system prompt segments.
     pub system_prompt: Vec<String>,
-    /// `AppendSystemPrompt`: added after `system_prompt`.
+    /// Added after `system_prompt`.
     pub append_system_prompt: Vec<String>,
-    /// `DynamicBoundary`: marks the cacheable prefix.
-    pub dynamic_boundary: i64,
-    /// `Tools`: `None` (Go's nil) is `tool.DefaultTools()`; `Some(vec![])` is no tools.
+    /// Index marking the cacheable prefix of the system prompt (`None` = off).
+    pub dynamic_boundary: Option<usize>,
+    /// `None` uses the default toolset; `Some(vec![])` registers no built-in tools.
     pub tools: Option<Vec<Tool>>,
     /// Extra tools registered on top of `tools` (or the default toolset when `tools` is `None`),
     /// without disabling managed edit-variant swapping.
     pub extra_tools: Vec<Tool>,
-    /// `DeferredTools`: tools whose schemas are withheld; non-empty adds `SearchExtraTools` and
+    /// Tools whose schemas are withheld; non-empty adds `SearchExtraTools` and
     /// `ExecuteExtraTool`.
     pub deferred_tools: Vec<String>,
-    /// `UnlockSet`: gates which deferred tools are callable; `None` with deferred tools seeds
-    /// one holding all of them.
+    /// Gates which deferred tools are callable; `None` with deferred tools seeds one holding all
+    /// of them.
     pub unlock_set: Option<Arc<UnlockSet>>,
-    /// `CanUseTool`.
+    /// Interactive approval callback.
     pub can_use_tool: Option<CanUseTool>,
-    /// `AllowedTools`.
+    /// Allow rules.
     pub allowed_tools: Vec<String>,
-    /// `DisallowedTools`.
+    /// Deny rules.
     pub disallowed_tools: Vec<String>,
-    /// `PermissionMode`: empty is `default`.
-    pub permission_mode: String,
-    /// `Hooks`: lifecycle hooks; a runner answering [`HookRunner::as_hook_firer`] also gets
+    /// Permission mode (defaults to [`PermissionMode::Default`]).
+    pub permission_mode: PermissionMode,
+    /// Lifecycle hooks; a runner answering [`HookRunner::as_hook_firer`] also gets
     /// `SessionStart` and `UserPromptSubmit`.
     pub hooks: Option<Arc<dyn HookRunner>>,
-    /// `Compaction`: the built-in context management, summarizing with `provider`; ignored
-    /// when `compactor` is set.
+    /// Built-in context management, summarizing with `provider`; ignored when `compactor` is set.
     pub compaction: Option<Config>,
-    /// `Compactor`: host-managed context; wins over `compaction`.
+    /// Host-managed context; wins over `compaction`.
     pub compactor: Option<Arc<dyn Compactor>>,
-    /// `OnWarn`.
+    /// Non-fatal configuration warning callback.
     pub on_warn: Option<OnWarn>,
-    /// `Plan`: enables plan mode.
+    /// Enables plan mode.
     pub plan: Option<PlanOptions>,
-    /// `Memory`: enables long-term memory (`LocalBackend` or `NemoBackend`).
+    /// Enables long-term memory (`LocalBackend` or `NemoBackend`).
     pub memory: Option<MemoryOptions>,
-    /// `Skills`: adds the Skill tool (pre-populated registry).
+    /// Adds the `Skill` tool (pre-populated registry).
     pub skills: Option<Arc<Skills>>,
-    /// `SkillsDiscovery`: runs 3-pass skill discovery (including dead-last `managed-skills`) when
-    /// `skills` is `None`.
+    /// Runs 3-pass skill discovery (including dead-last `managed-skills`) when `skills` is `None`.
     pub skills_discovery: Option<SkillDiscoveryOptions>,
-    /// `AutoLearn`: enables managed skills (`manage_skill`), `learn`, and post-turn background
-    /// knowledge capture with prompt-cache reuse.
+    /// Enables managed skills (`manage_skill`), `learn`, and post-turn background knowledge
+    /// capture with prompt-cache reuse.
     pub autolearn: Option<AutoLearnOptions>,
-    /// `Ttsr`: enables Time-Traveling Stream Rules and 3-bucket rule routing.
+    /// Enables Time-Traveling Stream Rules and 3-bucket rule routing.
     pub ttsr: Option<TtsrOptions>,
-    /// `EnableWebFetch`.
+    /// Enables the `WebFetch` tool.
     pub enable_web_fetch: bool,
-    /// `WebFetchProxy`.
+    /// Optional proxy URL for `WebFetch`.
     pub web_fetch_proxy: String,
-    /// `WebFetchCACert`.
+    /// Optional CA cert PEM path for `WebFetch`.
     pub web_fetch_ca_cert: String,
-    /// `WebFetchInsecureTLS`.
+    /// Skips TLS verification for `WebFetch` when true.
     pub web_fetch_insecure_tls: bool,
-    /// `WebFetchCheckRedirect`.
+    /// Redirect policy callback for `WebFetch`.
     pub web_fetch_check_redirect: Option<CheckRedirect>,
-    /// Custom DNS resolver for WebFetch.
+    /// Custom DNS resolver for `WebFetch`.
     pub web_fetch_resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
-    /// `WebFetchDisableDirectRetry`.
+    /// Disables fallback to direct client on proxy error.
     pub web_fetch_disable_direct_retry: bool,
-    /// `EnableWebSearch`: a misconfigured backend drops the tool.
+    /// Enables `web_search`; a misconfigured backend drops the tool.
     pub enable_web_search: bool,
-    /// `WebSearchBackend`.
+    /// Search backend name.
     pub web_search_backend: String,
-    /// `BraveSearchAPIKey`.
+    /// Brave Search API key.
     pub brave_search_api_key: String,
-    /// `TavilySearchAPIKey`.
+    /// Tavily Search API key.
     pub tavily_search_api_key: String,
-    /// `KeenableSearchAPIKey`.
+    /// Keenable Search API key.
     pub keenable_search_api_key: String,
-    /// `KeenableSearchTitle`.
+    /// Keenable Search title.
     pub keenable_search_title: String,
-    /// `DeepSeekSearchAPIKey`.
+    /// DeepSeek Search API key.
     pub deepseek_search_api_key: String,
-    /// `ExaSearchAPIKey`.
+    /// Exa Search API key.
     pub exa_search_api_key: String,
-    /// `WebSearchProxy`.
+    /// Optional proxy URL for `web_search`.
     pub web_search_proxy: String,
-    /// `WebSearchCACert`.
+    /// Optional CA cert PEM path for `web_search`.
     pub web_search_ca_cert: String,
-    /// `WebSearchInsecureTLS`.
+    /// Skips TLS verification for `web_search` when true.
     pub web_search_insecure_tls: bool,
-    /// `Todos`: adds TodoWrite backed by this store.
+    /// Adds `TodoWrite` backed by this store.
     pub todos: Option<Arc<TodoStore>>,
-    /// `AskUser`: adds AskUserQuestion.
+    /// Adds `AskUserQuestion`.
     pub ask_user: Option<AskUserFunc>,
-    /// `Debug`: adds the Debug tool (DAP client with IDA symbol-map support).
+    /// Adds the `Debug` tool (DAP client with IDA symbol-map support).
     pub debug: Option<DebugOptions>,
-    /// `SystemReminderFunc`.
+    /// Dynamic `<system-reminder>` content callback.
     pub system_reminder_func: Option<ReminderFn>,
-    /// `MaxTurns`.
-    pub max_turns: i64,
+    /// Maximum tool turns per prompt (`None` = unlimited).
+    pub max_turns: Option<usize>,
     /// Wall-clock budget (`None` = off).
     pub max_duration: Option<Duration>,
-    /// `Settlement`.
+    /// Wrap-up phase run when a turn or duration budget is hit.
     pub settlement: Option<Settlement>,
-    /// `MaxTokens`.
-    pub max_tokens: i64,
-    /// `Temperature`.
+    /// Output token limit (`None` = harness default).
+    pub max_tokens: Option<u32>,
+    /// Sampling temperature.
     pub temperature: Option<f64>,
-    /// `MaxConcurrency`.
-    pub max_concurrency: i64,
-    /// `WorkingDir`.
-    pub working_dir: String,
-    /// `ToolOutputDir`.
-    pub tool_output_dir: String,
-    /// `MaxToolOutputChars`.
-    pub max_tool_output_chars: i64,
-    /// `UntrustedOutputBoundary`.
+    /// Maximum concurrent tool calls (`None` = harness default).
+    pub max_concurrency: Option<usize>,
+    /// Working directory for file tools and Bash.
+    pub working_dir: Option<PathBuf>,
+    /// Directory where oversized tool outputs spill.
+    pub tool_output_dir: Option<PathBuf>,
+    /// Per-tool output budget in bytes (`None` = harness default).
+    pub max_tool_output_chars: Option<usize>,
+    /// Frames tool text as untrusted data.
     pub untrusted_output_boundary: bool,
-    /// `BashEnv`.
+    /// Extra `KEY=VALUE` entries for Bash subprocesses.
     pub bash_env: Vec<String>,
-    /// `Transcript`: persists the conversation (see [`Session::resume`]).
+    /// Persists the conversation (see [`Session::resume`]).
     pub transcript: Option<Arc<TranscriptStore>>,
-    /// `SessionID`: empty generates one.
-    pub session_id: String,
-    /// `TokenBudget`.
-    pub token_budget: i64,
-    /// `EscalateMaxTokens`.
+    /// Session identifier (`None` generates one).
+    pub session_id: Option<String>,
+    /// Output token budget for automatic continuation (`None` = off).
+    pub token_budget: Option<u64>,
+    /// Retry a `max_tokens` truncation with a higher cap first.
     pub escalate_max_tokens: bool,
-    /// `DisableBackgroundTasks`.
+    /// Disables background task tools and process management.
     pub disable_background_tasks: bool,
-    /// `NonStreaming`.
+    /// Use one non-streaming request per model call.
     pub non_streaming: bool,
-    /// `Deps`: overrides the loop's side-effect boundaries.
+    /// Overrides the loop's side-effect boundaries.
     pub deps: QueryDeps,
     /// Enables subagents: the `Agent`, `SendMessage` and (with background tasks) `Wait` tools.
     pub subagents: Option<SubagentOptions>,
-    /// Per-request reasoning effort (`""` = the provider's configured effort).
-    pub reasoning_effort: String,
+    /// Per-request reasoning effort (`None` = provider's configured effort).
+    pub reasoning_effort: Option<String>,
     /// Keeps only the tools whose normalized name (see [`normalize_tool_name`]) is listed. The
     /// subagent tools (`Agent`, `SendMessage`, `Wait`, `SubmitResult`) are added after it.
     pub tool_allowlist: Option<Vec<String>>,
     /// Edit tool variant and behavior; `model_variants` keys match `Options.model`
     /// case-insensitively. Applies to the default toolset only (`tools: None`).
     pub edit: EditSettings,
-    /// Adds the Find tool (semantic search judged by a model).
+    /// Adds the `Find` tool (semantic search judged by a model).
     pub find: Option<FindOptions>,
-    /// Adds the Eval tool (persistent Python kernel).
+    /// Adds the `Eval` tool (persistent Python kernel).
     pub eval: Option<EvalOptions>,
 }
 
-/// `PlanOptions`: plan mode.
+/// Plan mode configuration.
 #[derive(Clone, Default)]
 pub struct PlanOptions {
-    /// `Approver`: `None` auto-approves.
+    /// `None` auto-approves plan exits.
     pub approver: Option<Approver>,
-    /// `StartInPlanMode`.
+    /// Start the session in plan mode.
     pub start_in_plan_mode: bool,
-    /// `TargetMode`: the mode after approval.
-    pub target_mode: String,
+    /// Permission mode entered after plan approval.
+    pub target_mode: PermissionMode,
 }
 
-/// `MemoryOptions`: long-term memory (`LocalBackend` via `store`, or any [`MemoryBackend`] such
-/// as `noruma_nemo::NemoBackend` via `backend`).
+/// Long-term memory configuration (`LocalBackend` via `store`, or any [`MemoryBackend`] such as
+/// `noruma_nemo::NemoBackend` via `backend`).
 #[derive(Clone, Default)]
 pub struct MemoryOptions {
-    /// `Backend`: explicit [`MemoryBackend`] (e.g. `NemoBackend` or custom host backend); wins
-    /// over `store` when set.
+    /// Explicit [`MemoryBackend`] (e.g. `NemoBackend` or custom host backend); wins over `store`.
     pub backend: Option<Arc<dyn MemoryBackend>>,
-    /// `Store`: file-backed local memory store (wrapped in [`LocalBackend`] when `backend` is
-    /// `None`).
+    /// File-backed local memory store (wrapped in [`LocalBackend`] when `backend` is `None`).
     pub store: Option<Arc<MemoryStore>>,
-    /// `AutoInject`: appends the memories relevant to each prompt (`LocalBackend`).
+    /// Appends the memories relevant to each prompt (`LocalBackend`).
     pub auto_inject: bool,
-    /// `MaxInject`: 0 or less is 3 (`LocalBackend`).
-    pub max_inject: i64,
-    /// `IncludeIndexInPrompt` (`LocalBackend`).
+    /// Maximum memories injected per turn (`None` or `Some(0)` defaults to 3).
+    pub max_inject: Option<usize>,
+    /// Includes the memory index in developer instructions (`LocalBackend`).
     pub include_index_in_prompt: bool,
 }
 
-/// `AutoLearnOptions`: configures automatic post-turn knowledge capture and managed skills.
+/// Configures automatic post-turn knowledge capture and managed skills.
 #[derive(Clone, Default)]
 pub struct AutoLearnOptions {
     /// Live-mutable settings (`enabled`, `auto_continue`, `min_tool_calls`, `managed_skills_dir`).
@@ -276,7 +269,7 @@ pub struct AutoLearnOptions {
     pub goal_mode_fn: Option<GoalModeFn>,
 }
 
-/// `TtsrOptions`: configures Time-Traveling Stream Rules and OMP-style 3-bucket rule routing.
+/// Configures Time-Traveling Stream Rules and OMP-style 3-bucket rule routing.
 #[derive(Clone)]
 pub struct TtsrOptions {
     /// Pre-configured manager (reused when set; otherwise built from `settings`).
@@ -298,8 +291,8 @@ pub struct TtsrOptions {
 }
 
 impl Default for TtsrOptions {
-    fn default() -> TtsrOptions {
-        TtsrOptions {
+    fn default() -> Self {
+        Self {
             manager: None,
             rules: None,
             discover: false,
@@ -312,8 +305,8 @@ impl Default for TtsrOptions {
     }
 }
 
-/// `Session`: a long-lived conversation. State (messages, usage) persists across prompts;
-/// [`Session::prompt`] borrows it mutably, as Go forbids concurrent prompts.
+/// A long-lived conversation. State (messages, usage) persists across prompts;
+/// [`Session::prompt`] borrows it mutably so prompts cannot overlap.
 pub struct Session {
     opts: Options,
     pub(crate) registry: Arc<Registry>,
@@ -360,17 +353,19 @@ pub struct Session {
     edit_managed: bool,
 }
 
-/// The stream [`Session::prompt`] returns: Go's `iter.Seq2[harness.Event, error]`.
-pub type PromptStream<'s> = futures::stream::BoxStream<'s, Result<Event, Error>>;
+/// Event stream returned by [`Session::prompt`]. Errors arrive in [`Event::Result`].
+pub type PromptStream<'s> = futures::stream::BoxStream<'s, Event>;
 
 impl Session {
-    /// `NewSession`: builds a session, applying defaults.
+    /// Builds a session, applying defaults.
+    #[must_use]
     pub fn new(opts: Options) -> Session {
         Session::new_with(opts, &OsSys)
     }
 
     /// [`Session::new`] with the process environment (`AGENT_CORE_DISABLE_BACKGROUND_TASKS`)
     /// read from `sys`.
+    #[must_use]
     pub fn new_with(opts: Options, sys: &dyn Sys) -> Session {
         Session::build(opts, sys, None)
     }
@@ -378,20 +373,27 @@ impl Session {
     /// Builds a root session (`link` = `None`) or a subagent child.
     pub(crate) fn build(mut opts: Options, sys: &dyn Sys, link: Option<ChildLink>) -> Session {
         // Before the compactor: the built-in summarizer captures `opts.provider`.
-        if !opts.model.is_empty() {
-            match opts.models.get(opts.model.as_str()) {
+        if let Some(model_key) = opts.model.as_deref().filter(|s| !s.is_empty()) {
+            match opts.models.get(model_key) {
                 Some(e) => opts.provider = Some(Arc::clone(&e.provider)),
                 None => {
                     warn(
                         &opts,
-                        &format!("unknown model {:?}; using provider", opts.model),
+                        &format!("unknown model {model_key:?}; using provider"),
                     );
-                    opts.model.clear();
+                    opts.model = None;
                 }
             }
+        } else {
+            opts.model = None;
         }
+        // Snapshot before moving build-time owned fields (`tools`, `extra_tools`, `ttsr`, etc.)
+        // only when subagents are enabled.
+        let subagent_base = opts.subagents.is_some().then(|| opts.clone());
+
+        let initial_model = opts.model.clone().unwrap_or_default();
         let model = Arc::new(Mutex::new(LiveModel {
-            key: opts.model.clone(),
+            key: initial_model.clone(),
             switched: false,
         }));
         let repair_provider = if opts.edit.auto_repair.enabled {
@@ -400,16 +402,18 @@ impl Session {
             None
         };
         let edit_env = EditEnv::new(opts.edit.clone(), repair_provider);
-        edit_env.select(&opts.model);
+        edit_env.select(&initial_model);
+
         let host_tools = opts.tools.is_some();
         let mut tools = opts
             .tools
-            .clone()
+            .take()
             .unwrap_or_else(|| default_tools_with(Arc::new(OsSys), Arc::clone(&edit_env)));
-        tools.extend(opts.extra_tools.iter().cloned());
+        tools.extend(std::mem::take(&mut opts.extra_tools));
+
         if let Some(f) = &opts.find {
             match resolve_model_provider(&opts, &f.model, "find.model") {
-                Some(judge) => tools.push(new_find(judge, f.clone())),
+                Some(judge) => tools.push(find_tool(judge, f.clone())),
                 None => warn(
                     &opts,
                     &format!(
@@ -420,27 +424,21 @@ impl Session {
             }
         }
         let mut eval_handle = None;
-        if let Some(e) = &opts.eval {
-            let (tool, handle) = new_eval_with_handle(e.clone());
+        if let Some(e) = opts.eval.take() {
+            let (tool, handle) = eval_tool_with_handle(e);
             tools.push(tool);
             eval_handle = Some(handle);
         }
-        if opts.permission_mode.is_empty() {
-            opts.permission_mode = mode::DEFAULT.to_owned();
-        }
-        // Resolve active memory backend (explicit MemoryBackend wins over legacy file-backed Store).
-        let memory_backend: Option<Arc<dyn MemoryBackend>> = opts.memory.as_ref().and_then(|m| {
-            if let Some(b) = &m.backend {
-                Some(Arc::clone(b))
+
+        // Resolve active memory backend (explicit MemoryBackend wins over file-backed Store).
+        let memory_backend: Option<Arc<dyn MemoryBackend>> = opts.memory.take().and_then(|m| {
+            if let Some(b) = m.backend {
+                Some(b)
             } else {
-                m.store.as_ref().map(|s| {
-                    let max_inject = if m.max_inject <= 0 {
-                        3
-                    } else {
-                        usize::try_from(m.max_inject).unwrap_or(3)
-                    };
+                m.store.map(|s| {
+                    let max_inject = m.max_inject.filter(|&n| n > 0).unwrap_or(3);
                     Arc::new(LocalBackend::new(
-                        Arc::clone(s),
+                        s,
                         LocalBackendOptions {
                             auto_inject: m.auto_inject,
                             max_inject,
@@ -451,9 +449,10 @@ impl Session {
                 })
             }
         });
+
         // Exactly one context manager: a host Compactor wins over the built-in Compaction.
         let mut compactor_has_nil_provider = false;
-        let compactor = match (&opts.compactor, opts.compaction) {
+        let compactor = match (opts.compactor.take(), opts.compaction) {
             (Some(c), cfg) => {
                 if cfg.is_some() {
                     warn(
@@ -462,7 +461,7 @@ impl Session {
                          They are mutually exclusive context managers; set only one.",
                     );
                 }
-                Some(Arc::clone(c))
+                Some(c)
             }
             (None, Some(cfg)) => {
                 compactor_has_nil_provider = opts.provider.is_none();
@@ -480,35 +479,39 @@ impl Session {
             }
             (None, None) => None,
         };
-        let plan_ctrl = opts.plan.as_ref().map(|p| {
+
+        let plan_ctrl = opts.plan.take().map(|p| {
             let start = if p.start_in_plan_mode {
-                mode::PLAN
+                PermissionMode::Plan
             } else {
-                &opts.permission_mode
+                opts.permission_mode
             };
-            let c = Arc::new(Controller::new(start, &p.target_mode));
-            tools.extend(plan_tools(&c, p.approver.clone()));
+            let c = Arc::new(Controller::new(start, p.target_mode));
+            tools.extend(plan_tools(&c, p.approver));
             c
         });
+
         if let Some(mb) = &memory_backend {
             tools.extend(mb.tools());
         }
-        // Resolve skills: explicit registry OR 3-pass discovery (which includes dead-last managed-skills).
+
+        // Resolve skills: explicit registry OR 3-pass discovery (including dead-last managed-skills).
         let resolved_skill_disc: Option<SkillDiscoveryOptions> =
-            opts.skills_discovery.clone().map(|mut d| {
-                if d.cwd.as_os_str().is_empty() && !opts.working_dir.is_empty() {
-                    d.cwd = PathBuf::from(&opts.working_dir);
+            opts.skills_discovery.take().map(|mut d| {
+                if d.cwd.as_os_str().is_empty()
+                    && let Some(wd) = &opts.working_dir
+                {
+                    d.cwd.clone_from(wd);
                 }
                 if d.managed_dir.is_none()
                     && let Some(al) = &opts.autolearn
                 {
-                    let dir = al.settings.snapshot().resolved_managed_dir();
-                    d.managed_dir = Some(dir);
+                    d.managed_dir = Some(al.settings.snapshot().resolved_managed_dir());
                 }
                 d
             });
-        let skills_registry: Option<Arc<Skills>> = if let Some(skills) = &opts.skills {
-            Some(Arc::clone(skills))
+        let skills_registry: Option<Arc<Skills>> = if let Some(skills) = opts.skills.take() {
+            Some(skills)
         } else if let Some(disc_opts) = &resolved_skill_disc {
             let res = discover_skills(disc_opts);
             for w in &res.warnings {
@@ -524,35 +527,41 @@ impl Session {
         if let Some(skills) = &skills_registry {
             tools.push(skills.tool());
         }
+
         let mut ttsr_manager = None;
         let mut always_apply_rules = Vec::new();
         let mut rulebook_rules = Vec::new();
         let mut active_rules = None;
-        if let Some(t) = &opts.ttsr {
-            let mgr = match &t.manager {
-                Some(m) => Arc::clone(m),
-                None => Arc::new(TtsrManager::new(t.settings.clone())),
-            };
+        let include_rules_in_prompt = opts
+            .ttsr
+            .as_ref()
+            .is_some_and(|t| t.include_rules_in_prompt);
+        if let Some(mut t) = opts.ttsr.take() {
+            let mgr = t
+                .manager
+                .take()
+                .unwrap_or_else(|| Arc::new(TtsrManager::new(t.settings.clone())));
             if let Some(skills) = &skills_registry {
                 let skills = Arc::clone(skills);
                 mgr.set_skill_resolver(Some(Arc::new(move |name: &str| {
                     skills.invoke_named(name, "").map_or_else(Vec::new, |inv| {
                         let mut msgs = vec![inv.message];
                         if !inv.notice.is_empty() {
-                            msgs.push(user_text(inv.notice));
+                            msgs.push(Message::user_text(inv.notice));
                         }
                         msgs
                     })
                 })));
             }
-            let discovered = if let Some(explicit) = &t.rules {
-                Some(explicit.clone())
+            let discovered = if let Some(explicit) = t.rules.take() {
+                Some(explicit)
             } else if t.discover {
-                let mut d_opts = t.discovery.clone();
-                if d_opts.cwd.as_os_str().is_empty() && !opts.working_dir.is_empty() {
-                    d_opts.cwd = PathBuf::from(&opts.working_dir);
+                if t.discovery.cwd.as_os_str().is_empty()
+                    && let Some(wd) = &opts.working_dir
+                {
+                    t.discovery.cwd.clone_from(wd);
                 }
-                let res = discover_rules(&d_opts);
+                let res = discover_rules(&t.discovery);
                 for w in &res.warnings {
                     warn(&opts, w);
                 }
@@ -568,7 +577,7 @@ impl Session {
                     &BucketOptions {
                         disabled_rules: settings.disabled_rules,
                         builtin_rules: settings.builtin_rules,
-                        agent_name: t.agent_name.clone(),
+                        agent_name: t.agent_name,
                     },
                 );
                 for w in &buckets.warnings {
@@ -587,9 +596,15 @@ impl Session {
                 }
             }
             ttsr_manager = Some(mgr);
+            // Retain lightweight flag for `system()`.
+            opts.ttsr = Some(TtsrOptions {
+                include_rules_in_prompt,
+                ..TtsrOptions::default()
+            });
         }
+
         if opts.enable_web_fetch {
-            tools.push(new_web_fetch(WebFetchConfig {
+            tools.push(web_fetch_tool(&WebFetchConfig {
                 proxy: opts.web_fetch_proxy.clone(),
                 ca_cert: opts.web_fetch_ca_cert.clone(),
                 insecure_tls: opts.web_fetch_insecure_tls,
@@ -600,7 +615,7 @@ impl Session {
         }
         if opts.enable_web_search {
             // A misconfigured backend drops the tool rather than failing the session.
-            if let Ok(ws) = new_web_search(&WebSearchConfig {
+            if let Ok(ws) = web_search_tool(&WebSearchConfig {
                 backend: opts.web_search_backend.clone(),
                 brave_api_key: opts.brave_search_api_key.clone(),
                 tavily_api_key: opts.tavily_search_api_key.clone(),
@@ -618,22 +633,26 @@ impl Session {
         if let Some(todos) = &opts.todos {
             tools.push(todos.tool());
         }
-        if let Some(ask) = &opts.ask_user {
-            tools.push(new_ask_user_question(Some(Arc::clone(ask))));
+        if let Some(ask) = opts.ask_user.take() {
+            tools.push(ask_user_question_tool(Some(ask)));
         }
-        let debug = opts
-            .debug
-            .as_ref()
-            .map(|d| DebugManager::new(d.clone(), &opts.working_dir));
+        let debug = opts.debug.take().map(|d| {
+            let wd = opts
+                .working_dir
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new(""));
+            DebugManager::new(d, wd)
+        });
         if let Some(d) = &debug {
             tools.push(d.tool());
         }
+
         // A session id is always needed: it names the background-task folder too.
-        let session_id = if opts.session_id.is_empty() {
-            new_session_id()
-        } else {
-            opts.session_id.clone()
-        };
+        let session_id = opts
+            .session_id
+            .take()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(generate_session_id);
         let mut tasks = None;
         if !background_tasks_disabled_with(sys)
             && !opts.disable_background_tasks
@@ -641,19 +660,19 @@ impl Session {
         {
             tasks = Some(Arc::new(mgr));
             tools.extend([
-                new_task_output(),
-                new_task_stop(),
-                new_task_list(),
-                new_monitor(),
+                task_output_tool(),
+                task_stop_tool(),
+                task_list_tool(),
+                monitor_tool(),
             ]);
         }
+
         let registry = Arc::new(Registry::new(tools));
         // Build hot refresh_skills closure holding a Weak<Registry> so no Arc cycle is formed.
         let refresh_skills_fn: Option<RefreshSkillsFn> =
-            if let (Some(skills), Some(disc_opts)) = (&skills_registry, &resolved_skill_disc) {
+            if let (Some(skills), Some(disc_opts)) = (&skills_registry, resolved_skill_disc) {
                 let weak_reg = Arc::downgrade(&registry);
                 let skills = Arc::clone(skills);
-                let disc_opts = disc_opts.clone();
                 Some(Arc::new(move || {
                     let res = discover_skills(&disc_opts);
                     skills.replace_all(res.skills);
@@ -669,7 +688,7 @@ impl Session {
         let mut autolearn_ctrl = None;
         let mut autolearn_guidance = None;
         let mut goal_mode_fn = None;
-        if let Some(al) = &opts.autolearn {
+        if let Some(al) = opts.autolearn.take() {
             let snap = al.settings.snapshot();
             let managed_dir = snap.resolved_managed_dir();
             let managed_store = Arc::new(ManagedSkillStore::new(&managed_dir));
@@ -692,7 +711,11 @@ impl Session {
                 autolearn_guidance = Some(render_autolearn_guidance(&managed_dir));
             }
             if allow_learn && let Some(mb) = &memory_backend {
-                let cwd_opt = (!opts.working_dir.is_empty()).then(|| opts.working_dir.clone());
+                let cwd_opt = opts
+                    .working_dir
+                    .as_ref()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.display().to_string());
                 registry.add(learn_tool(
                     Arc::clone(mb),
                     managed_store,
@@ -703,21 +726,22 @@ impl Session {
             }
             if is_top_level {
                 // Controller is installed unconditionally for top-level sessions and honors live settings.
-                autolearn_ctrl = Some(AutoLearnController::new(al.settings.clone()));
+                autolearn_ctrl = Some(AutoLearnController::new(al.settings));
             }
-            goal_mode_fn = al.goal_mode_fn.clone();
+            goal_mode_fn = al.goal_mode_fn;
         }
+
         let mut unlock = None;
         if !opts.deferred_tools.is_empty() {
             let set = opts
                 .unlock_set
-                .clone()
+                .take()
                 .unwrap_or_else(|| UnlockSet::new(&opts.deferred_tools));
             // Both tools hold the registry weakly: they live in it, and the session (and each
             // run's `QueryInput.tools`) holds it strongly while they can run.
             let weak = Arc::downgrade(&registry);
-            registry.add(new_search_extra_tools(weak.clone(), &opts.deferred_tools));
-            registry.add(new_execute_extra_tool(weak, Some(Arc::clone(&set))));
+            registry.add(search_extra_tools_tool(weak.clone(), &opts.deferred_tools));
+            registry.add(execute_extra_tool(weak, Some(Arc::clone(&set))));
             unlock = Some(set);
         }
         if let Some(list) = &opts.tool_allowlist {
@@ -725,24 +749,27 @@ impl Session {
             registry.retain(|n| keep.contains(&normalize_tool_name(n)));
         }
         let edit_managed = !host_tools && EDIT_FAMILY.iter().any(|n| registry.get(n).is_some());
+
         let mut agent_tree = None;
         let mut inbox = link.as_ref().map(|l| Arc::clone(&l.inbox));
-        if let Some(sa_opts) = &opts.subagents {
+        if let Some(sa_opts) = opts.subagents.take() {
             let tree = match &link {
                 Some(l) => l.tree.upgrade(),
                 None => {
                     let cwd = sa_opts
                         .discovery
                         .as_ref()
-                        .map(|d| d.cwd.clone())
+                        .and_then(|d| d.cwd.clone())
                         .filter(|c| !c.as_os_str().is_empty())
                         .or_else(|| {
-                            (!opts.working_dir.is_empty()).then(|| PathBuf::from(&opts.working_dir))
+                            opts.working_dir
+                                .clone()
+                                .filter(|p| !p.as_os_str().is_empty())
                         })
                         .or_else(|| std::env::current_dir().ok())
                         .unwrap_or_default();
                     let (tree, warnings) = AgentTree::new(
-                        sa_opts.clone(),
+                        sa_opts,
                         opts.models.keys().cloned().collect(),
                         &cwd,
                         &session_id,
@@ -768,12 +795,12 @@ impl Session {
                             Arc::new(move || c.mode())
                         }
                         None => {
-                            let m = opts.permission_mode.clone();
-                            Arc::new(move || m.clone())
+                            let m = opts.permission_mode;
+                            Arc::new(move || m)
                         }
                     };
                     let factory = Arc::new(SessionFactory {
-                        base: opts.clone(),
+                        base: subagent_base.expect("snapshot taken when subagents is Some"),
                         skills: skills_registry.clone(),
                         tree: Arc::downgrade(&tree),
                         background: tasks.is_some(),
@@ -787,11 +814,11 @@ impl Session {
                     let sa =
                         Subagents::new(&tree, factory, depth, owner, spawns, mode, tasks.is_some());
                     if can_spawn {
-                        registry.add(new_agent_tool(Arc::clone(&sa)));
+                        registry.add(agent_tool(Arc::clone(&sa)));
                     }
-                    registry.add(new_send_message_tool(sa));
+                    registry.add(send_message_tool(sa));
                     if tasks.is_some() {
-                        registry.add(new_wait());
+                        registry.add(wait_tool());
                     }
                 }
             }
@@ -799,7 +826,7 @@ impl Session {
         if let Some(slot) = link.as_ref().and_then(|l| l.submit.as_ref()) {
             registry.add(slot.tool());
         }
-        let store = opts.transcript.clone();
+        let store = opts.transcript.take();
         let writer = store.as_ref().map(|s| {
             Arc::new(match &link {
                 Some(l) => s.new_writer(&l.transcript_session_id, &l.agent_id),
@@ -877,9 +904,9 @@ impl Session {
         }
     }
 
-    /// `Close`: kills background tasks, cancels in-flight autolearn captures, and removes the
-    /// task folder. Safe to call repeatedly.
-    pub fn close(&mut self) -> Result<(), Error> {
+    /// Kills background tasks, cancels in-flight autolearn captures, and removes the task folder.
+    /// Safe to call repeatedly.
+    pub fn close(&mut self) {
         if let Some(ctrl) = &self.autolearn_ctrl {
             ctrl.cancel();
         }
@@ -895,7 +922,6 @@ impl Session {
         if let Some(t) = self.tasks.take() {
             t.cleanup();
         }
-        Ok(())
     }
 
     /// Drains all in-flight background memory retentions, extractions, and autolearn captures.
@@ -916,23 +942,24 @@ impl Session {
     }
 
     /// Async shutdown helper: flushes pending background work and then calls [`Session::close`].
-    pub async fn close_async(&mut self) -> Result<(), Error> {
+    pub async fn close_async(&mut self) {
         self.flush_background().await;
-        self.close()
+        self.close();
     }
 
-    /// `Messages`: the conversation history.
+    /// The conversation history.
+    #[must_use]
     pub fn messages(&self) -> &[Message] {
         &self.messages
     }
 
-    /// `Usage`: the token usage of the latest completed prompt (Go overwrites it with each
-    /// run's `Terminal.Usage`) or of the resumed transcript.
+    /// Token usage of the latest completed prompt (or of the resumed transcript).
+    #[must_use]
     pub fn usage(&self) -> Usage {
         self.usage
     }
 
-    /// `Reset`: clears the conversation.
+    /// Clears the conversation.
     pub fn reset(&mut self) {
         self.messages = Vec::new();
         self.usage = Usage::default();
@@ -948,56 +975,64 @@ impl Session {
         }
     }
 
-    /// `SessionID`.
+    /// Current session identifier.
+    #[must_use]
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
 
-    /// `UnlockSet`: the deferred-tool gate (`None` without deferred tools).
+    /// The deferred-tool gate (`None` without deferred tools).
+    #[must_use]
     pub fn unlock_set(&self) -> Option<Arc<UnlockSet>> {
         self.unlock.clone()
     }
 
     /// Active memory backend (`LocalBackend`, `NemoBackend`, or custom host backend).
+    #[must_use]
     pub fn memory_backend(&self) -> Option<Arc<dyn MemoryBackend>> {
         self.memory_backend.clone()
     }
 
     /// Active autolearn controller, if installed on this top-level session.
+    #[must_use]
     pub fn autolearn(&self) -> Option<Arc<AutoLearnController>> {
         self.autolearn_ctrl.clone()
     }
 
     /// Active skill registry, if configured or discovered.
+    #[must_use]
     pub fn skills(&self) -> Option<Arc<Skills>> {
         self.skills_registry.clone()
     }
 
     /// Hot-refreshes discovered skills and updates the registered `Skill` tool schema in place.
-    pub fn refresh_skills(&self) -> Result<(), String> {
+    pub fn refresh_skills(&self) -> Result<()> {
         if let Some(f) = &self.refresh_skills_fn {
-            f()
-        } else {
-            Ok(())
+            f()?;
         }
+        Ok(())
     }
 
     /// The subagent tree of a root session with [`Options::subagents`].
+    #[must_use]
     pub fn agent_tree(&self) -> Option<Arc<AgentTree>> {
         self.agent_tree.clone()
     }
 
     /// Active TTSR manager, if TTSR is configured on this session.
+    #[must_use]
     pub fn ttsr(&self) -> Option<Arc<TtsrManager>> {
         self.ttsr_manager.clone()
     }
 
     /// Active addressable rule snapshot (`rule://<name>`), if any rules are active.
+    #[must_use]
     pub fn active_rules(&self) -> Option<Arc<ActiveRules>> {
         self.active_rules.clone()
     }
 
     /// Current model key (`""` = `Options.provider`).
+    #[must_use]
     pub fn model(&self) -> String {
         lock_model(&self.model).key.clone()
     }
@@ -1005,9 +1040,9 @@ impl Session {
     /// Switches to `key` of `Options.models` from the next prompt on: its provider and prompt
     /// segments. The built-in compaction summarizer keeps the provider it was built with (unless
     /// the session started with no provider).
-    pub fn set_model(&mut self, key: &str) -> Result<(), Error> {
+    pub fn set_model(&mut self, key: &str) -> Result<()> {
         let Some(e) = self.opts.models.get(key) else {
-            return Err(errorf(format!("agentcore: unknown model {key:?}")));
+            return Err(AgentError::UnknownModel(key.to_owned()));
         };
         let prov = Arc::clone(&e.provider);
         self.opts.provider = Some(Arc::clone(&prov));
@@ -1030,11 +1065,10 @@ impl Session {
                     .any(|n| normalize_tool_name(n) == normalize_tool_name("Find"))
             });
             if allowed {
-                self.registry.add(new_find(Arc::clone(&prov), f.clone()));
+                self.registry.add(find_tool(Arc::clone(&prov), f.clone()));
             }
         }
         if self.compactor_has_nil_provider
-            && self.opts.compactor.is_none()
             && let Some(cfg) = self.opts.compaction
         {
             self.compactor = Some(build_builtin_compactor(
@@ -1050,16 +1084,16 @@ impl Session {
         Ok(())
     }
 
-    /// `Resume`: reloads a transcript from its last compaction boundary on, repairs it
-    /// ([`clean_resumed`]) and continues it. [`Session::messages`] then holds only that tail;
-    /// usage and injected TTSR rules cover the whole chain. The last recorded model is restored
-    /// when it is still in `Options.models`; otherwise the current one is kept.
-    pub async fn resume(&mut self, session_id: &str) -> Result<(), Error> {
+    /// Reloads a transcript from its last compaction boundary on, repairs it ([`clean_resumed`])
+    /// and continues it. [`Session::messages`] then holds only that tail; usage and injected TTSR
+    /// rules cover the whole chain. The last recorded model is restored when it is still in
+    /// `Options.models`; otherwise the current one is kept.
+    pub async fn resume(&mut self, session_id: &str) -> Result<()> {
         if let Some(w) = &self.writer {
             let _ = w.flush().await;
         }
         let Some(store) = self.store.clone() else {
-            return Err(errorf("agentcore: Resume requires Options.Transcript"));
+            return Err(AgentError::TranscriptRequired);
         };
         let r = store.resume(session_id).await?;
         self.messages = clean_resumed(r.messages);
@@ -1089,9 +1123,9 @@ impl Session {
         Ok(())
     }
 
-    /// `system`: the segments and the dynamic boundary, shifted past the model prompt when the
-    /// host put it at or after the end of the static segments.
-    fn system(&self) -> (Vec<String>, i64) {
+    /// System segments and the dynamic boundary, shifted past the model prompt when the host put
+    /// it at or after the end of the static segments.
+    fn system(&self) -> (Vec<String>, Option<usize>) {
         let mut out = self.opts.system_prompt.clone();
         out.extend(self.opts.append_system_prompt.iter().cloned());
         let n0 = out.len();
@@ -1100,13 +1134,12 @@ impl Session {
         {
             out.extend(e.prompt.iter().cloned());
         }
-        let added = i64::try_from(out.len() - n0).expect("segment count fits i64");
-        let b = self.opts.dynamic_boundary;
-        let boundary = if b > 0 && b >= i64::try_from(n0).expect("segment count fits i64") {
-            b + added
-        } else {
-            b
-        };
+        let added = out.len() - n0;
+        let boundary = self
+            .opts
+            .dynamic_boundary
+            .filter(|&b| b > 0)
+            .map(|b| if b >= n0 { b + added } else { b });
         if let Some(mb) = &self.memory_backend
             && let Some(inst) = mb.developer_instructions()
         {
@@ -1202,8 +1235,11 @@ impl Session {
         if let Some(tasks) = &self.tasks {
             let notes = tasks.drain_notifications();
             if !notes.is_empty() {
-                let rendered: Vec<String> = notes.iter().map(|n| n.render()).collect();
-                let nm = user_text(rendered.join("\n"));
+                let rendered: Vec<String> = notes
+                    .iter()
+                    .map(noruma_tool::task::Notification::render)
+                    .collect();
+                let nm = Message::user_text(rendered.join("\n"));
                 if let Some(w) = &self.writer {
                     w.record_message(&nm, Usage::default());
                 }
@@ -1213,7 +1249,7 @@ impl Session {
         if let Some(inbox) = &self.inbox {
             let msgs = inbox.drain();
             if !msgs.is_empty() {
-                let im = user_text(msgs.join("\n\n"));
+                let im = Message::user_text(msgs.join("\n\n"));
                 if let Some(w) = &self.writer {
                     w.record_message(&im, Usage::default());
                 }
@@ -1226,7 +1262,7 @@ impl Session {
             }
             self.messages.push(m);
         }
-        let user_msg = user_text(input);
+        let user_msg = Message::user_text(input);
         let mut ctx = ctx.clone();
         if let Some(w) = &self.writer {
             let cur = self.model();
@@ -1236,12 +1272,12 @@ impl Session {
             }
             w.record_message(&user_msg, Usage::default());
             let sid = match &self.link {
-                Some(l) => l.transcript_session_id.clone(),
-                None => self.session_id.clone(),
+                Some(l) => l.transcript_session_id.as_str(),
+                None => self.session_id.as_str(),
             };
-            ctx = with_session_id(&ctx, sid);
+            ctx = ctx.with_session_id(sid);
             if let Some(p) = w.path() {
-                ctx = with_transcript_path(&ctx, p);
+                ctx = ctx.with_transcript_path(p);
             }
         }
         self.messages.push(user_msg);
@@ -1281,7 +1317,7 @@ impl Session {
             untrusted_output_boundary: o.untrusted_output_boundary,
             tasks: self.tasks.clone(),
             bash_env: o.bash_env.clone(),
-            permission_mode: o.permission_mode.clone(),
+            permission_mode: o.permission_mode,
             allowed: o.allowed_tools.clone(),
             disallowed: o.disallowed_tools.clone(),
             can_use_tool: o.can_use_tool.clone(),
@@ -1323,7 +1359,7 @@ impl Session {
         let bg_temperature = o.temperature;
         let bg_working_dir = o.working_dir.clone();
         let bg_non_streaming = o.non_streaming;
-        let bg_permission_mode = o.permission_mode.clone();
+        let bg_permission_mode = o.permission_mode;
         let bg_allowed = o.allowed_tools.clone();
         let bg_disallowed = o.disallowed_tools.clone();
         let bg_can_use_tool = o.can_use_tool.clone();
@@ -1333,21 +1369,18 @@ impl Session {
 
         let (messages, usage) = (&mut self.messages, &mut self.usage);
         inner
-            .then(move |item| {
-                if let Ok(ev) = &item {
-                    if ev.kind == KIND_TOOL_RESULT
-                        && let Some(ctrl) = &bg_autolearn
-                    {
-                        ctrl.on_tool_result();
+            .then(move |ev| {
+                match &ev {
+                    Event::ToolResult(_) => {
+                        if let Some(ctrl) = &bg_autolearn {
+                            ctrl.on_tool_result();
+                        }
                     }
-                    if ev.kind == KIND_RESULT
-                        && let Some(t) = &ev.terminal
-                    {
+                    Event::Result(t) => {
                         *messages = t.messages.clone();
                         *usage = t.usage;
 
-                        let is_aborted = t.reason == REASON_ABORTED_STREAMING
-                            || t.reason == REASON_ABORTED_TOOLS;
+                        let is_aborted = t.reason.is_aborted();
 
                         if !is_aborted
                             && let Some(mb) = &bg_memory
@@ -1369,11 +1402,11 @@ impl Session {
 
                         if let Some(ctrl) = &bg_autolearn {
                             let signal = TurnEndSignal {
-                                terminal_reason: t.reason.to_string(),
+                                terminal_reason: t.reason,
                                 in_plan_mode: bg_plan.as_ref().is_some_and(|p| p.in_plan()),
                                 in_goal_mode: bg_goal.as_ref().is_some_and(|g| g()),
                             };
-                            ctrl.on_turn_end(&signal, || CaptureSnapshot {
+                            ctrl.on_turn_end(signal, || CaptureSnapshot {
                                 provider: bg_provider.clone(),
                                 system: system_snapshot.clone(),
                                 dynamic_boundary: bg_dynamic_boundary,
@@ -1387,8 +1420,7 @@ impl Session {
                                 non_streaming: bg_non_streaming,
                                 permission_mode: bg_plan
                                     .as_ref()
-                                    .map(|p| p.mode())
-                                    .unwrap_or_else(|| bg_permission_mode.clone()),
+                                    .map_or(bg_permission_mode, |p| p.mode()),
                                 allowed_tools: bg_allowed.clone(),
                                 disallowed_tools: bg_disallowed.clone(),
                                 can_use_tool: bg_can_use_tool.clone(),
@@ -1396,9 +1428,10 @@ impl Session {
                             });
                         }
                     }
+                    _ => {}
                 }
                 // Surface transcript write errors once the prompt has settled.
-                let flush = matches!(&item, Ok(ev) if ev.kind == KIND_RESULT)
+                let flush = matches!(&ev, Event::Result(_))
                     .then(|| bg_writer.clone())
                     .flatten();
                 async move {
@@ -1407,7 +1440,7 @@ impl Session {
                     {
                         log_warn!("transcript: {e}");
                     }
-                    item
+                    ev
                 }
             })
             .boxed()
@@ -1428,73 +1461,64 @@ pub(crate) fn lock_model(m: &Mutex<LiveModel>) -> std::sync::MutexGuard<'_, Live
         .expect("model lock: no code panics while holding it")
 }
 
-/// `warn`: a configuration warning for the host, if it asked for them.
+/// Configuration warning for the host, if it asked for them.
 fn warn(opts: &Options, msg: &str) {
     if let Some(f) = &opts.on_warn {
         f(&format!("agentcore: {msg}"));
     }
 }
 
-/// `Run`: a one-shot session running one prompt to completion. Go returns `(text, err)` with
-/// both set when the run ended with an error after streaming text, so the port returns the
-/// pair: the final text and the terminal error.
-pub async fn run(ctx: &Ctx, opts: Options, input: impl Into<String>) -> (String, Option<Error>) {
+/// One-shot session running one prompt to completion. Returns both the final streamed text and
+/// any terminal error (e.g. when a run fails after streaming partial text).
+pub async fn run(
+    ctx: &Ctx,
+    opts: Options,
+    input: impl Into<String>,
+) -> (String, Option<AgentError>) {
     let mut s = CloseOnDrop(Session::new(opts));
     let (mut text, mut rerr) = (String::new(), None);
-    let mut failed = None;
     {
         let mut events = s.0.prompt(ctx, input).await;
-        while let Some(item) = events.next().await {
-            match item {
-                Err(e) => {
-                    failed = Some(e);
-                    break;
-                }
-                Ok(ev) => {
-                    if ev.kind == KIND_RESULT
-                        && let Some(t) = ev.terminal
-                    {
-                        text = t.text;
-                        if t.err.is_some() {
-                            rerr = t.err;
-                        }
-                    }
+        while let Some(ev) = events.next().await {
+            if let Event::Result(t) = ev {
+                text = t.text;
+                if let Some(e) = t.err {
+                    rerr = Some(AgentError::from(e));
                 }
             }
         }
     }
-    match failed {
-        Some(e) => (String::new(), Some(e)),
-        None => (text, rerr),
-    }
+    (text, rerr)
 }
 
-/// Go's `defer s.Close()` in `Run`: closes the session however [`run`] ends, including when the
-/// host drops its future mid-flight (where Go's cancelled context makes `Run` return) and when
-/// it unwinds from a panic. [`Session`] itself has no such guard: Go never closes a session
-/// from `NewSession` implicitly, so a dropped session leaves its background tasks running.
+/// Closes the session however [`run`] ends, including when the host drops its future mid-flight
+/// or unwinds from a panic. [`Session`] itself does not implicitly close on drop so callers can
+/// control background task lifetime explicitly via [`Session::close`] / [`Session::close_async`].
 struct CloseOnDrop(Session);
 
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        // `close` is synchronous and idempotent: it signals the task processes and removes their
-        // folder without awaiting. It locks only the task manager's mutexes, which no code
-        // panics while holding, so it cannot panic while unwinding.
-        let _ = self.0.close();
+        self.0.close();
     }
 }
 
-/// `cleanResumed`: drops assistant thinking blocks whose signature is blank (and assistant
-/// messages left empty), pairs tool blocks across the whole history, then drops trailing
-/// assistant turns that still call tools.
+/// Drops assistant thinking blocks whose signature is blank (and assistant messages left empty),
+/// pairs tool blocks across the whole history, then drops trailing assistant turns that still
+/// call tools.
+#[must_use]
 pub fn clean_resumed(msgs: Vec<Message>) -> Vec<Message> {
     let mut filtered = Vec::with_capacity(msgs.len());
     for m in msgs {
-        if m.role == ROLE_ASSISTANT {
+        if m.role == Role::Assistant {
             let kept: Vec<_> = m
                 .blocks()
                 .iter()
-                .filter(|b| !(b.r#type == BLOCK_THINKING && b.signature.trim().is_empty()))
+                .filter(|b| {
+                    !matches!(
+                        b,
+                        ContentBlock::Thinking { signature, .. } if signature.trim().is_empty()
+                    )
+                })
                 .cloned()
                 .collect();
             if kept.is_empty() {
@@ -1508,7 +1532,7 @@ pub fn clean_resumed(msgs: Vec<Message>) -> Vec<Message> {
     let mut msgs = pair_tool_blocks(&filtered);
     while msgs
         .last()
-        .is_some_and(|l| l.role == ROLE_ASSISTANT && l.tool_uses().is_some())
+        .is_some_and(|l| l.role == Role::Assistant && l.has_tool_uses())
     {
         msgs.pop();
     }
@@ -1516,11 +1540,13 @@ pub fn clean_resumed(msgs: Vec<Message>) -> Vec<Message> {
 }
 
 /// Builds the `<system-reminder>` block with today's local date and optional extra text.
+#[must_use]
 pub fn build_system_reminder(extra: &str) -> String {
     build_system_reminder_at(extra, &Local::now())
 }
 
 /// [`build_system_reminder`] for a specific local timestamp.
+#[must_use]
 pub fn build_system_reminder_at(extra: &str, now: &DateTime<Local>) -> String {
     let mut b = format!(
         "<system-reminder>\n# currentDate\nToday's date is {}.",
@@ -1534,8 +1560,7 @@ pub fn build_system_reminder_at(extra: &str, now: &DateTime<Local>) -> String {
     b
 }
 
-/// The transcript writer as the loop's [`Recorder`] (Go's `*transcript.Writer` satisfies
-/// `harness.Recorder`; the Rust transcript crate does not depend on the harness).
+/// The transcript writer as the loop's [`Recorder`].
 pub struct TranscriptRecorder(pub Arc<Writer>);
 
 impl Recorder for TranscriptRecorder {
@@ -1552,13 +1577,13 @@ impl Recorder for TranscriptRecorder {
     }
 }
 
-/// `*compaction.Compactor` as the loop's [`Compactor`] (Go's satisfies `harness.Compactor`; the
-/// Rust compaction crate does not depend on the harness). It answers no `view`: the built-in
+/// Built-in [`Compaction`] wired as the loop's [`Compactor`]. It answers no `view`: built-in
 /// compaction rewrites the history in place and must not take the `ContextView` path.
 pub struct BuiltinCompactor(AsyncMutex<Compaction>);
 
 impl BuiltinCompactor {
     /// Wraps a built-in compactor.
+    #[must_use]
     pub fn new(c: Compaction) -> BuiltinCompactor {
         BuiltinCompactor(AsyncMutex::new(c))
     }
@@ -1569,7 +1594,7 @@ impl Compactor for BuiltinCompactor {
         &'a self,
         ctx: &'a Ctx,
         msgs: Vec<Message>,
-        last_input_tokens: i64,
+        last_input_tokens: u64,
     ) -> BoxFuture<'a, Vec<Message>> {
         Box::pin(async move { self.0.lock().await.pre(ctx, msgs, last_input_tokens).await })
     }
@@ -1577,20 +1602,20 @@ impl Compactor for BuiltinCompactor {
     fn reactive<'a>(
         &'a self,
         ctx: &'a Ctx,
-        msgs: Vec<Message>,
-    ) -> BoxFuture<'a, (Vec<Message>, bool)> {
+        msgs: &'a [Message],
+    ) -> BoxFuture<'a, Option<Vec<Message>>> {
         Box::pin(async move { self.0.lock().await.reactive(ctx, msgs).await })
     }
 
     fn is_overflow(&self, err: &(dyn StdError + 'static)) -> bool {
-        noruma_compaction::compaction::is_overflow(Some(err))
+        noruma_compaction::compaction::is_overflow(err)
     }
 }
 
 fn build_builtin_compactor(
     cfg: Config,
     provider: Arc<dyn Provider>,
-    max_tokens: i64,
+    max_tokens: Option<u32>,
     non_streaming: bool,
     memory_backend: Option<&Arc<dyn MemoryBackend>>,
 ) -> Arc<dyn Compactor> {
@@ -1624,16 +1649,14 @@ fn resolve_model_provider(opts: &Options, key: &str, setting: &str) -> Option<Ar
     }
 }
 
-/// Go's nil `llm.Provider` handed to `compaction.ProviderSummarizer` when `Options.Provider` is
-/// unset: the summary call dereferences it and crashes.
+/// Sentinel provider handed to `provider_summarizer` when `Options::provider` is unset: invoking
+/// it panics when a summary is actually needed.
 struct NilProvider;
 
 const NIL_DEREF: &str = "runtime error: invalid memory address or nil pointer dereference";
 
 impl Provider for NilProvider {
     fn stream(&self, _ctx: &Ctx, _req: CompletionRequest) -> BoxStream<StreamEvent> {
-        // INFALLIBLE: not an error result in Go: calling a method on the nil Provider is a runtime
-        // nil dereference panic (recorded as the shim's recovered panic).
         panic!("{NIL_DEREF}")
     }
 
@@ -1641,9 +1664,7 @@ impl Provider for NilProvider {
         &'a self,
         _ctx: &'a Ctx,
         _req: CompletionRequest,
-    ) -> BoxFuture<'a, Result<Completion, Error>> {
-        // INFALLIBLE: not an error result in Go: calling a method on the nil Provider is a runtime
-        // nil dereference panic (recorded as the shim's recovered panic).
+    ) -> BoxFuture<'a, std::result::Result<Completion, LlmError>> {
         panic!("{NIL_DEREF}")
     }
 }
@@ -1659,7 +1680,7 @@ mod tests {
 
     use super::*;
 
-    /// `stubCompactor`: a plain host compactor (no `view`).
+    /// Plain host compactor (no `view`).
     struct Stub;
 
     impl Compactor for Stub {
@@ -1667,7 +1688,7 @@ mod tests {
             &'a self,
             _: &'a Ctx,
             msgs: Vec<Message>,
-            _: i64,
+            _: u64,
         ) -> BoxFuture<'a, Vec<Message>> {
             Box::pin(async move { msgs })
         }
@@ -1675,9 +1696,9 @@ mod tests {
         fn reactive<'a>(
             &'a self,
             _: &'a Ctx,
-            msgs: Vec<Message>,
-        ) -> BoxFuture<'a, (Vec<Message>, bool)> {
-            Box::pin(async move { (msgs, false) })
+            _: &'a [Message],
+        ) -> BoxFuture<'a, Option<Vec<Message>>> {
+            Box::pin(async { None })
         }
 
         fn is_overflow(&self, _: &(dyn StdError + 'static)) -> bool {
@@ -1706,7 +1727,6 @@ mod tests {
         )
     }
 
-    // TestCompactorWinsOverCompaction / TestNilOnWarnIsSafe.
     #[test]
     fn compactor_wins_over_compaction() {
         let host: Arc<dyn Compactor> = Arc::new(Stub);
@@ -1740,8 +1760,6 @@ mod tests {
         );
     }
 
-    // TestNoWarnWhenOnlyOneContextManager, TestCompactionUsedWhenNoCompactor,
-    // TestNoContextManagerByDefault, TestBuiltinCompactionIsNotAContextView.
     #[test]
     fn one_context_manager_at_most_and_unwarned() {
         let host: Arc<dyn Compactor> = Arc::new(Stub);
@@ -1791,15 +1809,14 @@ mod tests {
         }
     }
 
-    // TestDefaultToolsDoNotOptOutOfValidation.
     #[test]
     fn default_tools_do_not_opt_out_of_validation() {
         let s = Session::new(Options {
-            working_dir: "/tmp".into(),
+            working_dir: Some(PathBuf::from("/tmp")),
             ..quiet()
         });
         let schemas = s.registry.schemas();
-        assert!(!schemas.is_empty(), "nil Tools is the default tool set");
+        assert!(!schemas.is_empty(), "None Tools is the default tool set");
         for sc in schemas {
             let t = s
                 .registry
@@ -1839,7 +1856,7 @@ mod tests {
                 ("anthropic/claude-x".to_owned(), entry()),
                 ("openai-codex/gpt-y".to_owned(), entry()),
             ]),
-            model: "anthropic/claude-x".into(),
+            model: Some("anthropic/claude-x".into()),
             ..quiet()
         });
         let names = tool_names(&s);
@@ -1858,7 +1875,7 @@ mod tests {
         assert!(!tool_names(&s).iter().any(|n| n == "MultiEdit"));
     }
 
-    // Background tasks: the manager and its four tools come with the session and go with Close.
+    // Background tasks: the manager and its four tools come with the session and go with close.
     #[test]
     fn task_tools_follow_the_manager() {
         let mut s = Session::new(Options {
@@ -1869,14 +1886,13 @@ mod tests {
             assert!(s.registry.get(name).is_some(), "{name} is registered");
         }
         assert!(s.tasks.is_some());
-        s.close().expect("Close never fails");
-        s.close().expect("Close is idempotent");
+        s.close();
+        s.close();
         assert!(s.tasks.is_none());
     }
 
     // SearchExtraTools and ExecuteExtraTool live in the registry they search and hold it weakly:
-    // they reach the deferred tool, and dropping the session frees the registry and every tool
-    // (a strong reference would be a cycle; Go's GC collects it).
+    // they reach the deferred tool, and dropping the session frees the registry and every tool.
     #[tokio::test]
     async fn deferred_tools_do_not_keep_the_registry_alive() {
         let probe = build(Spec {

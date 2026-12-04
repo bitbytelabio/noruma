@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 
 use super::*;
 
-use noruma_permission::pipeline::{ASK, Context as PermissionContext};
+use noruma_permission::{Behavior, Context as PermissionContext};
 use serde_json::value::RawValue;
 use tokio::io::{BufReader, duplex, split};
 
@@ -13,28 +13,28 @@ use crate::framing::{read_message, write_message};
 type Handler = Box<dyn FnMut(&Value) -> Option<Vec<Value>> + Send>;
 type Log = Arc<Mutex<Vec<Value>>>;
 
-fn resp(req: &Value, body: Value) -> Value {
+fn resp(req: &Value, body: &Value) -> Value {
     json!({"type": "response", "seq": 0, "request_seq": req["seq"], "command": req["command"], "success": true, "body": body})
 }
 
-fn event(name: &str, body: Value) -> Value {
+fn event(name: &str, body: &Value) -> Value {
     json!({"type": "event", "seq": 0, "event": name, "body": body})
 }
 
 /// An adapter that stops on entry at `0x104003f50` and never stops after `continue`.
 fn standard(req: &Value) -> Option<Vec<Value>> {
-    let ok = |body| Some(vec![resp(req, body)]);
+    let ok = |body: Value| Some(vec![resp(req, &body)]);
     match req["command"].as_str().unwrap_or("") {
         "initialize" => Some(vec![
             resp(
                 req,
-                json!({"supportsConfigurationDoneRequest": true, "supportsInstructionBreakpoints": true, "supportsModulesRequest": true}),
+                &json!({"supportsConfigurationDoneRequest": true, "supportsInstructionBreakpoints": true, "supportsModulesRequest": true}),
             ),
-            event("initialized", json!({})),
+            event("initialized", &json!({})),
         ]),
         "configurationDone" => Some(vec![
-            resp(req, json!({})),
-            event("stopped", json!({"reason": "entry", "threadId": 1})),
+            resp(req, &json!({})),
+            event("stopped", &json!({"reason": "entry", "threadId": 1})),
         ]),
         "stackTrace" => ok(
             json!({"stackFrames": [{"id": 1, "name": "main", "line": 0, "column": 0, "instructionPointerReference": "0x104003f50"}]}),
@@ -78,7 +78,7 @@ impl Harness {
                 },
             )]),
         };
-        let m = DebugManager::new(opts, &dir.to_string_lossy());
+        let m = DebugManager::new(opts, &dir);
         let log: Log = Arc::default();
         let handler = Arc::new(Mutex::new(handler));
         let fake_log = Arc::clone(&log);
@@ -115,7 +115,7 @@ impl Harness {
     async fn call(&self, input: Value) -> (bool, String) {
         let raw = RawValue::from_string(input.to_string()).expect("raw json");
         let tc = ToolContext {
-            working_dir: self.dir.to_string_lossy().into_owned(),
+            working_dir: Some(self.dir.clone()),
             ..ToolContext::default()
         };
         let r = self
@@ -300,9 +300,9 @@ async fn read_actions_skip_permission_prompts() {
         .tool
         .check_permissions(&Ctx::background(), &input, &PermissionContext::default());
     assert_eq!(
-        (d.behavior.as_str(), d.message.as_str()),
+        (d.behavior, d.message.as_str()),
         (
-            ASK,
+            Behavior::Ask,
             "debug launch /bin/ls via lldb-dap: /bin/sh (configured in DebugOptions.adapters)"
         )
     );
@@ -344,11 +344,11 @@ async fn reads_never_send_configuration_done() {
         Box::new(|req: &Value| match req["command"].as_str().unwrap_or("") {
             "initialize" => Some(vec![resp(
                 req,
-                json!({"supportsConfigurationDoneRequest": true}),
+                &json!({"supportsConfigurationDoneRequest": true}),
             )]),
             "threads" => Some(vec![
-                resp(req, json!({"threads": [{"id": 1, "name": "main"}]})),
-                event("initialized", json!({})),
+                resp(req, &json!({"threads": [{"id": 1, "name": "main"}]})),
+                event("initialized", &json!({})),
             ]),
             _ => standard(req),
         }),
@@ -372,10 +372,10 @@ async fn run_in_terminal_only_during_launch() {
         "rit",
         Box::new(
             move |req: &Value| match req["command"].as_str().unwrap_or("") {
-                "launch" => Some(vec![rit(100), resp(req, json!({}))]),
+                "launch" => Some(vec![rit(100), resp(req, &json!({}))]),
                 "threads" => Some(vec![
                     rit(101),
-                    resp(req, json!({"threads": [{"id": 1, "name": "main"}]})),
+                    resp(req, &json!({"threads": [{"id": 1, "name": "main"}]})),
                 ]),
                 _ => standard(req),
             },
@@ -416,7 +416,7 @@ async fn continue_wait_honors_ctx_cancellation_and_failed_bp_does_not_corrupt_ta
                             .map_or(0, Vec::len);
                         Some(vec![resp(
                             req,
-                            json!({"breakpoints": vec![json!({"verified": true}); n]}),
+                            &json!({"breakpoints": vec![json!({"verified": true}); n]}),
                         )])
                     }
                 }

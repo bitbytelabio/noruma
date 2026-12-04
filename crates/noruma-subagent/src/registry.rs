@@ -1,6 +1,8 @@
 //! [`AgentRegistry`]: every agent of a tree, its status, and the sessions kept for resuming.
 
 use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -8,11 +10,13 @@ use noruma_harness::Inbox;
 use noruma_llm::context::CancelFn;
 use noruma_llm::types::Usage;
 
+use crate::error::{Result, SubagentError};
+
 use super::runtime::{ChildOutcome, ChildSession};
 use super::submit::SubmitSlot;
 
 /// Lifecycle state of an agent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AgentStatus {
     /// A run is in progress.
     Running,
@@ -26,19 +30,26 @@ pub enum AgentStatus {
 
 impl AgentStatus {
     /// Lowercase name.
-    pub fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
-            AgentStatus::Running => "running",
-            AgentStatus::Idle => "idle",
-            AgentStatus::Done => "done",
-            AgentStatus::Failed => "failed",
-            AgentStatus::Cancelled => "cancelled",
+            Self::Running => "running",
+            Self::Idle => "idle",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
         }
     }
 }
 
+impl fmt::Display for AgentStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Snapshot of one agent.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentInfo {
     pub id: String,
     /// Definition name.
@@ -51,17 +62,18 @@ pub struct AgentInfo {
     pub background: bool,
     /// Completed runs (the first one plus resumes).
     pub runs: u32,
-    pub turns: i64,
+    pub turns: usize,
     pub usage: Usage,
-    /// Running log and final result (empty when it could not be written).
-    pub output_path: String,
-    pub last_error: String,
+    /// Running log and final result (`None` when it could not be written).
+    pub output_path: Option<PathBuf>,
+    pub last_error: Option<String>,
 }
 
 impl AgentInfo {
     /// A new running agent record; the id is assigned by [`AgentRegistry::reserve`].
-    pub fn new(agent: &str, owner: &str, depth: usize) -> AgentInfo {
-        AgentInfo {
+    #[must_use]
+    pub fn new(agent: &str, owner: &str, depth: usize) -> Self {
+        Self {
             id: String::new(),
             agent: agent.to_owned(),
             owner: owner.to_owned(),
@@ -72,8 +84,8 @@ impl AgentInfo {
             runs: 0,
             turns: 0,
             usage: Usage::default(),
-            output_path: String::new(),
-            last_error: String::new(),
+            output_path: None,
+            last_error: None,
         }
     }
 }
@@ -115,8 +127,8 @@ pub struct AgentRegistry {
     max_idle: usize,
 }
 
-impl std::fmt::Debug for AgentRegistry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for AgentRegistry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentRegistry")
             .field("agents", &self.lock().order)
             .finish_non_exhaustive()
@@ -125,8 +137,9 @@ impl std::fmt::Debug for AgentRegistry {
 
 impl AgentRegistry {
     /// An empty registry keeping at most `max_idle` resumable sessions.
-    pub fn new(max_idle: usize) -> AgentRegistry {
-        AgentRegistry {
+    #[must_use]
+    pub fn new(max_idle: usize) -> Self {
+        Self {
             state: Mutex::default(),
             max_idle,
         }
@@ -234,11 +247,11 @@ impl AgentRegistry {
                 }
                 return;
             };
-            e.info.usage.add(outcome.usage);
-            e.info.turns = e.info.turns.wrapping_add(outcome.turns);
-            e.info.runs += 1;
+            e.info.usage += outcome.usage;
+            e.info.turns = e.info.turns.saturating_add(outcome.turns);
+            e.info.runs = e.info.runs.saturating_add(1);
             e.info.status = status;
-            e.info.last_error = outcome.error.clone().unwrap_or_default();
+            e.info.last_error.clone_from(&outcome.error);
             e.cancel = None;
             if status == AgentStatus::Idle {
                 e.session = session;
@@ -271,50 +284,58 @@ impl AgentRegistry {
     }
 
     /// Takes an idle agent's session for a new run, or returns a running agent's inbox.
-    pub fn begin_resume(&self, id: &str) -> Result<Resume, String> {
+    pub fn begin_resume(&self, id: &str) -> Result<Resume> {
         let mut st = self.lock();
-        let known = st.order.join(", ");
         let Some(e) = st.entries.get_mut(id) else {
-            let known = if known.is_empty() {
+            let known = if st.order.is_empty() {
                 "(none)".to_owned()
             } else {
-                known
+                st.order.join(", ")
             };
-            return Err(format!("unknown agent {id:?}; known: {known}"));
+            return Err(SubagentError::UnknownAgent {
+                id: id.to_owned(),
+                known,
+            });
         };
         match e.info.status {
             AgentStatus::Running => Ok(Resume::Running(Arc::clone(&e.inbox))),
             AgentStatus::Idle => match e.session.take() {
-                Some(s) => {
+                Some(session) => {
                     e.info.status = AgentStatus::Running;
                     e.idle_since = None;
                     Ok(Resume::Session {
-                        session: s,
+                        session,
                         inbox: Arc::clone(&e.inbox),
                         info: e.info.clone(),
                         slot: e.slot.clone(),
                     })
                 }
-                None => Err(format!("agent {id:?} is done and cannot be resumed")),
+                None => Err(SubagentError::AgentNotResumable {
+                    id: id.to_owned(),
+                    status: AgentStatus::Done,
+                }),
             },
-            other => Err(format!(
-                "agent {id:?} is {} and cannot be resumed",
-                other.as_str()
-            )),
+            status => Err(SubagentError::AgentNotResumable {
+                id: id.to_owned(),
+                status,
+            }),
         }
     }
 
     /// Status of `id`.
+    #[must_use]
     pub fn status(&self, id: &str) -> Option<AgentStatus> {
         self.lock().entries.get(id).map(|e| e.info.status)
     }
 
     /// Inbox of `id`.
+    #[must_use]
     pub fn inbox(&self, id: &str) -> Option<Arc<Inbox>> {
         self.lock().entries.get(id).map(|e| Arc::clone(&e.inbox))
     }
 
     /// Snapshots in creation order.
+    #[must_use]
     pub fn list(&self) -> Vec<AgentInfo> {
         let st = self.lock();
         st.order
@@ -348,8 +369,7 @@ impl AgentRegistry {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use futures::future::BoxFuture;
-    use noruma_llm::context::Ctx;
+    use noruma_llm::context::{BoxFuture, Ctx};
 
     use super::super::runtime::ToolObserver;
     use super::*;
@@ -409,16 +429,22 @@ mod tests {
         assert_eq!((info.runs, r.status(&a)), (1, Some(AgentStatus::Running)));
         r.finish(&a, AgentStatus::Done, &out, Some(s));
         assert_eq!(closed.load(Ordering::SeqCst), 1);
+        let err = r
+            .begin_resume(&a)
+            .err()
+            .expect("done agents are not resumable");
+        assert!(matches!(
+            err,
+            SubagentError::AgentNotResumable {
+                status: AgentStatus::Done,
+                ..
+            }
+        ));
+        assert!(err.to_string().contains("is done"));
+        let err = r.begin_resume("nope").err().expect("unknown");
+        assert!(matches!(err, SubagentError::UnknownAgent { .. }));
         assert!(
-            r.begin_resume(&a)
-                .err()
-                .expect("done agents are not resumable")
-                .contains("is done")
-        );
-        assert!(
-            r.begin_resume("nope")
-                .err()
-                .expect("unknown")
+            err.to_string()
                 .starts_with("unknown agent \"nope\"; known: scout-1")
         );
     }

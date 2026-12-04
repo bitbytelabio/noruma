@@ -8,8 +8,7 @@ use noruma_permission::pipeline::{Context as PermissionContext, Decision};
 use noruma_tool::error::{Result as ToolCallResult, ToolError};
 use noruma_tool::schema::{Value, any_strings, map, prop, s};
 use noruma_tool::tool::{
-    PermissionsFn, Spec, Tool, ToolResult, allow_read_only, always, build, constant, error_result,
-    run_fn,
+    Spec, Tool, ToolResult, allow_read_only, always, build, constant, error_result, run_fn,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -21,12 +20,6 @@ use super::relevant::render_for_injection;
 #[must_use]
 pub fn tools(s: &Arc<Store>) -> Vec<Tool> {
     vec![recall_tool(Arc::clone(s)), record_tool(Arc::clone(s))]
-}
-
-fn allow() -> Option<PermissionsFn> {
-    Some(Arc::new(|_: &Ctx, _: &RawValue, _: &PermissionContext| {
-        Decision::allow()
-    }))
 }
 
 fn decode_input<T: for<'de> Deserialize<'de>>(input: &RawValue) -> ToolCallResult<T> {
@@ -103,7 +96,9 @@ pub fn record_tool(store: Arc<Store>) -> Tool {
         ])),
         read_only: constant(false),
         concurrent: constant(false),
-        permissions: allow(),
+        permissions: Some(Arc::new(|_: &Ctx, _: &RawValue, _: &PermissionContext| {
+            Decision::allow()
+        })),
         run: run_fn(move |_, input, _| {
             let store = Arc::clone(&store);
             Box::pin(async move {
@@ -222,11 +217,7 @@ mod tests {
         assert_eq!(m.kind, Some(MemoryKind::Project));
         assert_eq!(m.description, "d");
 
-        let bad = call(
-            &rec,
-            r#"{"name":"Bad","type":"bogus","content":"c"}"#,
-        )
-        .expect("call");
+        let bad = call(&rec, r#"{"name":"Bad","type":"bogus","content":"c"}"#).expect("call");
         assert!(bad.is_error);
         assert!(bad.flatten().contains("invalid memory kind"));
         let _ = std::fs::remove_dir_all(&dir);

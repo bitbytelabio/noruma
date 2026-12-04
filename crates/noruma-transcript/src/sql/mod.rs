@@ -276,7 +276,12 @@ impl SqlStore {
     }
 
     /// Appends `recs` unchanged.
-    pub(crate) async fn append(&self, session_id: &str, agent_id: &str, recs: &[Record]) -> Result<()> {
+    pub(crate) async fn append(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        recs: &[Record],
+    ) -> Result<()> {
         if recs.is_empty() {
             return Ok(());
         }

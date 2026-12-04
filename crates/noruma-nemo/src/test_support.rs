@@ -6,6 +6,7 @@ use noruma_llm::context::{BoxFuture, Ctx};
 
 use crate::config::{DatabaseConfig, LlmMode, NemoConfig, Scoping};
 use crate::embeddings::{EmbedInputKind, Embedder};
+use crate::error::{NemoError, Result};
 use crate::extraction::LlmCallback;
 use crate::nemo::Nemo;
 use crate::store::NemoStore;
@@ -112,12 +113,12 @@ impl Embedder for MockEmbedder {
         _ctx: &'a Ctx,
         texts: &'a [String],
         _kind: EmbedInputKind,
-    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, String>> {
+    ) -> BoxFuture<'a, Result<Vec<Vec<f32>>>> {
         self.batches.lock().unwrap().push(texts.to_vec());
         let out = match self.mode {
             EmbedMode::Len => Ok(texts.iter().map(|t| vec![t.len() as f32]).collect()),
             EmbedMode::WrongLength => Ok(vec![vec![1.0]]),
-            EmbedMode::Fail => Err("embed failed".to_owned()),
+            EmbedMode::Fail => Err(NemoError::message("embed failed")),
         };
         Box::pin(async move { out })
     }
@@ -125,7 +126,7 @@ impl Embedder for MockEmbedder {
 
 fn as_callback<F>(f: F) -> F
 where
-    F: for<'a> Fn(&'a Ctx, String, i64, f64) -> BoxFuture<'a, Result<String, String>>
+    F: for<'a> Fn(&'a Ctx, String, u32, f64) -> BoxFuture<'a, Result<String>>
         + Send
         + Sync
         + 'static,
@@ -135,7 +136,7 @@ where
 
 /// Builds an [`LlmCallback`] answering every prompt with `reply(prompt)`.
 pub(crate) fn llm_cb(
-    reply: impl Fn(&str) -> Result<String, String> + Send + Sync + 'static,
+    reply: impl Fn(&str) -> Result<String> + Send + Sync + 'static,
 ) -> LlmCallback {
     Arc::new(as_callback(move |_ctx, prompt, _max, _temp| {
         let out = reply(&prompt);
@@ -144,14 +145,13 @@ pub(crate) fn llm_cb(
 }
 
 /// Builds an [`LlmCallback`] that records prompts and answers with a fixed reply.
-pub(crate) fn capturing_cb(
-    reply: Result<String, String>,
-) -> (LlmCallback, Arc<Mutex<Vec<String>>>) {
+pub(crate) fn capturing_cb(reply: Result<String>) -> (LlmCallback, Arc<Mutex<Vec<String>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
+    let reply_str = reply.map_err(|e| e.to_string());
     let cb = llm_cb(move |p| {
         sink.lock().unwrap().push(p.to_owned());
-        reply.clone()
+        reply_str.clone().map_err(NemoError::message)
     });
     (cb, seen)
 }

@@ -5,6 +5,7 @@
 pub mod agent_tool;
 pub mod definition;
 pub mod discovery;
+pub mod error;
 mod isolation;
 pub mod message_tool;
 pub mod options;
@@ -14,12 +15,13 @@ mod run;
 pub mod runtime;
 pub mod submit;
 
-pub use agent_tool::new_agent_tool;
+pub use agent_tool::agent_tool;
 pub use definition::{AgentDefinition, Spawns, normalize_tool_name, parse_agent};
 pub use discovery::{AgentDiscoveryOptions, AgentDiscoveryResult, AgentSources, discover_agents};
-pub use message_tool::new_send_message_tool;
+pub use error::{Result, SubagentError};
+pub use message_tool::send_message_tool;
 pub use options::{ChildCompactorFn, IsolationOptions, SubagentOptions};
-pub use registry::{AgentInfo, AgentRegistry, AgentStatus};
+pub use registry::{AgentInfo, AgentRegistry, AgentStatus, Resume};
 pub use runtime::{
     AgentTree, ChildFactory, ChildOutcome, ChildSession, ChildSpec, Subagents, ToolObserver,
 };

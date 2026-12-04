@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use noruma_auth::AuthError;
 use noruma_auth::config::{
     DatabaseConfig, DbBackend, build_postgres_dsn_from_parts, redact_dsn, validate_pg_schema,
 };
@@ -10,7 +11,6 @@ use noruma_auth::config::{
 use noruma_auth::store::{OAuthCredential, compute_identity_key};
 #[cfg(feature = "sqlite")]
 use noruma_auth::{AuthProvider, LoginMode, Pool, Store};
-use noruma_auth::AuthError;
 #[cfg(feature = "sqlite")]
 use noruma_llm::ProviderFormat;
 
@@ -470,8 +470,14 @@ async fn pool_provider_and_unsupported_login_mode_return_typed_errors() {
     let dir = temp_dir("provider-errors");
     let pool = Pool::open(&dir).await.expect("open pool");
 
-    assert!(pool.provider(ProviderFormat::Anthropic, "claude-haiku-4-5").is_ok());
-    assert!(pool.provider(ProviderFormat::OpenAiCodex, "gpt-5.3-codex").is_ok());
+    assert!(
+        pool.provider(ProviderFormat::Anthropic, "claude-haiku-4-5")
+            .is_ok()
+    );
+    assert!(
+        pool.provider(ProviderFormat::OpenAiCodex, "gpt-5.3-codex")
+            .is_ok()
+    );
     let err = pool
         .provider(ProviderFormat::OpenAi, "gpt-4o")
         .err()

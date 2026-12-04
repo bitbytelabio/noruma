@@ -2,15 +2,16 @@
 //! tiered episodic memories, harmonizes facts via SHMR, populates `EpisodicGraph` unconditionally,
 //! and trims expired working-memory rows (preserving `imported` rows).
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use noruma_llm::context::Ctx;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::config::NemoConfig;
 use crate::embeddings::{EmbedInputKind, Embedder};
+use crate::error::Result;
 use crate::extraction::{LlmClient, extract_structured};
 use crate::graph;
 use crate::shmr::{cluster_working_memories, harmonize_facts};
@@ -44,7 +45,7 @@ pub async fn consolidate_bank(
     bank: &str,
     force: bool,
     reference_now_ms: Option<i64>,
-) -> Result<SleepReport, String> {
+) -> Result<SleepReport> {
     let now = reference_now_ms.unwrap_or_else(now_ms);
     let age_gate_hours = (cfg.working_memory_ttl_hours / 2).max(1);
     let cutoff = (!force)
@@ -58,7 +59,7 @@ pub async fn consolidate_bank(
 
     if !candidates.is_empty() {
         let existing_embs = store.list_embeddings(bank).await.unwrap_or_default();
-        let precomputed: HashMap<String, Vec<f32>> = existing_embs
+        let precomputed: FxHashMap<String, Vec<f32>> = existing_embs
             .into_iter()
             .filter(|e| e.store_kind == StoreKind::Working)
             .map(|e| (e.memory_id, e.vector))
@@ -184,7 +185,7 @@ pub async fn consolidate_bank(
         .list_consolidated_facts(bank)
         .await
         .unwrap_or_default();
-    let existing_keys: HashSet<String> = existing_cfacts
+    let existing_keys: FxHashSet<String> = existing_cfacts
         .iter()
         .map(|c| c.content.to_lowercase())
         .collect();
@@ -334,8 +335,12 @@ mod tests {
             "sum"
         );
 
-        for reply in [Err("down".to_owned()), Ok("   ".to_owned())] {
-            let llm = host_llm(llm_cb(move |_| reply.clone()));
+        for reply in [Err("down"), Ok("   ")] {
+            let llm = host_llm(llm_cb(move |_| {
+                reply
+                    .map(str::to_owned)
+                    .map_err(crate::error::NemoError::message)
+            }));
             assert_eq!(
                 summarize_cluster(&ctx, &llm, None, "- a\n- b", "src", 2).await,
                 "a | b"

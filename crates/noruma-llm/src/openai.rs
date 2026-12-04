@@ -60,7 +60,10 @@ struct OaToolCall {
     id: String,
     #[serde(deserialize_with = "de_null_default")]
     r#type: String,
-    #[serde(skip_serializing_if = "is_zero_usize", deserialize_with = "de_null_default")]
+    #[serde(
+        skip_serializing_if = "is_zero_usize",
+        deserialize_with = "de_null_default"
+    )]
     index: usize,
     #[serde(deserialize_with = "de_null_default")]
     function: OaFunction,
@@ -527,9 +530,15 @@ impl Provider for OpenAiProvider {
                         sent_cc_version: None,
                     })
                 };
-                let (mut resp, _) =
-                    do_stream(ctx, core, ProviderFormat::OpenAi, session_id, build, "openai")
-                        .await?;
+                let (mut resp, _) = do_stream(
+                    ctx,
+                    core,
+                    ProviderFormat::OpenAi,
+                    session_id,
+                    build,
+                    "openai",
+                )
+                .await?;
                 let raw = resp.read_all().await?;
                 drop(resp);
                 let c = parse_response(&raw)?;
@@ -727,7 +736,8 @@ fn parse_frame(data: &str, started: &mut HashMap<usize, bool>) -> Result<ParsedF
     let d = ch.delta;
     let think = pick_reasoning([&d.reasoning_content, &d.reasoning, &d.reasoning_text]);
     if !think.is_empty() {
-        out.events.push(StreamEvent::ThinkingDelta(think.to_owned()));
+        out.events
+            .push(StreamEvent::ThinkingDelta(think.to_owned()));
     }
     if !d.content.is_empty() {
         out.events.push(StreamEvent::TextDelta(d.content));

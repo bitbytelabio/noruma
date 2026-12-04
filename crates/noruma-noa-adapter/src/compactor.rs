@@ -1,38 +1,37 @@
 //! Harness `Compactor` adapter, `Compress` tool, and `enable` session wiring for NOA.
 
 use std::error::Error as StdError;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use noruma_agentcore::Options as AgentOptions;
 use noruma_compaction::compaction::is_overflow;
 use noruma_harness::Compactor as HarnessCompactor;
 use noruma_llm::context::{BoxFuture, Ctx};
-use noruma_llm::types::{BLOCK_IMAGE, BLOCK_REDACTED_THINKING, ContentBlock, Message, text_block};
-use noruma_noa::parse::{
-    PARSE_CONTENT_NOT_LIST, PARSE_EMPTY_INPUT, PARSE_MISSING_CONTENT, PARSE_NO_VALID_RANGES,
-    PARSE_TRUNCATED,
-};
+use noruma_llm::types::{ContentBlock, Message};
 use noruma_noa::prompts::COMPRESS_TOOL_DESCRIPTION;
 use noruma_noa::types::COMPRESS_TOOL_NAME;
 use noruma_noa::{
-    CompressParseDiagnostics, NO_RANGES_MESSAGE, PanelInput, Sections, build_system_prompt,
-    compress_tool_schema, format_panel, parse_compress_args,
+    CompressParseDiagnostics, CompressParseKind, NO_RANGES_MESSAGE, PanelInput, Sections,
+    build_system_prompt, compress_tool_schema, format_panel, parse_compress_args,
 };
-use noruma_permission::pipeline::{ALLOW, Decision};
+use noruma_permission::Decision;
 use noruma_tool::schema::{Schema, Value};
-use noruma_tool::tool::{Spec, Tool, ToolContext, ToolResult, build};
+use noruma_tool::tool::{Spec, Tool, ToolContext, ToolResult, build, constant, error_result, text};
 use serde_json::value::RawValue;
 
-use super::guards::{OverflowState, parse_overflow_window};
-use super::session::{ErrNoArchiveDir, Options, Session, new_session};
+use crate::error::Result;
+use crate::guards::{OverflowState, parse_overflow_window};
+use crate::session::{Options, Session, new_session};
 
-/// Wraps a [`Session`] as the harness's `Compactor` and `ContextView`.
+/// Wraps a [`Session`] as the harness's [`HarnessCompactor`].
 pub struct Compactor {
     sess: Arc<Session>,
     overflow: Mutex<OverflowState>,
 }
 
 impl Compactor {
+    #[must_use]
     pub fn new(sess: Arc<Session>) -> Compactor {
         Compactor {
             sess,
@@ -40,6 +39,7 @@ impl Compactor {
         }
     }
 
+    #[must_use]
     pub fn session(&self) -> &Arc<Session> {
         &self.sess
     }
@@ -50,16 +50,15 @@ impl Compactor {
             .unwrap_or_else(|e| panic!("noaadapter: overflow lock: {e}"))
     }
 
-    pub fn pre_sync(&self, msgs: Vec<Message>, last_input_tokens: i64) -> Vec<Message> {
+    pub fn pre_sync(&self, msgs: Vec<Message>, last_input_tokens: u64) -> Vec<Message> {
         if last_input_tokens > 0 {
             self.sess.note_provider_tokens(last_input_tokens);
         }
         msgs
     }
 
-    pub fn is_overflow_err(&self, err: Option<&(dyn StdError + 'static)>) -> bool {
-        let Some(err) = err else { return false };
-        if !is_overflow(Some(err)) {
+    pub fn is_overflow_err(&self, err: &(dyn StdError + 'static)) -> bool {
+        if !is_overflow(err) {
             return false;
         }
         self.overflow()
@@ -67,7 +66,7 @@ impl Compactor {
         true
     }
 
-    pub fn reactive_sync(&self, msgs: Vec<Message>) -> (Vec<Message>, bool) {
+    pub fn reactive_sync(&self, msgs: &[Message]) -> bool {
         let before = self.sess.sent_tokens();
         let floor = {
             let mut o = self.overflow();
@@ -75,15 +74,15 @@ impl Compactor {
             o.armed_floor()
         };
         self.sess.set_emergency_floor(floor);
-        let after = estimate_messages(&self.sess.view(&msgs));
+        let after = estimate_messages(&self.sess.view(msgs));
         let shrank = before == 0 || after < before;
         let fits = floor == 0 || after <= floor;
         if !shrank || !fits {
             self.sess.set_emergency_floor(0);
             self.overflow().disarm();
-            return (msgs, false);
+            return false;
         }
-        (msgs, true)
+        true
     }
 }
 
@@ -92,7 +91,7 @@ impl HarnessCompactor for Compactor {
         &'a self,
         _ctx: &'a Ctx,
         msgs: Vec<Message>,
-        last_input_tokens: i64,
+        last_input_tokens: u64,
     ) -> BoxFuture<'a, Vec<Message>> {
         let out = self.pre_sync(msgs, last_input_tokens);
         Box::pin(async move { out })
@@ -101,14 +100,15 @@ impl HarnessCompactor for Compactor {
     fn reactive<'a>(
         &'a self,
         _ctx: &'a Ctx,
-        msgs: Vec<Message>,
-    ) -> BoxFuture<'a, (Vec<Message>, bool)> {
-        let out = self.reactive_sync(msgs);
+        msgs: &'a [Message],
+    ) -> BoxFuture<'a, Option<Vec<Message>>> {
+        let ok = self.reactive_sync(msgs);
+        let out = ok.then(|| msgs.to_vec());
         Box::pin(async move { out })
     }
 
     fn is_overflow(&self, err: &(dyn StdError + 'static)) -> bool {
-        self.is_overflow_err(Some(err))
+        self.is_overflow_err(err)
     }
 
     fn view(&self, _ctx: &Ctx, msgs: &[Message]) -> Option<Vec<Message>> {
@@ -116,26 +116,24 @@ impl HarnessCompactor for Compactor {
     }
 }
 
-const IMAGE_ESTIMATED_TOKENS: i64 = 2000;
+const IMAGE_ESTIMATED_TOKENS: u64 = 2000;
 
-fn estimate_block(b: &ContentBlock) -> i64 {
-    let q = |n: usize| (n / 4) as i64;
-    if b.r#type == BLOCK_IMAGE {
-        return IMAGE_ESTIMATED_TOKENS;
+fn estimate_block(b: &ContentBlock) -> u64 {
+    let q = |n: usize| (n / 4) as u64;
+    match b {
+        ContentBlock::Image { .. } => IMAGE_ESTIMATED_TOKENS,
+        ContentBlock::Text { text } => q(text.len()),
+        ContentBlock::Thinking { thinking, .. } => q(thinking.len()),
+        ContentBlock::RedactedThinking { data } => q(data.len()),
+        ContentBlock::ToolUse { input, .. } => q(input.as_deref().map_or(0, |r| r.get().len())),
+        ContentBlock::ToolResult { content, .. } => content.iter().map(estimate_block).sum(),
+        _ => 0,
     }
-    let base = q(b.text.len())
-        + q(b.thinking.len())
-        + if b.r#type == BLOCK_REDACTED_THINKING {
-            q(b.data.len())
-        } else {
-            0
-        }
-        + q(b.input.as_deref().map_or(0, |r| r.get().len()));
-    base + b.content.iter().map(estimate_block).sum::<i64>()
 }
 
 /// Estimates tokens of a rebuilt message slice (~4 bytes per token, plus image budget).
-pub fn estimate_messages(msgs: &[Message]) -> i64 {
+#[must_use]
+pub fn estimate_messages(msgs: &[Message]) -> u64 {
     msgs.iter()
         .flat_map(Message::blocks)
         .map(estimate_block)
@@ -143,7 +141,8 @@ pub fn estimate_messages(msgs: &[Message]) -> i64 {
 }
 
 /// Builds the `Compress` tool over `sess`.
-pub fn new_compress_tool(sess: Arc<Session>) -> Tool {
+#[must_use]
+pub fn compress_tool(sess: Arc<Session>) -> Tool {
     let schema: Schema = match compress_tool_schema() {
         Value::Object(m) => m,
         _ => Schema::new(),
@@ -153,12 +152,9 @@ pub fn new_compress_tool(sess: Arc<Session>) -> Tool {
         description: COMPRESS_TOOL_DESCRIPTION.into(),
         prompt: String::new(),
         schema: Some(schema),
-        read_only: Some(Arc::new(|_: &RawValue| false)),
-        concurrent: Some(Arc::new(|_: &RawValue| false)),
-        permissions: Some(Arc::new(|_: &Ctx, _: &RawValue, _: &_| Decision {
-            behavior: ALLOW.into(),
-            ..Decision::default()
-        })),
+        read_only: constant(false),
+        concurrent: constant(false),
+        permissions: Some(Arc::new(|_: &Ctx, _: &RawValue, _: &_| Decision::allow())),
         run: Arc::new(
             move |_ctx: &Ctx, input: &RawValue, tc: Option<&ToolContext>| {
                 let res = run_compress(&sess, input.get(), tc);
@@ -171,58 +167,53 @@ pub fn new_compress_tool(sess: Arc<Session>) -> Tool {
 
 pub(crate) fn run_compress(sess: &Session, input: &str, tc: Option<&ToolContext>) -> ToolResult {
     let parsed = parse_compress_args(input);
-    let ranges = parsed.ranges.unwrap_or_default();
+    let ranges = parsed.ranges;
     let d = &parsed.diagnostics;
     if !d.ok && ranges.is_empty() {
         sess.record_parse_failure();
-        return result(format_parse_error(d), true);
+        return error_result(format_parse_error(d));
     }
     if ranges.is_empty() {
-        return result(NO_RANGES_MESSAGE.into(), false);
+        return text(NO_RANGES_MESSAGE);
     }
-    let refusal = sess.check_dead_range(&ranges);
-    if !refusal.is_empty() {
+    if let Some(refusal) = sess.check_dead_range(&ranges) {
         sess.record_parse_failure();
-        return result(refusal, true);
+        return error_result(refusal);
     }
     let call_id = tc.map_or("", |tc| tc.tool_use_id.as_str());
     let before = sess.tokens_before();
-    let res = sess.apply_compression(ranges, call_id);
-    let after = before.wrapping_sub(res.tokens_compressed);
+    let res = sess.apply_compression(&ranges, call_id);
+    let after = before.saturating_sub(res.tokens_compressed);
     let mut panel = format_panel(&PanelInput {
         result: res,
         before_tokens: before,
-        after_tokens: after.max(0),
-        messages: None,
+        after_tokens: after,
+        messages: Vec::new(),
     });
     if d.salvaged || d.tail_repaired {
         panel.push_str(
             "\n  note: the arguments were malformed and were repaired before parsing; check the call shape if this recurs.",
         );
     }
-    result(panel, false)
-}
-
-fn result(text: String, is_error: bool) -> ToolResult {
-    ToolResult {
-        content: vec![text_block(text)],
-        is_error,
-        extra: Vec::new(),
-    }
+    text(panel)
 }
 
 fn format_parse_error(d: &CompressParseDiagnostics) -> String {
-    let head = match d.kind.as_str() {
-        PARSE_EMPTY_INPUT => "Compress received no arguments.",
-        PARSE_MISSING_CONTENT => "Compress arguments have no `content` field.",
-        PARSE_CONTENT_NOT_LIST => {
+    let head = match d.kind {
+        CompressParseKind::EmptyInput => "Compress received no arguments.",
+        CompressParseKind::MissingContent => "Compress arguments have no `content` field.",
+        CompressParseKind::ContentNotArray => {
             "Compress `content` is neither an array of ranges nor a JSON-encoded one."
         }
-        PARSE_NO_VALID_RANGES => {
+        CompressParseKind::NoValidRanges => {
             "No usable ranges: every entry was missing startId, endId or summary."
         }
-        PARSE_TRUNCATED => "The arguments were cut off mid-object and could not be salvaged.",
-        _ => "Compress arguments could not be parsed as JSON.",
+        CompressParseKind::Truncated => {
+            "The arguments were cut off mid-object and could not be salvaged."
+        }
+        CompressParseKind::Ok | CompressParseKind::NotObject | CompressParseKind::MalformedJson => {
+            "Compress arguments could not be parsed as JSON."
+        }
     };
     let mut b = format!(
         "{head} Expected shape: {}",
@@ -234,43 +225,38 @@ fn format_parse_error(d: &CompressParseDiagnostics) -> String {
         } else {
             "ies were"
         };
-        let reasons = d.invalid_reasons.as_deref().unwrap_or_default().join("; ");
-        b.push_str(&format!(
-            "\n{} entr{word} dropped: {reasons}",
-            d.invalid_items
-        ));
+        let reasons = d.invalid_reasons.join("; ");
+        let _ = write!(b, "\n{} entr{word} dropped: {reasons}", d.invalid_items);
     }
     if !d.raw_prefix.is_empty() {
-        b.push_str(&format!(
+        let _ = write!(
+            b,
             "\nReceived (first {} chars): {}",
             d.raw_prefix.len(),
             d.raw_prefix
-        ));
+        );
     }
     b
 }
 
-const DEFAULT_CONTEXT_LIMIT: i64 = 200_000;
+const DEFAULT_CONTEXT_LIMIT: u64 = 200_000;
 
 /// Wires NOA into `opts` all-or-nothing.
-pub fn enable(opts: &mut AgentOptions, o: Options) -> Result<(), ErrNoArchiveDir> {
+pub fn enable(opts: &mut AgentOptions, o: Options) -> Result<()> {
     enable_with_session(opts, o).map(|_| ())
 }
 
 /// [`enable`], also returning the owned [`Session`].
-pub fn enable_with_session(
-    opts: &mut AgentOptions,
-    mut o: Options,
-) -> Result<Arc<Session>, ErrNoArchiveDir> {
-    if o.model_context_limit == 0 && o.config.is_none() {
-        o.model_context_limit = DEFAULT_CONTEXT_LIMIT;
+pub fn enable_with_session(opts: &mut AgentOptions, mut o: Options) -> Result<Arc<Session>> {
+    if o.model_context_limit.is_none_or(|n| n == 0) && o.config.is_none() {
+        o.model_context_limit = Some(DEFAULT_CONTEXT_LIMIT);
     }
     if o.on_warn.is_none() {
         o.on_warn.clone_from(&opts.on_warn);
     }
     let sess = Arc::new(new_session(o)?);
     opts.compactor = Some(Arc::new(Compactor::new(Arc::clone(&sess))));
-    let compress = new_compress_tool(Arc::clone(&sess));
+    let compress = compress_tool(Arc::clone(&sess));
     if let Some(tools) = &mut opts.tools {
         tools.push(compress);
     } else {
@@ -278,7 +264,7 @@ pub fn enable_with_session(
     }
     opts.append_system_prompt
         .push(build_system_prompt(&Sections::default()));
-    opts.dynamic_boundary = (opts.system_prompt.len() + opts.append_system_prompt.len()) as i64;
+    opts.dynamic_boundary = Some(opts.system_prompt.len() + opts.append_system_prompt.len());
     Ok(sess)
 }
 
@@ -286,9 +272,9 @@ pub fn enable_with_session(
 mod tests {
     use super::*;
 
-    fn diag(kind: &str) -> CompressParseDiagnostics {
+    fn diag(kind: CompressParseKind) -> CompressParseDiagnostics {
         CompressParseDiagnostics {
-            kind: kind.into(),
+            kind,
             ..CompressParseDiagnostics::default()
         }
     }
@@ -297,25 +283,28 @@ mod tests {
     fn format_parse_error_heads_per_kind() {
         let shape = r#"Expected shape: { "content": [{ "startId": "m00012", "endId": "m00045", "summary": "..." }] }"#;
         for (kind, head) in [
-            (PARSE_EMPTY_INPUT, "Compress received no arguments."),
             (
-                PARSE_MISSING_CONTENT,
+                CompressParseKind::EmptyInput,
+                "Compress received no arguments.",
+            ),
+            (
+                CompressParseKind::MissingContent,
                 "Compress arguments have no `content` field.",
             ),
             (
-                PARSE_CONTENT_NOT_LIST,
+                CompressParseKind::ContentNotArray,
                 "Compress `content` is neither an array of ranges nor a JSON-encoded one.",
             ),
             (
-                PARSE_NO_VALID_RANGES,
+                CompressParseKind::NoValidRanges,
                 "No usable ranges: every entry was missing startId, endId or summary.",
             ),
             (
-                PARSE_TRUNCATED,
+                CompressParseKind::Truncated,
                 "The arguments were cut off mid-object and could not be salvaged.",
             ),
             (
-                "malformed-json",
+                CompressParseKind::MalformedJson,
                 "Compress arguments could not be parsed as JSON.",
             ),
         ] {
@@ -327,15 +316,15 @@ mod tests {
     fn format_parse_error_dropped_entries_and_prefix() {
         let one = CompressParseDiagnostics {
             invalid_items: 1,
-            invalid_reasons: Some(vec!["missing endId".into()]),
-            ..diag(PARSE_NO_VALID_RANGES)
+            invalid_reasons: vec!["missing endId".into()],
+            ..diag(CompressParseKind::NoValidRanges)
         };
         assert!(format_parse_error(&one).ends_with("\n1 entry was dropped: missing endId"));
         let two = CompressParseDiagnostics {
             invalid_items: 2,
-            invalid_reasons: Some(vec!["a".into(), "b".into()]),
+            invalid_reasons: vec!["a".into(), "b".into()],
             raw_prefix: "{\"content\"".into(),
-            ..diag(PARSE_NO_VALID_RANGES)
+            ..diag(CompressParseKind::NoValidRanges)
         };
         assert!(
             format_parse_error(&two).ends_with(

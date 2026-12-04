@@ -2,12 +2,12 @@
 //! tasks, `flush_extractions()`, model reconciliation, CRUD, recall, consolidation, scratchpad, and
 //! JSON snapshots.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use noruma_llm::context::Ctx;
 use noruma_llm::provider::Provider;
 use noruma_memory::redact_memory_secrets;
+use rustc_hash::FxHashSet;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -15,8 +15,9 @@ use uuid::Uuid;
 use crate::config::NemoConfig;
 use crate::consolidate::consolidate_bank;
 use crate::embeddings::{
-    EmbedInputKind, Embedder, default_embedder_from_config, embed_query_cached,
+    EmbedInputKind, Embedder, default_embedder_from_config, embed_query_cached_shared,
 };
+use crate::error::{NemoError, Result};
 use crate::extraction::{LlmCallback, LlmClient, extract_structured};
 use crate::graph;
 use crate::polyphonic::run_polyphonic_recall;
@@ -45,7 +46,7 @@ impl BeamMemory {
         embedder: Option<Arc<dyn Embedder>>,
         provider: Option<Arc<dyn Provider>>,
         llm_cb: Option<LlmCallback>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self> {
         let home = cfg.resolved_home();
         let resolved = cfg.database.resolve(&home, cfg.read_env)?;
         let store = NemoStore::open(&resolved).await?;
@@ -59,7 +60,7 @@ impl BeamMemory {
         embedder: Option<Arc<dyn Embedder>>,
         provider: Option<Arc<dyn Provider>>,
         llm_cb: Option<LlmCallback>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self> {
         let resolved_embedder = match embedder {
             Some(e) if !cfg.no_embeddings => Some(e),
             Some(_) => None,
@@ -116,11 +117,13 @@ impl BeamMemory {
         ctx: &Ctx,
         content: &str,
         opts: RememberOptions,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         let cleaned = redact_memory_secrets(content);
         let trimmed = cleaned.trim();
         if trimmed.is_empty() {
-            return Err("memory content is empty after sanitization".to_owned());
+            return Err(NemoError::invalid_input(
+                "memory content is empty after sanitization",
+            ));
         }
         let bank = self.resolve_bank(opts.bank.as_deref()).to_owned();
         let ts = opts.created_at_ms.unwrap_or_else(now_ms);
@@ -232,7 +235,7 @@ impl BeamMemory {
         &self,
         ctx: &Ctx,
         items: Vec<(String, RememberOptions)>,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>> {
         let mut ids = Vec::with_capacity(items.len());
         for (content, opts) in items {
             ids.push(self.remember(ctx, &content, opts).await?);
@@ -258,11 +261,7 @@ impl BeamMemory {
     }
 
     /// Rebuilds embeddings in `bank` whose stored `model` no longer matches the active embedder.
-    pub async fn reconcile_embedding_model(
-        &self,
-        ctx: &Ctx,
-        bank: Option<&str>,
-    ) -> Result<usize, String> {
+    pub async fn reconcile_embedding_model(&self, ctx: &Ctx, bank: Option<&str>) -> Result<usize> {
         let Some(emb) = &self.embedder else {
             return Ok(0);
         };
@@ -274,30 +273,39 @@ impl BeamMemory {
             .await?;
 
         // Also ensure active working/episodic memories missing an embedding get embedded.
-        let existing: HashSet<(StoreKind, String)> = self
-            .store
-            .list_embeddings(bank)
-            .await?
-            .into_iter()
-            .filter(|e| e.model == expected)
-            .map(|e| (e.store_kind, e.memory_id))
-            .collect();
+        let mut existing_working = FxHashSet::default();
+        let mut existing_episodic = FxHashSet::default();
+        for e in self.store.list_embeddings(bank).await? {
+            if e.model == expected {
+                match e.store_kind {
+                    StoreKind::Working => {
+                        existing_working.insert(e.memory_id);
+                    }
+                    StoreKind::Episodic => {
+                        existing_episodic.insert(e.memory_id);
+                    }
+                    StoreKind::Fact => {}
+                }
+            }
+        }
 
         let mut to_embed: Vec<(String, StoreKind, String)> = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen_working = FxHashSet::default();
+        let mut seen_episodic = FxHashSet::default();
 
         for (id, kind) in stale {
-            if !seen.insert((kind, id.clone())) {
-                continue;
-            }
             match kind {
                 StoreKind::Working => {
-                    if let Some(w) = self.store.get_working(bank, &id).await? {
+                    if seen_working.insert(id.clone())
+                        && let Some(w) = self.store.get_working(bank, &id).await?
+                    {
                         to_embed.push((w.id, StoreKind::Working, w.content));
                     }
                 }
                 StoreKind::Episodic => {
-                    if let Some(ep) = self.store.get_episodic(bank, &id).await? {
+                    if seen_episodic.insert(id.clone())
+                        && let Some(ep) = self.store.get_episodic(bank, &id).await?
+                    {
                         let txt = if ep.summary.is_empty() {
                             ep.content
                         } else {
@@ -311,16 +319,12 @@ impl BeamMemory {
         }
 
         for w in self.store.list_working(bank, false, None).await? {
-            if !existing.contains(&(StoreKind::Working, w.id.clone()))
-                && seen.insert((StoreKind::Working, w.id.clone()))
-            {
+            if !existing_working.contains(&w.id) && seen_working.insert(w.id.clone()) {
                 to_embed.push((w.id, StoreKind::Working, w.content));
             }
         }
         for ep in self.store.list_episodic(bank, false, None).await? {
-            if !existing.contains(&(StoreKind::Episodic, ep.id.clone()))
-                && seen.insert((StoreKind::Episodic, ep.id.clone()))
-            {
+            if !existing_episodic.contains(&ep.id) && seen_episodic.insert(ep.id.clone()) {
                 let txt = if ep.summary.is_empty() {
                     ep.content
                 } else {
@@ -368,7 +372,7 @@ impl BeamMemory {
         ctx: &Ctx,
         query: &str,
         opts: RecallOptions,
-    ) -> Result<Vec<RecallHit>, String> {
+    ) -> Result<Vec<RecallHit>> {
         let bank = self.resolve_bank(opts.bank.as_deref()).to_owned();
         let polyphonic = opts
             .polyphonic
@@ -395,47 +399,37 @@ impl BeamMemory {
             && opts.query_embedding.is_none()
             && let Some(cached) = self.cache.get(&cache_key)
         {
-            return Ok(cached);
+            return Ok(cached.to_vec());
         }
 
         // Resolve query embedding: Some(None) forces FTS-only; None auto-embeds if available.
-        let query_vec: Option<Vec<f32>> = match &opts.query_embedding {
-            Some(explicit) => explicit.clone(),
+        let cached_vec: Option<Arc<[f32]>> = match &opts.query_embedding {
+            Some(_) => None,
             None => {
                 if let Some(emb) = &self.embedder
                     && !query.trim().is_empty()
                 {
-                    embed_query_cached(ctx, emb.as_ref(), query).await.ok()
+                    embed_query_cached_shared(ctx, emb.as_ref(), query)
+                        .await
+                        .ok()
                 } else {
                     None
                 }
             }
         };
+        let query_vec: Option<&[f32]> = match &opts.query_embedding {
+            Some(explicit) => explicit.as_deref(),
+            None => cached_vec.as_deref(),
+        };
 
         let hits = if polyphonic {
-            run_polyphonic_recall(
-                &self.store,
-                &self.cfg,
-                &bank,
-                query,
-                query_vec.as_deref(),
-                &opts,
-            )
-            .await?
+            run_polyphonic_recall(&self.store, &self.cfg, &bank, query, query_vec, &opts).await?
         } else {
-            run_standard_recall(
-                &self.store,
-                &self.cfg,
-                &bank,
-                query,
-                query_vec.as_deref(),
-                &opts,
-            )
-            .await?
+            run_standard_recall(&self.store, &self.cfg, &bank, query, query_vec, &opts).await?
         };
 
         if use_cache && opts.query_embedding.is_none() {
-            self.cache.put(cache_key, hits.clone());
+            self.cache.put(cache_key, Arc::from(hits.as_slice()));
         }
         Ok(hits)
     }
@@ -446,7 +440,7 @@ impl BeamMemory {
         ctx: &Ctx,
         query: &str,
         mut opts: RecallOptions,
-    ) -> Result<Vec<RecallHit>, String> {
+    ) -> Result<Vec<RecallHit>> {
         if opts.polyphonic.is_none() {
             opts.polyphonic = Some(true);
         }
@@ -464,16 +458,15 @@ impl BeamMemory {
         ctx: &Ctx,
         banks: &[String],
         req: EditRequest,
-    ) -> Result<EditResult, String> {
+    ) -> Result<EditResult> {
         let id = req.id.trim().to_owned();
         if id.is_empty() {
-            return Err("memory_edit: id is required".to_owned());
+            return Err(NemoError::invalid_input("memory_edit: id is required"));
         }
         if req.op == EditOp::Update && req.content.is_none() && req.importance.is_none() {
-            return Err(
-                "memory_edit: update requires at least one of \"content\" or \"importance\""
-                    .to_owned(),
-            );
+            return Err(NemoError::invalid_input(
+                "memory_edit: update requires at least one of \"content\" or \"importance\"",
+            ));
         }
 
         // Locate the ID across allowed banks.
@@ -485,7 +478,9 @@ impl BeamMemory {
                         if let Some(c) = &cleaned
                             && c.trim().is_empty()
                         {
-                            return Err("memory_edit: content is empty after redaction".to_owned());
+                            return Err(NemoError::invalid_input(
+                                "memory_edit: content is empty after redaction",
+                            ));
                         }
                         let clamped_imp = req.importance.map(|v| v.clamp(0.0, 1.0));
                         let ts = now_ms();
@@ -619,28 +614,30 @@ impl BeamMemory {
         &self,
         uri_or_id: &str,
         allowed_banks: &[String],
-    ) -> Result<MemoryDocument, String> {
+    ) -> Result<MemoryDocument> {
         let trimmed = uri_or_id.trim();
-        let path = trimmed.strip_prefix("memory://").unwrap_or(trimmed).trim();
+        let path = trimmed.trim_prefix("memory://").trim();
         if path.is_empty() {
-            return Err("memory URI is empty".to_owned());
+            return Err(NemoError::invalid_input("memory URI is empty"));
         }
 
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
         match parts.as_slice() {
             [bank, store_s, id] => {
                 if !allowed_banks.iter().any(|b| b == bank) {
-                    return Err(format!(
+                    return Err(NemoError::not_found(format!(
                         "Nemo memory {id} not found in the calling session's scoped bank"
-                    ));
+                    )));
                 }
                 let kind = StoreKind::parse(store_s).ok_or_else(|| {
-                    format!(
+                    NemoError::invalid_input(format!(
                         "unknown memory store {store_s:?} (expected working, episodic, or fact)"
-                    )
+                    ))
                 })?;
                 self.fetch_document(bank, kind, id).await?.ok_or_else(|| {
-                    format!("Nemo memory {id} not found in the calling session's scoped bank")
+                    NemoError::not_found(format!(
+                        "Nemo memory {id} not found in the calling session's scoped bank"
+                    ))
                 })
             }
             [id] => {
@@ -651,13 +648,13 @@ impl BeamMemory {
                         }
                     }
                 }
-                Err(format!(
+                Err(NemoError::not_found(format!(
                     "Nemo memory {id} not found in the calling session's scoped bank"
-                ))
+                )))
             }
-            _ => Err(format!(
+            _ => Err(NemoError::invalid_input(format!(
                 "invalid memory URI {trimmed:?} (expected memory://<id> or memory://<bank>/<store>/<id>)"
-            )),
+            ))),
         }
     }
 
@@ -666,7 +663,7 @@ impl BeamMemory {
         bank: &str,
         kind: StoreKind,
         id: &str,
-    ) -> Result<Option<MemoryDocument>, String> {
+    ) -> Result<Option<MemoryDocument>> {
         match kind {
             StoreKind::Working => {
                 Ok(self
@@ -751,7 +748,7 @@ impl BeamMemory {
         bank: Option<&str>,
         force: bool,
         reference_now_ms: Option<i64>,
-    ) -> Result<SleepReport, String> {
+    ) -> Result<SleepReport> {
         self.flush_extractions().await;
         let bank = self.resolve_bank(bank);
         let report = consolidate_bank(
@@ -775,7 +772,7 @@ impl BeamMemory {
         ctx: &Ctx,
         force: bool,
         reference_now_ms: Option<i64>,
-    ) -> Result<Vec<SleepReport>, String> {
+    ) -> Result<Vec<SleepReport>> {
         self.flush_extractions().await;
         let banks = self.store.list_banks().await?;
         let mut reports = Vec::with_capacity(banks.len());
@@ -803,7 +800,7 @@ impl BeamMemory {
         memory_id: &str,
         key: &str,
         value: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         let bank = self.resolve_bank(bank);
         let id = format!("ann_{}", Uuid::new_v4().simple());
         self.store
@@ -823,18 +820,13 @@ impl BeamMemory {
         &self,
         bank: Option<&str>,
         key: &str,
-    ) -> Result<Option<ScratchpadEntry>, String> {
+    ) -> Result<Option<ScratchpadEntry>> {
         self.store
             .scratchpad_read(self.resolve_bank(bank), key)
             .await
     }
 
-    pub async fn scratchpad_write(
-        &self,
-        bank: Option<&str>,
-        key: &str,
-        value: &str,
-    ) -> Result<(), String> {
+    pub async fn scratchpad_write(&self, bank: Option<&str>, key: &str, value: &str) -> Result<()> {
         self.store
             .scratchpad_write(&ScratchpadEntry {
                 bank: self.resolve_bank(bank).to_owned(),
@@ -845,28 +837,24 @@ impl BeamMemory {
             .await
     }
 
-    pub async fn scratchpad_clear(
-        &self,
-        bank: Option<&str>,
-        key: Option<&str>,
-    ) -> Result<usize, String> {
+    pub async fn scratchpad_clear(&self, bank: Option<&str>, key: Option<&str>) -> Result<usize> {
         self.store
             .scratchpad_clear(self.resolve_bank(bank), key)
             .await
     }
 
-    pub async fn stats(&self, bank: Option<&str>) -> Result<BankStats, String> {
+    pub async fn stats(&self, bank: Option<&str>) -> Result<BankStats> {
         self.store
             .stats(self.resolve_bank(bank), &self.active_embedding_model())
             .await
     }
 
-    pub async fn diagnose(&self) -> Result<DiagnoseReport, String> {
+    pub async fn diagnose(&self) -> Result<DiagnoseReport> {
         let expected = (!self.cfg.no_embeddings).then(|| self.active_embedding_model());
         self.store.diagnose(expected.as_deref()).await
     }
 
-    pub async fn clear_bank(&self, bank: Option<&str>) -> Result<(), String> {
+    pub async fn clear_bank(&self, bank: Option<&str>) -> Result<()> {
         self.flush_extractions().await;
         let bank = self.resolve_bank(bank);
         self.store.clear_bank(bank).await?;
@@ -879,7 +867,7 @@ impl BeamMemory {
     }
 
     /// Exports all working/episodic/scratchpad/annotation rows in `bank` as a portable snapshot.
-    pub async fn export_snapshot(&self, bank: Option<&str>) -> Result<BankSnapshot, String> {
+    pub async fn export_snapshot(&self, bank: Option<&str>) -> Result<BankSnapshot> {
         self.flush_extractions().await;
         let bank = self.resolve_bank(bank);
         let working_memory = self.store.list_working(bank, true, None).await?;
@@ -907,7 +895,7 @@ impl BeamMemory {
         bank: Option<&str>,
         snapshot: BankSnapshot,
         force: bool,
-    ) -> Result<usize, String> {
+    ) -> Result<usize> {
         let target_bank = self.resolve_bank(bank);
         let ts = now_ms();
         let mut count = 0usize;
@@ -956,8 +944,8 @@ impl BeamMemory {
             }
             self.store.scratchpad_write(&sp).await?;
         }
-        let existing_anns: std::collections::HashSet<String> = if force {
-            std::collections::HashSet::new()
+        let existing_anns: FxHashSet<String> = if force {
+            FxHashSet::default()
         } else {
             self.store
                 .list_annotations(target_bank)
@@ -1012,10 +1000,14 @@ mod tests {
         let ctx = Ctx::background();
         let nemo = mem_nemo(mem_cfg()).await;
         let beam = nemo.beam();
+        let err = beam
+            .remember(&ctx, "  \n ", quiet(RememberOptions::default()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NemoError::InvalidInput(_)));
         assert_eq!(
-            beam.remember(&ctx, "  \n ", quiet(RememberOptions::default()))
-                .await,
-            Err("memory content is empty after sanitization".to_owned())
+            err.to_string(),
+            "memory content is empty after sanitization"
         );
 
         let id = beam
@@ -1069,18 +1061,20 @@ mod tests {
         let ctx = Ctx::background();
         let nemo = mem_nemo(mem_cfg()).await;
         let beam = nemo.beam();
+        let err = beam
+            .edit_in_banks(&ctx, &banks(), edit(EditOp::Forget, "  "))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NemoError::InvalidInput(_)));
+        assert_eq!(err.to_string(), "memory_edit: id is required");
+        let err = beam
+            .edit_in_banks(&ctx, &banks(), edit(EditOp::Update, "wm_x"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NemoError::InvalidInput(_)));
         assert_eq!(
-            beam.edit_in_banks(&ctx, &banks(), edit(EditOp::Forget, "  "))
-                .await,
-            Err("memory_edit: id is required".to_owned())
-        );
-        assert_eq!(
-            beam.edit_in_banks(&ctx, &banks(), edit(EditOp::Update, "wm_x"))
-                .await,
-            Err(
-                "memory_edit: update requires at least one of \"content\" or \"importance\""
-                    .to_owned()
-            )
+            err.to_string(),
+            "memory_edit: update requires at least one of \"content\" or \"importance\""
         );
     }
 
@@ -1206,29 +1200,36 @@ mod tests {
             .insert_working(&wm("wm_1", "default", "body", 1))
             .await
             .unwrap();
-        assert_eq!(
-            beam.read_uri("memory://", &banks()).await,
-            Err("memory URI is empty".to_owned())
-        );
+        let err = beam.read_uri("memory://", &banks()).await.unwrap_err();
+        assert!(matches!(err, NemoError::InvalidInput(_)));
+        assert_eq!(err.to_string(), "memory URI is empty");
         for uri in ["memory://a/b/c/d", "memory://default/working/"] {
             let err = beam.read_uri(uri, &banks()).await.unwrap_err();
+            assert!(matches!(err, NemoError::InvalidInput(_)));
             assert_eq!(
-                err,
+                err.to_string(),
                 format!(
                     "invalid memory URI {uri:?} (expected memory://<id> or memory://<bank>/<store>/<id>)"
                 )
             );
         }
+        let err = beam
+            .read_uri("memory://default/bogus/x", &banks())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, NemoError::InvalidInput(_)));
         assert_eq!(
-            beam.read_uri("memory://default/bogus/x", &banks()).await,
-            Err("unknown memory store \"bogus\" (expected working, episodic, or fact)".to_owned())
+            err.to_string(),
+            "unknown memory store \"bogus\" (expected working, episodic, or fact)"
         );
         let err = beam
             .read_uri("memory://other/working/wm_1", &banks())
             .await
             .unwrap_err();
+        assert!(matches!(err, NemoError::NotFound(_)));
         assert!(
-            err.contains("not found in the calling session's scoped bank"),
+            err.to_string()
+                .contains("not found in the calling session's scoped bank"),
             "{err}"
         );
         let doc = beam

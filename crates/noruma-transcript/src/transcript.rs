@@ -732,9 +732,9 @@ impl Writer {
                     })
                 }
                 #[cfg(any(feature = "sqlite", feature = "postgres"))]
-                Sink::Sql(tx) => tx
-                    .send(Op::Rows(rows))
-                    .map_err(|_| TranscriptError::Message("transcript: writer task stopped".into())),
+                Sink::Sql(tx) => tx.send(Op::Rows(rows)).map_err(|_| {
+                    TranscriptError::Message("transcript: writer task stopped".into())
+                }),
             },
         };
         st.buf.clear();

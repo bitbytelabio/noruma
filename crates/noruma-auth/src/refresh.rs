@@ -182,12 +182,14 @@ impl Refresher {
         let _guard = lock.lock().await;
 
         // Re-read after acquiring single-flight lock: another task may have refreshed it already.
-        let latest = store
-            .get(row.id)
-            .await?
-            .ok_or_else(|| AuthError::credential_not_found(format!("credential {} was removed", row.id)))?;
+        let latest = store.get(row.id).await?.ok_or_else(|| {
+            AuthError::credential_not_found(format!("credential {} was removed", row.id))
+        })?;
         if latest.disabled_cause.is_some() {
-            return Err(AuthError::oauth(format!("credential {} is disabled", row.id)));
+            return Err(AuthError::oauth(format!(
+                "credential {} is disabled",
+                row.id
+            )));
         }
         let now = now_ms();
         if (!force && !Self::needs_refresh(&latest.cred, now))
@@ -209,7 +211,10 @@ impl Refresher {
                 waited += LEASE_POLL_INTERVAL_MS;
                 if let Some(updated) = store.get(row.id).await? {
                     if updated.disabled_cause.is_some() {
-                        return Err(AuthError::oauth(format!("credential {} is disabled", row.id)));
+                        return Err(AuthError::oauth(format!(
+                            "credential {} is disabled",
+                            row.id
+                        )));
                     }
                     if updated.cred.access != latest.cred.access
                         && !Self::needs_refresh(&updated.cred, now_ms())
@@ -229,7 +234,10 @@ impl Refresher {
             if !acquired {
                 if let Some(updated) = store.get(row.id).await? {
                     if updated.disabled_cause.is_some() {
-                        return Err(AuthError::oauth(format!("credential {} is disabled", row.id)));
+                        return Err(AuthError::oauth(format!(
+                            "credential {} is disabled",
+                            row.id
+                        )));
                     }
                     if (!force || updated.cred.access != latest.cred.access)
                         && !Self::needs_refresh(&updated.cred, now_ms())
@@ -258,7 +266,10 @@ impl Refresher {
                 AuthError::credential_not_found(format!("credential {} was removed", row.id))
             })?;
             if latest.disabled_cause.is_some() {
-                return Err(AuthError::oauth(format!("credential {} is disabled", row.id)));
+                return Err(AuthError::oauth(format!(
+                    "credential {} is disabled",
+                    row.id
+                )));
             }
             let now = now_ms();
             if (!force && !Self::needs_refresh(&latest.cred, now))

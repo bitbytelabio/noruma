@@ -140,17 +140,18 @@ cargo install --git https://github.com/bitbytelabio/noruma noruma-auth-gateway
 ```rust,no_run
 use futures::StreamExt as _;
 use noruma::agentcore::{Options, Session};
-use noruma::harness::event::KIND_TEXT;
-use noruma::llm::{self, Config, Ctx, FORMAT_ANTHROPIC};
+use noruma::harness::Event;
+use noruma::llm::{Ctx, ProviderConfig, ProviderFormat};
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let provider = llm::new_provider(Config {
-        format: FORMAT_ANTHROPIC.into(),
+async fn main() -> noruma::Result<()> {
+    let provider = ProviderConfig {
+        format: ProviderFormat::Anthropic,
         model: "claude-sonnet-4-6".into(),
-        api_key: std::env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
+        api_key: std::env::var("ANTHROPIC_API_KEY").ok(),
         ..Default::default()
-    })?;
+    }
+    .build()?;
 
     let mut session = Session::new(Options {
         provider: Some(provider),
@@ -160,17 +161,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let ctx = Ctx::background();
     let mut events = session.prompt(&ctx, "Summarize Cargo.toml.").await;
-    while let Some(item) = events.next().await {
-        let ev = item?;
-        if ev.kind == KIND_TEXT {
-            print!("{}", ev.text);
+    while let Some(ev) = events.next().await {
+        if let Event::Text(text) = ev {
+            print!("{text}");
         }
     }
     Ok(())
 }
 ```
 
-To go through the [Auth Gateway](#auth-gateway) instead, set `base_url: "http://127.0.0.1:4000".into()` and use the gateway token as `api_key`.
+To go through the [Auth Gateway](#auth-gateway) instead, set `base_url: Some("http://127.0.0.1:4000".into())` and use the gateway token as `api_key`.
 
 To use the OAuth accounts in `~/.noruma` directly (Claude and Codex), see [docs/usage.md](docs/usage.md); `cargo run -p noruma --example mini_agent` is a minimal interactive coding agent built that way.
 

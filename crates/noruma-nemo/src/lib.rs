@@ -6,6 +6,7 @@ pub mod beam;
 pub mod config;
 pub mod consolidate;
 pub mod embeddings;
+pub mod error;
 pub mod extraction;
 pub mod graph;
 pub mod lexical;
@@ -34,7 +35,9 @@ pub use embeddings::{
     EmbedInputKind, Embedder, HashedBowEmbedder, HttpEmbedder, cosine_similarity,
     default_embedder_from_config, embed_query_cached,
 };
+pub use error::{NemoError, Result};
 pub use extraction::{LlmCallback, LlmClient, extract_heuristic, extract_structured};
+pub use lexical::CompiledLexicalQuery;
 pub use nemo::Nemo;
 pub use scoping::{ScopedBanks, derive_project_bank};
 pub use store::NemoStore;

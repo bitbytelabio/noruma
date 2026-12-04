@@ -1,6 +1,7 @@
 //! OpenAI Responses API (`POST /v1/responses`) codec.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,11 +11,12 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use http::HeaderMap;
 use noruma_llm::context::{BoxStream, CancelFn};
-use noruma_llm::types::{
-    BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT, BLOCK_TOOL_USE, ContentBlock, Message,
-    ROLE_ASSISTANT, ROLE_USER, StreamEvent, Usage, image_block, raw_json_or_empty, se, text_block,
+use noruma_llm::types::{empty_raw_json, raw_json_or_empty};
+use noruma_llm::{
+    Completion, CompletionRequest, ContentBlock, Message, Role, StreamEvent, ToolChoice,
+    ToolSchema, Usage,
 };
-use noruma_llm::{Completion, CompletionRequest, ToolChoice, ToolSchema};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -23,23 +25,23 @@ use super::{
     wire_call_id,
 };
 use crate::clients::ClientScope;
-use crate::error::classify_error;
+use crate::error::{GatewayError, Result, classify_error};
 use crate::session::extract_client_session_key;
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Parses a `POST /v1/responses` request body into [`ParsedRequest`].
-pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String> {
+pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest> {
     let obj = body
         .as_object()
-        .ok_or_else(|| "request body must be a JSON object".to_owned())?;
+        .ok_or_else(|| GatewayError::invalid_request("request body must be a JSON object"))?;
 
     let model = obj
         .get("model")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing top-level `model` field".to_owned())?
+        .ok_or_else(|| GatewayError::invalid_request("missing top-level `model` field"))?
         .to_owned();
 
     let mut req = CompletionRequest::default();
@@ -53,14 +55,17 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
     if let Some(input) = obj.get("input") {
         match input {
             Value::String(s) => {
-                req.messages
-                    .push(Message::new(ROLE_USER, vec![text_block(s)]));
+                req.messages.push(Message::user_text(s));
             }
             Value::Array(items) => {
                 parse_input_items(items, &mut req)?;
             }
             Value::Null => {}
-            _ => return Err("`input` must be a string or array of items".to_owned()),
+            _ => {
+                return Err(GatewayError::invalid_request(
+                    "`input` must be a string or array of items",
+                ));
+            }
         }
     }
 
@@ -114,11 +119,11 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
         };
     }
 
-    if let Some(max_out) = obj.get("max_output_tokens").and_then(Value::as_i64)
-        && max_out > 0
-    {
-        req.max_tokens = max_out;
-    }
+    req.max_tokens = obj
+        .get("max_output_tokens")
+        .and_then(Value::as_i64)
+        .filter(|&v| v > 0)
+        .and_then(|v| u32::try_from(v).ok());
     req.temperature = obj.get("temperature").and_then(Value::as_f64);
     req.top_p = obj.get("top_p").and_then(Value::as_f64);
     if let Some(stop) = obj.get("stop") {
@@ -139,11 +144,12 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
         .get("reasoning")
         .and_then(|r| r.get("effort"))
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
     {
         if effort == "none" {
-            req.thinking = "disabled".to_owned();
+            req.thinking = Some("disabled".to_owned());
         } else {
-            req.reasoning_effort = effort.to_owned();
+            req.reasoning_effort = Some(effort.to_owned());
         }
     }
 
@@ -159,7 +165,7 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
     })
 }
 
-fn parse_input_items(items: &[Value], req: &mut CompletionRequest) -> Result<(), String> {
+fn parse_input_items(items: &[Value], req: &mut CompletionRequest) -> Result<()> {
     for item in items {
         let Some(obj) = item.as_object() else {
             continue;
@@ -182,11 +188,11 @@ fn parse_input_items(items: &[Value], req: &mut CompletionRequest) -> Result<(),
                     }
                     "user" => {
                         let blocks = parse_user_content(obj.get("content"));
-                        req.messages.push(Message::new(ROLE_USER, blocks));
+                        req.messages.push(Message::new(Role::User, blocks));
                     }
                     "assistant" => {
                         let blocks = parse_assistant_content(obj.get("content"));
-                        req.messages.push(Message::new(ROLE_ASSISTANT, blocks));
+                        req.messages.push(Message::new(Role::Assistant, blocks));
                     }
                     _ => {}
                 }
@@ -194,55 +200,39 @@ fn parse_input_items(items: &[Value], req: &mut CompletionRequest) -> Result<(),
             "reasoning" => {
                 let text = extract_reasoning_text(obj);
                 let signature = serde_json::to_string(item).unwrap_or_default();
-                append_assistant_block(
-                    &mut req.messages,
-                    ContentBlock {
-                        r#type: BLOCK_THINKING.into(),
-                        thinking: text,
-                        signature,
-                        ..Default::default()
-                    },
-                );
+                append_assistant_block(&mut req.messages, ContentBlock::thinking(text, signature));
             }
             "function_call" => {
                 let call_id = obj
                     .get("call_id")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let name = obj
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "function_call item missing `name`".to_owned())?
-                    .to_owned();
+                    .unwrap_or_default();
+                let name = obj.get("name").and_then(Value::as_str).ok_or_else(|| {
+                    GatewayError::invalid_request("function_call item missing `name`")
+                })?;
                 let args_raw = obj.get("arguments").and_then(Value::as_str).unwrap_or("{}");
-                let parsed: Value = serde_json::from_str(args_raw)
-                    .map_err(|_| format!("function_call `{call_id}` has invalid JSON arguments"))?;
-                let input_json = if parsed.is_object() { args_raw } else { "{}" };
+                let parsed: Value = serde_json::from_str(args_raw).map_err(|_| {
+                    GatewayError::invalid_request(format!(
+                        "function_call `{call_id}` has invalid JSON arguments"
+                    ))
+                })?;
+                let input_json = if parsed.is_object() {
+                    raw_json_or_empty(args_raw)
+                } else {
+                    empty_raw_json()
+                };
                 append_assistant_block(
                     &mut req.messages,
-                    ContentBlock {
-                        r#type: BLOCK_TOOL_USE.into(),
-                        id: call_id,
-                        name,
-                        input: Some(raw_json_or_empty(input_json)),
-                        ..Default::default()
-                    },
+                    ContentBlock::tool_use(call_id, name, Some(input_json)),
                 );
             }
             "function_call_output" => {
                 let call_id = obj
                     .get("call_id")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
+                    .unwrap_or_default();
                 let content = parse_function_output(obj.get("output"));
-                let block = ContentBlock {
-                    r#type: BLOCK_TOOL_RESULT.into(),
-                    tool_use_id: call_id,
-                    content,
-                    ..Default::default()
-                };
+                let block = ContentBlock::tool_result(call_id, content, false);
                 append_tool_result_block(&mut req.messages, block);
             }
             _ => {}
@@ -253,23 +243,23 @@ fn parse_input_items(items: &[Value], req: &mut CompletionRequest) -> Result<(),
 
 fn append_assistant_block(messages: &mut Vec<Message>, block: ContentBlock) {
     if let Some(last) = messages.last_mut()
-        && last.role == ROLE_ASSISTANT
+        && last.role.is_assistant()
     {
-        last.content.get_or_insert_with(Vec::new).push(block);
+        last.content.push(block);
         return;
     }
-    messages.push(Message::new(ROLE_ASSISTANT, vec![block]));
+    messages.push(Message::new(Role::Assistant, vec![block]));
 }
 
 fn append_tool_result_block(messages: &mut Vec<Message>, block: ContentBlock) {
     if let Some(last) = messages.last_mut()
-        && last.role == ROLE_USER
-        && last.blocks().iter().all(|b| b.r#type == BLOCK_TOOL_RESULT)
+        && last.role.is_user()
+        && last.blocks().iter().all(ContentBlock::is_tool_result)
     {
-        last.content.get_or_insert_with(Vec::new).push(block);
+        last.content.push(block);
         return;
     }
-    messages.push(Message::new(ROLE_USER, vec![block]));
+    messages.push(Message::new(Role::User, vec![block]));
 }
 
 fn collect_message_text(content: Option<&Value>) -> String {
@@ -278,8 +268,7 @@ fn collect_message_text(content: Option<&Value>) -> String {
         Some(Value::Array(arr)) => arr
             .iter()
             .filter_map(|p| p.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join(""),
+            .collect::<String>(),
         _ => String::new(),
     }
 }
@@ -289,12 +278,12 @@ fn parse_user_content(content: Option<&Value>) -> Vec<ContentBlock> {
         return Vec::new();
     };
     if let Some(s) = content.as_str() {
-        return vec![text_block(s)];
+        return vec![ContentBlock::text(s)];
     }
     let Some(arr) = content.as_array() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(arr.len());
     for part in arr {
         let Some(pobj) = part.as_object() else {
             continue;
@@ -302,14 +291,14 @@ fn parse_user_content(content: Option<&Value>) -> Vec<ContentBlock> {
         match pobj.get("type").and_then(Value::as_str) {
             Some("input_text" | "text") => {
                 if let Some(t) = pobj.get("text").and_then(Value::as_str) {
-                    out.push(text_block(t));
+                    out.push(ContentBlock::text(t));
                 }
             }
             Some("input_image") => {
                 if let Some(url) = pobj.get("image_url").and_then(Value::as_str)
                     && let Some(src) = image_source_from_url(url)
                 {
-                    out.push(image_block(src));
+                    out.push(ContentBlock::image(src));
                 }
             }
             _ => {}
@@ -326,13 +315,13 @@ fn parse_assistant_content(content: Option<&Value>) -> Vec<ContentBlock> {
         return if s.is_empty() {
             Vec::new()
         } else {
-            vec![text_block(s)]
+            vec![ContentBlock::text(s)]
         };
     }
     let Some(arr) = content.as_array() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(arr.len());
     for part in arr {
         let Some(pobj) = part.as_object() else {
             continue;
@@ -340,12 +329,12 @@ fn parse_assistant_content(content: Option<&Value>) -> Vec<ContentBlock> {
         match pobj.get("type").and_then(Value::as_str) {
             Some("output_text" | "text") => {
                 if let Some(t) = pobj.get("text").and_then(Value::as_str) {
-                    out.push(text_block(t));
+                    out.push(ContentBlock::text(t));
                 }
             }
             Some("refusal") => {
                 if let Some(r) = pobj.get("refusal").and_then(Value::as_str) {
-                    out.push(text_block(format!("[refusal: {r}]")));
+                    out.push(ContentBlock::text(format!("[refusal: {r}]")));
                 }
             }
             _ => {}
@@ -375,15 +364,15 @@ fn extract_reasoning_text(obj: &serde_json::Map<String, Value>) -> String {
 
 fn parse_function_output(output: Option<&Value>) -> Vec<ContentBlock> {
     let Some(output) = output else {
-        return vec![text_block("")];
+        return vec![ContentBlock::text("")];
     };
     if let Some(s) = output.as_str() {
-        return vec![text_block(s)];
+        return vec![ContentBlock::text(s)];
     }
     let Some(arr) = output.as_array() else {
-        return vec![text_block("")];
+        return vec![ContentBlock::text("")];
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(obj) = item.as_object() else {
             continue;
@@ -391,26 +380,27 @@ fn parse_function_output(output: Option<&Value>) -> Vec<ContentBlock> {
         match obj.get("type").and_then(Value::as_str) {
             Some("input_text" | "output_text" | "text") => {
                 if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                    out.push(text_block(t));
+                    out.push(ContentBlock::text(t));
                 }
             }
             Some("input_image") => {
                 if let Some(url) = obj.get("image_url").and_then(Value::as_str)
                     && let Some(src) = image_source_from_url(url)
                 {
-                    out.push(image_block(src));
+                    out.push(ContentBlock::image(src));
                 }
             }
             _ => {}
         }
     }
     if out.is_empty() {
-        out.push(text_block(""));
+        out.push(ContentBlock::text(""));
     }
     out
 }
 
 /// Encodes a non-streaming [`Completion`] as an OpenAI Responses JSON object.
+#[must_use]
 pub fn encode_response(comp: &Completion, requested_model: &str) -> Value {
     let status = response_status(&comp.stop_reason);
     let output = build_output_items(comp);
@@ -493,9 +483,9 @@ pub fn encode_stream(
 
         let mut open_msg: Option<OpenMsg> = None;
         let mut open_reason: Option<OpenReason> = None;
-        let mut open_calls: HashMap<i64, OpenCall> = HashMap::new();
-        let mut call_order: Vec<i64> = Vec::new();
-        let mut last_tool_idx: Option<i64> = None;
+        let mut open_calls: HashMap<usize, OpenCall> = HashMap::new();
+        let mut call_order: Vec<usize> = Vec::new();
+        let mut last_tool_idx: Option<usize> = None;
         let mut finished_items: Vec<Value> = Vec::new();
         let mut usage = Usage::default();
         let mut stop_reason = String::new();
@@ -522,11 +512,11 @@ pub fn encode_stream(
             };
 
             match item {
-                Ok(ev) => match &*ev.r#type {
-                    se::MESSAGE_START => {
-                        usage.add(ev.usage);
+                Ok(ev) => match ev {
+                    StreamEvent::MessageStart { usage: start_usage } => {
+                        usage += start_usage;
                     }
-                    se::THINKING_DELTA => {
+                    StreamEvent::ThinkingDelta(thinking) => {
                         for k in call_order.drain(..) {
                             if let Some(c) = open_calls.remove(&k) {
                                 for frame in close_call_frames(&c, &mut next_seq, &mut finished_items) {
@@ -560,18 +550,18 @@ pub fn encode_stream(
                             });
                         }
                         if let Some(ref mut r) = open_reason
-                            && !ev.text.is_empty()
+                            && !thinking.is_empty()
                         {
-                            r.text.push_str(&ev.text);
+                            r.text.push_str(&thinking);
                             yield Ok(sse_event("response.reasoning_summary_text.delta", next_seq(), json!({
                                 "item_id": r.item_id,
                                 "output_index": r.output_index,
                                 "summary_index": 0,
-                                "delta": ev.text,
+                                "delta": thinking,
                             })));
                         }
                     }
-                    se::TEXT_DELTA => {
+                    StreamEvent::TextDelta(text) => {
                         for k in call_order.drain(..) {
                             if let Some(c) = open_calls.remove(&k) {
                                 for frame in close_call_frames(&c, &mut next_seq, &mut finished_items) {
@@ -611,19 +601,19 @@ pub fn encode_stream(
                             });
                         }
                         if let Some(ref mut m) = open_msg
-                            && !ev.text.is_empty()
+                            && !text.is_empty()
                         {
-                            m.text.push_str(&ev.text);
+                            m.text.push_str(&text);
                             yield Ok(sse_event("response.output_text.delta", next_seq(), json!({
                                 "item_id": m.item_id,
                                 "output_index": m.output_index,
                                 "content_index": 0,
-                                "delta": ev.text,
+                                "delta": text,
                                 "logprobs": []
                             })));
                         }
                     }
-                    se::TOOL_USE_START => {
+                    StreamEvent::ToolUseStart { index, id, name } => {
                         if let Some(r) = open_reason.take() {
                             for frame in close_reason_frames(&r, &mut next_seq, &mut finished_items) {
                                 yield Ok(frame);
@@ -634,8 +624,8 @@ pub fn encode_stream(
                                 yield Ok(frame);
                             }
                         }
-                        if let Some(prev) = open_calls.remove(&ev.tool_index) {
-                            call_order.retain(|k| *k != ev.tool_index);
+                        if let Some(prev) = open_calls.remove(&index) {
+                            call_order.retain(|k| *k != index);
                             for frame in close_call_frames(&prev, &mut next_seq, &mut finished_items) {
                                 yield Ok(frame);
                             }
@@ -643,56 +633,61 @@ pub fn encode_stream(
                         let item_id = make_id("fc");
                         let output_index = next_output_index;
                         next_output_index += 1;
-                        let call_id = wire_call_id(&ev.tool_id).to_owned();
+                        let call_id = wire_call_id(&id).to_owned();
                         yield Ok(sse_event("response.output_item.added", next_seq(), json!({
                             "output_index": output_index,
                             "item": {
                                 "type": "function_call",
                                 "id": item_id,
                                 "call_id": call_id,
-                                "name": ev.tool_name,
+                                "name": name,
                                 "arguments": "",
                                 "status": "in_progress"
                             }
                         })));
                         open_calls.insert(
-                            ev.tool_index,
+                            index,
                             OpenCall {
                                 item_id,
                                 output_index,
                                 call_id,
-                                name: ev.tool_name,
+                                name,
                                 args: String::new(),
                             },
                         );
-                        call_order.push(ev.tool_index);
-                        last_tool_idx = Some(ev.tool_index);
+                        call_order.push(index);
+                        last_tool_idx = Some(index);
                     }
-                    se::TOOL_INPUT_JSON => {
-                        let key = if open_calls.contains_key(&ev.tool_index) {
-                            Some(ev.tool_index)
+                    StreamEvent::ToolInputJson { index, partial_json } => {
+                        let key = if open_calls.contains_key(&index) {
+                            Some(index)
                         } else {
                             last_tool_idx
                         };
                         if let Some(k) = key
                             && let Some(call) = open_calls.get_mut(&k)
-                            && !ev.text.is_empty()
+                            && !partial_json.is_empty()
                         {
-                            call.args.push_str(&ev.text);
+                            call.args.push_str(&partial_json);
                             yield Ok(sse_event("response.function_call_arguments.delta", next_seq(), json!({
                                 "item_id": call.item_id,
                                 "output_index": call.output_index,
-                                "delta": ev.text,
+                                "delta": partial_json,
                             })));
                         }
                     }
-                    se::MESSAGE_DELTA => {
-                        if !ev.stop_reason.is_empty() {
-                            stop_reason.clone_from(&ev.stop_reason);
+                    StreamEvent::MessageDelta {
+                        stop_reason: delta_stop,
+                        usage: delta_usage,
+                    } => {
+                        if let Some(reason) = delta_stop
+                            && !reason.is_empty()
+                        {
+                            stop_reason = reason;
                         }
-                        usage.merge_echo(ev.usage);
+                        usage.merge_echo(delta_usage);
                     }
-                    se::MESSAGE_STOP => break,
+                    StreamEvent::MessageStop => break,
                     _ => {}
                 },
                 Err(err) => {
@@ -761,6 +756,7 @@ pub fn encode_stream(
 }
 
 /// Formats an OpenAI error envelope for `/v1/responses`.
+#[must_use]
 pub fn error_response(status: u16, err_type: &str, message: &str) -> Response {
     openai_error_response(status, err_type, message)
 }
@@ -914,35 +910,36 @@ fn build_output_items(comp: &Completion) -> Vec<Value> {
     };
 
     for block in comp.message.blocks() {
-        match block.r#type.as_str() {
-            BLOCK_TEXT => {
+        match block {
+            ContentBlock::Text { text } => {
                 pending_text.push(json!({
                     "type": "output_text",
-                    "text": block.text,
+                    "text": text,
                     "annotations": [],
                 }));
             }
-            BLOCK_THINKING => {
+            ContentBlock::Thinking { thinking, .. } => {
                 flush_msg(&mut pending_text, &mut out);
                 out.push(json!({
                     "type": "reasoning",
                     "id": make_id("rs"),
-                    "summary": [{ "type": "summary_text", "text": block.thinking }],
+                    "summary": [{ "type": "summary_text", "text": thinking }],
                 }));
             }
-            BLOCK_TOOL_USE => {
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => {
                 flush_msg(&mut pending_text, &mut out);
-                let args = block
-                    .input
+                let args = input
                     .as_deref()
-                    .map(|r| r.get())
+                    .map(RawValue::get)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("{}");
                 out.push(json!({
                     "type": "function_call",
                     "id": make_id("fc"),
-                    "call_id": wire_call_id(&block.id),
-                    "name": block.name,
+                    "call_id": wire_call_id(id),
+                    "name": name,
                     "arguments": args,
                     "status": "completed",
                 }));
@@ -963,8 +960,15 @@ fn sse_event(name: &str, sequence_number: u64, mut payload: Value) -> Bytes {
         obj.insert("type".into(), json!(name));
         obj.insert("sequence_number".into(), json!(sequence_number));
     }
-    let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
-    Bytes::from(format!("event: {name}\ndata: {body}\n\n"))
+    let mut buf = Vec::with_capacity(name.len() + 128);
+    let _ = write!(buf, "event: {name}\ndata: ");
+    let prefix_len = buf.len();
+    if serde_json::to_writer(&mut buf, &payload).is_err() {
+        buf.truncate(prefix_len);
+        buf.extend_from_slice(b"{}");
+    }
+    buf.extend_from_slice(b"\n\n");
+    Bytes::from(buf)
 }
 
 fn response_status(stop_reason: &str) -> &'static str {
@@ -996,61 +1000,46 @@ fn build_usage(u: Usage) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use noruma_llm::context::{Ctx, Error};
+    use noruma_llm::{Ctx, Result as LlmResult};
 
     use super::super::test_support::{
-        Frame, delta, ev, fail, frames, start, stream_of, tool_input, tool_start,
+        Frame, delta, fail, frames, start, stream_of, tool_input, tool_start,
     };
     use super::*;
 
-    fn parse_ok(body: Value) -> ParsedRequest {
-        parse(&body, &HeaderMap::new()).unwrap()
+    fn parse_ok(body: &Value) -> ParsedRequest {
+        parse(body, &HeaderMap::new()).unwrap()
     }
 
-    fn parse_err(body: Value) -> String {
-        parse(&body, &HeaderMap::new()).unwrap_err()
+    fn parse_err(body: &Value) -> String {
+        parse(body, &HeaderMap::new()).unwrap_err().to_string()
     }
 
-    fn input(items: Value) -> CompletionRequest {
-        parse_ok(json!({"model": "m", "input": items})).req
+    fn input(items: &Value) -> CompletionRequest {
+        parse_ok(&json!({"model": "m", "input": items})).req
     }
 
     fn tool_use(id: &str, name: &str, input: &str) -> ContentBlock {
-        ContentBlock {
-            r#type: BLOCK_TOOL_USE.into(),
-            id: id.to_owned(),
-            name: name.to_owned(),
-            input: Some(raw_json_or_empty(input)),
-            ..Default::default()
-        }
+        ContentBlock::tool_use(id, name, Some(raw_json_or_empty(input)))
     }
 
     fn tool_result(id: &str, content: Vec<ContentBlock>) -> ContentBlock {
-        ContentBlock {
-            r#type: BLOCK_TOOL_RESULT.into(),
-            tool_use_id: id.to_owned(),
-            content,
-            ..Default::default()
-        }
+        ContentBlock::tool_result(id, content, false)
     }
 
     fn thinking(text: &str) -> ContentBlock {
-        ContentBlock {
-            r#type: BLOCK_THINKING.into(),
-            thinking: text.to_owned(),
-            ..Default::default()
-        }
+        ContentBlock::thinking(text, "")
     }
 
     fn completion(blocks: Vec<ContentBlock>, stop_reason: &str) -> Completion {
         Completion {
-            message: Message::new(ROLE_ASSISTANT, blocks),
+            message: Message::new(Role::Assistant, blocks),
             stop_reason: stop_reason.to_owned(),
             usage: Usage::default(),
         }
     }
 
-    async fn run(first: Option<StreamEvent>, rest: Vec<Result<StreamEvent, Error>>) -> Vec<Frame> {
+    async fn run(first: Option<StreamEvent>, rest: Vec<LlmResult<StreamEvent>>) -> Vec<Frame> {
         let (_ctx, cancel) = Ctx::background().with_cancel();
         frames(encode_stream(
             first,
@@ -1082,32 +1071,29 @@ mod tests {
     #[test]
     fn parse_basic_errors() {
         assert_eq!(
-            parse_err(json!({"input": "x"})),
+            parse_err(&json!({"input": "x"})),
             "missing top-level `model` field"
         );
         assert_eq!(
-            parse_err(json!({"model": "m", "input": 5})),
+            parse_err(&json!({"model": "m", "input": 5})),
             "`input` must be a string or array of items"
         );
-        assert!(input(Value::Null).messages.is_empty());
-        assert!(parse_ok(json!({"model": "m"})).req.messages.is_empty());
+        assert!(input(&Value::Null).messages.is_empty());
+        assert!(parse_ok(&json!({"model": "m"})).req.messages.is_empty());
     }
 
     #[test]
     fn parse_instructions_and_string_input() {
-        let p = parse_ok(json!({"model": "m", "instructions": "I", "input": "hi"}));
+        let p = parse_ok(&json!({"model": "m", "instructions": "I", "input": "hi"}));
         assert_eq!(p.req.system, ["I"]);
-        assert_eq!(
-            p.req.messages,
-            [Message::new(ROLE_USER, vec![text_block("hi")])]
-        );
-        let p = parse_ok(json!({"model": "m", "instructions": "", "input": "hi"}));
+        assert_eq!(p.req.messages, [Message::user_text("hi")]);
+        let p = parse_ok(&json!({"model": "m", "instructions": "", "input": "hi"}));
         assert!(p.req.system.is_empty());
     }
 
     #[test]
     fn parse_message_roles() {
-        let req = input(json!([
+        let req = input(&json!([
             {"role": "system", "content": "s"},
             {"role": "system", "content": [{"type": "input_text", "text": "x"}, {"text": "y"}]},
             {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "dev"}]},
@@ -1127,26 +1113,26 @@ mod tests {
             req.messages,
             [
                 Message::new(
-                    ROLE_USER,
+                    Role::User,
                     vec![
-                        text_block("d"),
-                        image_block(
+                        ContentBlock::text("d"),
+                        ContentBlock::image(
                             json!({"type": "base64", "media_type": "image/png", "data": "QQ=="})
                         ),
                     ]
                 ),
                 Message::new(
-                    ROLE_ASSISTANT,
-                    vec![text_block("a"), text_block("[refusal: no]")]
+                    Role::Assistant,
+                    vec![ContentBlock::text("a"), ContentBlock::text("[refusal: no]"),]
                 ),
-                Message::new(ROLE_ASSISTANT, Vec::new()),
+                Message::new(Role::Assistant, Vec::new()),
             ]
         );
     }
 
     #[test]
     fn parse_function_call_and_output_round_trip() {
-        let req = input(json!([
+        let req = input(&json!([
             {"type": "function_call", "call_id": "c1", "name": "f", "arguments": "{\"a\":1}"},
             {"type": "function_call", "call_id": "c2", "name": "g", "arguments": "{}"},
             {"type": "function_call_output", "call_id": "c1", "output": "r1"},
@@ -1158,14 +1144,14 @@ mod tests {
             req.messages,
             [
                 Message::new(
-                    ROLE_ASSISTANT,
+                    Role::Assistant,
                     vec![tool_use("c1", "f", r#"{"a":1}"#), tool_use("c2", "g", "{}")]
                 ),
                 Message::new(
-                    ROLE_USER,
+                    Role::User,
                     vec![
-                        tool_result("c1", vec![text_block("r1")]),
-                        tool_result("c2", vec![text_block("r2")]),
+                        tool_result("c1", vec![ContentBlock::text("r1")]),
+                        tool_result("c2", vec![ContentBlock::text("r2")]),
                     ]
                 ),
             ]
@@ -1175,22 +1161,28 @@ mod tests {
     #[test]
     fn parse_function_call_errors() {
         assert_eq!(
-            parse_err(json!({"model": "m", "input": [{"type": "function_call", "call_id": "c"}]})),
+            parse_err(&json!({"model": "m", "input": [{"type": "function_call", "call_id": "c"}]})),
             "function_call item missing `name`"
         );
         assert_eq!(
-            parse_err(json!({"model": "m", "input": [
+            parse_err(&json!({"model": "m", "input": [
                 {"type": "function_call", "call_id": "c9", "name": "f", "arguments": "nope"}
             ]})),
             "function_call `c9` has invalid JSON arguments"
         );
-        let req = input(json!([
+        let req = input(&json!([
             {"type": "function_call", "call_id": "a", "name": "f", "arguments": "[1]"},
             {"type": "function_call", "call_id": "b", "name": "f"}
         ]));
         let b = req.messages[0].blocks();
-        assert_eq!(b[0].input.as_deref().map(|r| r.get()), Some("{}"));
-        assert_eq!(b[1].input.as_deref().map(|r| r.get()), Some("{}"));
+        let ContentBlock::ToolUse { input: ref i0, .. } = b[0] else {
+            panic!("expected tool_use");
+        };
+        let ContentBlock::ToolUse { input: ref i1, .. } = b[1] else {
+            panic!("expected tool_use");
+        };
+        assert_eq!(i0.as_deref().map(RawValue::get), Some("{}"));
+        assert_eq!(i1.as_deref().map(RawValue::get), Some("{}"));
     }
 
     #[test]
@@ -1200,19 +1192,24 @@ mod tests {
             if let Some(o) = output {
                 item["output"] = o;
             }
-            input(json!([item])).messages[0].blocks()[0].content.clone()
+            let ContentBlock::ToolResult { content, .. } =
+                input(&json!([item])).messages[0].blocks()[0].clone()
+            else {
+                panic!("expected tool_result");
+            };
+            content
         };
-        assert_eq!(out(None), [text_block("")]);
-        assert_eq!(out(Some(json!(5))), [text_block("")]);
+        assert_eq!(out(None), [ContentBlock::text("")]);
+        assert_eq!(out(Some(json!(5))), [ContentBlock::text("")]);
         assert_eq!(
             out(Some(json!([{"type": "mystery", "text": "x"}]))),
-            [text_block("")]
+            [ContentBlock::text("")]
         );
         assert_eq!(
             out(Some(
                 json!([{"type": "input_image", "image_url": "https://x/i.png"}])
             )),
-            [image_block(
+            [ContentBlock::image(
                 json!({"type": "url", "url": "https://x/i.png"})
             )]
         );
@@ -1221,20 +1218,21 @@ mod tests {
     #[test]
     fn parse_reasoning_item() {
         let item = json!({"type": "reasoning", "summary": [{"text": "a"}, {"text": "b"}]});
-        let req = input(json!([item]));
+        let req = input(&json!([item]));
         let b = &req.messages[0].blocks()[0];
-        assert_eq!(req.messages[0].role, ROLE_ASSISTANT);
-        assert_eq!(b.r#type, BLOCK_THINKING);
-        assert_eq!(b.thinking, "ab");
-        assert_eq!(b.signature, serde_json::to_string(&item).unwrap());
+        assert_eq!(req.messages[0].role, Role::Assistant);
+        assert_eq!(
+            b,
+            &ContentBlock::thinking("ab", serde_json::to_string(&item).unwrap())
+        );
 
-        let req = input(json!([
+        let req = input(&json!([
             {"type": "reasoning", "summary": [], "content": [{"text": "c"}]}
         ]));
-        assert_eq!(req.messages[0].blocks()[0].thinking, "c");
+        assert_eq!(req.messages[0].blocks()[0].as_thinking(), Some("c"));
 
         // Appends to the preceding assistant message; after a user message it opens a new one.
-        let req = input(json!([
+        let req = input(&json!([
             {"role": "assistant", "content": "x"},
             {"type": "reasoning", "summary": [{"text": "r1"}]},
             {"role": "user", "content": "u"},
@@ -1243,14 +1241,14 @@ mod tests {
         assert_eq!(req.messages.len(), 3);
         let first = req.messages[0].blocks();
         assert_eq!(first.len(), 2);
-        assert_eq!(first[1].thinking, "r1");
-        assert_eq!(req.messages[2].role, ROLE_ASSISTANT);
-        assert_eq!(req.messages[2].blocks()[0].thinking, "r2");
+        assert_eq!(first[1].as_thinking(), Some("r1"));
+        assert_eq!(req.messages[2].role, Role::Assistant);
+        assert_eq!(req.messages[2].blocks()[0].as_thinking(), Some("r2"));
     }
 
     #[test]
     fn parse_tools_tool_choice_misc() {
-        let p = parse_ok(json!({
+        let p = parse_ok(&json!({
             "model": "m",
             "tools": [
                 {"type": "web_search"},
@@ -1269,14 +1267,14 @@ mod tests {
             Value::Object(p.req.tools[0].input_schema.clone()),
             json!({"type": "object"})
         );
-        assert_eq!(p.req.max_tokens, 99);
+        assert_eq!(p.req.max_tokens, Some(99));
         assert_eq!(p.req.stop, ["s"]);
         assert_eq!(p.session_key, "pk");
         assert!(p.stream);
         assert!(!p.include_stream_usage);
 
         let tc = |choice: Value| {
-            parse_ok(json!({"model": "m", "tool_choice": choice}))
+            parse_ok(&json!({"model": "m", "tool_choice": choice}))
                 .req
                 .tool_choice
         };
@@ -1293,35 +1291,30 @@ mod tests {
         );
         assert_eq!(tc(json!({"type": "web_search"})), None);
 
-        let p = parse_ok(json!({"model": "m", "max_output_tokens": 0, "stop": ["a", 1, "b"]}));
-        assert_eq!(p.req.max_tokens, 0);
+        let p = parse_ok(&json!({"model": "m", "max_output_tokens": 0, "stop": ["a", 1, "b"]}));
+        assert_eq!(p.req.max_tokens, None);
         assert_eq!(p.req.stop, ["a", "b"]);
 
-        let p = parse_ok(json!({"model": "m", "reasoning": {"effort": "none"}}));
-        assert_eq!(p.req.thinking, "disabled");
-        assert_eq!(p.req.reasoning_effort, "");
-        let p = parse_ok(json!({"model": "m", "reasoning": {"effort": "medium"}}));
-        assert_eq!(p.req.reasoning_effort, "medium");
-        assert_eq!(p.req.thinking, "");
+        let p = parse_ok(&json!({"model": "m", "reasoning": {"effort": "none"}}));
+        assert_eq!(p.req.thinking.as_deref(), Some("disabled"));
+        assert_eq!(p.req.reasoning_effort, None);
+        let p = parse_ok(&json!({"model": "m", "reasoning": {"effort": "medium"}}));
+        assert_eq!(p.req.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(p.req.thinking, None);
     }
 
     #[test]
     fn encode_response_item_ordering() {
         let comp = completion(
             vec![
-                text_block("a"),
-                text_block("b"),
+                ContentBlock::text("a"),
+                ContentBlock::text("b"),
                 thinking("t"),
-                text_block("c"),
-                ContentBlock {
-                    r#type: BLOCK_TOOL_USE.into(),
-                    id: "call|fc".into(),
-                    name: "n".into(),
-                    ..Default::default()
-                },
-                ContentBlock {
-                    r#type: "mystery".into(),
-                    ..Default::default()
+                ContentBlock::text("c"),
+                ContentBlock::tool_use("call|fc", "n", None),
+                ContentBlock::Other {
+                    block_type: "mystery".into(),
+                    fields: Default::default(),
                 },
             ],
             "end_turn",
@@ -1364,7 +1357,7 @@ mod tests {
     #[test]
     fn encode_response_incomplete_on_max_tokens() {
         for reason in ["max_tokens", "length"] {
-            let v = encode_response(&completion(vec![text_block("x")], reason), "m");
+            let v = encode_response(&completion(vec![ContentBlock::text("x")], reason), "m");
             assert_eq!(v["status"], "incomplete");
             assert_eq!(
                 v["incomplete_details"],
@@ -1372,7 +1365,7 @@ mod tests {
             );
         }
         for reason in ["end_turn", "", "tool_use"] {
-            let v = encode_response(&completion(vec![text_block("x")], reason), "m");
+            let v = encode_response(&completion(vec![ContentBlock::text("x")], reason), "m");
             assert_eq!(v["status"], "completed");
             assert!(v["incomplete_details"].is_null());
         }
@@ -1397,11 +1390,11 @@ mod tests {
             })
         );
         let u = Usage {
-            input_tokens: i64::MAX,
+            input_tokens: u64::MAX,
             output_tokens: 1,
             ..Usage::default()
         };
-        assert_eq!(build_usage(u)["total_tokens"], i64::MAX);
+        assert_eq!(build_usage(u)["total_tokens"], u64::MAX);
     }
 
     #[test]
@@ -1423,10 +1416,10 @@ mod tests {
         let f = run(
             Some(start(0, 0)),
             vec![
-                Ok(ev(se::TEXT_DELTA, "he")),
-                Ok(ev(se::TEXT_DELTA, "llo")),
+                Ok(StreamEvent::TextDelta("he".into())),
+                Ok(StreamEvent::TextDelta("llo".into())),
                 Ok(delta("end_turn", 0)),
-                Ok(StreamEvent::of(se::MESSAGE_STOP)),
+                Ok(StreamEvent::MessageStop),
             ],
         )
         .await;
@@ -1466,8 +1459,8 @@ mod tests {
         let f = run(
             None,
             vec![
-                Ok(ev(se::THINKING_DELTA, "t")),
-                Ok(ev(se::TEXT_DELTA, "x")),
+                Ok(StreamEvent::ThinkingDelta("t".into())),
+                Ok(StreamEvent::TextDelta("x".into())),
                 Ok(tool_start(3, "call_1|fc_9", "f")),
                 Ok(tool_input(42, "{\"a\":1}")),
             ],
@@ -1551,7 +1544,10 @@ mod tests {
     async fn stream_max_tokens_emits_response_incomplete() {
         let f = run(
             None,
-            vec![Ok(ev(se::TEXT_DELTA, "x")), Ok(delta("max_tokens", 1))],
+            vec![
+                Ok(StreamEvent::TextDelta("x".into())),
+                Ok(delta("max_tokens", 1)),
+            ],
         )
         .await;
         let n = names(&f);
@@ -1566,7 +1562,10 @@ mod tests {
     async fn stream_error_emits_failed_with_partial_output() {
         let f = run(
             None,
-            vec![Ok(ev(se::TEXT_DELTA, "x")), fail("HTTP 429 rate limited")],
+            vec![
+                Ok(StreamEvent::TextDelta("x".into())),
+                fail("HTTP 429 rate limited"),
+            ],
         )
         .await;
         assert_eq!(
@@ -1595,9 +1594,9 @@ mod tests {
         let f = run(
             Some(start(4, 1)),
             vec![
-                Ok(ev(se::TEXT_DELTA, "x")),
+                Ok(StreamEvent::TextDelta("x".into())),
                 Ok(delta("end_turn", 6)),
-                Ok(StreamEvent::of(se::MESSAGE_STOP)),
+                Ok(StreamEvent::MessageStop),
             ],
         )
         .await;

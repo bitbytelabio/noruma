@@ -115,9 +115,9 @@ pub(crate) fn sanitize_call_id(id: &str, max_len: Option<usize>) -> String {
 }
 
 fn encode_tool_result_output(blocks: &[ContentBlock]) -> Value {
-    let has_image = blocks.iter().any(|b| {
-        matches!(b, ContentBlock::Image { source } if image_source_to_url(source).is_some())
-    });
+    let has_image = blocks.iter().any(
+        |b| matches!(b, ContentBlock::Image { source } if image_source_to_url(source).is_some()),
+    );
     if !has_image {
         return Value::String(flatten_text(blocks));
     }

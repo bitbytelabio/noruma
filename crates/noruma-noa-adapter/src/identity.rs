@@ -1,28 +1,42 @@
 //! Message identity hashing and `<noa-ref>` tag attachment/stripping.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use noruma_llm::types::Message;
-use noruma_noa::types::{BLOCKED_REF, CT_TEXT, CT_TOOL_CALL, CT_TOOL_RESULT};
-use noruma_noa::{CoreMessage, default_count_tokens, format_tokens};
+use noruma_noa::types::BLOCKED_REF;
+use noruma_noa::{
+    CompressionState, CoreMessage, NoaContentType, NoaRole, default_count_tokens, format_tokens,
+};
 use regex::Regex;
 use sha2::{Digest as _, Sha256};
 
 /// Derives `h_<16 hex>` from `role|ct|toolCallID|toolName|text`.
+#[must_use]
 pub fn derive_message_id(
-    role: &str,
-    ct: &str,
+    role: NoaRole,
+    ct: NoaContentType,
     text: &str,
     tool_call_id: &str,
     tool_name: &str,
 ) -> String {
     let mut h = Sha256::new();
-    for part in [role, "|", ct, "|", tool_call_id, "|", tool_name, "|", text] {
+    for part in [
+        role.as_str(),
+        "|",
+        ct.as_str(),
+        "|",
+        tool_call_id,
+        "|",
+        tool_name,
+        "|",
+        text,
+    ] {
         h.update(part.as_bytes());
     }
-    let mut out = String::from("h_");
+    let mut out = String::with_capacity(18);
+    out.push_str("h_");
     for b in &h.finalize()[..8] {
         let _ = write!(out, "{b:02x}");
     }
@@ -32,10 +46,11 @@ pub fn derive_message_id(
 /// Disambiguates messages that hash identically within one projection pass.
 #[derive(Clone, Debug, Default)]
 pub struct ClusterCounter {
-    counts: HashMap<String, i64>,
+    counts: HashMap<String, usize>,
 }
 
 impl ClusterCounter {
+    #[must_use]
     pub fn new() -> ClusterCounter {
         ClusterCounter::default()
     }
@@ -52,42 +67,50 @@ impl ClusterCounter {
     }
 }
 
-fn re(p: &str) -> Regex {
-    Regex::new(p).unwrap_or_else(|e| panic!("regex compile({p:?}): {e}"))
-}
-
-static TRAILING_TAG_RE: LazyLock<Regex> =
-    LazyLock::new(|| re(r#"(?:^|\n)<noa-ref\s+id="m\d{5}"[^>]*/>\s*$"#));
-static ANY_REF_TAG_RE: LazyLock<Regex> = LazyLock::new(|| re(r#"<noa-ref\s+id="(m\d{5})"[^>]*/>"#));
+static TRAILING_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:^|\n)<noa-ref\s+id="m\d{5}"[^>]*/>\s*$"#).expect("fixed regex compiles")
+});
+static ANY_REF_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"<noa-ref\s+id="(m\d{5})"[^>]*/>"#).expect("fixed regex compiles")
+});
 
 /// Removes a trailing `<noa-ref .../>` tag (and one preceding newline).
+#[must_use]
 pub fn strip_ref_tag(s: &str) -> String {
     TRAILING_TAG_RE.replace_all(s, "").into_owned()
 }
 
-/// Returns the first `<noa-ref id="..."/>` in `m`, or `""`.
-pub fn message_ref(m: &Message) -> String {
+/// Returns the first `<noa-ref id="..."/>` in `m`, if present.
+#[must_use]
+pub fn message_ref(m: &Message) -> Option<String> {
     for b in m.blocks() {
-        if let Some(c) = ANY_REF_TAG_RE.captures(&b.text)
+        if let Some(txt) = b.as_text()
+            && let Some(c) = ANY_REF_TAG_RE.captures(txt)
             && let Some(r) = c.get(1)
         {
-            return r.as_str().to_owned();
+            return Some(r.as_str().to_owned());
         }
     }
-    String::new()
+    None
 }
 
-fn src_of(m: &CoreMessage) -> String {
-    match m.content_type.as_str() {
-        CT_TOOL_CALL | CT_TOOL_RESULT if !m.tool_name.is_empty() => m.tool_name.clone(),
-        CT_TOOL_CALL | CT_TOOL_RESULT => "tool".to_owned(),
-        CT_TEXT => String::new(),
-        ct => ct.to_owned(),
+fn src_of(m: &CoreMessage) -> &str {
+    match m.content_type {
+        NoaContentType::ToolCall | NoaContentType::ToolResult => {
+            if m.tool_name.is_empty() {
+                "tool"
+            } else {
+                m.tool_name.as_str()
+            }
+        }
+        NoaContentType::Text => "",
+        NoaContentType::Reasoning => NoaContentType::Reasoning.as_str(),
     }
 }
 
 /// Formats `<noa-ref id="mNNNNN" tokens="…" src="…"/>`.
-pub fn ref_tag(r: &str, m: &CoreMessage, tokens: i64) -> String {
+#[must_use]
+pub fn ref_tag(r: &str, m: &CoreMessage, tokens: u64) -> String {
     let mut b = format!("<noa-ref id={r:?} tokens={:?}", format_tokens(tokens));
     let s = src_of(m);
     if !s.is_empty() {
@@ -97,13 +120,9 @@ pub fn ref_tag(r: &str, m: &CoreMessage, tokens: i64) -> String {
     b
 }
 
-pub(crate) fn token_for_ref(
-    snapshot: &mut std::collections::BTreeMap<String, i64>,
-    r: &str,
-    body: &str,
-) -> i64 {
-    if let Some(n) = snapshot.get(r) {
-        return *n;
+pub(crate) fn token_for_ref(snapshot: &mut BTreeMap<String, u64>, r: &str, body: &str) -> u64 {
+    if let Some(&n) = snapshot.get(r) {
+        return n;
     }
     let n = default_count_tokens(body);
     snapshot.insert(r.to_owned(), n);
@@ -111,6 +130,7 @@ pub(crate) fn token_for_ref(
 }
 
 /// Appends `tag` after a newline (or returns `tag` alone when `body` is empty).
+#[must_use]
 pub fn append_ref_tag(body: &str, tag: &str) -> String {
     if body.is_empty() {
         return tag.to_owned();
@@ -118,11 +138,7 @@ pub fn append_ref_tag(body: &str, tag: &str) -> String {
     format!("{body}\n{tag}")
 }
 
-pub(crate) fn tagged(
-    body: &str,
-    c: &CoreMessage,
-    state: Option<&mut noruma_noa::CompressionState>,
-) -> String {
+pub(crate) fn tagged(body: &str, c: &CoreMessage, state: Option<&mut CompressionState>) -> String {
     let Some(state) = state else {
         return body.to_owned();
     };
@@ -142,12 +158,18 @@ mod tests {
 
     #[test]
     fn derive_message_id_shape() {
-        let id = derive_message_id("user", "text", "same text", "", "");
+        let id = derive_message_id(NoaRole::User, NoaContentType::Text, "same text", "", "");
         assert_eq!(id.len(), 18);
         assert!(id.starts_with("h_"));
         assert_ne!(
             id,
-            derive_message_id("assistant", "text", "same text", "", "")
+            derive_message_id(
+                NoaRole::Assistant,
+                NoaContentType::Text,
+                "same text",
+                "",
+                ""
+            )
         );
     }
 

@@ -3,6 +3,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::error::{DapError, Result};
+
 /// `noruma_export_symbols(path)`: writes a `noruma-symbols/1` map of the open IDB.
 pub const EXPORT_SYMBOLS_PY: &str = include_str!("../ida/export_symbols.py");
 
@@ -12,12 +14,12 @@ pub fn dap_dir(home: &Path) -> PathBuf {
 }
 
 /// Writes the script to `$NORUMA_HOME/dap/export_symbols.py`.
-pub fn install() -> Result<PathBuf, String> {
+pub fn install() -> Result<PathBuf> {
     install_in(&noruma_llm::credentials::noruma_home())
 }
 
 /// Writes the script under `home`, rewriting it only when its content differs.
-pub fn install_in(home: &Path) -> Result<PathBuf, String> {
+pub fn install_in(home: &Path) -> Result<PathBuf> {
     let path = dap_dir(home).join("export_symbols.py");
     if fs::read_to_string(&path).is_ok_and(|c| c == EXPORT_SYMBOLS_PY) {
         return Ok(path);
@@ -28,7 +30,10 @@ pub fn install_in(home: &Path) -> Result<PathBuf, String> {
         }
         fs::write(&path, EXPORT_SYMBOLS_PY)
     };
-    write().map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    write().map_err(|source| DapError::WriteFile {
+        path: path.clone(),
+        source,
+    })?;
     Ok(path)
 }
 

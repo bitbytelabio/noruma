@@ -447,7 +447,12 @@ mod tests {
             claude_gates(),
             &serde_json::json!({}),
         );
-        assert!(scope_proven_healthy(AuthProvider::Anthropic, &full, "", NOW));
+        assert!(scope_proven_healthy(
+            AuthProvider::Anthropic,
+            &full,
+            "",
+            NOW
+        ));
         assert!(!scope_proven_healthy(
             AuthProvider::Anthropic,
             &full,

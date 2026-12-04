@@ -1,55 +1,110 @@
 //! Lenient decoder for Compress tool call arguments.
 
+use std::fmt;
+use std::str::FromStr;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::compress::CompressRange;
-use super::types::nil_if_empty;
+use super::error::NoaError;
+use super::types::de_null_default;
 
-pub type CompressParseKind = String;
-pub const PARSE_OK: &str = "ok";
-pub const PARSE_EMPTY_INPUT: &str = "empty-input";
-pub const PARSE_NOT_OBJECT: &str = "not-object";
-pub const PARSE_MISSING_CONTENT: &str = "missing-content";
-pub const PARSE_CONTENT_NOT_LIST: &str = "content-not-array";
-pub const PARSE_NO_VALID_RANGES: &str = "no-valid-ranges";
-pub const PARSE_TRUNCATED: &str = "truncated";
-pub const PARSE_MALFORMED_JSON: &str = "malformed-json";
+/// Classification of the outcome of [`parse_compress_args`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompressParseKind {
+    Ok,
+    #[default]
+    EmptyInput,
+    NotObject,
+    MissingContent,
+    ContentNotArray,
+    NoValidRanges,
+    Truncated,
+    MalformedJson,
+}
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+impl CompressParseKind {
+    /// Wire string representation of this parse kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::EmptyInput => "empty-input",
+            Self::NotObject => "not-object",
+            Self::MissingContent => "missing-content",
+            Self::ContentNotArray => "content-not-array",
+            Self::NoValidRanges => "no-valid-ranges",
+            Self::Truncated => "truncated",
+            Self::MalformedJson => "malformed-json",
+        }
+    }
+}
+
+impl fmt::Display for CompressParseKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CompressParseKind {
+    type Err = NoaError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "ok" => Ok(Self::Ok),
+            "empty-input" => Ok(Self::EmptyInput),
+            "not-object" => Ok(Self::NotObject),
+            "missing-content" => Ok(Self::MissingContent),
+            "content-not-array" => Ok(Self::ContentNotArray),
+            "no-valid-ranges" => Ok(Self::NoValidRanges),
+            "truncated" => Ok(Self::Truncated),
+            "malformed-json" => Ok(Self::MalformedJson),
+            other => Err(NoaError::parse(format!(
+                "unknown compress parse kind {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Diagnostic details produced alongside decoded ranges by [`parse_compress_args`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CompressParseDiagnostics {
-    #[serde(rename = "Ok")]
+    #[serde(alias = "Ok", deserialize_with = "de_null_default")]
     pub ok: bool,
-    #[serde(rename = "Kind")]
+    #[serde(alias = "Kind", deserialize_with = "de_null_default")]
     pub kind: CompressParseKind,
-    #[serde(rename = "InvalidItems")]
-    pub invalid_items: i64,
-    #[serde(rename = "InvalidReasons")]
-    pub invalid_reasons: Option<Vec<String>>,
-    #[serde(rename = "RawPrefix")]
+    #[serde(alias = "InvalidItems", deserialize_with = "de_null_default")]
+    pub invalid_items: usize,
+    #[serde(alias = "InvalidReasons", deserialize_with = "de_null_default")]
+    pub invalid_reasons: Vec<String>,
+    #[serde(alias = "RawPrefix", deserialize_with = "de_null_default")]
     pub raw_prefix: String,
-    #[serde(rename = "Length")]
-    pub length: i64,
-    #[serde(rename = "Keys")]
-    pub keys: Option<Vec<String>>,
-    #[serde(rename = "Salvaged")]
+    #[serde(alias = "Length", deserialize_with = "de_null_default")]
+    pub length: usize,
+    #[serde(alias = "Keys", deserialize_with = "de_null_default")]
+    pub keys: Vec<String>,
+    #[serde(alias = "Salvaged", deserialize_with = "de_null_default")]
     pub salvaged: bool,
-    #[serde(rename = "TailRepaired")]
+    #[serde(alias = "TailRepaired", deserialize_with = "de_null_default")]
     pub tail_repaired: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+/// Output of [`parse_compress_args`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CompressParseResult {
-    #[serde(rename = "Ranges")]
-    pub ranges: Option<Vec<CompressRange>>,
-    #[serde(rename = "TopLevelTopic")]
+    #[serde(alias = "Ranges", deserialize_with = "de_null_default")]
+    pub ranges: Vec<CompressRange>,
+    #[serde(alias = "TopLevelTopic", deserialize_with = "de_null_default")]
     pub top_level_topic: String,
-    #[serde(rename = "SummaryMaxChars")]
+    #[serde(alias = "SummaryMaxChars")]
     pub summary_max_chars: Option<i64>,
-    #[serde(rename = "Diagnostics")]
+    #[serde(alias = "Diagnostics", deserialize_with = "de_null_default")]
     pub diagnostics: CompressParseDiagnostics,
 }
 
@@ -76,15 +131,16 @@ fn cut_prefix(s: &str, max: usize) -> String {
 }
 
 /// Decodes Compress arguments as leniently as safely possible.
+#[must_use]
 pub fn parse_compress_args(raw: &str) -> CompressParseResult {
     let mut res = CompressParseResult::default();
     let d = &mut res.diagnostics;
-    d.length = raw.len() as i64;
+    d.length = raw.len();
     d.raw_prefix = cut_prefix(raw, RAW_PREFIX_LEN);
 
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "null" {
-        d.kind = PARSE_EMPTY_INPUT.into();
+        d.kind = CompressParseKind::EmptyInput;
         return res;
     }
     let mut body = trimmed.to_owned();
@@ -93,69 +149,72 @@ pub fn parse_compress_args(raw: &str) -> CompressParseResult {
     }
     let body = strip_fence(&body);
 
-    let Some(obj) = try_parse_lenient(&body) else {
+    let Some(mut obj) = try_parse_lenient(&body) else {
         if let Some(entries) = salvage_content_entries(&body) {
             d.salvaged = true;
-            d.kind = PARSE_TRUNCATED.into();
+            d.kind = CompressParseKind::Truncated;
             res.ranges = entries_to_ranges(&entries, "", None, d);
-            d.ok = res.ranges.is_some();
+            d.ok = !res.ranges.is_empty();
             return res;
         }
-        d.kind = PARSE_MALFORMED_JSON.into();
+        d.kind = CompressParseKind::MalformedJson;
         return res;
     };
     let mut keys: Vec<String> = obj.keys().cloned().collect();
     keys.sort();
-    d.keys = nil_if_empty(keys);
+    d.keys = keys;
     res.top_level_topic = string_field(&obj, "topic");
     res.summary_max_chars = int_field(&obj, "summaryMaxChars");
-    let Some(raw_content) = obj.get("content") else {
-        d.kind = PARSE_MISSING_CONTENT.into();
+    let Some(raw_content) = obj.remove("content") else {
+        d.kind = CompressParseKind::MissingContent;
         return res;
     };
     let entries = match decode_content(raw_content, d) {
         Ok(e) => e,
         Err(kind) => {
-            d.kind = kind.into();
+            d.kind = kind;
             return res;
         }
     };
     res.ranges = entries_to_ranges(&entries, &res.top_level_topic, res.summary_max_chars, d);
-    if res.ranges.is_none() && d.invalid_items > 0 {
-        d.kind = PARSE_NO_VALID_RANGES.into();
+    if res.ranges.is_empty() && d.invalid_items > 0 {
+        d.kind = CompressParseKind::NoValidRanges;
         return res;
     }
-    d.kind = PARSE_OK.into();
+    d.kind = CompressParseKind::Ok;
     d.ok = true;
     res
 }
 
-fn decode_content(raw: &Value, d: &mut CompressParseDiagnostics) -> Result<Vec<Obj>, &'static str> {
+fn decode_content(
+    raw: Value,
+    d: &mut CompressParseDiagnostics,
+) -> std::result::Result<Vec<Obj>, CompressParseKind> {
     match raw {
-        Value::Array(v) => Ok(to_entry_maps(v)),
+        Value::Array(v) => Ok(into_entry_maps(v)),
         Value::String(v) => {
             let s = strip_fence(v.trim());
             if let Some(arr) = try_parse_lenient_array(&s) {
-                return Ok(to_entry_maps(&arr));
+                return Ok(into_entry_maps(arr));
             }
             if let Some(arr) = tail_repair(&s) {
                 d.tail_repaired = true;
-                return Ok(to_entry_maps(&arr));
+                return Ok(into_entry_maps(arr));
             }
             if let Some(entries) = salvage_content_entries(&s) {
                 d.salvaged = true;
                 return Ok(entries);
             }
-            Err(PARSE_CONTENT_NOT_LIST)
+            Err(CompressParseKind::ContentNotArray)
         }
-        _ => Err(PARSE_CONTENT_NOT_LIST),
+        _ => Err(CompressParseKind::ContentNotArray),
     }
 }
 
-fn to_entry_maps(arr: &[Value]) -> Vec<Obj> {
-    arr.iter()
+fn into_entry_maps(arr: Vec<Value>) -> Vec<Obj> {
+    arr.into_iter()
         .filter_map(|it| match it {
-            Value::Object(m) => Some(m.clone()),
+            Value::Object(m) => Some(m),
             _ => None,
         })
         .collect()
@@ -166,9 +225,8 @@ fn entries_to_ranges(
     top_topic: &str,
     top_max: Option<i64>,
     d: &mut CompressParseDiagnostics,
-) -> Option<Vec<CompressRange>> {
-    let mut out = Vec::new();
-    let mut reasons = d.invalid_reasons.take().unwrap_or_default();
+) -> Vec<CompressRange> {
+    let mut out = Vec::with_capacity(entries.len());
     for e in entries {
         let start = first_string(e, &["startId", "startRef", "messageId"]);
         let end = first_string(e, &["endId", "endRef", "messageId"]);
@@ -185,7 +243,7 @@ fn entries_to_ranges(
         }
         if !why.is_empty() {
             d.invalid_items += 1;
-            reasons.push(why.join(", "));
+            d.invalid_reasons.push(why.join(", "));
             continue;
         }
         let mut topic = string_field(e, "topic");
@@ -201,13 +259,12 @@ fn entries_to_ranges(
             summary_max_chars,
         });
     }
-    d.invalid_reasons = nil_if_empty(reasons);
-    nil_if_empty(out)
+    out
 }
 
 fn strip_fence(s: &str) -> String {
     match FENCE_RE.captures(s) {
-        Some(c) => c.get(1).map_or("", |m| m.as_str()).trim().to_owned(),
+        Some(c) => c.get(1).map_or_default(|m| m.as_str()).trim().to_owned(),
         None => s.to_owned(),
     }
 }
@@ -260,8 +317,7 @@ fn salvage_content_entries(s: &str) -> Option<Vec<Obj>> {
     let mut out = Vec::new();
     let (mut depth, mut obj_start) = (0i64, None);
     let (mut in_str, mut esc) = (false, false);
-    for i in start..bytes.len() {
-        let c = bytes[i];
+    for (i, &c) in bytes.iter().enumerate().skip(start) {
         if in_str {
             if esc {
                 esc = false;
@@ -391,18 +447,14 @@ fn int_field(m: &Obj, key: &str) -> Option<i64> {
 mod tests {
     use super::*;
 
-    fn ranges(r: &CompressParseResult) -> &[CompressRange] {
-        r.ranges.as_deref().unwrap_or(&[])
-    }
-
     #[test]
     fn empty_and_null() {
         for raw in ["", "  ", "null"] {
             let r = parse_compress_args(raw);
-            assert_eq!(r.diagnostics.kind, PARSE_EMPTY_INPUT, "{raw:?}");
+            assert_eq!(r.diagnostics.kind, CompressParseKind::EmptyInput, "{raw:?}");
             assert!(!r.diagnostics.ok);
-            assert_eq!(r.ranges, None);
-            assert_eq!(r.diagnostics.length, raw.len() as i64);
+            assert!(r.ranges.is_empty());
+            assert_eq!(r.diagnostics.length, raw.len());
         }
     }
 
@@ -411,19 +463,12 @@ mod tests {
         let raw = r#"{"topic":"T","summaryMaxChars":500,"content":[{"startId":"m00001","endId":"m00005","summary":"S"},{"startId":"a","endId":"b","summary":"S2","topic":"own","summaryMaxChars":7.9}]}"#;
         let r = parse_compress_args(raw);
         let d = &r.diagnostics;
-        assert_eq!(d.kind, PARSE_OK);
+        assert_eq!(d.kind, CompressParseKind::Ok);
         assert!(d.ok);
-        assert_eq!(
-            d.keys,
-            Some(vec![
-                "content".to_owned(),
-                "summaryMaxChars".to_owned(),
-                "topic".to_owned()
-            ])
-        );
+        assert_eq!(d.keys, vec!["content", "summaryMaxChars", "topic"]);
         assert_eq!(r.top_level_topic, "T");
         assert_eq!(r.summary_max_chars, Some(500));
-        let rs = ranges(&r);
+        let rs = &r.ranges;
         assert_eq!(rs.len(), 2);
         assert_eq!(rs[0].start_ref, "m00001");
         assert_eq!(rs[0].end_ref, "m00005");
@@ -437,7 +482,7 @@ mod tests {
     #[test]
     fn aliases() {
         let r = parse_compress_args(r#"{"content":[{"messageId":" m00003 ","summary":" x "}]}"#);
-        let rs = ranges(&r);
+        let rs = &r.ranges;
         assert_eq!(rs.len(), 1);
         assert_eq!(rs[0].start_ref, "m00003");
         assert_eq!(rs[0].end_ref, "m00003");
@@ -446,7 +491,7 @@ mod tests {
         let r = parse_compress_args(
             r#"{"content":[{"startRef":"m00001","endRef":"m00002","summary":"s"}]}"#,
         );
-        let rs = ranges(&r);
+        let rs = &r.ranges;
         assert_eq!(
             (rs[0].start_ref.as_str(), rs[0].end_ref.as_str()),
             ("m00001", "m00002")
@@ -459,12 +504,12 @@ mod tests {
         let fenced = format!("```json\n{obj}\n```");
         let r = parse_compress_args(&fenced);
         assert!(r.diagnostics.ok, "{:?}", r.diagnostics);
-        assert_eq!(ranges(&r).len(), 1);
+        assert_eq!(r.ranges.len(), 1);
 
         let encoded = serde_json::to_string(obj).unwrap();
         let r = parse_compress_args(&encoded);
         assert!(r.diagnostics.ok, "{:?}", r.diagnostics);
-        assert_eq!(ranges(&r)[0].summary, "s");
+        assert_eq!(r.ranges[0].summary, "s");
     }
 
     #[test]
@@ -472,13 +517,13 @@ mod tests {
         let r =
             parse_compress_args(r#"{"content":[{"startId":"a","endId":"b","summary":"x, ]",},],}"#);
         assert!(r.diagnostics.ok, "{:?}", r.diagnostics);
-        assert_eq!(ranges(&r)[0].summary, "x, ]");
+        assert_eq!(r.ranges[0].summary, "x, ]");
 
         let r = parse_compress_args(
             "{\"content\":[{\"startId\":\"a\",\"endId\":\"b\",\"summary\":\"line1\nline2\"}]}",
         );
         assert!(r.diagnostics.ok, "{:?}", r.diagnostics);
-        assert_eq!(ranges(&r)[0].summary, "line1\nline2");
+        assert_eq!(r.ranges[0].summary, "line1\nline2");
     }
 
     #[test]
@@ -488,51 +533,55 @@ mod tests {
         let r = parse_compress_args(&raw);
         assert!(r.diagnostics.ok);
         assert!(!r.diagnostics.tail_repaired && !r.diagnostics.salvaged);
-        assert_eq!(ranges(&r).len(), 1);
+        assert_eq!(r.ranges.len(), 1);
 
         let inner = r#"[{"startId":"a","endId":"b","summary":"s"]"#;
         let raw = serde_json::json!({ "content": inner }).to_string();
         let r = parse_compress_args(&raw);
         assert!(r.diagnostics.ok);
         assert!(r.diagnostics.tail_repaired);
-        assert_eq!(ranges(&r).len(), 1);
+        assert_eq!(r.ranges.len(), 1);
 
         let inner = r#"[{"startId":"a","endId":"b","summary":"s"}, {"startId":"#;
         let raw = serde_json::json!({ "content": inner }).to_string();
         let r = parse_compress_args(&raw);
         assert!(r.diagnostics.ok);
         assert!(r.diagnostics.salvaged);
-        assert_eq!(ranges(&r).len(), 1);
+        assert_eq!(r.ranges.len(), 1);
     }
 
     #[test]
     fn content_errors() {
         let r = parse_compress_args(r#"{"topic":"x"}"#);
-        assert_eq!(r.diagnostics.kind, PARSE_MISSING_CONTENT);
-        assert_eq!(r.diagnostics.keys, Some(vec!["topic".to_owned()]));
+        assert_eq!(r.diagnostics.kind, CompressParseKind::MissingContent);
+        assert_eq!(r.diagnostics.keys, vec!["topic"]);
         assert!(!r.diagnostics.ok);
 
         for raw in [r#"{"content":5}"#, r#"{"content":"garbage"}"#] {
             let r = parse_compress_args(raw);
-            assert_eq!(r.diagnostics.kind, PARSE_CONTENT_NOT_LIST, "{raw}");
+            assert_eq!(
+                r.diagnostics.kind,
+                CompressParseKind::ContentNotArray,
+                "{raw}"
+            );
             assert!(!r.diagnostics.ok);
         }
 
         let r = parse_compress_args(r#"{"content":[]}"#);
-        assert_eq!(r.diagnostics.kind, PARSE_OK);
+        assert_eq!(r.diagnostics.kind, CompressParseKind::Ok);
         assert!(r.diagnostics.ok);
-        assert_eq!(r.ranges, None);
+        assert!(r.ranges.is_empty());
         assert_eq!(r.diagnostics.invalid_items, 0);
     }
 
     #[test]
     fn invalid_entries() {
         let r = parse_compress_args(r#"{"content":[{"startId":"a"}]}"#);
-        assert_eq!(r.diagnostics.kind, PARSE_NO_VALID_RANGES);
+        assert_eq!(r.diagnostics.kind, CompressParseKind::NoValidRanges);
         assert_eq!(r.diagnostics.invalid_items, 1);
         assert_eq!(
             r.diagnostics.invalid_reasons,
-            Some(vec!["missing endId, missing summary".to_owned()])
+            vec!["missing endId, missing summary"]
         );
         assert!(!r.diagnostics.ok);
 
@@ -540,8 +589,8 @@ mod tests {
             r#"{"content":[{"startId":"a"},{"startId":"a","endId":"b","summary":"s"},7]}"#,
         );
         assert!(r.diagnostics.ok);
-        assert_eq!(r.diagnostics.kind, PARSE_OK);
-        assert_eq!(ranges(&r).len(), 1);
+        assert_eq!(r.diagnostics.kind, CompressParseKind::Ok);
+        assert_eq!(r.ranges.len(), 1);
         assert_eq!(r.diagnostics.invalid_items, 1);
     }
 
@@ -549,15 +598,19 @@ mod tests {
     fn truncated_salvage() {
         let raw = r#"{"content":[{"startId":"m00001","endId":"m00002","summary":"done {x}"},{"startId":"m00003","endId":"m00004","summ"#;
         let r = parse_compress_args(raw);
-        assert_eq!(r.diagnostics.kind, PARSE_TRUNCATED);
+        assert_eq!(r.diagnostics.kind, CompressParseKind::Truncated);
         assert!(r.diagnostics.salvaged);
         assert!(r.diagnostics.ok);
-        assert_eq!(ranges(&r).len(), 1);
-        assert_eq!(ranges(&r)[0].summary, "done {x}");
+        assert_eq!(r.ranges.len(), 1);
+        assert_eq!(r.ranges[0].summary, "done {x}");
 
         for raw in [r#"{"content":[{"startId":"#, "[1,2]"] {
             let r = parse_compress_args(raw);
-            assert_eq!(r.diagnostics.kind, PARSE_MALFORMED_JSON, "{raw}");
+            assert_eq!(
+                r.diagnostics.kind,
+                CompressParseKind::MalformedJson,
+                "{raw}"
+            );
             assert!(!r.diagnostics.ok);
         }
     }
@@ -582,5 +635,40 @@ mod tests {
         assert_eq!(strip_fence("```\nabc\n```"), "abc");
         assert_eq!(strip_fence("abc"), "abc");
         assert_eq!(tail_repair("[1]"), None);
+    }
+
+    #[test]
+    fn parse_result_serde_snake_and_legacy() {
+        let r = parse_compress_args(
+            r#"{"topic":"T","content":[{"startId":"m00001","endId":"m00002","summary":"ok"}]}"#,
+        );
+        let snake = serde_json::to_string(&r).unwrap();
+        assert!(snake.contains("\"top_level_topic\":\"T\""), "{snake}");
+        assert!(snake.contains("\"kind\":\"ok\""), "{snake}");
+        assert_eq!(
+            serde_json::from_str::<CompressParseResult>(&snake).unwrap(),
+            r
+        );
+
+        let legacy = r#"{
+            "Ranges": [{"StartRef":"m00001","EndRef":"m00002","Summary":"ok","Topic":"T","SummaryMaxChars":null}],
+            "TopLevelTopic": "T",
+            "SummaryMaxChars": null,
+            "Diagnostics": {
+                "Ok": true,
+                "Kind": "content-not-array",
+                "InvalidItems": 0,
+                "InvalidReasons": null,
+                "RawPrefix": "",
+                "Length": 10,
+                "Keys": ["content"],
+                "Salvaged": false,
+                "TailRepaired": false
+            }
+        }"#;
+        let dec: CompressParseResult = serde_json::from_str(legacy).unwrap();
+        assert_eq!(dec.diagnostics.kind, CompressParseKind::ContentNotArray);
+        assert_eq!(dec.ranges.len(), 1);
+        assert!(dec.diagnostics.invalid_reasons.is_empty());
     }
 }

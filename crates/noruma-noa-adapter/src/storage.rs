@@ -3,23 +3,21 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
+use std::mem::DropGuard;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use noruma_llm::context::MessageError;
 use noruma_noa::{
-    ArchiveError, Archiver, CompressionBlock, CompressionState, NudgeState, Stats, Tier,
-    archive_file_name, archive_tier_dir, clone_state, create_initial_state,
+    Archiver, CompressionBlock, CompressionState, NoaError, NudgeState, Stats, Tier,
+    archive_file_name, archive_tier_dir, create_initial_state,
 };
 use noruma_tool::sys::{self, path_error};
 use serde::{Deserialize, Serialize};
 
-fn msg_err(msg: String) -> ArchiveError {
-    Box::new(MessageError(msg))
-}
+use crate::error::{NoaAdapterError, Result};
 
 fn join(a: &str, b: &str) -> String {
     sys::join(&[Path::new(a), Path::new(b)])
@@ -65,7 +63,11 @@ fn next_random() -> String {
     n.to_string()
 }
 
-fn create_temp(dir: &str, prefix: &str, suffix: &str) -> Result<(File, String), String> {
+fn create_temp(
+    dir: &str,
+    prefix: &str,
+    suffix: &str,
+) -> std::result::Result<(File, String), String> {
     let mut tries = 0;
     loop {
         let name = format!("{}{prefix}{}{suffix}", with_slash(dir), next_random());
@@ -100,12 +102,19 @@ fn with_slash(dir: &str) -> String {
     }
 }
 
-fn write_atomic(target: &str, content: &[u8], pattern: &str, what: &str) -> Result<(), String> {
+fn write_atomic(
+    target: &str,
+    content: &[u8],
+    pattern: &str,
+    what: &str,
+) -> std::result::Result<(), String> {
     let (mut f, tmp) = create_temp(&dir(target), pattern, ".tmp")
         .map_err(|e| format!("create temp {what}: {e}"))?;
+    let guard = DropGuard::new(tmp.clone(), |path| {
+        let _ = remove(&path);
+    });
     if let Err(e) = f.write_all(content) {
         drop(f);
-        let _ = remove(&tmp);
         return Err(format!(
             "write {what}: {}",
             path_error("write", Path::new(&tmp), &e)
@@ -113,7 +122,6 @@ fn write_atomic(target: &str, content: &[u8], pattern: &str, what: &str) -> Resu
     }
     drop(f);
     if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644)) {
-        let _ = remove(&tmp);
         let text = path_error("chmod", Path::new(&tmp), &e);
         return Err(if what == "archive" {
             format!("chmod archive: {text}")
@@ -122,7 +130,6 @@ fn write_atomic(target: &str, content: &[u8], pattern: &str, what: &str) -> Resu
         });
     }
     if let Err(e) = rename(&tmp, target) {
-        let _ = remove(&tmp);
         let verb = if what == "archive" {
             "install archive"
         } else {
@@ -130,10 +137,11 @@ fn write_atomic(target: &str, content: &[u8], pattern: &str, what: &str) -> Resu
         };
         return Err(format!("{verb}: rename {tmp} {target}: {e}"));
     }
+    DropGuard::dismiss(guard);
     Ok(())
 }
 
-fn rename(old: &str, new: &str) -> Result<(), String> {
+fn rename(old: &str, new: &str) -> std::result::Result<(), String> {
     use std::os::unix::fs::MetadataExt as _;
     if let Ok(fi) = fs::symlink_metadata(new)
         && fi.is_dir()
@@ -155,10 +163,11 @@ pub struct FileArchiver {
     root: String,
 }
 
-pub fn new_file_archiver(root: &str) -> Arc<dyn Archiver + Send + Sync> {
+#[must_use]
+pub fn new_file_archiver(root: impl AsRef<Path>) -> Arc<dyn Archiver + Send + Sync> {
     Arc::new(FileArchiver {
         mu: Mutex::new(()),
-        root: root.to_owned(),
+        root: root.as_ref().to_string_lossy().into_owned(),
     })
 }
 
@@ -184,7 +193,7 @@ impl Archiver for FileArchiver {
         start_ref: &str,
         end_ref: &str,
         content: &[u8],
-    ) -> Result<(String, String), ArchiveError> {
+    ) -> noruma_noa::Result<(String, String)> {
         let _g = self
             .mu
             .lock()
@@ -192,22 +201,24 @@ impl Archiver for FileArchiver {
         let (abs, rel) = archive_paths(&self.root, tier, block_id, start_ref, end_ref);
         let d = dir(&abs);
         sys::mkdir_all(Path::new(&d), 0o755).map_err(|e| {
-            msg_err(format!(
+            NoaError::archive(format!(
                 "create archive dir: {}",
                 path_error("mkdir", Path::new(&d), &e)
             ))
         })?;
-        write_atomic(&abs, content, ".noa-", "archive").map_err(msg_err)?;
+        write_atomic(&abs, content, ".noa-", "archive").map_err(NoaError::archive)?;
         Ok((abs, rel))
     }
 
-    fn remove(&self, abs: &str) -> Result<(), ArchiveError> {
+    fn remove(&self, abs: &str) -> noruma_noa::Result<()> {
         let _g = self
             .mu
             .lock()
             .unwrap_or_else(|e| panic!("noaadapter: archive lock: {e}"));
         match remove(abs) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(msg_err(remove_text(abs, &e))),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                Err(NoaError::archive(remove_text(abs, &e)))
+            }
             _ => Ok(()),
         }
     }
@@ -218,10 +229,12 @@ pub struct ReuseArchiver {
     root: String,
 }
 
-pub fn new_reuse_archiver(root: &str) -> Arc<dyn Archiver + Send + Sync> {
+#[must_use]
+pub fn new_reuse_archiver(root: impl AsRef<Path>) -> Arc<dyn Archiver + Send + Sync> {
+    let root = root.as_ref().to_string_lossy().into_owned();
     Arc::new(ReuseArchiver {
-        inner: new_file_archiver(root),
-        root: root.to_owned(),
+        inner: new_file_archiver(&root),
+        root,
     })
 }
 
@@ -233,7 +246,7 @@ impl Archiver for ReuseArchiver {
         start_ref: &str,
         end_ref: &str,
         content: &[u8],
-    ) -> Result<(String, String), ArchiveError> {
+    ) -> noruma_noa::Result<(String, String)> {
         let (abs, rel) = archive_paths(&self.root, tier, block_id, start_ref, end_ref);
         if exists(&abs) {
             return Ok((abs, rel));
@@ -242,12 +255,12 @@ impl Archiver for ReuseArchiver {
             .write(tier, block_id, start_ref, end_ref, content)
     }
 
-    fn remove(&self, _abs: &str) -> Result<(), ArchiveError> {
+    fn remove(&self, _abs: &str) -> noruma_noa::Result<()> {
         Ok(())
     }
 }
 
-// --- state file -------------------------------------------------------------------
+// --- state file (wire-compatible v1 JSON) ----------------------------------------
 
 const STATE_FILE_VERSION: i64 = 1;
 
@@ -262,12 +275,12 @@ struct StateFile {
     #[serde(rename = "sessionId")]
     session_id: String,
     #[serde(rename = "nextBlockId")]
-    next_block_id: i64,
+    next_block_id: u64,
     blocks: Option<Vec<BlockJson>>,
     #[serde(rename = "messageRefs")]
     message_refs: RefMapJson,
     #[serde(rename = "tokenSnapshot", skip_serializing_if = "Option::is_none")]
-    token_snapshot: Option<BTreeMap<String, i64>>,
+    token_snapshot: Option<BTreeMap<String, u64>>,
     nudge: NudgeJson,
     stats: StatsJson,
     #[serde(rename = "derivedFrom", skip_serializing_if = "String::is_empty")]
@@ -294,7 +307,7 @@ struct BlockJson {
     #[serde(rename = "archiveRel", skip_serializing_if = "String::is_empty")]
     archive_rel: String,
     #[serde(rename = "compressedTokens")]
-    compressed_tokens: i64,
+    compressed_tokens: u64,
     #[serde(rename = "startRef", skip_serializing_if = "String::is_empty")]
     start_ref: String,
     #[serde(rename = "endRef", skip_serializing_if = "String::is_empty")]
@@ -306,6 +319,7 @@ struct BlockJson {
     compress_call_id: String,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_zero(n: &i64) -> bool {
     *n == 0
 }
@@ -323,23 +337,21 @@ struct RefMapJson {
 #[serde(default)]
 struct NudgeJson {
     #[serde(rename = "lastPerMessageNudgeTokens")]
-    last_per_message_nudge_tokens: i64,
+    last_per_message_nudge_tokens: u64,
     #[serde(rename = "lastNudgeShownTokens")]
-    last_nudge_shown_tokens: i64,
+    last_nudge_shown_tokens: u64,
     #[serde(rename = "lastShownByTier", skip_serializing_if = "Option::is_none")]
-    last_shown_by_tier: Option<BTreeMap<String, i64>>,
+    last_shown_by_tier: Option<BTreeMap<String, u64>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct StatsJson {
     #[serde(rename = "tokensCompressed")]
-    tokens_compressed: i64,
+    tokens_compressed: u64,
     #[serde(rename = "compressionCount")]
-    compression_count: i64,
+    compression_count: u64,
 }
-
-pub type StoreError = MessageError;
 
 #[derive(Debug)]
 pub struct StateStore {
@@ -348,11 +360,13 @@ pub struct StateStore {
 }
 
 impl StateStore {
-    pub fn new(root: &str) -> StateStore {
-        let path = if root.is_empty() {
+    #[must_use]
+    pub fn new(root: impl AsRef<Path>) -> StateStore {
+        let root_str = root.as_ref().to_string_lossy();
+        let path = if root_str.is_empty() {
             String::new()
         } else {
-            join(root, "state.json")
+            join(&root_str, "state.json")
         };
         StateStore {
             path,
@@ -366,41 +380,42 @@ impl StateStore {
             .unwrap_or_else(|e| panic!("noaadapter: state store lock: {e}"))
     }
 
-    pub fn save(&self, st: &CompressionState) -> Result<(), StoreError> {
+    pub fn save(&self, st: &CompressionState) -> Result<()> {
         let mut cache = self.lock();
-        *cache = Some(clone_state(st));
+        *cache = Some(st.clone());
         if self.path.is_empty() {
             return Ok(());
         }
-        self.write_atomic(st).map_err(MessageError)
+        self.write_atomic(st).map_err(NoaAdapterError::Store)
     }
 
-    pub fn load(
-        &self,
-        session_id: &str,
-        archive_root: &str,
-    ) -> Result<CompressionState, StoreError> {
+    pub fn load(&self, session_id: &str, archive_root: &str) -> Result<CompressionState> {
         let mut cache = self.lock();
         if let Some(st) = cache.as_ref() {
-            return Ok(clone_state(st));
+            return Ok(st.clone());
         }
         if self.path.is_empty() {
             let st = create_initial_state(session_id, archive_root);
-            *cache = Some(clone_state(&st));
+            *cache = Some(st.clone());
             return Ok(st);
         }
         let st = self
             .read_file(session_id, archive_root)
-            .map_err(MessageError)?;
-        *cache = Some(clone_state(&st));
+            .map_err(NoaAdapterError::Store)?;
+        *cache = Some(st.clone());
         Ok(st)
     }
 
+    #[must_use]
     pub fn exists(&self) -> bool {
         !self.path.is_empty() && exists(&self.path)
     }
 
-    fn read_file(&self, session_id: &str, archive_root: &str) -> Result<CompressionState, String> {
+    fn read_file(
+        &self,
+        session_id: &str,
+        archive_root: &str,
+    ) -> std::result::Result<CompressionState, String> {
         let path = Path::new(&self.path);
         let mut file = match File::open(path) {
             Ok(f) => f,
@@ -423,7 +438,7 @@ impl StateStore {
         Ok(from_file(f, session_id, archive_root))
     }
 
-    fn write_atomic(&self, st: &CompressionState) -> Result<(), String> {
+    fn write_atomic(&self, st: &CompressionState) -> std::result::Result<(), String> {
         let d = dir(&self.path);
         sys::mkdir_all(Path::new(&d), 0o755).map_err(|e| {
             format!(
@@ -443,12 +458,14 @@ fn to_file(st: &CompressionState) -> StateFile {
         .iter()
         .map(|b| BlockJson {
             block_id: b.block_id.clone(),
-            tier: b.tier,
+            tier: b.tier.as_i64(),
             topic: b.topic.clone(),
             summary: b.summary.clone(),
-            direct_message_ids: b.direct_message_ids.clone(),
-            effective_message_ids: b.effective_message_ids.clone(),
-            direct_block_ids: b.direct_block_ids.clone(),
+            direct_message_ids: (!b.direct_message_ids.is_empty())
+                .then(|| b.direct_message_ids.clone()),
+            effective_message_ids: (!b.effective_message_ids.is_empty())
+                .then(|| b.effective_message_ids.clone()),
+            direct_block_ids: (!b.direct_block_ids.is_empty()).then(|| b.direct_block_ids.clone()),
             archive_path: b.archive_path.clone(),
             archive_rel: b.archive_rel.clone(),
             compressed_tokens: b.compressed_tokens,
@@ -459,7 +476,7 @@ fn to_file(st: &CompressionState) -> StateFile {
             compress_call_id: b.compress_call_id.clone(),
         })
         .collect();
-    let by_tier: BTreeMap<String, i64> = st
+    let by_tier: BTreeMap<String, u64> = st
         .nudge
         .last_shown_by_tier
         .iter()
@@ -539,7 +556,9 @@ fn from_file(f: StateFile, session_id: &str, archive_root: &str) -> CompressionS
         last_shown_by_tier: BTreeMap::new(),
     };
     for (k, v) in f.nudge.last_shown_by_tier.unwrap_or_default() {
-        if let Some(t) = sscan_d(&k) {
+        if let Some(n) = sscan_d(&k)
+            && let Ok(t) = Tier::try_from(n)
+        {
             st.nudge.last_shown_by_tier.insert(t, v);
         }
     }
@@ -547,18 +566,18 @@ fn from_file(f: StateFile, session_id: &str, archive_root: &str) -> CompressionS
         tokens_compressed: f.stats.tokens_compressed,
         compression_count: f.stats.compression_count,
     };
-    let blocks: Vec<CompressionBlock> = f
+    st.blocks = f
         .blocks
         .unwrap_or_default()
         .into_iter()
         .map(|b| CompressionBlock {
             block_id: b.block_id,
-            tier: b.tier,
+            tier: Tier::try_from(b.tier).unwrap_or(Tier::T1),
             topic: b.topic,
             summary: b.summary,
-            direct_message_ids: b.direct_message_ids,
-            effective_message_ids: b.effective_message_ids,
-            direct_block_ids: b.direct_block_ids,
+            direct_message_ids: b.direct_message_ids.unwrap_or_default(),
+            effective_message_ids: b.effective_message_ids.unwrap_or_default(),
+            direct_block_ids: b.direct_block_ids.unwrap_or_default(),
             archive_path: b.archive_path,
             archive_rel: b.archive_rel,
             compressed_tokens: b.compressed_tokens,
@@ -569,18 +588,18 @@ fn from_file(f: StateFile, session_id: &str, archive_root: &str) -> CompressionS
             compress_call_id: b.compress_call_id,
         })
         .collect();
-    st.blocks = (!blocks.is_empty()).then_some(blocks);
     st
 }
 
 const MAX_INHERIT_DEPTH: usize = 8;
 
+#[must_use]
 pub fn derive_child_state(
     parent: &CompressionState,
     child_session_id: &str,
     child_archive_root: &str,
 ) -> CompressionState {
-    let mut child = clone_state(parent);
+    let mut child = parent.clone();
     child.session_id = child_session_id.to_owned();
     child.archive_root = child_archive_root.to_owned();
     child.nudge = NudgeState::default();
@@ -588,38 +607,39 @@ pub fn derive_child_state(
     child
 }
 
-pub fn subagent_archive_root(base: &str, session_id: &str, agent_id: &str) -> String {
+#[must_use]
+pub fn subagent_archive_root(base: impl AsRef<Path>, session_id: &str, agent_id: &str) -> PathBuf {
     sys::join(&[
-        Path::new(base),
+        base.as_ref(),
         Path::new(session_id),
         Path::new("subagents"),
         Path::new(agent_id),
     ])
-    .to_string_lossy()
-    .into_owned()
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InheritOptions {
-    #[serde(rename = "ArchiveBaseDir")]
-    pub archive_base_dir: String,
-    #[serde(rename = "SessionID")]
+    #[serde(alias = "ArchiveBaseDir")]
+    pub archive_base_dir: PathBuf,
+    #[serde(alias = "SessionID")]
     pub session_id: String,
-    #[serde(rename = "ParentIDs")]
-    pub parent_ids: Option<Vec<String>>,
+    #[serde(alias = "ParentIDs")]
+    pub parent_ids: Vec<String>,
 }
 
+#[must_use]
 pub fn inherit_state(o: &InheritOptions) -> Option<(CompressionState, String)> {
-    let root = join(&o.archive_base_dir, &o.session_id);
-    for (i, parent_id) in o.parent_ids.iter().flatten().enumerate() {
+    let base = o.archive_base_dir.to_string_lossy();
+    let root = join(&base, &o.session_id);
+    for (i, parent_id) in o.parent_ids.iter().enumerate() {
         if i >= MAX_INHERIT_DEPTH {
             break;
         }
         if parent_id.is_empty() || *parent_id == o.session_id {
             continue;
         }
-        let parent_root = join(&o.archive_base_dir, parent_id);
+        let parent_root = join(&base, parent_id);
         let store = StateStore::new(&parent_root);
         if !store.exists() {
             continue;
@@ -637,8 +657,8 @@ pub fn inherit_state(o: &InheritOptions) -> Option<(CompressionState, String)> {
     None
 }
 
-pub(crate) fn join_path(a: &str, b: &str) -> String {
-    join(a, b)
+pub(crate) fn join_path(a: &Path, b: &str) -> String {
+    join(&a.to_string_lossy(), b)
 }
 
 #[cfg(test)]

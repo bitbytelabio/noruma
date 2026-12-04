@@ -602,7 +602,8 @@ mod tests {
         assert!(snake.contains("\"compressible_ranges\":["), "{snake}");
         assert_eq!(serde_json::from_str::<Recommendation>(&snake).unwrap(), rec);
 
-        let legacy = r#"{"CompressibleRanges":null,"ProtectedRanges":null,"NothingToCompress":true}"#;
+        let legacy =
+            r#"{"CompressibleRanges":null,"ProtectedRanges":null,"NothingToCompress":true}"#;
         let dec: Recommendation = serde_json::from_str(legacy).unwrap();
         assert!(dec.nothing_to_compress);
         assert!(dec.compressible_ranges.is_empty());

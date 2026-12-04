@@ -464,11 +464,9 @@ mod tests {
         let out = truncate_head_for_ptl_retry(&ten).expect("10 groups truncate");
         assert_eq!((out[0].text().as_str(), out.len()), (PTL_RETRY_MARKER, 9));
 
-        let out = truncate_head_for_ptl_retry(&[
-            Message::user_text("u"),
-            Message::assistant_text("a"),
-        ])
-        .expect("2 groups");
+        let out =
+            truncate_head_for_ptl_retry(&[Message::user_text("u"), Message::assistant_text("a")])
+                .expect("2 groups");
         assert_eq!((out[0].text().as_str(), out.len()), (PTL_RETRY_MARKER, 2));
 
         let marked = [
@@ -486,7 +484,10 @@ mod tests {
     #[test]
     fn pair_for_replay_drops_dangling() {
         let msgs = [
-            Message::new(Role::Assistant, vec![ContentBlock::tool_use("x", "Read", None)]),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::tool_use("x", "Read", None)],
+            ),
             Message::user_text("keep me"),
             Message::new(
                 Role::User,
@@ -499,7 +500,10 @@ mod tests {
 
         let paired = [
             Message::user_text("q"),
-            Message::new(Role::Assistant, vec![ContentBlock::tool_use("a", "Read", None)]),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::tool_use("a", "Read", None)],
+            ),
             Message::new(
                 Role::User,
                 vec![ContentBlock::tool_result_text("a", "body", false)],

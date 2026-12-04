@@ -4,6 +4,7 @@
 pub mod capture;
 pub mod config;
 pub mod controller;
+pub mod error;
 pub mod managed_skills;
 pub mod prompts;
 pub mod tools;
@@ -15,6 +16,7 @@ pub use config::{
     AutoLearnSettings, DEFAULT_MAX_CAPTURE_TURNS, DEFAULT_MIN_TOOL_CALLS, LiveAutoLearnSettings,
 };
 pub use controller::{AutoLearnController, CaptureExecutor, TurnEndSignal};
+pub use error::{AutoLearnError, Result};
 pub use managed_skills::{
     MAX_MANAGED_SKILL_BYTES, ManagedSkillStore, normalize_skill_name, render_managed_skill_file,
     sanitize_managed_description, to_skill_frontmatter,

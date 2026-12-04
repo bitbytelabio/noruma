@@ -2,28 +2,27 @@
 //! and serialized single-flight background capture coalescing (`in_flight` / `pending`), ported
 //! directly from `packages/coding-agent/src/autolearn/controller.ts`.
 
-use std::sync::{Arc, Mutex};
+use std::mem::DropGuard;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use noruma_harness::event::{REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS};
+use noruma_harness::TerminalReason;
 use noruma_llm::context::{BoxFuture, CancelFn, Ctx};
 use tokio::sync::Notify;
 use tracing::warn;
 
 use crate::capture::{CaptureSnapshot, run_capture_turn};
 use crate::config::LiveAutoLearnSettings;
+use crate::error::Result;
 
 /// Custom capture executor hook (defaults to [`run_capture_turn`], overridable in tests).
-pub type CaptureExecutor = Arc<
-    dyn for<'a> Fn(&'a Ctx, CaptureSnapshot, i64) -> BoxFuture<'a, Result<(), String>>
-        + Send
-        + Sync,
->;
+pub type CaptureExecutor =
+    Arc<dyn for<'a> Fn(&'a Ctx, CaptureSnapshot, usize) -> BoxFuture<'a, Result<()>> + Send + Sync>;
 
 /// End-of-turn signal handed to [`AutoLearnController::on_turn_end`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TurnEndSignal {
     /// Terminal reason emitted by `noruma-harness::query`.
-    pub terminal_reason: String,
+    pub terminal_reason: TerminalReason,
     /// Whether plan mode is active at turn end.
     pub in_plan_mode: bool,
     /// Whether goal mode is active at turn end.
@@ -31,9 +30,10 @@ pub struct TurnEndSignal {
 }
 
 impl TurnEndSignal {
-    pub fn is_aborted(&self) -> bool {
-        self.terminal_reason == REASON_ABORTED_STREAMING
-            || self.terminal_reason == REASON_ABORTED_TOOLS
+    /// Returns `true` when the primary turn was aborted during streaming or tool execution.
+    #[must_use]
+    pub const fn is_aborted(self) -> bool {
+        self.terminal_reason.is_aborted()
     }
 }
 
@@ -56,6 +56,7 @@ pub struct AutoLearnController {
 
 impl AutoLearnController {
     /// Creates a controller backed by the default prompt-cache-preserving [`run_capture_turn`].
+    #[must_use]
     pub fn new(settings: LiveAutoLearnSettings) -> Arc<Self> {
         let exec: CaptureExecutor = Arc::new(|ctx, snap, max_turns| {
             Box::pin(async move { run_capture_turn(ctx, snap, max_turns).await })
@@ -64,6 +65,7 @@ impl AutoLearnController {
     }
 
     /// Creates a controller with a custom capture executor (for unit tests or custom runtimes).
+    #[must_use]
     pub fn with_executor(settings: LiveAutoLearnSettings, executor: CaptureExecutor) -> Arc<Self> {
         Arc::new(Self {
             settings,
@@ -80,6 +82,7 @@ impl AutoLearnController {
         })
     }
 
+    #[must_use]
     pub fn settings(&self) -> &LiveAutoLearnSettings {
         &self.settings
     }
@@ -92,7 +95,7 @@ impl AutoLearnController {
         g.turn_started_in_goal_mode = in_goal_mode;
     }
 
-    /// Called on every `KIND_TOOL_RESULT` event during the turn.
+    /// Called on every `Event::ToolResult` event during the turn.
     pub fn on_tool_result(&self) {
         let mut g = self.state.lock().expect("autolearn controller lock");
         g.tool_calls = g.tool_calls.saturating_add(1);
@@ -104,7 +107,7 @@ impl AutoLearnController {
     /// Returns `true` if a capture was started or queued.
     pub fn on_turn_end(
         self: &Arc<Self>,
-        signal: &TurnEndSignal,
+        signal: TurnEndSignal,
         build_snapshot: impl FnOnce() -> CaptureSnapshot,
     ) -> bool {
         // Snapshot & reset per-turn counters atomically regardless of gating outcome so below-threshold,
@@ -174,33 +177,19 @@ impl AutoLearnController {
         true
     }
 
-    fn spawn_capture_loop(self: &Arc<Self>, first_snapshot: CaptureSnapshot, max_turns: i64) {
-        struct InFlightGuard {
-            ctrl: Arc<AutoLearnController>,
-            armed: bool,
-        }
-        impl Drop for InFlightGuard {
-            fn drop(&mut self) {
-                if !self.armed {
-                    return;
-                }
-                let mut g = self.ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+    fn spawn_capture_loop(self: &Arc<Self>, first_snapshot: CaptureSnapshot, max_turns: usize) {
+        let ctrl = Arc::clone(self);
+        tokio::spawn(async move {
+            let guard = DropGuard::new(Arc::clone(&ctrl), |ctrl| {
+                let mut g = ctrl.state.lock().unwrap_or_else(PoisonError::into_inner);
                 g.active_cancel = None;
                 g.capture_pending = None;
                 g.capture_in_flight = false;
                 drop(g);
-                self.ctrl.idle_notify.notify_waiters();
-            }
-        }
-
-        let ctrl = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut guard = InFlightGuard {
-                ctrl: Arc::clone(&ctrl),
-                armed: true,
-            };
-            let mut next = Some(first_snapshot);
-            while let Some(snapshot) = next {
+                ctrl.idle_notify.notify_waiters();
+            });
+            let mut snapshot = first_snapshot;
+            loop {
                 let (ctx, cancel) = Ctx::background().with_cancel();
                 {
                     let mut g = ctrl.state.lock().expect("autolearn controller lock");
@@ -208,8 +197,8 @@ impl AutoLearnController {
                         g.capture_in_flight = false;
                         g.capture_pending = None;
                         g.active_cancel = None;
-                        guard.armed = false;
                         drop(g);
+                        let _ = DropGuard::dismiss(guard);
                         ctrl.idle_notify.notify_waiters();
                         return;
                     }
@@ -229,19 +218,19 @@ impl AutoLearnController {
                 if g.cancelled {
                     g.capture_pending = None;
                     g.capture_in_flight = false;
-                    guard.armed = false;
                     drop(g);
+                    let _ = DropGuard::dismiss(guard);
                     ctrl.idle_notify.notify_waiters();
                     return;
                 }
                 if let Some(pending) = g.capture_pending.take() {
-                    next = Some(pending);
+                    snapshot = pending;
                 } else {
                     g.capture_in_flight = false;
-                    guard.armed = false;
                     drop(g);
+                    let _ = DropGuard::dismiss(guard);
                     ctrl.idle_notify.notify_waiters();
-                    next = None;
+                    return;
                 }
             }
         });

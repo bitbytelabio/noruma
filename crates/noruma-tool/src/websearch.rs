@@ -566,10 +566,7 @@ pub fn web_search_tool(cfg: &WebSearchConfig) -> Result<Tool> {
 }
 
 /// Builds the `web_search` tool with an optional custom [`Transport`] test seam.
-pub fn web_search_tool_with(
-    cfg: &WebSearchConfig,
-    transport: Option<&Transport>,
-) -> Result<Tool> {
+pub fn web_search_tool_with(cfg: &WebSearchConfig, transport: Option<&Transport>) -> Result<Tool> {
     let prov = new_search_provider(cfg, transport).map_err(ToolError::Search)?;
     Ok(build(Spec {
         name: "web_search".into(),

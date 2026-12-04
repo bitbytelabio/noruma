@@ -2,18 +2,23 @@
 //! subscriptions, tool naming (`mcp__<server>__<tool>`), and in-process tool servers.
 
 use std::collections::BTreeMap;
+use std::mem::DropGuard;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use noruma_llm::context::{BoxFuture, Ctx, Error, HttpStatusError, errorf, find_in_chain};
+use noruma_llm::context::{BoxFuture, Ctx};
+use noruma_permission::Decision;
 use noruma_tool::helpers::capture;
 use noruma_tool::schema::{self, Schema};
-use noruma_tool::tool::{self, BoolFn, Spec, Tool, ToolContext};
+use noruma_tool::sys::Sys;
+use noruma_tool::tool::{self, BoolFn, Spec, Tool, ToolContext, ToolResult};
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::cache::ResponseCache;
+use crate::error::{McpError, Result};
+use crate::http::{HttpConfig, connect_http};
 use crate::protocol::{
     CacheScope, CallOutcome, CallToolResult, ClientCapabilities, CompleteResult,
     CompletionArgument, CompletionContext, CompletionRef, CreateTaskResult, DiscoverResult,
@@ -27,6 +32,7 @@ use crate::protocol::{
     decode_outcome, error_code, extension, is_stateless_v2_version, meta_key,
     project_header_params, select_protocol_version,
 };
+use crate::stdio::{StdioConfig, connect_stdio, connect_stdio_with};
 use crate::transport::{CallMeta, SubscriptionHandle, Transport, lock};
 
 pub use crate::protocol::RpcError;
@@ -39,32 +45,26 @@ pub fn tool_name(server: &str, name: &str) -> String {
 // ---------------------------------------------------------------- In-process tool servers
 
 /// Async handler for a simple text in-process MCP tool.
-pub type Handler = Arc<
-    dyn for<'a> Fn(&'a Ctx, &'a RawValue) -> BoxFuture<'a, Result<String, Error>> + Send + Sync,
->;
+pub type Handler =
+    Arc<dyn for<'a> Fn(&'a Ctx, &'a RawValue) -> BoxFuture<'a, Result<String>> + Send + Sync>;
 
 /// Wraps a closure as a [`Handler`].
 pub fn handler<F>(f: F) -> Handler
 where
-    F: for<'a> Fn(&'a Ctx, &'a RawValue) -> BoxFuture<'a, Result<String, Error>>
-        + Send
-        + Sync
-        + 'static,
+    F: for<'a> Fn(&'a Ctx, &'a RawValue) -> BoxFuture<'a, Result<String>> + Send + Sync + 'static,
 {
     Arc::new(f)
 }
 
 /// Async handler for an MCP 2.0 in-process tool returning a rich [`CallToolResult`].
 pub type RichHandler = Arc<
-    dyn for<'a> Fn(&'a Ctx, &'a RawValue) -> BoxFuture<'a, Result<CallToolResult, Error>>
-        + Send
-        + Sync,
+    dyn for<'a> Fn(&'a Ctx, &'a RawValue) -> BoxFuture<'a, Result<CallToolResult>> + Send + Sync,
 >;
 
 /// Wraps a closure as a [`RichHandler`].
 pub fn rich_handler<F>(f: F) -> RichHandler
 where
-    F: for<'a> Fn(&'a Ctx, &'a RawValue) -> BoxFuture<'a, Result<CallToolResult, Error>>
+    F: for<'a> Fn(&'a Ctx, &'a RawValue) -> BoxFuture<'a, Result<CallToolResult>>
         + Send
         + Sync
         + 'static,
@@ -96,13 +96,13 @@ pub fn in_process_server(server: &str, tools: &[InProcessTool]) -> Vec<Tool> {
                 schema: it.schema.clone(),
                 read_only: None,
                 concurrent: None,
-                permissions: Some(Arc::new(move |_, _, _| permission::ask_user(&ask))),
+                permissions: Some(Arc::new(move |_, _, _| Decision::ask(ask.as_str()))),
                 run: tool::run_fn(move |ctx, input, tc| {
                     let h = Arc::clone(&h);
                     Box::pin(async move {
                         Ok(match h(ctx, input).await {
-                            Err(e) => tool::errorf(format!("Error: {e}")),
-                            Ok(text) => tool::text(capture(tc, &text)),
+                            Err(e) => ToolResult::error(format!("Error: {e}")),
+                            Ok(text) => ToolResult::text(capture(tc, &text)),
                         })
                     })
                 }),
@@ -217,12 +217,12 @@ impl InProcessServer {
                     schema: spec.input_schema,
                     read_only,
                     concurrent,
-                    permissions: Some(Arc::new(move |_, _, _| permission::ask_user(&ask))),
+                    permissions: Some(Arc::new(move |_, _, _| Decision::ask(ask.as_str()))),
                     run: tool::run_fn(move |ctx, input, tc| {
                         let h = Arc::clone(&h);
                         Box::pin(async move {
                             Ok(match h(ctx, input).await {
-                                Err(e) => tool::errorf(format!("Error: {e}")),
+                                Err(e) => ToolResult::error(format!("Error: {e}")),
                                 Ok(res) => res.into_tool_result(tc),
                             })
                         })
@@ -246,18 +246,16 @@ fn annotation_predicates(
     };
     let ro = ann.read_only_hint.unwrap_or(false);
     let conc = ro && ann.idempotent_hint.unwrap_or(false);
-    let read_only: Option<BoolFn> = ro.then(|| Arc::new(|_: &RawValue| true) as BoolFn);
-    let concurrent: Option<BoolFn> = conc.then(|| Arc::new(|_: &RawValue| true) as BoolFn);
+    let read_only = if ro { tool::always() } else { None };
+    let concurrent = if conc { tool::always() } else { None };
     (read_only, concurrent)
 }
-
-use noruma_permission::pipeline as permission;
 
 // ---------------------------------------------------------------- Host hooks & client config
 
 /// Transport close hook behind [`Client`].
 pub trait Closer: Send + Sync {
-    fn close(&self) -> Result<(), Error>;
+    fn close(&self) -> Result<()>;
 }
 
 /// Host handler fulfilling server-initiated Multi Round-Trip Requests (MRTR) and task
@@ -273,7 +271,7 @@ pub trait InputHandler: Send + Sync {
         &'a self,
         ctx: &'a Ctx,
         req: ElicitRequest,
-    ) -> BoxFuture<'a, Result<ElicitResult, Error>>;
+    ) -> BoxFuture<'a, Result<ElicitResult>>;
 
     /// Dispatches any [`InputRequest`]; defaults to routing `elicitation/create` to
     /// [`Self::elicit`] and rejecting unsupported methods.
@@ -281,11 +279,11 @@ pub trait InputHandler: Send + Sync {
         &'a self,
         ctx: &'a Ctx,
         req: InputRequest,
-    ) -> BoxFuture<'a, Result<InputResponse, Error>> {
+    ) -> BoxFuture<'a, Result<InputResponse>> {
         Box::pin(async move {
             match req {
                 InputRequest::Elicit(e) => self.elicit(ctx, e).await.map(InputResponse::Elicit),
-                InputRequest::Raw { method, .. } => Err(errorf(format!(
+                InputRequest::Raw { method, .. } => Err(McpError::Protocol(format!(
                     "mcp: unsupported server input request method {method:?}"
                 ))),
             }
@@ -300,7 +298,7 @@ struct ClosureElicitHandler<F> {
 
 impl<F> InputHandler for ClosureElicitHandler<F>
 where
-    F: for<'a> Fn(&'a Ctx, ElicitRequest) -> BoxFuture<'a, Result<ElicitResult, Error>>
+    F: for<'a> Fn(&'a Ctx, ElicitRequest) -> BoxFuture<'a, Result<ElicitResult>>
         + Send
         + Sync
         + 'static,
@@ -313,7 +311,7 @@ where
         &'a self,
         ctx: &'a Ctx,
         req: ElicitRequest,
-    ) -> BoxFuture<'a, Result<ElicitResult, Error>> {
+    ) -> BoxFuture<'a, Result<ElicitResult>> {
         (self.f)(ctx, req)
     }
 }
@@ -321,7 +319,7 @@ where
 /// Wraps a closure as an [`InputHandler`] advertising `capabilities`.
 pub fn elicit_handler<F>(capabilities: ElicitationCapabilities, f: F) -> Arc<dyn InputHandler>
 where
-    F: for<'a> Fn(&'a Ctx, ElicitRequest) -> BoxFuture<'a, Result<ElicitResult, Error>>
+    F: for<'a> Fn(&'a Ctx, ElicitRequest) -> BoxFuture<'a, Result<ElicitResult>>
         + Send
         + Sync
         + 'static,
@@ -420,7 +418,7 @@ impl ClientConfig {
 pub struct Subscription {
     id: RequestId,
     acknowledged: SubscriptionFilter,
-    rx: tokio::sync::mpsc::Receiver<Result<SubscriptionEvent, Error>>,
+    rx: tokio::sync::mpsc::Receiver<Result<SubscriptionEvent>>,
     cancel: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -446,12 +444,12 @@ impl Subscription {
     }
 
     /// Receives the next notification event, or `None` when the server closes the stream
-    /// gracefully. Returns `Some(Err(ctx.err_boxed()))` if `ctx` cancels while waiting.
-    pub async fn recv(&mut self, ctx: &Ctx) -> Option<Result<SubscriptionEvent, Error>> {
+    /// gracefully. Returns `Some(Err(McpError::Ctx(_)))` if `ctx` cancels while waiting.
+    pub async fn recv(&mut self, ctx: &Ctx) -> Option<Result<SubscriptionEvent>> {
         tokio::select! {
             biased;
             item = self.rx.recv() => item,
-            () = ctx.done() => Some(Err(ctx.err_boxed())),
+            () = ctx.done() => Some(Err(McpError::from_ctx(ctx))),
         }
     }
 
@@ -496,6 +494,23 @@ pub struct Client {
 }
 
 impl Client {
+    /// Connects to a remote MCP server over stateless Streamable HTTP and completes protocol
+    /// negotiation.
+    pub async fn connect_http(ctx: &Ctx, cfg: HttpConfig) -> Result<Self> {
+        connect_http(ctx, cfg).await
+    }
+
+    /// Spawns a local MCP stdio server subprocess using [`StdioConfig`] and completes protocol
+    /// negotiation.
+    pub async fn connect_stdio(ctx: &Ctx, cfg: StdioConfig) -> Result<Self> {
+        connect_stdio(ctx, cfg).await
+    }
+
+    /// [`Client::connect_stdio`] reading environment and `PATH` from `sys`.
+    pub async fn connect_stdio_with(sys: &dyn Sys, ctx: &Ctx, cfg: StdioConfig) -> Result<Self> {
+        connect_stdio_with(sys, ctx, cfg).await
+    }
+
     pub(crate) fn from_parts(
         server: String,
         transport: Arc<dyn Transport>,
@@ -524,7 +539,7 @@ impl Client {
         }
     }
 
-    pub(crate) async fn handshake(&self, ctx: &Ctx) -> Result<(), Error> {
+    pub(crate) async fn handshake(&self, ctx: &Ctx) -> Result<()> {
         self.inner.handshake(ctx).await
     }
 
@@ -550,7 +565,7 @@ impl Client {
 
     /// Queries server capabilities and identity via `server/discover` (serving from the `ttlMs`
     /// cache when fresh).
-    pub async fn discover(&self, ctx: &Ctx) -> Result<DiscoverResult, Error> {
+    pub async fn discover(&self, ctx: &Ctx) -> Result<DiscoverResult> {
         if let Some(cached) = self.inner.cache.get_discover() {
             return Ok(cached);
         }
@@ -558,7 +573,7 @@ impl Client {
     }
 
     /// Calls `server/discover` bypassing any cached entry and refreshing cached server metadata.
-    pub async fn discover_fresh(&self, ctx: &Ctx) -> Result<DiscoverResult, Error> {
+    pub async fn discover_fresh(&self, ctx: &Ctx) -> Result<DiscoverResult> {
         let params = self.inner.with_meta(json!({}));
         let raw = self
             .inner
@@ -578,7 +593,7 @@ impl Client {
         &self,
         ctx: &Ctx,
         cursor: Option<&str>,
-    ) -> Result<ListToolsResult, Error> {
+    ) -> Result<ListToolsResult> {
         let mut params = Map::new();
         if let Some(c) = cursor {
             params.insert("cursor".into(), Value::String(c.to_owned()));
@@ -595,7 +610,7 @@ impl Client {
     }
 
     /// Lists all remote tools across all pages (serving from the `ttlMs` cache when fresh).
-    pub async fn list_tools(&self, ctx: &Ctx) -> Result<Vec<ToolDef>, Error> {
+    pub async fn list_tools(&self, ctx: &Ctx) -> Result<Vec<ToolDef>> {
         if let Some(cached) = self.inner.cache.get_tools() {
             return Ok(cached);
         }
@@ -622,7 +637,7 @@ impl Client {
     }
 
     /// Discovers remote tools (auto-paginated & cached per `ttlMs`) and wraps each as a [`Tool`].
-    pub async fn tools(&self, ctx: &Ctx) -> Result<Vec<Tool>, Error> {
+    pub async fn tools(&self, ctx: &Ctx) -> Result<Vec<Tool>> {
         let defs = self.list_tools(ctx).await?;
         Ok(defs.into_iter().map(|rt| self.inner.wrap(rt)).collect())
     }
@@ -633,7 +648,7 @@ impl Client {
         ctx: &Ctx,
         name: &str,
         arguments: Value,
-    ) -> Result<ToolCallOutcome, Error> {
+    ) -> Result<ToolCallOutcome> {
         let meta = self.inner.tool_call_meta(name, &arguments, None)?;
         let params = self.inner.with_meta(json!({
             "name": name,
@@ -654,7 +669,7 @@ impl Client {
         ctx: &Ctx,
         name: &str,
         arguments: Value,
-    ) -> Result<CallToolResult, Error> {
+    ) -> Result<CallToolResult> {
         self.inner
             .call_tool_with_context(ctx, name, arguments, None)
             .await
@@ -665,7 +680,7 @@ impl Client {
         &self,
         ctx: &Ctx,
         cursor: Option<&str>,
-    ) -> Result<ListResourcesResult, Error> {
+    ) -> Result<ListResourcesResult> {
         let mut params = Map::new();
         if let Some(c) = cursor {
             params.insert("cursor".into(), Value::String(c.to_owned()));
@@ -680,7 +695,7 @@ impl Client {
     }
 
     /// Lists all server resources across all pages (cached per `ttlMs`).
-    pub async fn list_resources(&self, ctx: &Ctx) -> Result<Vec<Resource>, Error> {
+    pub async fn list_resources(&self, ctx: &Ctx) -> Result<Vec<Resource>> {
         if let Some(cached) = self.inner.cache.get_resources() {
             return Ok(cached);
         }
@@ -711,7 +726,7 @@ impl Client {
         &self,
         ctx: &Ctx,
         cursor: Option<&str>,
-    ) -> Result<ListResourceTemplatesResult, Error> {
+    ) -> Result<ListResourceTemplatesResult> {
         let mut params = Map::new();
         if let Some(c) = cursor {
             params.insert("cursor".into(), Value::String(c.to_owned()));
@@ -726,7 +741,7 @@ impl Client {
     }
 
     /// Lists all resource URI templates across all pages (cached per `ttlMs`).
-    pub async fn list_resource_templates(&self, ctx: &Ctx) -> Result<Vec<ResourceTemplate>, Error> {
+    pub async fn list_resource_templates(&self, ctx: &Ctx) -> Result<Vec<ResourceTemplate>> {
         if let Some(cached) = self.inner.cache.get_resource_templates() {
             return Ok(cached);
         }
@@ -755,11 +770,7 @@ impl Client {
     }
 
     /// Sends one raw `resources/read` round-trip without automatically resolving MRTR or tasks.
-    pub async fn read_resource_raw(
-        &self,
-        ctx: &Ctx,
-        uri: &str,
-    ) -> Result<ReadResourceOutcome, Error> {
+    pub async fn read_resource_raw(&self, ctx: &Ctx, uri: &str) -> Result<ReadResourceOutcome> {
         let params = self.inner.with_meta(json!({ "uri": uri }));
         let meta = CallMeta {
             mcp_name: Some(uri.to_owned()),
@@ -774,7 +785,7 @@ impl Client {
     }
 
     /// Reads a resource by `uri` (cached per `ttlMs`, transparently resolving MRTR and tasks).
-    pub async fn read_resource(&self, ctx: &Ctx, uri: &str) -> Result<ReadResourceResult, Error> {
+    pub async fn read_resource(&self, ctx: &Ctx, uri: &str) -> Result<ReadResourceResult> {
         if let Some(cached) = self.inner.cache.get_resource_read(uri) {
             return Ok(cached);
         }
@@ -797,7 +808,7 @@ impl Client {
         &self,
         ctx: &Ctx,
         cursor: Option<&str>,
-    ) -> Result<ListPromptsResult, Error> {
+    ) -> Result<ListPromptsResult> {
         let mut params = Map::new();
         if let Some(c) = cursor {
             params.insert("cursor".into(), Value::String(c.to_owned()));
@@ -812,7 +823,7 @@ impl Client {
     }
 
     /// Lists all server prompts across all pages (cached per `ttlMs`).
-    pub async fn list_prompts(&self, ctx: &Ctx) -> Result<Vec<Prompt>, Error> {
+    pub async fn list_prompts(&self, ctx: &Ctx) -> Result<Vec<Prompt>> {
         if let Some(cached) = self.inner.cache.get_prompts() {
             return Ok(cached);
         }
@@ -844,14 +855,11 @@ impl Client {
         ctx: &Ctx,
         name: &str,
         arguments: BTreeMap<String, String>,
-    ) -> Result<GetPromptOutcome, Error> {
+    ) -> Result<GetPromptOutcome> {
         let mut base = Map::new();
         base.insert("name".into(), Value::String(name.to_owned()));
         if !arguments.is_empty() {
-            base.insert(
-                "arguments".into(),
-                serde_json::to_value(arguments).map_err(|e| errorf(e.to_string()))?,
-            );
+            base.insert("arguments".into(), serde_json::to_value(arguments)?);
         }
         let params = self.inner.with_meta(Value::Object(base));
         let meta = CallMeta {
@@ -872,14 +880,11 @@ impl Client {
         ctx: &Ctx,
         name: &str,
         arguments: BTreeMap<String, String>,
-    ) -> Result<GetPromptResult, Error> {
+    ) -> Result<GetPromptResult> {
         let mut base = Map::new();
         base.insert("name".into(), Value::String(name.to_owned()));
         if !arguments.is_empty() {
-            base.insert(
-                "arguments".into(),
-                serde_json::to_value(arguments).map_err(|e| errorf(e.to_string()))?,
-            );
+            base.insert("arguments".into(), serde_json::to_value(arguments)?);
         }
         let meta = CallMeta {
             mcp_name: Some(name.to_owned()),
@@ -898,21 +903,12 @@ impl Client {
         reference: CompletionRef,
         argument: CompletionArgument,
         context: Option<CompletionContext>,
-    ) -> Result<CompleteResult, Error> {
+    ) -> Result<CompleteResult> {
         let mut base = Map::new();
-        base.insert(
-            "ref".into(),
-            serde_json::to_value(reference).map_err(|e| errorf(e.to_string()))?,
-        );
-        base.insert(
-            "argument".into(),
-            serde_json::to_value(argument).map_err(|e| errorf(e.to_string()))?,
-        );
+        base.insert("ref".into(), serde_json::to_value(reference)?);
+        base.insert("argument".into(), serde_json::to_value(argument)?);
         if let Some(c) = context {
-            base.insert(
-                "context".into(),
-                serde_json::to_value(c).map_err(|e| errorf(e.to_string()))?,
-            );
+            base.insert("context".into(), serde_json::to_value(c)?);
         }
         let params = self.inner.with_meta(Value::Object(base));
         let raw = self
@@ -924,7 +920,7 @@ impl Client {
     }
 
     /// Polls status (and terminal result/error) of an asynchronous task (`tasks/get`).
-    pub async fn get_task(&self, ctx: &Ctx, task_id: &str) -> Result<GetTaskResult, Error> {
+    pub async fn get_task(&self, ctx: &Ctx, task_id: &str) -> Result<GetTaskResult> {
         self.inner.get_task(ctx, task_id).await
     }
 
@@ -934,30 +930,21 @@ impl Client {
         ctx: &Ctx,
         task_id: &str,
         input_responses: BTreeMap<String, InputResponse>,
-    ) -> Result<(), Error> {
+    ) -> Result<()> {
         self.inner.update_task(ctx, task_id, input_responses).await
     }
 
     /// Requests cooperative cancellation of a background task (`tasks/cancel`).
-    pub async fn cancel_task(
-        &self,
-        ctx: &Ctx,
-        task_id: &str,
-        reason: Option<&str>,
-    ) -> Result<(), Error> {
+    pub async fn cancel_task(&self, ctx: &Ctx, task_id: &str, reason: Option<&str>) -> Result<()> {
         self.inner.cancel_task(ctx, task_id, reason).await
     }
 
     /// Opens a unified MCP 2.0 `subscriptions/listen` notification stream and waits for
     /// `notifications/subscriptions/acknowledged`.
-    pub async fn subscribe(
-        &self,
-        ctx: &Ctx,
-        filter: SubscriptionFilter,
-    ) -> Result<Subscription, Error> {
+    pub async fn subscribe(&self, ctx: &Ctx, filter: SubscriptionFilter) -> Result<Subscription> {
         if !self.protocol().is_stateless_v2() {
-            return Err(errorf(
-                "mcp: subscriptions/listen requires MCP 2.0 (2026-07-28)",
+            return Err(McpError::Protocol(
+                "mcp: subscriptions/listen requires MCP 2.0 (2026-07-28)".into(),
             ));
         }
         let params = self.inner.with_meta(json!({
@@ -973,13 +960,13 @@ impl Client {
     }
 
     /// Shuts down the client's transport.
-    pub fn close(&self) -> Result<(), Error> {
+    pub fn close(&self) -> Result<()> {
         self.inner.transport.close()
     }
 }
 
 impl ClientInner {
-    async fn handshake(&self, ctx: &Ctx) -> Result<(), Error> {
+    async fn handshake(&self, ctx: &Ctx) -> Result<()> {
         match &self.cfg.protocol_mode {
             ProtocolMode::Legacy(ver) => {
                 let version = if ver.is_empty() {
@@ -1001,7 +988,7 @@ impl ClientInner {
                     &res.supported_versions,
                 )
                 .ok_or_else(|| {
-                    errorf(format!(
+                    McpError::Protocol(format!(
                         "mcp: server does not support MCP 2.0 ({PROTOCOL_VERSION_2_0}); supported: {:?}",
                         res.supported_versions
                     ))
@@ -1013,7 +1000,7 @@ impl ClientInner {
         }
     }
 
-    async fn handshake_auto(&self, ctx: &Ctx) -> Result<(), Error> {
+    async fn handshake_auto(&self, ctx: &Ctx) -> Result<()> {
         let params = self.with_v2_meta(json!({}), PROTOCOL_VERSION_2_0);
         match self
             .transport
@@ -1038,13 +1025,13 @@ impl ClientInner {
                         .initialize_legacy(ctx, PROTOCOL_VERSION_2025_11_25)
                         .await;
                 }
-                Err(errorf(format!(
+                Err(McpError::Protocol(format!(
                     "mcp: no compatible protocol version in server supportedVersions {:?}",
                     res.supported_versions
                 )))
             }
             Err(err) => {
-                if let Some(rpc) = find_in_chain::<RpcError>(err.as_ref()) {
+                if let Some(rpc) = err.as_rpc_error() {
                     if rpc.is_unsupported_protocol_version() {
                         if let Some(info) = rpc.unsupported_version_info()
                             && let Some(legacy_ver) =
@@ -1062,7 +1049,7 @@ impl ClientInner {
                             .await;
                     }
                 }
-                if let Some(http_err) = find_in_chain::<HttpStatusError>(err.as_ref())
+                if let Some(http_err) = err.as_http_status()
                     && matches!(http_err.status, 400 | 404)
                 {
                     return self
@@ -1097,7 +1084,7 @@ impl ClientInner {
         st.server_instructions = res.instructions.clone();
     }
 
-    async fn initialize_legacy(&self, ctx: &Ctx, version: &str) -> Result<(), Error> {
+    async fn initialize_legacy(&self, ctx: &Ctx, version: &str) -> Result<()> {
         let initial = NegotiatedProtocol::Legacy1x(version.to_owned());
         self.transport.set_negotiated(initial.clone(), None);
         lock(&self.state).protocol = initial;
@@ -1170,7 +1157,7 @@ impl ClientInner {
         name: &str,
         arguments: &Value,
         tc: Option<&ToolContext>,
-    ) -> Result<CallMeta, Error> {
+    ) -> Result<CallMeta> {
         let header_params = match self.cache.tool_header_params(name) {
             Some(mappings) => project_header_params(&mappings, arguments)?,
             None => Vec::new(),
@@ -1198,7 +1185,7 @@ impl ClientInner {
         name: &str,
         arguments: Value,
         tc: Option<&ToolContext>,
-    ) -> Result<CallToolResult, Error> {
+    ) -> Result<CallToolResult> {
         let meta = self.tool_call_meta(name, &arguments, tc)?;
         self.execute_with_mrtr_and_tasks(
             ctx,
@@ -1220,7 +1207,7 @@ impl ClientInner {
         base_params: Value,
         meta: CallMeta,
         tc: Option<&ToolContext>,
-    ) -> Result<T, Error> {
+    ) -> Result<T> {
         let mut pending_responses: Option<BTreeMap<String, InputResponse>> = None;
         let mut pending_state: Option<String> = None;
 
@@ -1228,10 +1215,7 @@ impl ClientInner {
             let mut req_params = base_params.clone();
             if let Some(obj) = req_params.as_object_mut() {
                 if let Some(resps) = pending_responses.take() {
-                    obj.insert(
-                        "inputResponses".into(),
-                        serde_json::to_value(resps).map_err(|e| errorf(e.to_string()))?,
-                    );
+                    obj.insert("inputResponses".into(), serde_json::to_value(resps)?);
                 }
                 if let Some(state) = pending_state.take() {
                     // Echo requestState verbatim without inspecting or modifying it.
@@ -1247,7 +1231,7 @@ impl ClientInner {
                 CallOutcome::Complete(res) => return Ok(res),
                 CallOutcome::InputRequired(ir) => {
                     if round >= self.cfg.max_round_trips {
-                        return Err(errorf(format!(
+                        return Err(McpError::Protocol(format!(
                             "mcp: exceeded max MRTR round trips ({})",
                             self.cfg.max_round_trips
                         )));
@@ -1261,17 +1245,18 @@ impl ClientInner {
                 }
             }
         }
-        Err(errorf("mcp: MRTR loop exhausted"))
+        Err(McpError::Protocol("mcp: MRTR loop exhausted".into()))
     }
 
     async fn fulfill_inputs(
         &self,
         ctx: &Ctx,
         requests: BTreeMap<String, InputRequest>,
-    ) -> Result<BTreeMap<String, InputResponse>, Error> {
+    ) -> Result<BTreeMap<String, InputResponse>> {
         let Some(handler) = &self.cfg.input_handler else {
-            return Err(errorf(
-                "mcp: server requested input (input_required) but no InputHandler is configured",
+            return Err(McpError::Protocol(
+                "mcp: server requested input (input_required) but no InputHandler is configured"
+                    .into(),
             ));
         };
         let mut out = BTreeMap::new();
@@ -1282,7 +1267,7 @@ impl ClientInner {
         Ok(out)
     }
 
-    async fn get_task(&self, ctx: &Ctx, task_id: &str) -> Result<GetTaskResult, Error> {
+    async fn get_task(&self, ctx: &Ctx, task_id: &str) -> Result<GetTaskResult> {
         let params = self.with_meta(json!({ "taskId": task_id }));
         let raw = self
             .transport
@@ -1296,7 +1281,7 @@ impl ClientInner {
         ctx: &Ctx,
         task_id: &str,
         input_responses: BTreeMap<String, InputResponse>,
-    ) -> Result<(), Error> {
+    ) -> Result<()> {
         let params = self.with_meta(json!({
             "taskId": task_id,
             "inputResponses": input_responses,
@@ -1307,12 +1292,7 @@ impl ClientInner {
         Ok(())
     }
 
-    async fn cancel_task(
-        &self,
-        ctx: &Ctx,
-        task_id: &str,
-        reason: Option<&str>,
-    ) -> Result<(), Error> {
+    async fn cancel_task(&self, ctx: &Ctx, task_id: &str, reason: Option<&str>) -> Result<()> {
         let mut obj = Map::new();
         obj.insert("taskId".into(), Value::String(task_id.to_owned()));
         if let Some(r) = reason {
@@ -1330,17 +1310,7 @@ impl ClientInner {
         ctx: &Ctx,
         initial: CreateTaskResult,
         tc: Option<&ToolContext>,
-    ) -> Result<T, Error> {
-        struct TaskWatchGuard<'a> {
-            transport: &'a dyn Transport,
-            task_id: String,
-        }
-        impl Drop for TaskWatchGuard<'_> {
-            fn drop(&mut self) {
-                self.transport.unwatch_task(&self.task_id);
-            }
-        }
-
+    ) -> Result<T> {
         let task_id = initial.task_id;
         let mut last_msg = initial.status_message.clone();
         if let Some(msg) = &last_msg
@@ -1350,10 +1320,9 @@ impl ClientInner {
         }
 
         let mut watch_rx = self.transport.watch_task(&task_id);
-        let _guard = TaskWatchGuard {
-            transport: self.transport.as_ref(),
-            task_id: task_id.clone(),
-        };
+        let _guard = DropGuard::new(task_id.clone(), |id| {
+            self.transport.unwatch_task(&id);
+        });
 
         let mut poll_interval = self.clamp_poll_interval(initial.poll_interval_ms);
         let mut immediate_poll = false;
@@ -1389,7 +1358,7 @@ impl ClientInner {
                         let (cancel_ctx, _c) =
                             Ctx::background().with_timeout(Duration::from_secs(2));
                         let _ = self.cancel_task(&cancel_ctx, &task_id, Some(&reason)).await;
-                        return Err(ctx.err_boxed());
+                        return Err(McpError::from_ctx(ctx));
                     }
                     Wake::Push(pushed) => *pushed,
                     Wake::Poll => self.get_task(ctx, &task_id).await?,
@@ -1419,14 +1388,16 @@ impl ClientInner {
                     return decode_or_default::<T>(state.result.as_deref());
                 }
                 TaskStatus::Failed => {
-                    return Err(Box::new(state.error.unwrap_or_else(|| RpcError {
+                    return Err(McpError::Rpc(state.error.unwrap_or_else(|| RpcError {
                         code: error_code::INTERNAL_ERROR,
                         message: format!("task {task_id} failed"),
                         data: None,
                     })));
                 }
                 TaskStatus::Cancelled => {
-                    return Err(errorf(format!("mcp: task {task_id} was cancelled")));
+                    return Err(McpError::Protocol(format!(
+                        "mcp: task {task_id} was cancelled"
+                    )));
                 }
             }
         }
@@ -1460,7 +1431,7 @@ impl ClientInner {
             schema: Some(schema),
             read_only,
             concurrent,
-            permissions: Some(Arc::new(move |_, _, _| permission::ask_user(&ask))),
+            permissions: Some(Arc::new(move |_, _, _| Decision::ask(ask.as_str()))),
             run: tool::run_fn(move |ctx, input, tc| {
                 let inner = Arc::clone(&inner);
                 let name = name.clone();
@@ -1469,7 +1440,7 @@ impl ClientInner {
                     Ok(
                         match inner.call_tool_with_context(ctx, &name, args, tc).await {
                             Ok(res) => res.into_tool_result(tc),
-                            Err(e) => tool::errorf(format!("Error: {e}")),
+                            Err(e) => ToolResult::error(format!("Error: {e}")),
                         },
                     )
                 })
@@ -1481,6 +1452,9 @@ impl ClientInner {
 
 #[cfg(test)]
 mod tests {
+    use noruma_llm::ContentBlock as LlmContentBlock;
+    use noruma_permission::Context as PermissionContext;
+
     use super::*;
     use crate::protocol::ContentBlock;
 
@@ -1496,7 +1470,7 @@ mod tests {
             name: "fail".into(),
             description: String::new(),
             schema: None,
-            handler: handler(|_, _| Box::pin(async { Err(errorf("boom")) })),
+            handler: handler(|_, _| Box::pin(async { Err(McpError::message("boom")) })),
         };
         let tools = in_process_server("calc", &[add, fail]);
         assert_eq!(tools[0].name(), "mcp__calc__add");
@@ -1507,7 +1481,7 @@ mod tests {
         let res = tools[1].call(&ctx, &input, None).await.expect("call");
         assert!(res.is_error);
         assert_eq!(res.flatten(), "Error: boom");
-        let pc = permission::Context::default();
+        let pc = PermissionContext::default();
         assert_eq!(
             tools[1].check_permissions(&ctx, &input, &pc).message,
             "call MCP tool mcp__calc__fail?"
@@ -1549,7 +1523,7 @@ mod tests {
             .await
             .expect("call");
         assert_eq!(res.content.len(), 1);
-        assert_eq!(res.content[0].r#type, noruma_llm::types::BLOCK_IMAGE);
+        assert!(matches!(&res.content[0], LlmContentBlock::Image { .. }));
     }
 
     #[test]

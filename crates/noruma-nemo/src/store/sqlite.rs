@@ -1,7 +1,7 @@
 //! SQLite SQLx storage backend for `noruma-nemo` (WAL, `0700`/`0600` permissions, FTS5 full-text
 //! indexes, transactional cascade deletes, and `PRAGMA integrity_check` diagnostics).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -9,12 +9,14 @@ use std::path::Path;
 use std::str::FromStr as _;
 use std::time::Duration;
 
+use rustc_hash::FxHashSet;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteRow,
     SqliteSynchronous,
 };
 use sqlx::{AssertSqlSafe, Row as _};
 
+use crate::error::{Result, ResultExt as _};
 use crate::lexical::build_sqlite_fts_query;
 use crate::types::{
     AnnotationRow, BankStats, ConsolidatedFactRow, DiagnoseCheck, DiagnoseReport, EmbeddingRow,
@@ -259,16 +261,15 @@ impl SqliteNemoStore {
         max_connections: u32,
         acquire_timeout: Duration,
         auto_migrate: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self> {
         let mut opts = if let Some(raw_url) = url {
             SqliteConnectOptions::from_str(raw_url)
-                .map_err(|e| format!("parse sqlite url {raw_url:?}: {e}"))?
+                .with_ctx(format!("parse sqlite url {raw_url:?}"))?
         } else if let Some(p) = path {
             prepare_sqlite_file(p)?;
             SqliteConnectOptions::new().filename(p)
         } else {
-            SqliteConnectOptions::from_str("sqlite::memory:")
-                .map_err(|e| format!("sqlite memory options: {e}"))?
+            SqliteConnectOptions::from_str("sqlite::memory:").with_ctx("sqlite memory options")?
         };
 
         let is_memory =
@@ -286,7 +287,7 @@ impl SqliteNemoStore {
             .acquire_timeout(acquire_timeout)
             .connect_with(opts)
             .await
-            .map_err(|e| format!("open nemo sqlite: {e}"))?;
+            .with_ctx("open nemo sqlite")?;
 
         #[cfg(unix)]
         if let Some(p) = path {
@@ -296,7 +297,7 @@ impl SqliteNemoStore {
         Self::from_pool(pool, auto_migrate).await
     }
 
-    pub(crate) async fn from_pool(pool: SqlitePool, auto_migrate: bool) -> Result<Self, String> {
+    pub(crate) async fn from_pool(pool: SqlitePool, auto_migrate: bool) -> Result<Self> {
         let store = Self { pool };
         if auto_migrate {
             store.init_schema().await?;
@@ -304,25 +305,25 @@ impl SqliteNemoStore {
         Ok(store)
     }
 
-    async fn init_schema(&self) -> Result<(), String> {
+    async fn init_schema(&self) -> Result<()> {
         let mut conn = self
             .pool
             .acquire()
             .await
-            .map_err(|e| format!("acquire sqlite conn for nemo schema: {e}"))?;
+            .with_ctx("acquire sqlite conn for nemo schema")?;
         sqlx::raw_sql(SQLITE_SCHEMA_SQL)
             .execute(&mut *conn)
             .await
-            .map_err(|e| format!("init nemo sqlite schema: {e}"))?;
+            .with_ctx("init nemo sqlite schema")?;
         Ok(())
     }
 
-    pub(crate) async fn insert_working(&self, row: &WorkingMemoryRow) -> Result<(), String> {
+    pub(crate) async fn insert_working(&self, row: &WorkingMemoryRow) -> Result<()> {
         let mut tx = self
             .pool
             .begin()
             .await
-            .map_err(|e| format!("begin tx insert_working: {e}"))?;
+            .with_ctx("begin tx insert_working")?;
         let meta = serde_json::to_string(&row.metadata).unwrap_or_else(|_| "{}".to_owned());
         sqlx::query(
             "INSERT OR REPLACE INTO nemo_working_memory
@@ -346,32 +347,30 @@ impl SqliteNemoStore {
         .bind(&row.superseded_by)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("insert working memory: {e}"))?;
+        .with_ctx("insert working memory")?;
 
         sqlx::query("DELETE FROM nemo_working_fts WHERE bank = ?1 AND memory_id = ?2")
             .bind(&row.bank)
             .bind(&row.id)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("delete working fts: {e}"))?;
+            .with_ctx("delete working fts")?;
         sqlx::query("INSERT INTO nemo_working_fts (bank, memory_id, content) VALUES (?1, ?2, ?3)")
             .bind(&row.bank)
             .bind(&row.id)
             .bind(&row.content)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("insert working fts: {e}"))?;
+            .with_ctx("insert working fts")?;
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("commit insert_working: {e}"))
+        tx.commit().await.with_ctx("commit insert_working")
     }
 
     pub(crate) async fn get_working(
         &self,
         bank: &str,
         id: &str,
-    ) -> Result<Option<WorkingMemoryRow>, String> {
+    ) -> Result<Option<WorkingMemoryRow>> {
         let row = sqlx::query(
             "SELECT id, bank, content, source, channel, memory_type, importance, veracity,
                     metadata_json, created_at, updated_at, consolidated_at, valid_until, superseded_by
@@ -381,8 +380,8 @@ impl SqliteNemoStore {
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("get working memory: {e}"))?;
-        row.as_ref().map(map_working_row).transpose()
+        .with_ctx("get working memory")?;
+        Ok(row.as_ref().map(map_working_row))
     }
 
     pub(crate) async fn list_working(
@@ -390,7 +389,7 @@ impl SqliteNemoStore {
         bank: &str,
         include_invalidated: bool,
         channel: Option<&str>,
-    ) -> Result<Vec<WorkingMemoryRow>, String> {
+    ) -> Result<Vec<WorkingMemoryRow>> {
         let mut sql = String::from(
             "SELECT id, bank, content, source, channel, memory_type, importance, veracity,
                     metadata_json, created_at, updated_at, consolidated_at, valid_until, superseded_by
@@ -411,15 +410,15 @@ impl SqliteNemoStore {
         let rows = q
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| format!("list working memory: {e}"))?;
-        rows.iter().map(map_working_row).collect()
+            .with_ctx("list working memory")?;
+        Ok(rows.iter().map(map_working_row).collect())
     }
 
     pub(crate) async fn list_unconsolidated_working(
         &self,
         bank: &str,
         older_than_ms: Option<i64>,
-    ) -> Result<Vec<WorkingMemoryRow>, String> {
+    ) -> Result<Vec<WorkingMemoryRow>> {
         let rows = if let Some(cutoff) = older_than_ms {
             sqlx::query(
                 "SELECT id, bank, content, source, channel, memory_type, importance, veracity,
@@ -444,8 +443,8 @@ impl SqliteNemoStore {
             .fetch_all(&self.pool)
             .await
         }
-        .map_err(|e| format!("list unconsolidated working: {e}"))?;
-        rows.iter().map(map_working_row).collect()
+        .with_ctx("list unconsolidated working")?;
+        Ok(rows.iter().map(map_working_row).collect())
     }
 
     pub(crate) async fn update_working(
@@ -455,7 +454,7 @@ impl SqliteNemoStore {
         content: Option<&str>,
         importance: Option<f64>,
         updated_at: i64,
-    ) -> Result<bool, String> {
+    ) -> Result<bool> {
         let Some(existing) = self.get_working(bank, id).await? else {
             return Ok(false);
         };
@@ -465,7 +464,7 @@ impl SqliteNemoStore {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("begin tx update_working: {e}"))?;
+            .with_ctx("begin tx update_working")?;
         let res = sqlx::query(
             "UPDATE nemo_working_memory SET content = ?1, importance = ?2, updated_at = ?3
              WHERE bank = ?4 AND id = ?5",
@@ -477,7 +476,7 @@ impl SqliteNemoStore {
         .bind(id)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("update working memory: {e}"))?;
+        .with_ctx("update working memory")?;
 
         if content.is_some() {
             sqlx::query("DELETE FROM nemo_working_fts WHERE bank = ?1 AND memory_id = ?2")
@@ -485,7 +484,7 @@ impl SqliteNemoStore {
                 .bind(id)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("delete working fts: {e}"))?;
+                .with_ctx("delete working fts")?;
             sqlx::query(
                 "INSERT INTO nemo_working_fts (bank, memory_id, content) VALUES (?1, ?2, ?3)",
             )
@@ -494,11 +493,9 @@ impl SqliteNemoStore {
             .bind(new_content)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("reinsert working fts: {e}"))?;
+            .with_ctx("reinsert working fts")?;
         }
-        tx.commit()
-            .await
-            .map_err(|e| format!("commit update_working: {e}"))?;
+        tx.commit().await.with_ctx("commit update_working")?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -507,7 +504,7 @@ impl SqliteNemoStore {
         bank: &str,
         ids: &[String],
         consolidated_at: i64,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
@@ -515,7 +512,7 @@ impl SqliteNemoStore {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("begin tx mark_working_consolidated: {e}"))?;
+            .with_ctx("begin tx mark_working_consolidated")?;
         for id in ids {
             sqlx::query(
                 "UPDATE nemo_working_memory SET consolidated_at = ?1 WHERE bank = ?2 AND id = ?3",
@@ -525,11 +522,11 @@ impl SqliteNemoStore {
             .bind(id)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("mark working consolidated: {e}"))?;
+            .with_ctx("mark working consolidated")?;
         }
         tx.commit()
             .await
-            .map_err(|e| format!("commit mark_working_consolidated: {e}"))
+            .with_ctx("commit mark_working_consolidated")
     }
 
     pub(crate) async fn invalidate_working(
@@ -538,7 +535,7 @@ impl SqliteNemoStore {
         id: &str,
         valid_until: i64,
         replacement_id: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool> {
         let res = sqlx::query(
             "UPDATE nemo_working_memory SET valid_until = ?1, superseded_by = ?2, updated_at = ?1
              WHERE bank = ?3 AND id = ?4",
@@ -549,32 +546,22 @@ impl SqliteNemoStore {
         .bind(id)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("invalidate working: {e}"))?;
+        .with_ctx("invalidate working")?;
         Ok(res.rows_affected() > 0)
     }
 
-    pub(crate) async fn forget_working_cascade(
-        &self,
-        bank: &str,
-        id: &str,
-    ) -> Result<bool, String> {
+    pub(crate) async fn forget_working_cascade(&self, bank: &str, id: &str) -> Result<bool> {
         let mut tx = self
             .pool
             .begin()
             .await
-            .map_err(|e| format!("begin tx forget_working: {e}"))?;
+            .with_ctx("begin tx forget_working")?;
         let deleted = delete_working_cascade_tx(&mut tx, bank, id).await?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("commit forget_working: {e}"))?;
+        tx.commit().await.with_ctx("commit forget_working")?;
         Ok(deleted)
     }
 
-    pub(crate) async fn trim_expired_working(
-        &self,
-        bank: &str,
-        cutoff_ms: i64,
-    ) -> Result<usize, String> {
+    pub(crate) async fn trim_expired_working(&self, bank: &str, cutoff_ms: i64) -> Result<usize> {
         let ids: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM nemo_working_memory
              WHERE bank = ?1 AND consolidated_at IS NOT NULL AND created_at < ?2 AND veracity != 'imported'",
@@ -583,24 +570,18 @@ impl SqliteNemoStore {
         .bind(cutoff_ms)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("select expired working: {e}"))?;
+        .with_ctx("select expired working")?;
         if ids.is_empty() {
             return Ok(0);
         }
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("begin tx trim_expired: {e}"))?;
+        let mut tx = self.pool.begin().await.with_ctx("begin tx trim_expired")?;
         let mut removed = 0usize;
         for id in &ids {
             if delete_working_cascade_tx(&mut tx, bank, id).await? {
                 removed += 1;
             }
         }
-        tx.commit()
-            .await
-            .map_err(|e| format!("commit trim_expired: {e}"))?;
+        tx.commit().await.with_ctx("commit trim_expired")?;
         Ok(removed)
     }
 
@@ -610,7 +591,7 @@ impl SqliteNemoStore {
         query: &str,
         synonyms: &HashMap<String, Vec<String>>,
         limit: usize,
-    ) -> Result<Vec<(String, f64)>, String> {
+    ) -> Result<Vec<(String, f64)>> {
         let Some(fts_q) = build_sqlite_fts_query(query, synonyms) else {
             return Ok(Vec::new());
         };
@@ -630,7 +611,7 @@ impl SqliteNemoStore {
         .bind(i64::try_from(limit).unwrap_or(64))
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("fts search working: {e}"))?;
+        .with_ctx("fts search working")?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -642,12 +623,12 @@ impl SqliteNemoStore {
             .collect())
     }
 
-    pub(crate) async fn insert_episodic(&self, row: &EpisodicMemoryRow) -> Result<(), String> {
+    pub(crate) async fn insert_episodic(&self, row: &EpisodicMemoryRow) -> Result<()> {
         let mut tx = self
             .pool
             .begin()
             .await
-            .map_err(|e| format!("begin tx insert_episodic: {e}"))?;
+            .with_ctx("begin tx insert_episodic")?;
         let src_ids = serde_json::to_string(&row.source_ids).unwrap_or_else(|_| "[]".to_owned());
         let meta = serde_json::to_string(&row.metadata).unwrap_or_else(|_| "{}".to_owned());
         sqlx::query(
@@ -673,14 +654,14 @@ impl SqliteNemoStore {
         .bind(&row.superseded_by)
         .execute(&mut *tx)
         .await
-        .map_err(|e| format!("insert episodic: {e}"))?;
+        .with_ctx("insert episodic")?;
 
         sqlx::query("DELETE FROM nemo_episodic_fts WHERE bank = ?1 AND memory_id = ?2")
             .bind(&row.bank)
             .bind(&row.id)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("delete episodic fts: {e}"))?;
+            .with_ctx("delete episodic fts")?;
         let fts_text = if row.summary.is_empty() {
             row.content.clone()
         } else {
@@ -692,17 +673,15 @@ impl SqliteNemoStore {
             .bind(&fts_text)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("insert episodic fts: {e}"))?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("commit insert_episodic: {e}"))
+            .with_ctx("insert episodic fts")?;
+        tx.commit().await.with_ctx("commit insert_episodic")
     }
 
     pub(crate) async fn get_episodic(
         &self,
         bank: &str,
         id: &str,
-    ) -> Result<Option<EpisodicMemoryRow>, String> {
+    ) -> Result<Option<EpisodicMemoryRow>> {
         let row = sqlx::query(
             "SELECT id, bank, content, summary, source, channel, tier, importance, veracity,
                     source_ids_json, metadata_json, created_at, updated_at, valid_until, superseded_by
@@ -712,8 +691,8 @@ impl SqliteNemoStore {
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("get episodic: {e}"))?;
-        row.as_ref().map(map_episodic_row).transpose()
+        .with_ctx("get episodic")?;
+        Ok(row.as_ref().map(map_episodic_row))
     }
 
     pub(crate) async fn list_episodic(
@@ -721,7 +700,7 @@ impl SqliteNemoStore {
         bank: &str,
         include_invalidated: bool,
         channel: Option<&str>,
-    ) -> Result<Vec<EpisodicMemoryRow>, String> {
+    ) -> Result<Vec<EpisodicMemoryRow>> {
         let mut sql = String::from(
             "SELECT id, bank, content, summary, source, channel, tier, importance, veracity,
                     source_ids_json, metadata_json, created_at, updated_at, valid_until, superseded_by
@@ -739,11 +718,8 @@ impl SqliteNemoStore {
         if let Some(ch) = channel {
             q = q.bind(ch);
         }
-        let rows = q
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| format!("list episodic: {e}"))?;
-        rows.iter().map(map_episodic_row).collect()
+        let rows = q.fetch_all(&self.pool).await.with_ctx("list episodic")?;
+        Ok(rows.iter().map(map_episodic_row).collect())
     }
 
     pub(crate) async fn invalidate_episodic(
@@ -752,7 +728,7 @@ impl SqliteNemoStore {
         id: &str,
         valid_until: i64,
         replacement_id: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool> {
         let res = sqlx::query(
             "UPDATE nemo_episodic_memory SET valid_until = ?1, superseded_by = ?2, updated_at = ?1
              WHERE bank = ?3 AND id = ?4",
@@ -763,7 +739,7 @@ impl SqliteNemoStore {
         .bind(id)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("invalidate episodic: {e}"))?;
+        .with_ctx("invalidate episodic")?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -772,7 +748,7 @@ impl SqliteNemoStore {
         bank: &str,
         tier2_cutoff_ms: i64,
         tier3_cutoff_ms: i64,
-    ) -> Result<usize, String> {
+    ) -> Result<usize> {
         let r3 = sqlx::query(
             "UPDATE nemo_episodic_memory SET tier = 3
              WHERE bank = ?1 AND valid_until IS NULL AND tier < 3 AND created_at <= ?2",
@@ -781,7 +757,7 @@ impl SqliteNemoStore {
         .bind(tier3_cutoff_ms)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("age episodic tier 3: {e}"))?;
+        .with_ctx("age episodic tier 3")?;
         let r2 = sqlx::query(
             "UPDATE nemo_episodic_memory SET tier = 2
              WHERE bank = ?1 AND valid_until IS NULL AND tier < 2 AND created_at <= ?2",
@@ -790,7 +766,7 @@ impl SqliteNemoStore {
         .bind(tier2_cutoff_ms)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("age episodic tier 2: {e}"))?;
+        .with_ctx("age episodic tier 2")?;
         Ok(usize::try_from(r2.rows_affected() + r3.rows_affected()).unwrap_or(0))
     }
 
@@ -800,7 +776,7 @@ impl SqliteNemoStore {
         query: &str,
         synonyms: &HashMap<String, Vec<String>>,
         limit: usize,
-    ) -> Result<Vec<(String, f64)>, String> {
+    ) -> Result<Vec<(String, f64)>> {
         let Some(fts_q) = build_sqlite_fts_query(query, synonyms) else {
             return Ok(Vec::new());
         };
@@ -820,7 +796,7 @@ impl SqliteNemoStore {
         .bind(i64::try_from(limit).unwrap_or(64))
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("fts search episodic: {e}"))?;
+        .with_ctx("fts search episodic")?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -831,7 +807,7 @@ impl SqliteNemoStore {
             .collect())
     }
 
-    pub(crate) async fn upsert_embedding(&self, row: &EmbeddingRow) -> Result<(), String> {
+    pub(crate) async fn upsert_embedding(&self, row: &EmbeddingRow) -> Result<()> {
         let json = serde_json::to_string(&row.vector).unwrap_or_else(|_| "[]".to_owned());
         sqlx::query(
             "INSERT OR REPLACE INTO nemo_memory_embeddings
@@ -847,11 +823,11 @@ impl SqliteNemoStore {
         .bind(row.updated_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("upsert embedding: {e}"))?;
+        .with_ctx("upsert embedding")?;
         Ok(())
     }
 
-    pub(crate) async fn list_embeddings(&self, bank: &str) -> Result<Vec<EmbeddingRow>, String> {
+    pub(crate) async fn list_embeddings(&self, bank: &str) -> Result<Vec<EmbeddingRow>> {
         let rows = sqlx::query(
             "SELECT bank, memory_id, store_kind, model, dims, embedding_json, updated_at
              FROM nemo_memory_embeddings WHERE bank = ?1",
@@ -859,7 +835,7 @@ impl SqliteNemoStore {
         .bind(bank)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("list embeddings: {e}"))?;
+        .with_ctx("list embeddings")?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -882,7 +858,7 @@ impl SqliteNemoStore {
         &self,
         bank: &str,
         expected_model: &str,
-    ) -> Result<Vec<(String, StoreKind)>, String> {
+    ) -> Result<Vec<(String, StoreKind)>> {
         let rows = sqlx::query(
             "SELECT memory_id, store_kind FROM nemo_memory_embeddings
              WHERE bank = ?1 AND model != ?2",
@@ -891,7 +867,7 @@ impl SqliteNemoStore {
         .bind(expected_model)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("list mismatched embeddings: {e}"))?;
+        .with_ctx("list mismatched embeddings")?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -906,12 +882,12 @@ impl SqliteNemoStore {
         &self,
         bank: &str,
         bundle: &ExtractedBundle,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         let mut tx = self
             .pool
             .begin()
             .await
-            .map_err(|e| format!("begin tx insert_extracted_bundle: {e}"))?;
+            .with_ctx("begin tx insert_extracted_bundle")?;
 
         for f in &bundle.facts {
             sqlx::query(
@@ -931,21 +907,21 @@ impl SqliteNemoStore {
             .bind(f.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("insert fact: {e}"))?;
+            .with_ctx("insert fact")?;
 
             sqlx::query("DELETE FROM nemo_facts_fts WHERE bank = ?1 AND fact_id = ?2")
                 .bind(bank)
                 .bind(&f.id)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("delete fact fts: {e}"))?;
+                .with_ctx("delete fact fts")?;
             sqlx::query("INSERT INTO nemo_facts_fts (bank, fact_id, content) VALUES (?1, ?2, ?3)")
                 .bind(bank)
                 .bind(&f.id)
                 .bind(&f.content)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("insert fact fts: {e}"))?;
+                .with_ctx("insert fact fts")?;
         }
         for t in &bundle.triples {
             sqlx::query(
@@ -963,7 +939,7 @@ impl SqliteNemoStore {
             .bind(t.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("insert triple: {e}"))?;
+            .with_ctx("insert triple")?;
         }
         for p in &bundle.preferences {
             sqlx::query(
@@ -980,7 +956,7 @@ impl SqliteNemoStore {
             .bind(p.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("insert preference: {e}"))?;
+            .with_ctx("insert preference")?;
         }
         for inst in &bundle.instructions {
             sqlx::query(
@@ -997,7 +973,7 @@ impl SqliteNemoStore {
             .bind(inst.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("insert instruction: {e}"))?;
+            .with_ctx("insert instruction")?;
         }
         for tl in &bundle.timelines {
             sqlx::query(
@@ -1013,7 +989,7 @@ impl SqliteNemoStore {
             .bind(tl.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("insert timeline: {e}"))?;
+            .with_ctx("insert timeline")?;
         }
         for kg in &bundle.kg {
             sqlx::query(
@@ -1031,15 +1007,13 @@ impl SqliteNemoStore {
             .bind(kg.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("insert kg: {e}"))?;
+            .with_ctx("insert kg")?;
         }
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("commit insert_extracted_bundle: {e}"))
+        tx.commit().await.with_ctx("commit insert_extracted_bundle")
     }
 
-    pub(crate) async fn get_fact(&self, bank: &str, id: &str) -> Result<Option<FactRow>, String> {
+    pub(crate) async fn get_fact(&self, bank: &str, id: &str) -> Result<Option<FactRow>> {
         let row = sqlx::query(
             "SELECT id, bank, source_memory_id, subject, predicate, object, content, category, confidence, created_at
              FROM nemo_facts WHERE bank = ?1 AND id = ?2",
@@ -1048,11 +1022,11 @@ impl SqliteNemoStore {
         .bind(id)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("get fact: {e}"))?;
+        .with_ctx("get fact")?;
         Ok(row.map(|r| map_fact_row(&r)))
     }
 
-    pub(crate) async fn list_facts(&self, bank: &str) -> Result<Vec<FactRow>, String> {
+    pub(crate) async fn list_facts(&self, bank: &str) -> Result<Vec<FactRow>> {
         let rows = sqlx::query(
             "SELECT id, bank, source_memory_id, subject, predicate, object, content, category, confidence, created_at
              FROM nemo_facts WHERE bank = ?1 ORDER BY created_at DESC",
@@ -1060,7 +1034,7 @@ impl SqliteNemoStore {
         .bind(bank)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("list facts: {e}"))?;
+        .with_ctx("list facts")?;
         Ok(rows.iter().map(map_fact_row).collect())
     }
 
@@ -1070,7 +1044,7 @@ impl SqliteNemoStore {
         query: &str,
         synonyms: &HashMap<String, Vec<String>>,
         limit: usize,
-    ) -> Result<Vec<(String, f64)>, String> {
+    ) -> Result<Vec<(String, f64)>> {
         let Some(fts_q) = build_sqlite_fts_query(query, synonyms) else {
             return Ok(Vec::new());
         };
@@ -1086,7 +1060,7 @@ impl SqliteNemoStore {
         .bind(i64::try_from(limit).unwrap_or(64))
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("fts search facts: {e}"))?;
+        .with_ctx("fts search facts")?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -1097,10 +1071,7 @@ impl SqliteNemoStore {
             .collect())
     }
 
-    pub(crate) async fn upsert_consolidated_fact(
-        &self,
-        row: &ConsolidatedFactRow,
-    ) -> Result<(), String> {
+    pub(crate) async fn upsert_consolidated_fact(&self, row: &ConsolidatedFactRow) -> Result<()> {
         sqlx::query(
             "INSERT OR REPLACE INTO nemo_consolidated_facts
              (id, bank, source_memory_id, subject, predicate, object, content, confidence, support_count, updated_at)
@@ -1118,14 +1089,14 @@ impl SqliteNemoStore {
         .bind(row.updated_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("upsert consolidated fact: {e}"))?;
+        .with_ctx("upsert consolidated fact")?;
         Ok(())
     }
 
     pub(crate) async fn list_consolidated_facts(
         &self,
         bank: &str,
-    ) -> Result<Vec<ConsolidatedFactRow>, String> {
+    ) -> Result<Vec<ConsolidatedFactRow>> {
         let rows = sqlx::query(
             "SELECT id, bank, source_memory_id, subject, predicate, object, content, confidence, support_count, updated_at
              FROM nemo_consolidated_facts WHERE bank = ?1 ORDER BY updated_at DESC",
@@ -1133,7 +1104,7 @@ impl SqliteNemoStore {
         .bind(bank)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("list consolidated facts: {e}"))?;
+        .with_ctx("list consolidated facts")?;
         Ok(rows
             .into_iter()
             .map(|r| ConsolidatedFactRow {
@@ -1151,7 +1122,7 @@ impl SqliteNemoStore {
             .collect())
     }
 
-    pub(crate) async fn insert_gist(&self, row: &GistRow) -> Result<(), String> {
+    pub(crate) async fn insert_gist(&self, row: &GistRow) -> Result<()> {
         let parts = serde_json::to_string(&row.participants).unwrap_or_else(|_| "[]".to_owned());
         let locs = serde_json::to_string(&row.locations).unwrap_or_else(|_| "[]".to_owned());
         sqlx::query(
@@ -1170,11 +1141,11 @@ impl SqliteNemoStore {
         .bind(row.created_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("insert gist: {e}"))?;
+        .with_ctx("insert gist")?;
         Ok(())
     }
 
-    pub(crate) async fn insert_graph_edges(&self, edges: &[GraphEdgeRow]) -> Result<(), String> {
+    pub(crate) async fn insert_graph_edges(&self, edges: &[GraphEdgeRow]) -> Result<()> {
         if edges.is_empty() {
             return Ok(());
         }
@@ -1182,7 +1153,7 @@ impl SqliteNemoStore {
             .pool
             .begin()
             .await
-            .map_err(|e| format!("begin tx insert_graph_edges: {e}"))?;
+            .with_ctx("begin tx insert_graph_edges")?;
         for e in edges {
             let meta = serde_json::to_string(&e.metadata).unwrap_or_else(|_| "{}".to_owned());
             sqlx::query(
@@ -1202,14 +1173,12 @@ impl SqliteNemoStore {
             .bind(e.created_at)
             .execute(&mut *tx)
             .await
-            .map_err(|err| format!("insert graph edge: {err}"))?;
+            .with_ctx("insert graph edge")?;
         }
-        tx.commit()
-            .await
-            .map_err(|e| format!("commit insert_graph_edges: {e}"))
+        tx.commit().await.with_ctx("commit insert_graph_edges")
     }
 
-    pub(crate) async fn list_gists(&self, bank: &str) -> Result<Vec<GistRow>, String> {
+    pub(crate) async fn list_gists(&self, bank: &str) -> Result<Vec<GistRow>> {
         let rows = sqlx::query(
             "SELECT id, bank, memory_id, store_kind, participants_json, locations_json, time_scope, summary, created_at
              FROM nemo_gists WHERE bank = ?1 ORDER BY created_at DESC",
@@ -1217,7 +1186,7 @@ impl SqliteNemoStore {
         .bind(bank)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("list gists: {e}"))?;
+        .with_ctx("list gists")?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -1243,7 +1212,7 @@ impl SqliteNemoStore {
         &self,
         bank: &str,
         node_ids: &[String],
-    ) -> Result<Vec<GraphEdgeRow>, String> {
+    ) -> Result<Vec<GraphEdgeRow>> {
         if node_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1260,10 +1229,7 @@ impl SqliteNemoStore {
         for id in node_ids {
             q = q.bind(id);
         }
-        let rows = q
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| format!("fetch edges: {e}"))?;
+        let rows = q.fetch_all(&self.pool).await.with_ctx("fetch edges")?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -1284,7 +1250,7 @@ impl SqliteNemoStore {
             .collect())
     }
 
-    pub(crate) async fn insert_annotation(&self, row: &AnnotationRow) -> Result<(), String> {
+    pub(crate) async fn insert_annotation(&self, row: &AnnotationRow) -> Result<()> {
         sqlx::query(
             "INSERT OR REPLACE INTO nemo_annotations (id, bank, memory_id, key, value, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -1297,11 +1263,11 @@ impl SqliteNemoStore {
         .bind(row.created_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("insert annotation: {e}"))?;
+        .with_ctx("insert annotation")?;
         Ok(())
     }
 
-    pub(crate) async fn list_annotations(&self, bank: &str) -> Result<Vec<AnnotationRow>, String> {
+    pub(crate) async fn list_annotations(&self, bank: &str) -> Result<Vec<AnnotationRow>> {
         let rows = sqlx::query(
             "SELECT id, bank, memory_id, key, value, created_at
              FROM nemo_annotations WHERE bank = ?1 ORDER BY created_at DESC",
@@ -1309,7 +1275,7 @@ impl SqliteNemoStore {
         .bind(bank)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("list annotations: {e}"))?;
+        .with_ctx("list annotations")?;
         Ok(rows
             .into_iter()
             .map(|r| AnnotationRow {
@@ -1327,7 +1293,7 @@ impl SqliteNemoStore {
         &self,
         bank: &str,
         key: &str,
-    ) -> Result<Option<ScratchpadEntry>, String> {
+    ) -> Result<Option<ScratchpadEntry>> {
         let row = sqlx::query(
             "SELECT bank, key, value, updated_at FROM nemo_scratchpad WHERE bank = ?1 AND key = ?2",
         )
@@ -1335,7 +1301,7 @@ impl SqliteNemoStore {
         .bind(key)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("scratchpad read: {e}"))?;
+        .with_ctx("scratchpad read")?;
         Ok(row.map(|r| ScratchpadEntry {
             bank: r.get("bank"),
             key: r.get("key"),
@@ -1344,7 +1310,7 @@ impl SqliteNemoStore {
         }))
     }
 
-    pub(crate) async fn list_scratchpad(&self, bank: &str) -> Result<Vec<ScratchpadEntry>, String> {
+    pub(crate) async fn list_scratchpad(&self, bank: &str) -> Result<Vec<ScratchpadEntry>> {
         let rows = sqlx::query(
             "SELECT bank, key, value, updated_at
              FROM nemo_scratchpad WHERE bank = ?1 ORDER BY key ASC",
@@ -1352,7 +1318,7 @@ impl SqliteNemoStore {
         .bind(bank)
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("list scratchpad: {e}"))?;
+        .with_ctx("list scratchpad")?;
         Ok(rows
             .into_iter()
             .map(|r| ScratchpadEntry {
@@ -1364,7 +1330,7 @@ impl SqliteNemoStore {
             .collect())
     }
 
-    pub(crate) async fn scratchpad_write(&self, entry: &ScratchpadEntry) -> Result<(), String> {
+    pub(crate) async fn scratchpad_write(&self, entry: &ScratchpadEntry) -> Result<()> {
         sqlx::query(
             "INSERT OR REPLACE INTO nemo_scratchpad (bank, key, value, updated_at)
              VALUES (?1, ?2, ?3, ?4)",
@@ -1375,15 +1341,11 @@ impl SqliteNemoStore {
         .bind(entry.updated_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("scratchpad write: {e}"))?;
+        .with_ctx("scratchpad write")?;
         Ok(())
     }
 
-    pub(crate) async fn scratchpad_clear(
-        &self,
-        bank: &str,
-        key: Option<&str>,
-    ) -> Result<usize, String> {
+    pub(crate) async fn scratchpad_clear(&self, bank: &str, key: Option<&str>) -> Result<usize> {
         let res = if let Some(k) = key {
             sqlx::query("DELETE FROM nemo_scratchpad WHERE bank = ?1 AND key = ?2")
                 .bind(bank)
@@ -1396,11 +1358,11 @@ impl SqliteNemoStore {
                 .execute(&self.pool)
                 .await
         }
-        .map_err(|e| format!("scratchpad clear: {e}"))?;
+        .with_ctx("scratchpad clear")?;
         Ok(usize::try_from(res.rows_affected()).unwrap_or(0))
     }
 
-    pub(crate) async fn list_banks(&self) -> Result<Vec<String>, String> {
+    pub(crate) async fn list_banks(&self) -> Result<Vec<String>> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT bank FROM nemo_working_memory
              UNION SELECT DISTINCT bank FROM nemo_episodic_memory
@@ -1409,16 +1371,12 @@ impl SqliteNemoStore {
         )
         .fetch_all(&self.pool)
         .await
-        .map_err(|e| format!("list banks: {e}"))?;
+        .with_ctx("list banks")?;
         Ok(rows)
     }
 
-    pub(crate) async fn clear_bank(&self, bank: &str) -> Result<(), String> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("begin tx clear_bank: {e}"))?;
+    pub(crate) async fn clear_bank(&self, bank: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await.with_ctx("begin tx clear_bank")?;
         for tbl in [
             "nemo_working_fts",
             "nemo_episodic_fts",
@@ -1442,18 +1400,12 @@ impl SqliteNemoStore {
                 .bind(bank)
                 .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("clear {tbl}: {e}"))?;
+                .with_ctx(format!("clear {tbl}"))?;
         }
-        tx.commit()
-            .await
-            .map_err(|e| format!("commit clear_bank: {e}"))
+        tx.commit().await.with_ctx("commit clear_bank")
     }
 
-    pub(crate) async fn stats(
-        &self,
-        bank: &str,
-        embedding_model: &str,
-    ) -> Result<BankStats, String> {
+    pub(crate) async fn stats(&self, bank: &str, embedding_model: &str) -> Result<BankStats> {
         let cnt = |tbl: &'static str| async move {
             sqlx::query_scalar::<_, i64>(AssertSqlSafe(format!(
                 "SELECT COUNT(*) FROM {tbl} WHERE bank = ?1"
@@ -1461,7 +1413,7 @@ impl SqliteNemoStore {
             .bind(bank)
             .fetch_one(&self.pool)
             .await
-            .map_err(|e| format!("count {tbl}: {e}"))
+            .with_ctx(format!("count {tbl}"))
         };
         Ok(BankStats {
             bank: bank.to_owned(),
@@ -1483,14 +1435,14 @@ impl SqliteNemoStore {
     pub(crate) async fn diagnose(
         &self,
         expected_embedding_model: Option<&str>,
-    ) -> Result<DiagnoseReport, String> {
+    ) -> Result<DiagnoseReport> {
         let mut checks = Vec::new();
         let mut all_ok = true;
 
         let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
             .fetch_one(&self.pool)
             .await
-            .map_err(|e| format!("sqlite integrity_check: {e}"))?;
+            .with_ctx("sqlite integrity_check")?;
         let int_ok = integrity.eq_ignore_ascii_case("ok");
         all_ok &= int_ok;
         checks.push(DiagnoseCheck {
@@ -1500,11 +1452,11 @@ impl SqliteNemoStore {
             detail: integrity,
         });
 
-        let tables: HashSet<String> =
+        let tables: FxHashSet<String> =
             sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")
                 .fetch_all(&self.pool)
                 .await
-                .map_err(|e| format!("inspect sqlite tables: {e}"))?
+                .with_ctx("inspect sqlite tables")?
                 .into_iter()
                 .collect();
 
@@ -1526,8 +1478,8 @@ impl SqliteNemoStore {
             let rows = sqlx::query(AssertSqlSafe(format!("PRAGMA table_info({tbl})")))
                 .fetch_all(&self.pool)
                 .await
-                .map_err(|e| format!("inspect columns {tbl}: {e}"))?;
-            let present: HashSet<String> = rows.into_iter().map(|r| r.get("name")).collect();
+                .with_ctx(format!("inspect columns {tbl}"))?;
+            let present: FxHashSet<String> = rows.into_iter().map(|r| r.get("name")).collect();
             let missing: Vec<&str> = req_cols
                 .iter()
                 .copied()
@@ -1594,13 +1546,13 @@ async fn delete_working_cascade_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     bank: &str,
     id: &str,
-) -> Result<bool, String> {
+) -> Result<bool> {
     let res = sqlx::query("DELETE FROM nemo_working_memory WHERE bank = ?1 AND id = ?2")
         .bind(bank)
         .bind(id)
         .execute(&mut **tx)
         .await
-        .map_err(|e| format!("delete working memory: {e}"))?;
+        .with_ctx("delete working memory")?;
     if res.rows_affected() == 0 {
         return Ok(false);
     }
@@ -1610,7 +1562,7 @@ async fn delete_working_cascade_tx(
         .bind(id)
         .execute(&mut **tx)
         .await
-        .map_err(|e| format!("cascade working fts: {e}"))?;
+        .with_ctx("cascade working fts")?;
 
     sqlx::query(
         "DELETE FROM nemo_memory_embeddings WHERE bank = ?1 AND memory_id = ?2 AND store_kind = 'working'",
@@ -1619,7 +1571,7 @@ async fn delete_working_cascade_tx(
     .bind(id)
     .execute(&mut **tx)
     .await
-    .map_err(|e| format!("cascade embeddings: {e}"))?;
+    .with_ctx("cascade embeddings")?;
 
     // Delete facts FTS entries belonging to this working memory before deleting fact rows.
     let fact_ids: Vec<String> =
@@ -1628,14 +1580,14 @@ async fn delete_working_cascade_tx(
             .bind(id)
             .fetch_all(&mut **tx)
             .await
-            .map_err(|e| format!("select cascade fact ids: {e}"))?;
+            .with_ctx("select cascade fact ids")?;
     for fid in &fact_ids {
         sqlx::query("DELETE FROM nemo_facts_fts WHERE bank = ?1 AND fact_id = ?2")
             .bind(bank)
             .bind(fid)
             .execute(&mut **tx)
             .await
-            .map_err(|e| format!("cascade facts fts: {e}"))?;
+            .with_ctx("cascade facts fts")?;
     }
 
     for tbl in [
@@ -1654,7 +1606,7 @@ async fn delete_working_cascade_tx(
         .bind(id)
         .execute(&mut **tx)
         .await
-        .map_err(|e| format!("cascade {tbl}: {e}"))?;
+        .with_ctx(format!("cascade {tbl}"))?;
     }
 
     let gist_ids: Vec<String> =
@@ -1663,7 +1615,7 @@ async fn delete_working_cascade_tx(
             .bind(id)
             .fetch_all(&mut **tx)
             .await
-            .map_err(|e| format!("select cascade gist ids: {e}"))?;
+            .with_ctx("select cascade gist ids")?;
     for gid in &gist_ids {
         sqlx::query(
             "DELETE FROM nemo_graph_edges WHERE bank = ?1 AND (src_id = ?2 OR dst_id = ?2)",
@@ -1672,7 +1624,7 @@ async fn delete_working_cascade_tx(
         .bind(gid)
         .execute(&mut **tx)
         .await
-        .map_err(|e| format!("cascade gist edges: {e}"))?;
+        .with_ctx("cascade gist edges")?;
     }
 
     sqlx::query("DELETE FROM nemo_gists WHERE bank = ?1 AND memory_id = ?2")
@@ -1680,26 +1632,26 @@ async fn delete_working_cascade_tx(
         .bind(id)
         .execute(&mut **tx)
         .await
-        .map_err(|e| format!("cascade gists: {e}"))?;
+        .with_ctx("cascade gists")?;
 
     sqlx::query("DELETE FROM nemo_graph_edges WHERE bank = ?1 AND (src_id = ?2 OR dst_id = ?2)")
         .bind(bank)
         .bind(id)
         .execute(&mut **tx)
         .await
-        .map_err(|e| format!("cascade memory edges: {e}"))?;
+        .with_ctx("cascade memory edges")?;
 
     sqlx::query("DELETE FROM nemo_annotations WHERE bank = ?1 AND memory_id = ?2")
         .bind(bank)
         .bind(id)
         .execute(&mut **tx)
         .await
-        .map_err(|e| format!("cascade annotations: {e}"))?;
+        .with_ctx("cascade annotations")?;
 
     Ok(true)
 }
 
-fn prepare_sqlite_file(path: &Path) -> Result<(), String> {
+fn prepare_sqlite_file(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1709,11 +1661,11 @@ fn prepare_sqlite_file(path: &Path) -> Result<(), String> {
                 .recursive(true)
                 .mode(0o700)
                 .create(parent)
-                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+                .with_ctx(format!("mkdir {}", parent.display()))?;
         }
         #[cfg(not(unix))]
         {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).with_ctx(format!("mkdir {}", parent.display()))?;
         }
     }
     if !path.exists() {
@@ -1725,7 +1677,7 @@ fn prepare_sqlite_file(path: &Path) -> Result<(), String> {
                 .truncate(false)
                 .mode(0o600)
                 .open(path)
-                .map_err(|e| format!("create {}: {e}", path.display()))?;
+                .with_ctx(format!("create {}", path.display()))?;
         }
         #[cfg(not(unix))]
         {
@@ -1734,16 +1686,16 @@ fn prepare_sqlite_file(path: &Path) -> Result<(), String> {
                 .write(true)
                 .truncate(false)
                 .open(path)
-                .map_err(|e| format!("create {}: {e}", path.display()))?;
+                .with_ctx(format!("create {}", path.display()))?;
         }
     }
     Ok(())
 }
 
-fn map_working_row(r: &SqliteRow) -> Result<WorkingMemoryRow, String> {
+fn map_working_row(r: &SqliteRow) -> WorkingMemoryRow {
     let ver: String = r.get("veracity");
     let meta: String = r.get("metadata_json");
-    Ok(WorkingMemoryRow {
+    WorkingMemoryRow {
         id: r.get("id"),
         bank: r.get("bank"),
         content: r.get("content"),
@@ -1758,14 +1710,14 @@ fn map_working_row(r: &SqliteRow) -> Result<WorkingMemoryRow, String> {
         consolidated_at: r.get("consolidated_at"),
         valid_until: r.get("valid_until"),
         superseded_by: r.get("superseded_by"),
-    })
+    }
 }
 
-fn map_episodic_row(r: &SqliteRow) -> Result<EpisodicMemoryRow, String> {
+fn map_episodic_row(r: &SqliteRow) -> EpisodicMemoryRow {
     let ver: String = r.get("veracity");
     let sids: String = r.get("source_ids_json");
     let meta: String = r.get("metadata_json");
-    Ok(EpisodicMemoryRow {
+    EpisodicMemoryRow {
         id: r.get("id"),
         bank: r.get("bank"),
         content: r.get("content"),
@@ -1781,7 +1733,7 @@ fn map_episodic_row(r: &SqliteRow) -> Result<EpisodicMemoryRow, String> {
         updated_at: r.get("updated_at"),
         valid_until: r.get("valid_until"),
         superseded_by: r.get("superseded_by"),
-    })
+    }
 }
 
 fn map_fact_row(r: &SqliteRow) -> FactRow {

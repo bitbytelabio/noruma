@@ -292,17 +292,19 @@ pub fn evaluate(req: &Request) -> Decision {
     }
     // Stage 4: interactive confirmation, if the mode permits prompting.
     match (mode, &req.ask) {
-        (PermissionMode::DontAsk, _) => {
-            Decision::deny(format!("denied: '{name}' requires approval but mode is dontAsk"))
-        }
-        (PermissionMode::Auto, _) => {
-            Decision::deny(format!("denied: '{name}' not permitted by rules in auto mode"))
-        }
+        (PermissionMode::DontAsk, _) => Decision::deny(format!(
+            "denied: '{name}' requires approval but mode is dontAsk"
+        )),
+        (PermissionMode::Auto, _) => Decision::deny(format!(
+            "denied: '{name}' not permitted by rules in auto mode"
+        )),
         (_, Some(ask)) => {
             let raw: &RawValue = req.input.as_deref().unwrap_or(EMPTY_RAW.as_ref());
             ask(name, raw, &req.ctx)
         }
-        (_, None) => Decision::deny(format!("denied: no approval handler configured for '{name}'")),
+        (_, None) => Decision::deny(format!(
+            "denied: no approval handler configured for '{name}'"
+        )),
     }
 }
 

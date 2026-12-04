@@ -7,19 +7,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use noruma_autolearn::{
-    AUTOLEARN_CAPTURE_REFUSED, AutoLearnController, AutoLearnSettings, CaptureExecutor,
-    CaptureSnapshot, LiveAutoLearnSettings, ManagedSkillStore, TurnEndSignal,
+    AUTOLEARN_CAPTURE_REFUSED, AutoLearnController, AutoLearnError, AutoLearnSettings,
+    CaptureExecutor, CaptureSnapshot, LiveAutoLearnSettings, ManagedSkillStore, TurnEndSignal,
     build_capture_registry, learn_tool, manage_skill_tool,
 };
-use noruma_harness::event::{REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS, REASON_COMPLETED};
-use noruma_harness::query::QueryDeps;
+use noruma_harness::TerminalReason;
 use noruma_llm::context::Ctx;
 use noruma_memory::{LocalBackend, LocalBackendOptions, MemoryBackend, Store as LocalStore};
-use noruma_permission::pipeline::{ALLOW, ASK, Context as PermCtx};
+use noruma_permission::{Behavior, Context as PermCtx};
 use noruma_skill::{Registry as SkillRegistry, Skill, SkillProviderKind, SkillSourceMeta};
 use noruma_tool::registry::Registry as ToolRegistry;
 use noruma_tool::schema::{map, s};
-use noruma_tool::tool::{Spec, build, run_fn, text};
+use noruma_tool::tool::{Spec, ToolResult, build, run_fn};
 use serde_json::value::RawValue;
 use tokio::sync::Notify;
 
@@ -32,22 +31,10 @@ fn mk_temp(tag: &str) -> PathBuf {
 
 fn empty_snapshot() -> CaptureSnapshot {
     CaptureSnapshot {
-        provider: None,
         system: vec!["sys".into()],
-        dynamic_boundary: 0,
-        system_reminder: String::new(),
-        messages: Vec::new(),
-        primary_registry: Arc::new(ToolRegistry::default()),
-        deferred_tools: Vec::new(),
-        max_tokens: 1024,
-        temperature: None,
-        working_dir: String::new(),
+        max_tokens: Some(1024),
         non_streaming: true,
-        permission_mode: String::new(),
-        allowed_tools: Vec::new(),
-        disallowed_tools: Vec::new(),
-        can_use_tool: None,
-        deps: QueryDeps::default(),
+        ..CaptureSnapshot::default()
     }
 }
 
@@ -83,7 +70,7 @@ async fn controller_enforces_six_gates_counter_reset_and_coalescing() {
     let ctrl = AutoLearnController::with_executor(live.clone(), exec);
 
     let ok_sig = TurnEndSignal {
-        terminal_reason: REASON_COMPLETED.into(),
+        terminal_reason: TerminalReason::Completed,
         in_plan_mode: false,
         in_goal_mode: false,
     };
@@ -94,9 +81,9 @@ async fn controller_enforces_six_gates_counter_reset_and_coalescing() {
         ctrl.on_tool_result();
     }
     assert!(!ctrl.on_turn_end(
-        &TurnEndSignal {
-            terminal_reason: REASON_ABORTED_STREAMING.into(),
-            ..ok_sig.clone()
+        TurnEndSignal {
+            terminal_reason: TerminalReason::AbortedStreaming,
+            ..ok_sig
         },
         empty_snapshot
     ));
@@ -105,7 +92,7 @@ async fn controller_enforces_six_gates_counter_reset_and_coalescing() {
     ctrl.on_turn_start(false);
     ctrl.on_tool_result();
     ctrl.on_tool_result();
-    assert!(!ctrl.on_turn_end(&ok_sig, empty_snapshot));
+    assert!(!ctrl.on_turn_end(ok_sig, empty_snapshot));
 
     // Gate 2: Live enabled == false
     live.set_enabled(false);
@@ -113,7 +100,7 @@ async fn controller_enforces_six_gates_counter_reset_and_coalescing() {
     for _ in 0..5 {
         ctrl.on_tool_result();
     }
-    assert!(!ctrl.on_turn_end(&ok_sig, empty_snapshot));
+    assert!(!ctrl.on_turn_end(ok_sig, empty_snapshot));
     live.set_enabled(true);
 
     // Gate 4: Plan mode
@@ -122,9 +109,9 @@ async fn controller_enforces_six_gates_counter_reset_and_coalescing() {
         ctrl.on_tool_result();
     }
     assert!(!ctrl.on_turn_end(
-        &TurnEndSignal {
+        TurnEndSignal {
             in_plan_mode: true,
-            ..ok_sig.clone()
+            ..ok_sig
         },
         empty_snapshot
     ));
@@ -134,7 +121,7 @@ async fn controller_enforces_six_gates_counter_reset_and_coalescing() {
     for _ in 0..5 {
         ctrl.on_tool_result();
     }
-    assert!(!ctrl.on_turn_end(&ok_sig, empty_snapshot));
+    assert!(!ctrl.on_turn_end(ok_sig, empty_snapshot));
 
     // Gate 5b: Still in goal mode at end
     ctrl.on_turn_start(false);
@@ -142,9 +129,9 @@ async fn controller_enforces_six_gates_counter_reset_and_coalescing() {
         ctrl.on_tool_result();
     }
     assert!(!ctrl.on_turn_end(
-        &TurnEndSignal {
+        TurnEndSignal {
             in_goal_mode: true,
-            ..ok_sig.clone()
+            ..ok_sig
         },
         empty_snapshot
     ));
@@ -155,7 +142,7 @@ async fn controller_enforces_six_gates_counter_reset_and_coalescing() {
     for _ in 0..5 {
         ctrl.on_tool_result();
     }
-    assert!(!ctrl.on_turn_end(&ok_sig, empty_snapshot));
+    assert!(!ctrl.on_turn_end(ok_sig, empty_snapshot));
     live.set_auto_continue(true);
 
     // Eligible stop #1 launches capture and blocks on `gate_release`.
@@ -163,7 +150,7 @@ async fn controller_enforces_six_gates_counter_reset_and_coalescing() {
     for _ in 0..3 {
         ctrl.on_tool_result();
     }
-    assert!(ctrl.on_turn_end(&ok_sig, empty_snapshot));
+    assert!(ctrl.on_turn_end(ok_sig, empty_snapshot));
     gate_enter.notified().await;
 
     // Two more eligible stops arrive while capture #1 is in flight -> coalesce to ONE pending rerun.
@@ -172,7 +159,7 @@ async fn controller_enforces_six_gates_counter_reset_and_coalescing() {
         for _ in 0..4 {
             ctrl.on_tool_result();
         }
-        assert!(ctrl.on_turn_end(&ok_sig, empty_snapshot));
+        assert!(ctrl.on_turn_end(ok_sig, empty_snapshot));
     }
 
     gate_release.notify_one();
@@ -201,7 +188,7 @@ async fn capture_registry_preserves_schemas_and_refuses_non_capture_tools() {
         permissions: None,
         run: run_fn(move |_, _, _| {
             se.store(true, Ordering::SeqCst);
-            Box::pin(async { Ok(text("ran")) })
+            Box::pin(async { Ok(ToolResult::text("ran")) })
         }),
         raw_input: false,
     });
@@ -222,7 +209,7 @@ async fn capture_registry_preserves_schemas_and_refuses_non_capture_tools() {
         bash_cap
             .check_permissions(&ctx, &raw, &PermCtx::default())
             .behavior,
-        ALLOW
+        Behavior::Allow
     );
     let res = bash_cap.call(&ctx, &raw, None).await.unwrap();
     assert!(res.is_error);
@@ -313,7 +300,7 @@ async fn manage_skill_and_learn_enforce_shadow_refresh_and_backend_first_order()
         l_tool
             .check_permissions(&ctx, &learn_in, &PermCtx::default())
             .behavior,
-        ASK
+        Behavior::Ask
     );
 
     // 4. learn failure in memory backend aborts BEFORE writing managed skill
@@ -343,7 +330,7 @@ const BOUND: Duration = Duration::from_secs(10);
 
 fn ok_signal() -> TurnEndSignal {
     TurnEndSignal {
-        terminal_reason: REASON_COMPLETED.into(),
+        terminal_reason: TerminalReason::Completed,
         ..TurnEndSignal::default()
     }
 }
@@ -360,7 +347,7 @@ fn eligible_settings(min_tool_calls: usize) -> LiveAutoLearnSettings {
 /// Executor that records the `max_turns` it was given and optionally blocks run #`block_run`
 /// (0-based) until `release` is notified, announcing entry on `entered`.
 struct Recorder {
-    turns: Arc<Mutex<Vec<i64>>>,
+    turns: Arc<Mutex<Vec<usize>>>,
     entered: Arc<Notify>,
     release: Arc<Notify>,
 }
@@ -392,7 +379,11 @@ fn recording_executor(block_run: Option<usize>, fail: bool) -> (CaptureExecutor,
                 entered.notify_one();
                 release.notified().await;
             }
-            if fail { Err("boom".into()) } else { Ok(()) }
+            if fail {
+                Err(AutoLearnError::message("boom"))
+            } else {
+                Ok(())
+            }
         })
     });
     (exec, rec)
@@ -403,7 +394,7 @@ fn turn(ctrl: &Arc<AutoLearnController>, tool_results: usize) -> bool {
     for _ in 0..tool_results {
         ctrl.on_tool_result();
     }
-    ctrl.on_turn_end(&ok_signal(), empty_snapshot)
+    ctrl.on_turn_end(ok_signal(), empty_snapshot)
 }
 
 async fn flush(ctrl: &AutoLearnController) {
@@ -511,21 +502,22 @@ async fn reset_turn_clears_counters() {
         ctrl.on_tool_result();
     }
     ctrl.reset_turn();
-    assert!(!ctrl.on_turn_end(&ok_signal(), empty_snapshot));
+    assert!(!ctrl.on_turn_end(ok_signal(), empty_snapshot));
     flush(&ctrl).await;
     assert!(rec.turns.lock().unwrap().is_empty());
 }
 
 #[test]
 fn turn_end_signal_is_aborted() {
-    let sig = |r: &str| TurnEndSignal {
-        terminal_reason: r.into(),
+    let sig = |terminal_reason: TerminalReason| TurnEndSignal {
+        terminal_reason,
         ..TurnEndSignal::default()
     };
-    assert!(sig(REASON_ABORTED_STREAMING).is_aborted());
-    assert!(sig(REASON_ABORTED_TOOLS).is_aborted());
-    assert!(!sig(REASON_COMPLETED).is_aborted());
-    assert!(!sig("").is_aborted());
+    assert!(sig(TerminalReason::AbortedStreaming).is_aborted());
+    assert!(sig(TerminalReason::AbortedTools).is_aborted());
+    assert!(!sig(TerminalReason::Completed).is_aborted());
+    assert!(!sig(TerminalReason::MaxTurns).is_aborted());
+    assert!(!sig(TerminalReason::ModelError).is_aborted());
 }
 
 #[tokio::test]

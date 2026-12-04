@@ -4,24 +4,27 @@
 //! `learn` and `manage_skill` in [`RefusedCaptureTool`] so Anthropic/OpenAI prompt-cache prefixes
 //! hit without executing any non-capture tools or mutating the primary session.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::StreamExt as _;
+use noruma_harness::Event;
 use noruma_harness::query::{QueryDeps, QueryInput, query};
-use noruma_llm::context::{BoxFuture, Ctx, Error};
+use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::provider::Provider;
-use noruma_llm::types::{Message, user_text};
-use noruma_permission::pipeline::{
-    self as permission, CanUseTool, Context as PermissionContext, Decision, mode,
-};
+use noruma_llm::types::Message;
+use noruma_permission::{CanUseTool, Context as PermissionContext, Decision, PermissionMode};
 use noruma_tool::registry::Registry;
 use noruma_tool::schema::Schema;
-use noruma_tool::tool::{CoreTool, Tool, ToolContext, ToolResult, errorf};
+use noruma_tool::tool::{CoreTool, Tool, ToolContext, ToolResult, error_result};
 use serde_json::value::RawValue;
 
+use crate::config::DEFAULT_MAX_CAPTURE_TURNS;
+use crate::error::{AutoLearnError, Result};
 use crate::prompts::{AUTOLEARN_CAPTURE_REFUSED, AUTOLEARN_NUDGE_AUTOCONTINUE};
 
 /// Tool names permitted to execute during a detached auto-learn capture turn.
+#[must_use]
 pub fn is_capture_tool(name: &str) -> bool {
     matches!(name, "learn" | "manage_skill")
 }
@@ -31,6 +34,7 @@ pub fn is_capture_tool(name: &str) -> bool {
 pub struct RefusedCaptureTool(Tool);
 
 impl RefusedCaptureTool {
+    #[must_use]
     pub fn wrap(inner: Tool) -> Tool {
         Arc::new(Self(inner))
     }
@@ -68,7 +72,7 @@ impl CoreTool for RefusedCaptureTool {
         _pc: &PermissionContext,
     ) -> Decision {
         // Never block a background capture waiting for interactive user approval just to return a refusal.
-        permission::allowed()
+        Decision::allow()
     }
 
     fn call<'a>(
@@ -76,8 +80,8 @@ impl CoreTool for RefusedCaptureTool {
         _ctx: &'a Ctx,
         _input: &'a RawValue,
         _tc: Option<&'a ToolContext>,
-    ) -> BoxFuture<'a, Result<ToolResult, Error>> {
-        Box::pin(async { Ok(errorf(AUTOLEARN_CAPTURE_REFUSED)) })
+    ) -> BoxFuture<'a, noruma_tool::Result<ToolResult>> {
+        Box::pin(async { Ok(error_result(AUTOLEARN_CAPTURE_REFUSED)) })
     }
 
     fn accepts_raw_input(&self) -> bool {
@@ -88,6 +92,7 @@ impl CoreTool for RefusedCaptureTool {
 /// Builds a capture-safe tool registry preserving exact registration order and schemas of
 /// `primary` so provider prompt caches remain warm, while refusing every tool outside
 /// `learn` / `manage_skill`.
+#[must_use]
 pub fn build_capture_registry(primary: &Registry) -> Arc<Registry> {
     let wrapped = primary.list().into_iter().map(|t| {
         if is_capture_tool(t.name()) {
@@ -100,21 +105,21 @@ pub fn build_capture_registry(primary: &Registry) -> Arc<Registry> {
 }
 
 /// Immutable snapshot of a completed primary turn handed to the detached background capture runner.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct CaptureSnapshot {
     pub provider: Option<Arc<dyn Provider>>,
     pub system: Vec<String>,
-    pub dynamic_boundary: i64,
+    pub dynamic_boundary: Option<usize>,
     pub system_reminder: String,
     pub messages: Vec<Message>,
     pub primary_registry: Arc<Registry>,
     pub deferred_tools: Vec<String>,
-    pub max_tokens: i64,
+    pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
-    pub working_dir: String,
+    pub working_dir: Option<PathBuf>,
     pub non_streaming: bool,
-    /// Host session permission mode (empty defaults fail-closed to [`mode::DEFAULT`], never `BYPASS`).
-    pub permission_mode: String,
+    /// Host session permission mode (defaults fail-closed to [`PermissionMode::Default`], never `BypassPermissions`).
+    pub permission_mode: PermissionMode,
     /// Host session allow rules forwarded to the detached capture turn.
     pub allowed_tools: Vec<String>,
     /// Host session deny rules forwarded to the detached capture turn.
@@ -129,15 +134,15 @@ pub struct CaptureSnapshot {
 pub async fn run_capture_turn(
     ctx: &Ctx,
     snapshot: CaptureSnapshot,
-    max_turns: i64,
-) -> Result<(), String> {
+    max_turns: usize,
+) -> Result<()> {
     let capture_registry = build_capture_registry(&snapshot.primary_registry);
     let mut messages = snapshot.messages;
-    messages.push(user_text(AUTOLEARN_NUDGE_AUTOCONTINUE));
-    let permission_mode = if snapshot.permission_mode.trim().is_empty() {
-        mode::DEFAULT.to_owned()
+    messages.push(Message::user_text(AUTOLEARN_NUDGE_AUTOCONTINUE));
+    let capped_turns = if max_turns == 0 {
+        DEFAULT_MAX_CAPTURE_TURNS
     } else {
-        snapshot.permission_mode
+        max_turns
     };
 
     let input = QueryInput {
@@ -150,9 +155,9 @@ pub async fn run_capture_turn(
         deferred_tools: snapshot.deferred_tools,
         max_tokens: snapshot.max_tokens,
         temperature: snapshot.temperature,
-        max_turns: if max_turns <= 0 { 4 } else { max_turns },
+        max_turns: Some(capped_turns),
         working_dir: snapshot.working_dir,
-        permission_mode,
+        permission_mode: snapshot.permission_mode,
         allowed: snapshot.allowed_tools,
         disallowed: snapshot.disallowed_tools,
         can_use_tool: snapshot.can_use_tool,
@@ -167,9 +172,11 @@ pub async fn run_capture_turn(
     };
 
     let mut stream = query(ctx, input, snapshot.deps);
-    while let Some(item) = stream.next().await {
-        if let Err(e) = item {
-            return Err(format!("autolearn capture stream error: {e}"));
+    while let Some(event) = stream.next().await {
+        if let Event::Result(terminal) = event
+            && let Some(err) = terminal.err
+        {
+            return Err(AutoLearnError::Harness(err));
         }
     }
     Ok(())
@@ -177,30 +184,33 @@ pub async fn run_capture_turn(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::assert_matches;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    use noruma_harness::HarnessError;
     use noruma_harness::query::CallModelFn;
-    use noruma_llm::types::{StreamEvent, se};
+    use noruma_llm::LlmError;
+    use noruma_llm::types::{StreamEvent, Usage};
     use noruma_tool::schema::{map, s};
-    use noruma_tool::tool::{BoolFn, Spec, build, run_fn, text};
+    use noruma_tool::tool::{Spec, build, constant, run_fn};
+
+    use super::*;
 
     fn stub(name: &str, read_only: bool, raw_input: bool, ran: Option<Arc<AtomicBool>>) -> Tool {
-        let ro: BoolFn = Arc::new(move |_: &RawValue| read_only);
         build(Spec {
             name: name.into(),
             description: format!("{name} description"),
             prompt: format!("{name} prompt"),
             schema: Some(map([("type", s("object"))])),
-            read_only: Some(Arc::clone(&ro)),
-            concurrent: Some(ro),
+            read_only: constant(read_only),
+            concurrent: constant(read_only),
             permissions: None,
             run: run_fn(move |_, _, _| {
                 if let Some(r) = &ran {
                     r.store(true, Ordering::SeqCst);
                 }
-                Box::pin(async { Ok(text("ran")) })
+                Box::pin(async { Ok(ToolResult::text("ran")) })
             }),
             raw_input,
         })
@@ -252,16 +262,19 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             let tail = req.messages.last().map(Message::text).unwrap_or_default();
             last.lock().unwrap().push(tail);
-            let evs: Vec<Result<StreamEvent, Error>> = vec![
-                Ok(StreamEvent {
-                    tool_id: "c1".into(),
-                    tool_name: "Bash".into(),
-                    ..StreamEvent::of(se::TOOL_USE_START)
+            let evs: Vec<std::result::Result<StreamEvent, LlmError>> = vec![
+                Ok(StreamEvent::ToolUseStart {
+                    index: 0,
+                    id: "c1".into(),
+                    name: "Bash".into(),
                 }),
-                Ok(StreamEvent::text(se::TOOL_INPUT_JSON, "{}")),
-                Ok(StreamEvent {
-                    stop_reason: "tool_use".into(),
-                    ..StreamEvent::of(se::MESSAGE_DELTA)
+                Ok(StreamEvent::ToolInputJson {
+                    index: 0,
+                    partial_json: "{}".into(),
+                }),
+                Ok(StreamEvent::MessageDelta {
+                    stop_reason: Some("tool_use".into()),
+                    usage: Usage::default(),
                 }),
             ];
             futures::stream::iter(evs).boxed()
@@ -270,31 +283,22 @@ mod tests {
 
     fn snapshot(model: CallModelFn, ran: Arc<AtomicBool>) -> CaptureSnapshot {
         CaptureSnapshot {
-            provider: None,
             system: vec!["sys".into()],
-            dynamic_boundary: 0,
-            system_reminder: String::new(),
-            messages: vec![user_text("primary")],
+            messages: vec![Message::user_text("primary")],
             primary_registry: Arc::new(Registry::new([stub("Bash", false, false, Some(ran))])),
-            deferred_tools: Vec::new(),
-            max_tokens: 1024,
-            temperature: None,
-            working_dir: String::new(),
-            non_streaming: false,
-            permission_mode: mode::DEFAULT.to_owned(),
-            allowed_tools: Vec::new(),
-            disallowed_tools: Vec::new(),
-            can_use_tool: None,
+            max_tokens: Some(1024),
+            permission_mode: PermissionMode::Default,
             deps: QueryDeps {
                 call_model: Some(model),
                 ..QueryDeps::default()
             },
+            ..CaptureSnapshot::default()
         }
     }
 
     #[tokio::test]
     async fn run_capture_turn_caps_turns_and_appends_nudge() {
-        for (max_turns, want_calls) in [(0, 4), (-3, 4), (2, 2)] {
+        for (max_turns, want_calls) in [(0, DEFAULT_MAX_CAPTURE_TURNS), (2, 2)] {
             let calls = Arc::new(AtomicUsize::new(0));
             let last = Arc::new(Mutex::new(Vec::new()));
             let ran = Arc::new(AtomicBool::new(false));
@@ -331,57 +335,74 @@ mod tests {
             description: "manage skill".into(),
             prompt: String::new(),
             schema: Some(map([("type", s("object"))])),
-            read_only: Some(Arc::new(|_| false)),
-            concurrent: Some(Arc::new(|_| false)),
-            permissions: Some(Arc::new(|_, _, _| permission::ask_user("approve?"))),
+            read_only: constant(false),
+            concurrent: constant(false),
+            permissions: Some(Arc::new(|_, _, _| Decision::ask("approve?"))),
             run: run_fn(move |_, _, _| {
                 ran_c.store(true, Ordering::SeqCst);
-                Box::pin(async { Ok(text("ok")) })
+                Box::pin(async { Ok(ToolResult::text("ok")) })
             }),
             raw_input: false,
         });
         let model: CallModelFn = Arc::new(|_ctx, _req| {
-            let evs: Vec<Result<StreamEvent, Error>> = vec![
-                Ok(StreamEvent {
-                    tool_id: "c1".into(),
-                    tool_name: "manage_skill".into(),
-                    ..StreamEvent::of(se::TOOL_USE_START)
+            let evs: Vec<std::result::Result<StreamEvent, LlmError>> = vec![
+                Ok(StreamEvent::ToolUseStart {
+                    index: 0,
+                    id: "c1".into(),
+                    name: "manage_skill".into(),
                 }),
-                Ok(StreamEvent::text(se::TOOL_INPUT_JSON, "{}")),
-                Ok(StreamEvent {
-                    stop_reason: "tool_use".into(),
-                    ..StreamEvent::of(se::MESSAGE_DELTA)
+                Ok(StreamEvent::ToolInputJson {
+                    index: 0,
+                    partial_json: "{}".into(),
+                }),
+                Ok(StreamEvent::MessageDelta {
+                    stop_reason: Some("tool_use".into()),
+                    usage: Usage::default(),
                 }),
             ];
             futures::stream::iter(evs).boxed()
         });
         let snap = CaptureSnapshot {
-            provider: None,
             system: vec!["sys".into()],
-            dynamic_boundary: 0,
-            system_reminder: String::new(),
-            messages: vec![user_text("primary")],
+            messages: vec![Message::user_text("primary")],
             primary_registry: Arc::new(Registry::new([ask_tool])),
-            deferred_tools: Vec::new(),
-            max_tokens: 1024,
-            temperature: None,
-            working_dir: String::new(),
-            non_streaming: false,
-            permission_mode: String::new(), // empty must NOT bypass approval!
-            allowed_tools: Vec::new(),
-            disallowed_tools: Vec::new(),
-            can_use_tool: None,
+            max_tokens: Some(1024),
+            permission_mode: PermissionMode::default(),
             deps: QueryDeps {
                 call_model: Some(model),
                 ..QueryDeps::default()
             },
+            ..CaptureSnapshot::default()
         };
         run_capture_turn(&Ctx::background(), snap, 1)
             .await
             .expect("capture turn");
         assert!(
             !ran.load(Ordering::SeqCst),
-            "manage_skill must not bypass approval when permission_mode is empty/default"
+            "manage_skill must not bypass approval when permission_mode is default"
         );
+    }
+
+    #[tokio::test]
+    async fn run_capture_turn_propagates_terminal_error() {
+        let failing_model: CallModelFn = Arc::new(|_ctx, _req| {
+            let evs: Vec<std::result::Result<StreamEvent, LlmError>> =
+                vec![Err(LlmError::message("provider down"))];
+            futures::stream::iter(evs).boxed()
+        });
+        let snap = CaptureSnapshot {
+            system: vec!["sys".into()],
+            messages: vec![Message::user_text("primary")],
+            deps: QueryDeps {
+                call_model: Some(failing_model),
+                ..QueryDeps::default()
+            },
+            ..CaptureSnapshot::default()
+        };
+        let err = run_capture_turn(&Ctx::background(), snap, 1)
+            .await
+            .expect_err("model error must propagate");
+        assert_matches!(err, AutoLearnError::Harness(HarnessError::Llm(_)));
+        assert!(err.to_string().contains("provider down"), "{err}");
     }
 }

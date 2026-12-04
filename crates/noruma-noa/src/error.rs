@@ -96,7 +96,7 @@ impl NoaError {
 
 #[cfg(test)]
 mod tests {
-    use std::assert_matches::assert_matches;
+    use std::assert_matches;
 
     use super::*;
 
@@ -128,12 +128,20 @@ mod tests {
         assert_matches!(io_err, NoaError::Io(_));
         assert_eq!(io_err.to_string(), "disk full");
 
-        let json_err: NoaError = serde_json::from_str::<serde_json::Value>("{").unwrap_err().into();
+        let json_err: NoaError = serde_json::from_str::<serde_json::Value>("{")
+            .unwrap_err()
+            .into();
         assert_matches!(json_err, NoaError::Json(_));
 
-        assert_eq!(NoaError::archive("write failed").to_string(), "write failed");
+        assert_eq!(
+            NoaError::archive("write failed").to_string(),
+            "write failed"
+        );
         assert_eq!(NoaError::parse("bad ref").to_string(), "bad ref");
-        assert_eq!(NoaError::invalid_input("too short").to_string(), "too short");
+        assert_eq!(
+            NoaError::invalid_input("too short").to_string(),
+            "too short"
+        );
         assert_eq!(NoaError::message("misc").to_string(), "misc");
         assert_eq!(NoaError::archive("x").boundary_not_found_kind(), None);
     }

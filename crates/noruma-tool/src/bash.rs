@@ -253,7 +253,11 @@ async fn run_bash_sync(
     let buf_text = String::from_utf8_lossy(&buf);
     let mut out = capture(tc, &buf_text);
     if cctx.err() == Some(CtxError::DeadlineExceeded) {
-        let _ = write!(out, "\n\n[command timed out after {}]", format_duration(timeout));
+        let _ = write!(
+            out,
+            "\n\n[command timed out after {}]",
+            format_duration(timeout)
+        );
         return error_result(out);
     }
     if let Some(e) = cctx.err() {

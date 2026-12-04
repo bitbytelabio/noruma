@@ -8,6 +8,7 @@ use noruma_llm::provider::Provider;
 use crate::beam::BeamMemory;
 use crate::config::NemoConfig;
 use crate::embeddings::Embedder;
+use crate::error::Result;
 use crate::extraction::LlmCallback;
 use crate::store::NemoStore;
 use crate::types::{
@@ -23,7 +24,7 @@ pub struct Nemo {
 
 impl Nemo {
     /// Opens a `Nemo` instance from `cfg`.
-    pub async fn open(cfg: NemoConfig) -> Result<Self, String> {
+    pub async fn open(cfg: NemoConfig) -> Result<Self> {
         Self::open_with(cfg, None, None, None).await
     }
 
@@ -33,7 +34,7 @@ impl Nemo {
         embedder: Option<Arc<dyn Embedder>>,
         provider: Option<Arc<dyn Provider>>,
         llm_cb: Option<LlmCallback>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self> {
         let beam = BeamMemory::open(cfg, embedder, provider, llm_cb).await?;
         Ok(Self {
             beam: Arc::new(beam),
@@ -47,13 +48,14 @@ impl Nemo {
         embedder: Option<Arc<dyn Embedder>>,
         provider: Option<Arc<dyn Provider>>,
         llm_cb: Option<LlmCallback>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self> {
         let beam = BeamMemory::from_store(store, cfg, embedder, provider, llm_cb)?;
         Ok(Self {
             beam: Arc::new(beam),
         })
     }
 
+    #[must_use]
     pub fn beam(&self) -> &Arc<BeamMemory> {
         &self.beam
     }
@@ -63,7 +65,7 @@ impl Nemo {
         ctx: &Ctx,
         content: &str,
         opts: RememberOptions,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         self.beam.remember(ctx, content, opts).await
     }
 
@@ -72,7 +74,7 @@ impl Nemo {
         ctx: &Ctx,
         query: &str,
         opts: RecallOptions,
-    ) -> Result<Vec<RecallHit>, String> {
+    ) -> Result<Vec<RecallHit>> {
         self.beam.recall(ctx, query, opts).await
     }
 
@@ -81,7 +83,7 @@ impl Nemo {
         ctx: &Ctx,
         query: &str,
         opts: RecallOptions,
-    ) -> Result<Vec<RecallHit>, String> {
+    ) -> Result<Vec<RecallHit>> {
         self.beam.recall_enhanced(ctx, query, opts).await
     }
 
@@ -90,7 +92,7 @@ impl Nemo {
         ctx: &Ctx,
         bank: Option<&str>,
         req: EditRequest,
-    ) -> Result<EditResult, String> {
+    ) -> Result<EditResult> {
         let target = bank.unwrap_or(&self.beam.config().bank).to_owned();
         self.beam.edit_in_banks(ctx, &[target], req).await
     }
@@ -99,40 +101,31 @@ impl Nemo {
         &self,
         uri_or_id: &str,
         allowed_banks: &[String],
-    ) -> Result<MemoryDocument, String> {
+    ) -> Result<MemoryDocument> {
         self.beam.read_uri(uri_or_id, allowed_banks).await
     }
 
-    pub async fn sleep(
-        &self,
-        ctx: &Ctx,
-        bank: Option<&str>,
-        force: bool,
-    ) -> Result<SleepReport, String> {
+    pub async fn sleep(&self, ctx: &Ctx, bank: Option<&str>, force: bool) -> Result<SleepReport> {
         self.beam.sleep_bank(ctx, bank, force, None).await
     }
 
-    pub async fn sleep_all(&self, ctx: &Ctx, force: bool) -> Result<Vec<SleepReport>, String> {
+    pub async fn sleep_all(&self, ctx: &Ctx, force: bool) -> Result<Vec<SleepReport>> {
         self.beam.sleep_all_banks(ctx, force, None).await
     }
 
-    pub async fn reconcile_embeddings(
-        &self,
-        ctx: &Ctx,
-        bank: Option<&str>,
-    ) -> Result<usize, String> {
+    pub async fn reconcile_embeddings(&self, ctx: &Ctx, bank: Option<&str>) -> Result<usize> {
         self.beam.reconcile_embedding_model(ctx, bank).await
     }
 
-    pub async fn stats(&self, bank: Option<&str>) -> Result<BankStats, String> {
+    pub async fn stats(&self, bank: Option<&str>) -> Result<BankStats> {
         self.beam.stats(bank).await
     }
 
-    pub async fn diagnose(&self) -> Result<DiagnoseReport, String> {
+    pub async fn diagnose(&self) -> Result<DiagnoseReport> {
         self.beam.diagnose().await
     }
 
-    pub async fn clear(&self, bank: Option<&str>) -> Result<(), String> {
+    pub async fn clear(&self, bank: Option<&str>) -> Result<()> {
         self.beam.clear_bank(bank).await
     }
 
@@ -144,28 +137,19 @@ impl Nemo {
         &self,
         bank: Option<&str>,
         key: &str,
-    ) -> Result<Option<ScratchpadEntry>, String> {
+    ) -> Result<Option<ScratchpadEntry>> {
         self.beam.scratchpad_read(bank, key).await
     }
 
-    pub async fn scratchpad_write(
-        &self,
-        bank: Option<&str>,
-        key: &str,
-        value: &str,
-    ) -> Result<(), String> {
+    pub async fn scratchpad_write(&self, bank: Option<&str>, key: &str, value: &str) -> Result<()> {
         self.beam.scratchpad_write(bank, key, value).await
     }
 
-    pub async fn scratchpad_clear(
-        &self,
-        bank: Option<&str>,
-        key: Option<&str>,
-    ) -> Result<usize, String> {
+    pub async fn scratchpad_clear(&self, bank: Option<&str>, key: Option<&str>) -> Result<usize> {
         self.beam.scratchpad_clear(bank, key).await
     }
 
-    pub async fn export_snapshot(&self, bank: Option<&str>) -> Result<BankSnapshot, String> {
+    pub async fn export_snapshot(&self, bank: Option<&str>) -> Result<BankSnapshot> {
         self.beam.export_snapshot(bank).await
     }
 
@@ -174,7 +158,7 @@ impl Nemo {
         bank: Option<&str>,
         snapshot: BankSnapshot,
         force: bool,
-    ) -> Result<usize, String> {
+    ) -> Result<usize> {
         self.beam.import_snapshot(bank, snapshot, force).await
     }
 }

@@ -119,11 +119,17 @@ fn run_glob(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
         }
     }
     if includes.is_empty() {
-        return Ok(error_result("Error: pattern needs at least one include glob"));
+        return Ok(error_result(
+            "Error: pattern needs at least one include glob",
+        ));
     }
     let set = match glob_set(&includes, false) {
         Ok(Some(set)) => set,
-        Ok(None) => return Ok(error_result("Error: pattern needs at least one include glob")),
+        Ok(None) => {
+            return Ok(error_result(
+                "Error: pattern needs at least one include glob",
+            ));
+        }
         Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
     let opts = WalkOpts {
@@ -404,11 +410,7 @@ fn search_file(m: &AnyMatcher, searcher: &mut Searcher, path: &Path, keep_text: 
     hits
 }
 
-fn run_grep(
-    env: &EditEnv,
-    input: &RawValue,
-    tc: Option<&ToolContext>,
-) -> Result<ToolResult> {
+fn run_grep(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
     let r#in: GrepIn = decode(input)?;
     let (mut before, mut after) = (r#in.before, r#in.after);
     if r#in.context > 0 {

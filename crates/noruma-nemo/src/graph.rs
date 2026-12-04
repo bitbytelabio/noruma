@@ -1,12 +1,12 @@
 //! Episodic Graph (`nemo_gists` + `nemo_graph_edges`) with bounded BFS traversal
 //! (<= 16 seeds, 1 batched SQL query per hop, <= 64 related memories returned).
 
-use std::collections::{HashMap, HashSet};
-
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::embeddings::cosine_similarity;
+use crate::error::Result;
 use crate::lexical::{extract_entities, tokenize};
 use crate::store::{NemoStore, now_ms};
 use crate::types::{GistRow, GraphEdgeRow, StoreKind};
@@ -38,7 +38,7 @@ pub async fn ingest_memory(
     locations: &[String],
     time_scope: &str,
     embedding: Option<&[f32]>,
-) -> Result<String, String> {
+) -> Result<String> {
     let ts = now_ms();
     let gist_id = format!("gist_{}", Uuid::new_v4().simple());
     let summary: String = content.trim().chars().take(240).collect();
@@ -81,7 +81,7 @@ pub async fn ingest_memory(
     });
 
     // Participant / entity edges
-    let part_lowers: HashSet<String> = clean_parts.iter().map(|p| p.to_lowercase()).collect();
+    let part_lowers: FxHashSet<String> = clean_parts.iter().map(|p| p.to_lowercase()).collect();
     for p in &clean_parts {
         let ent_node = format!("ent:{}", p.to_lowercase());
         edges.push(GraphEdgeRow {
@@ -100,7 +100,7 @@ pub async fn ingest_memory(
 
     // Cross-memory entity & temporal links against existing gists in this bank
     let existing_gists = store.list_gists(bank).await.unwrap_or_default();
-    let mut linked_targets = HashSet::new();
+    let mut linked_targets = FxHashSet::default();
     for other in existing_gists.iter().take(64) {
         if other.memory_id == memory_id {
             continue;
@@ -181,13 +181,13 @@ pub async fn find_gists_by_participant(
     store: &NemoStore,
     bank: &str,
     query: &str,
-) -> Result<Vec<GistRow>, String> {
+) -> Result<Vec<GistRow>> {
     let query_lower = query.to_lowercase();
-    let q_entities: HashSet<String> = extract_entities(query)
+    let q_entities: FxHashSet<String> = extract_entities(query)
         .into_iter()
         .map(|e| e.to_lowercase())
         .collect();
-    let q_tokens: HashSet<String> = tokenize(query).into_iter().collect();
+    let q_tokens: FxHashSet<String> = tokenize(query).into_iter().collect();
 
     if q_entities.is_empty() && q_tokens.is_empty() {
         return Ok(Vec::new());
@@ -218,12 +218,12 @@ pub async fn find_related_memories(
     bank: &str,
     query: &str,
     seed_memory_ids: &[String],
-) -> Result<Vec<(String, f64)>, String> {
+) -> Result<Vec<(String, f64)>> {
     let matched_gists = find_gists_by_participant(store, bank, query).await?;
 
     let mut seeds: Vec<String> = Vec::new();
-    let mut seen_nodes: HashSet<String> = HashSet::new();
-    let mut scores: HashMap<String, f64> = HashMap::new();
+    let mut seen_nodes: FxHashSet<String> = FxHashSet::default();
+    let mut scores: FxHashMap<String, f64> = FxHashMap::default();
 
     for g in &matched_gists {
         if seeds.len() >= MAX_GRAPH_SEEDS {
@@ -268,7 +268,7 @@ pub async fn find_related_memories(
         }
         // Exactly ONE batched edge query per BFS hop.
         let edges = store.fetch_edges_for_nodes(bank, &frontier).await?;
-        let frontier_set: HashSet<&str> = frontier.iter().map(String::as_str).collect();
+        let frontier_set: FxHashSet<&str> = frontier.iter().map(String::as_str).collect();
         let mut next_frontier = Vec::new();
 
         for edge in edges {

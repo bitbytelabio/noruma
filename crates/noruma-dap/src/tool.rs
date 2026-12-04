@@ -2,10 +2,9 @@
 
 use std::sync::Arc;
 
-use noruma_llm::context::errorf as ctx_errorf;
-use noruma_permission::pipeline as permission;
+use noruma_permission::Decision;
 use noruma_tool::schema::{Schema, Value, any_strings, map, prop, s};
-use noruma_tool::tool::{Spec, Tool, build, constant, errorf, run_fn, text};
+use noruma_tool::tool::{Spec, Tool, ToolResult, build, constant, run_fn};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -256,9 +255,10 @@ fn schema() -> Schema {
     ])
 }
 
-/// Builds the `Debug` tool bound to `m`.
-pub(crate) fn new_debug_tool(m: Arc<DebugManager>) -> Tool {
-    let checker = Arc::clone(&m);
+/// Builds the `Debug` tool bound to `manager`.
+#[must_use]
+pub fn debug_tool(manager: Arc<DebugManager>) -> Tool {
+    let checker = Arc::clone(&manager);
     build(Spec {
         name: "Debug".into(),
         description: DESCRIPTION.into(),
@@ -271,27 +271,22 @@ pub(crate) fn new_debug_tool(m: Arc<DebugManager>) -> Tool {
         permissions: Some(Arc::new(move |_, input, pc| {
             let p = lenient(input);
             if READ_ACTIONS.contains(&p.action.as_str()) {
-                return permission::allowed();
+                return Decision::allow();
             }
             let note = if matches!(p.action.as_str(), "launch" | "attach") {
                 checker.adapter_note(&pc.working_dir, &p)
             } else {
                 String::new()
             };
-            permission::ask_user(&format!(
-                "debug {}{}{note}",
-                p.action,
-                permission_detail(&p)
-            ))
+            Decision::ask(format!("debug {}{}{note}", p.action, permission_detail(&p)))
         })),
         run: run_fn(move |ctx, input, tc| {
-            let m = Arc::clone(&m);
+            let m = Arc::clone(&manager);
             Box::pin(async move {
-                let p: DebugIn =
-                    serde_json::from_str(input.get()).map_err(|e| ctx_errorf(e.to_string()))?;
+                let p: DebugIn = serde_json::from_str(input.get())?;
                 Ok(match m.call(ctx, tc, p).await {
-                    Ok(out) => text(out),
-                    Err(e) => errorf(format!("Error: {e}")),
+                    Ok(out) => ToolResult::text(out),
+                    Err(e) => ToolResult::error(format!("Error: {e}")),
                 })
             })
         }),

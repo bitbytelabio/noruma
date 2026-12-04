@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
-use noruma_llm::context::{BoxFuture, Ctx, Error, errorf};
+use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::types::RawJson;
 use noruma_tool::sys::{self, OsSys, Sys};
 use rustix::event::{PollFd, PollFlags, poll};
@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::cache::ResponseCache;
+use crate::error::{McpError, Result};
 use crate::mcp::{Client, ClientConfig, Closer};
 use crate::process;
 use crate::protocol::{NegotiatedProtocol, RequestId};
@@ -42,65 +43,38 @@ pub struct StdioConfig {
     pub client: ClientConfig,
 }
 
-/// Spawns `command args...` as an MCP stdio server and completes protocol negotiation (MCP 2.0
-/// `server/discover` probe with automatic legacy 1.x fallback).
-pub async fn new_stdio_client(
-    ctx: &Ctx,
-    server: &str,
-    command: &str,
-    env: &BTreeMap<String, String>,
-    args: &[String],
-) -> Result<Client, Error> {
-    new_stdio_client_with(&OsSys, ctx, server, command, env, args).await
-}
-
-/// [`new_stdio_client`] reading environment and `PATH` from `sys`.
-pub async fn new_stdio_client_with(
-    sys: &dyn Sys,
-    ctx: &Ctx,
-    server: &str,
-    command: &str,
-    env: &BTreeMap<String, String>,
-    args: &[String],
-) -> Result<Client, Error> {
-    connect_stdio_with(
-        sys,
-        ctx,
-        StdioConfig {
-            server: server.to_owned(),
-            command: command.to_owned(),
-            args: args.to_vec(),
-            env: env.clone(),
-            client: ClientConfig::default(),
-        },
-    )
-    .await
+impl StdioConfig {
+    /// Creates a [`StdioConfig`] targeting `command` under logical server name `server`.
+    #[must_use]
+    pub fn new(server: impl Into<String>, command: impl Into<String>) -> Self {
+        Self {
+            server: server.into(),
+            command: command.into(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Spawns a local MCP stdio server subprocess using [`StdioConfig`] and completes protocol
 /// negotiation.
-pub async fn connect_stdio(ctx: &Ctx, cfg: StdioConfig) -> Result<Client, Error> {
+pub async fn connect_stdio(ctx: &Ctx, cfg: StdioConfig) -> Result<Client> {
     connect_stdio_with(&OsSys, ctx, cfg).await
 }
 
 /// [`connect_stdio`] reading environment and `PATH` from `sys`.
-pub async fn connect_stdio_with(
-    sys: &dyn Sys,
-    ctx: &Ctx,
-    cfg: StdioConfig,
-) -> Result<Client, Error> {
+pub async fn connect_stdio_with(sys: &dyn Sys, ctx: &Ctx, cfg: StdioConfig) -> Result<Client> {
     let mut cmd = process::command(sys, &cfg.command, &cfg.args);
     if !cfg.env.is_empty() {
         let mut e = sys.environ();
         e.extend(cfg.env.iter().map(|(k, v)| (k.clone(), v.clone())));
         cmd.env = Some(e);
     }
-    let p = pipes().map_err(|e| errorf(format!("{PIPE_SYSCALL}: {e}")))?;
-    let mut c = cmd.prepare(sys).map_err(errorf)?;
+    let p = pipes().map_err(|e| McpError::Process(format!("{PIPE_SYSCALL}: {e}")))?;
+    let mut c = cmd.prepare(sys)?;
     c.stdin(Stdio::from(p.child_stdin))
         .stdout(Stdio::from(p.child_stdout))
         .stderr(Stdio::null());
-    let child = c.spawn().map_err(|e| errorf(cmd.spawn_error(&e)))?;
+    let child = c.spawn().map_err(|e| cmd.spawn_error(&e))?;
     drop(c);
     let (stdin, stdout) = (Arc::new(p.stdin), Arc::new(p.stdout));
     let cache = Arc::new(ResponseCache::new(cfg.client.cache_enabled));
@@ -132,7 +106,7 @@ pub(crate) async fn new_client_with_conn(
     w: Box<dyn Write + Send>,
     closer: Option<Box<dyn Closer>>,
     cfg: ClientConfig,
-) -> Result<(Client, Arc<StdioTransport>), Error> {
+) -> Result<(Client, Arc<StdioTransport>)> {
     let cache = Arc::new(ResponseCache::new(cfg.cache_enabled));
     let router = NotificationRouter::new(Arc::clone(&cache));
     let transport = StdioTransport::new(r, w, closer, router);
@@ -158,7 +132,7 @@ pub(crate) struct ConnState {
 
 struct WriteJob {
     data: Vec<u8>,
-    wrote: Option<oneshot::Sender<Result<(), Error>>>,
+    wrote: Option<oneshot::Sender<Result<()>>>,
 }
 
 pub(crate) struct StdioTransport {
@@ -202,23 +176,23 @@ impl StdioTransport {
         RequestId::Int(self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
-    fn encode_line(req: &RpcRequest<'_>) -> Result<Vec<u8>, Error> {
-        let mut data = serde_json::to_vec(req).map_err(|e| errorf(e.to_string()))?;
+    fn encode_line(req: &RpcRequest<'_>) -> Result<Vec<u8>> {
+        let mut data = serde_json::to_vec(req)?;
         data.push(b'\n');
         Ok(data)
     }
 
-    async fn send_bytes(&self, data: Vec<u8>) -> Result<(), Error> {
+    async fn send_bytes(&self, data: Vec<u8>) -> Result<()> {
         let (wrote, written) = oneshot::channel();
         self.jobs
             .send(WriteJob {
                 data,
                 wrote: Some(wrote),
             })
-            .map_err(|_| errorf("mcp: connection closed"))?;
+            .map_err(|_| McpError::Transport("mcp: connection closed".into()))?;
         written
             .await
-            .map_err(|_| errorf("mcp: connection closed"))?
+            .map_err(|_| McpError::Transport("mcp: connection closed".into()))?
     }
 
     fn send_cancelled_best_effort(&self, id: &RequestId, reason: &str) {
@@ -240,7 +214,7 @@ impl Transport for StdioTransport {
         method: &'static str,
         mut params: Value,
         meta: CallMeta,
-    ) -> BoxFuture<'a, Result<Option<RawJson>, Error>> {
+    ) -> BoxFuture<'a, Result<Option<RawJson>>> {
         Box::pin(async move {
             let _progress_guard = meta.on_progress.map(|cb| {
                 let (token, guard) = self.router.alloc_progress(cb);
@@ -259,7 +233,7 @@ impl Transport for StdioTransport {
                 res = &mut write_fut => res,
                 () = ctx.done() => {
                     lock(&self.st).pending.remove(&id);
-                    return Err(ctx.err_boxed());
+                    return Err(McpError::from_ctx(ctx));
                 }
             };
             if let Err(e) = write_res {
@@ -270,18 +244,18 @@ impl Transport for StdioTransport {
             tokio::select! {
                 biased;
                 Ok(resp) = rx => match resp.error {
-                    Some(e) => Err(Box::new(e)),
+                    Some(e) => Err(McpError::Rpc(e)),
                     None => Ok(resp.result),
                 },
                 () = ctx.done() => {
                     lock(&self.st).pending.remove(&id);
                     let reason = ctx.err().map_or_else(|| "context canceled".to_owned(), |e| e.to_string());
                     self.send_cancelled_best_effort(&id, &reason);
-                    Err(ctx.err_boxed())
+                    Err(McpError::from_ctx(ctx))
                 }
                 () = self.closed.cancelled() => {
                     lock(&self.st).pending.remove(&id);
-                    Err(errorf("mcp: connection closed"))
+                    Err(McpError::Transport("mcp: connection closed".into()))
                 }
             }
         })
@@ -292,7 +266,7 @@ impl Transport for StdioTransport {
         ctx: &'a Ctx,
         method: &'static str,
         params: Value,
-    ) -> BoxFuture<'a, Result<(), Error>> {
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let data = Self::encode_line(&RpcRequest::notification(method, &params))?;
             let write_fut = self.send_bytes(data);
@@ -300,7 +274,7 @@ impl Transport for StdioTransport {
             tokio::select! {
                 biased;
                 res = &mut write_fut => res,
-                () = ctx.done() => Err(ctx.err_boxed()),
+                () = ctx.done() => Err(McpError::from_ctx(ctx)),
             }
         })
     }
@@ -309,7 +283,7 @@ impl Transport for StdioTransport {
         &'a self,
         ctx: &'a Ctx,
         params: Value,
-    ) -> BoxFuture<'a, Result<SubscriptionHandle, Error>> {
+    ) -> BoxFuture<'a, Result<SubscriptionHandle>> {
         Box::pin(async move {
             let id = self.alloc_id();
             let data =
@@ -325,7 +299,7 @@ impl Transport for StdioTransport {
                 () = ctx.done() => {
                     lock(&self.st).subscription_ids.remove(&id);
                     self.router.unregister_subscription(&id);
-                    return Err(ctx.err_boxed());
+                    return Err(McpError::from_ctx(ctx));
                 }
             };
             if let Err(e) = write_res {
@@ -344,19 +318,19 @@ impl Transport for StdioTransport {
                     }
                     Err(_) => {
                         lock(&self.st).subscription_ids.remove(&id);
-                        return Err(errorf("mcp: connection closed"));
+                        return Err(McpError::Transport("mcp: connection closed".into()));
                     }
                 },
                 () = ctx.done() => {
                     lock(&self.st).subscription_ids.remove(&id);
                     self.router.unregister_subscription(&id);
                     self.send_cancelled_best_effort(&id, "subscription setup canceled");
-                    return Err(ctx.err_boxed());
+                    return Err(McpError::from_ctx(ctx));
                 }
                 () = self.closed.cancelled() => {
                     lock(&self.st).subscription_ids.remove(&id);
                     self.router.unregister_subscription(&id);
-                    return Err(errorf("mcp: connection closed"));
+                    return Err(McpError::Transport("mcp: connection closed".into()));
                 }
             };
 
@@ -399,7 +373,7 @@ impl Transport for StdioTransport {
         self.router.unregister_task_watcher(task_id);
     }
 
-    fn close(&self) -> Result<(), Error> {
+    fn close(&self) -> Result<()> {
         self.closed.cancel();
         self.router.close_all("mcp: connection closed");
         match &self.closer {
@@ -445,7 +419,7 @@ fn read_loop(
                     let _ = ch.send(resp);
                 } else if is_sub {
                     match resp.error {
-                        Some(err) => router.fail_subscription(&resp.id, Box::new(err)),
+                        Some(err) => router.fail_subscription(&resp.id, McpError::Rpc(err)),
                         None => router.finish_subscription(&resp.id),
                     }
                 }
@@ -483,7 +457,7 @@ fn read_loop(
 
 fn write_loop(mut w: Box<dyn Write + Send>, jobs: mpsc::Receiver<WriteJob>) {
     for job in jobs {
-        let res = w.write_all(&job.data).map_err(|e| errorf(e.to_string()));
+        let res = w.write_all(&job.data).map_err(McpError::Io);
         if let Some(wrote) = job.wrote {
             let _ = wrote.send(res);
         }
@@ -703,7 +677,7 @@ struct StdioCloser {
 }
 
 impl Closer for StdioCloser {
-    fn close(&self) -> Result<(), Error> {
+    fn close(&self) -> Result<()> {
         self.stdin.close();
         let child = lock(&self.child).take();
         if let Some(mut child) = child {
@@ -771,7 +745,7 @@ mod tests {
     fn spawn_scripted<F>(
         f: F,
         cfg: ClientConfig,
-    ) -> BoxFuture<'static, Result<(Client, Arc<StdioTransport>), Error>>
+    ) -> BoxFuture<'static, Result<(Client, Arc<StdioTransport>)>>
     where
         F: FnOnce(io::PipeReader, io::PipeWriter) + Send + 'static,
     {
@@ -1450,7 +1424,7 @@ mod tests {
     async fn legacy_server_requests_reply_and_drop_closes_transport() {
         struct FlagCloser(Arc<AtomicBool>);
         impl Closer for FlagCloser {
-            fn close(&self) -> Result<(), Error> {
+            fn close(&self) -> Result<()> {
                 self.0.store(true, Ordering::SeqCst);
                 Ok(())
             }

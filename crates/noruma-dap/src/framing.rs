@@ -5,21 +5,24 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _,
 };
 
+use crate::error::{DapError, Result};
+
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 256 * 1024 * 1024;
 
 /// Writes one framed message and flushes.
-pub async fn write_message<W: AsyncWrite + Unpin>(w: &mut W, body: &Value) -> std::io::Result<()> {
+pub async fn write_message<W: AsyncWrite + Unpin>(w: &mut W, body: &Value) -> Result<()> {
     let json = serde_json::to_vec(body)?;
     let mut buf = format!("Content-Length: {}\r\n\r\n", json.len()).into_bytes();
     buf.extend_from_slice(&json);
     w.write_all(&buf).await?;
-    w.flush().await
+    w.flush().await?;
+    Ok(())
 }
 
 /// Reads one framed message; `Ok(None)` on a clean EOF before a header. Header blocks without
 /// `Content-Length` are dropped (resync).
-pub async fn read_message<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Option<Value>, String> {
+pub async fn read_message<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Option<Value>> {
     loop {
         let mut header_len = 0usize;
         let mut started = false;
@@ -27,25 +30,21 @@ pub async fn read_message<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Option<V
         loop {
             let mut line = Vec::new();
             let limit = (MAX_HEADER + 1 - header_len) as u64;
-            let n = (&mut *r)
-                .take(limit)
-                .read_until(b'\n', &mut line)
-                .await
-                .map_err(|e| e.to_string())?;
+            let n = (&mut *r).take(limit).read_until(b'\n', &mut line).await?;
             header_len += n;
             if header_len > MAX_HEADER {
-                return Err("DAP header exceeds 16 KiB".into());
+                return Err(DapError::Framing("DAP header exceeds 16 KiB".into()));
             }
             if n == 0 {
                 return if started {
-                    Err("DAP stream ended mid-message".into())
+                    Err(DapError::Framing("DAP stream ended mid-message".into()))
                 } else {
                     Ok(None)
                 };
             }
             started = true;
             if !line.ends_with(b"\n") {
-                return Err("DAP stream ended mid-message".into());
+                return Err(DapError::Framing("DAP stream ended mid-message".into()));
             }
             let text = String::from_utf8_lossy(&line);
             let text = text.trim_end_matches(['\r', '\n']);
@@ -56,15 +55,15 @@ pub async fn read_message<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Option<V
                 && name.trim().eq_ignore_ascii_case("content-length")
             {
                 let trimmed = value.trim();
-                let parsed: usize = trimmed
-                    .parse()
-                    .map_err(|_| format!("invalid DAP Content-Length: {trimmed:?}"))?;
+                let parsed: usize = trimmed.parse().map_err(|_| {
+                    DapError::Framing(format!("invalid DAP Content-Length: {trimmed:?}"))
+                })?;
                 if let Some(prev) = content_length
                     && prev != parsed
                 {
-                    return Err(format!(
+                    return Err(DapError::Framing(format!(
                         "conflicting DAP Content-Length headers: {prev} vs {parsed}"
-                    ));
+                    )));
                 }
                 content_length = Some(parsed);
             }
@@ -73,15 +72,13 @@ pub async fn read_message<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Option<V
             continue;
         };
         if len > MAX_BODY {
-            return Err("DAP body exceeds 256 MiB".into());
+            return Err(DapError::Framing("DAP body exceeds 256 MiB".into()));
         }
         let mut body = vec![0u8; len];
         r.read_exact(&mut body)
             .await
-            .map_err(|_| "DAP stream ended mid-message".to_owned())?;
-        return serde_json::from_slice(&body)
-            .map(Some)
-            .map_err(|e| format!("invalid DAP JSON: {e}"));
+            .map_err(|_| DapError::Framing("DAP stream ended mid-message".into()))?;
+        return Ok(Some(serde_json::from_slice(&body)?));
     }
 }
 
@@ -126,7 +123,7 @@ mod tests {
         drop(a);
         let mut r = BufReader::new(b);
         assert_eq!(
-            read_message(&mut r).await.unwrap_err(),
+            read_message(&mut r).await.unwrap_err().to_string(),
             "DAP header exceeds 16 KiB"
         );
 
@@ -135,7 +132,7 @@ mod tests {
         drop(a);
         let mut r = BufReader::new(b);
         assert_eq!(
-            read_message(&mut r).await.unwrap_err(),
+            read_message(&mut r).await.unwrap_err().to_string(),
             "DAP stream ended mid-message"
         );
 
@@ -149,6 +146,7 @@ mod tests {
             read_message(&mut r)
                 .await
                 .unwrap_err()
+                .to_string()
                 .contains("invalid DAP Content-Length")
         );
     }

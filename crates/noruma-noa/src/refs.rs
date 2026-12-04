@@ -471,7 +471,10 @@ mod tests {
         };
 
         let covered = covered_message_ids(&s);
-        assert_eq!(covered.iter().map(String::as_str).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(
+            covered.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
         assert_eq!(active_blocks(&s).len(), 1);
         assert_eq!(find_block(&s, "b2").map(|b| b.active), Some(false));
         assert!(find_block(&s, "b9").is_none());
@@ -545,7 +548,10 @@ mod tests {
         };
         let json = serde_json::to_string(&res).unwrap();
         assert!(json.contains("\"next_index\":2"), "{json}");
-        assert_eq!(serde_json::from_str::<AssignRefsResult>(&json).unwrap(), res);
+        assert_eq!(
+            serde_json::from_str::<AssignRefsResult>(&json).unwrap(),
+            res
+        );
 
         let legacy = r#"{"Map":{"ByRaw":{"a":"m00001"},"ByRef":{"m00001":"a"}},"NextIndex":2,"NewlyAssigned":1}"#;
         assert_eq!(

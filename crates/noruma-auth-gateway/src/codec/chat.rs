@@ -10,12 +10,12 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use http::HeaderMap;
 use noruma_llm::context::{BoxStream, CancelFn};
-use noruma_llm::types::{
-    BLOCK_REDACTED_THINKING, BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT, BLOCK_TOOL_USE,
-    ContentBlock, Message, ROLE_ASSISTANT, ROLE_USER, StreamEvent, Usage, image_block,
-    raw_json_or_empty, se, text_block,
+use noruma_llm::types::raw_json_or_empty;
+use noruma_llm::{
+    Completion, CompletionRequest, ContentBlock, Message, Role, StreamEvent, ToolChoice,
+    ToolSchema, Usage,
 };
-use noruma_llm::{Completion, CompletionRequest, ToolChoice, ToolSchema};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -24,40 +24,40 @@ use super::{
     wire_call_id,
 };
 use crate::clients::ClientScope;
-use crate::error::classify_error;
+use crate::error::{GatewayError, Result, classify_error};
 use crate::session::extract_client_session_key;
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Parses a `POST /v1/chat/completions` request body into [`ParsedRequest`].
-pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String> {
+pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest> {
     let obj = body
         .as_object()
-        .ok_or_else(|| "request body must be a JSON object".to_owned())?;
+        .ok_or_else(|| GatewayError::invalid_request("request body must be a JSON object"))?;
 
     let model = obj
         .get("model")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "missing top-level `model` field".to_owned())?
+        .ok_or_else(|| GatewayError::invalid_request("missing top-level `model` field"))?
         .to_owned();
 
     let raw_messages = obj
         .get("messages")
         .and_then(Value::as_array)
-        .ok_or_else(|| "missing or invalid `messages` array".to_owned())?;
+        .ok_or_else(|| GatewayError::invalid_request("missing or invalid `messages` array"))?;
 
     let mut req = CompletionRequest::default();
 
     for msg in raw_messages {
-        let mobj = msg
-            .as_object()
-            .ok_or_else(|| "each entry in `messages` must be an object".to_owned())?;
+        let mobj = msg.as_object().ok_or_else(|| {
+            GatewayError::invalid_request("each entry in `messages` must be an object")
+        })?;
         let role = mobj
             .get("role")
             .and_then(Value::as_str)
-            .ok_or_else(|| "message missing `role`".to_owned())?;
+            .ok_or_else(|| GatewayError::invalid_request("message missing `role`"))?;
 
         match role {
             "system" | "developer" => {
@@ -68,22 +68,18 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
             }
             "user" => {
                 let blocks = parse_user_parts(mobj.get("content"));
-                req.messages.push(Message::new(ROLE_USER, blocks));
+                req.messages.push(Message::new(Role::User, blocks));
             }
             "assistant" => {
                 let mut blocks = Vec::new();
                 if let Some(rc) = mobj.get("reasoning_content").and_then(Value::as_str)
                     && !rc.is_empty()
                 {
-                    blocks.push(ContentBlock {
-                        r#type: BLOCK_THINKING.into(),
-                        thinking: rc.to_owned(),
-                        ..Default::default()
-                    });
+                    blocks.push(ContentBlock::thinking(rc, ""));
                 }
                 let text = stringify_content(mobj.get("content"));
                 if !text.is_empty() {
-                    blocks.push(text_block(text));
+                    blocks.push(ContentBlock::text(text));
                 }
                 if let Some(tool_calls) = mobj.get("tool_calls").and_then(Value::as_array) {
                     for tc in tool_calls {
@@ -93,58 +89,44 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
                         let Some(func) = tc_obj.get("function").and_then(Value::as_object) else {
                             continue;
                         };
-                        let id = tc_obj
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
-                        let name = func
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned();
+                        let id = tc_obj.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let name = func.get("name").and_then(Value::as_str).unwrap_or_default();
                         let args = func
                             .get("arguments")
                             .and_then(Value::as_str)
                             .unwrap_or("{}");
-                        blocks.push(ContentBlock {
-                            r#type: BLOCK_TOOL_USE.into(),
+                        blocks.push(ContentBlock::tool_use(
                             id,
                             name,
-                            input: Some(raw_json_or_empty(args)),
-                            ..Default::default()
-                        });
+                            Some(raw_json_or_empty(args)),
+                        ));
                     }
                 }
-                req.messages.push(Message::new(ROLE_ASSISTANT, blocks));
+                req.messages.push(Message::new(Role::Assistant, blocks));
             }
             "tool" | "function" => {
                 let tool_call_id = mobj
                     .get("tool_call_id")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
+                    .unwrap_or_default();
                 let mut nested = parse_user_parts(mobj.get("content"));
                 if nested.is_empty() {
-                    nested.push(text_block(""));
+                    nested.push(ContentBlock::text(""));
                 }
-                let block = ContentBlock {
-                    r#type: BLOCK_TOOL_RESULT.into(),
-                    tool_use_id: tool_call_id,
-                    content: nested,
-                    ..Default::default()
-                };
+                let block = ContentBlock::tool_result(tool_call_id, nested, false);
                 if let Some(last) = req.messages.last_mut()
-                    && last.role == ROLE_USER
-                    && last.blocks().iter().all(|b| b.r#type == BLOCK_TOOL_RESULT)
+                    && last.role.is_user()
+                    && last.blocks().iter().all(ContentBlock::is_tool_result)
                 {
-                    last.content.get_or_insert_with(Vec::new).push(block);
+                    last.content.push(block);
                 } else {
-                    req.messages.push(Message::new(ROLE_USER, vec![block]));
+                    req.messages.push(Message::new(Role::User, vec![block]));
                 }
             }
             other => {
-                return Err(format!("unsupported message role: {other}"));
+                return Err(GatewayError::invalid_request(format!(
+                    "unsupported message role: {other}"
+                )));
             }
         }
     }
@@ -211,14 +193,12 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
     }
 
     // Prefer `max_completion_tokens` over `max_tokens`.
-    if let Some(max_tok) = obj
+    req.max_tokens = obj
         .get("max_completion_tokens")
         .or_else(|| obj.get("max_tokens"))
         .and_then(Value::as_i64)
-        && max_tok > 0
-    {
-        req.max_tokens = max_tok;
-    }
+        .filter(|&v| v > 0)
+        .and_then(|v| u32::try_from(v).ok());
 
     req.temperature = obj.get("temperature").and_then(Value::as_f64);
     req.top_p = obj.get("top_p").and_then(Value::as_f64);
@@ -236,11 +216,15 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
         }
     }
 
-    if let Some(effort) = obj.get("reasoning_effort").and_then(Value::as_str) {
+    if let Some(effort) = obj
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         if effort == "none" {
-            req.thinking = "disabled".to_owned();
+            req.thinking = Some("disabled".to_owned());
         } else {
-            req.reasoning_effort = effort.to_owned();
+            req.reasoning_effort = Some(effort.to_owned());
         }
     }
 
@@ -283,12 +267,12 @@ fn parse_user_parts(val: Option<&Value>) -> Vec<ContentBlock> {
         return Vec::new();
     };
     if let Some(s) = val.as_str() {
-        return vec![text_block(s)];
+        return vec![ContentBlock::text(s)];
     }
     let Some(arr) = val.as_array() else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(arr.len());
     for part in arr {
         let Some(pobj) = part.as_object() else {
             continue;
@@ -296,7 +280,7 @@ fn parse_user_parts(val: Option<&Value>) -> Vec<ContentBlock> {
         match pobj.get("type").and_then(Value::as_str) {
             Some("text") => {
                 if let Some(t) = pobj.get("text").and_then(Value::as_str) {
-                    out.push(text_block(t));
+                    out.push(ContentBlock::text(t));
                 }
             }
             Some("image_url") => {
@@ -308,7 +292,7 @@ fn parse_user_parts(val: Option<&Value>) -> Vec<ContentBlock> {
                 if let Some(u) = url
                     && let Some(src) = image_source_from_url(u)
                 {
-                    out.push(image_block(src));
+                    out.push(ContentBlock::image(src));
                 }
             }
             _ => {}
@@ -318,28 +302,30 @@ fn parse_user_parts(val: Option<&Value>) -> Vec<ContentBlock> {
 }
 
 /// Encodes a non-streaming [`Completion`] as an OpenAI `chat.completion` JSON object.
+#[must_use]
 pub fn encode_response(comp: &Completion, requested_model: &str) -> Value {
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
 
     for block in comp.message.blocks() {
-        match block.r#type.as_str() {
-            BLOCK_TEXT => text.push_str(&block.text),
-            BLOCK_THINKING => reasoning.push_str(&block.thinking),
-            BLOCK_REDACTED_THINKING => reasoning.push_str(&block.data),
-            BLOCK_TOOL_USE => {
-                let args = block
-                    .input
+        match block {
+            ContentBlock::Text { text: t } => text.push_str(t),
+            ContentBlock::Thinking { thinking, .. } => reasoning.push_str(thinking),
+            ContentBlock::RedactedThinking { data } => reasoning.push_str(data),
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => {
+                let args = input
                     .as_deref()
-                    .map(|r| r.get())
+                    .map(RawValue::get)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("{}");
                 tool_calls.push(json!({
-                    "id": wire_call_id(&block.id),
+                    "id": wire_call_id(id),
                     "type": "function",
                     "function": {
-                        "name": block.name,
+                        "name": name,
                         "arguments": args,
                     }
                 }));
@@ -413,13 +399,13 @@ pub fn encode_stream(
             if include_usage {
                 obj.insert("usage".into(), Value::Null);
             }
-            sse_data(Value::Object(obj))
+            sse_data(&Value::Object(obj))
         };
 
         // Initial assistant role chunk.
         yield Ok::<Bytes, std::io::Error>(make_chunk(json!({ "role": "assistant" }), None));
 
-        let mut tool_wire_idx: HashMap<i64, usize> = HashMap::new();
+        let mut tool_wire_idx: HashMap<usize, usize> = HashMap::new();
         let mut tool_has_args: Vec<bool> = Vec::new();
         let mut next_tool_idx: usize = 0;
         let mut last_tool_wire: Option<usize> = None;
@@ -449,58 +435,63 @@ pub fn encode_stream(
             };
 
             match item {
-                Ok(ev) => match &*ev.r#type {
-                    se::MESSAGE_START => usage.add(ev.usage),
-                    se::TEXT_DELTA if !ev.text.is_empty() => {
-                        yield Ok(make_chunk(json!({ "content": ev.text }), None));
+                Ok(ev) => match ev {
+                    StreamEvent::MessageStart { usage: start_usage } => usage += start_usage,
+                    StreamEvent::TextDelta(text) if !text.is_empty() => {
+                        yield Ok(make_chunk(json!({ "content": text }), None));
                     }
-                    se::THINKING_DELTA if !ev.text.is_empty() => {
-                        yield Ok(make_chunk(json!({ "reasoning_content": ev.text }), None));
+                    StreamEvent::ThinkingDelta(thinking) if !thinking.is_empty() => {
+                        yield Ok(make_chunk(json!({ "reasoning_content": thinking }), None));
                     }
-                    se::TOOL_USE_START => {
+                    StreamEvent::ToolUseStart { index, id, name } => {
                         has_tool_calls = true;
                         let idx = next_tool_idx;
                         next_tool_idx += 1;
                         tool_has_args.push(false);
-                        tool_wire_idx.insert(ev.tool_index, idx);
+                        tool_wire_idx.insert(index, idx);
                         last_tool_wire = Some(idx);
                         yield Ok(make_chunk(json!({
                             "tool_calls": [{
                                 "index": idx,
-                                "id": wire_call_id(&ev.tool_id),
+                                "id": wire_call_id(&id),
                                 "type": "function",
                                 "function": {
-                                    "name": ev.tool_name,
+                                    "name": name,
                                     "arguments": ""
                                 }
                             }]
                         }), None));
                     }
-                    se::TOOL_INPUT_JSON if !ev.text.is_empty() => {
-                        if let Some(idx) = tool_wire_idx.get(&ev.tool_index).copied().or(last_tool_wire) {
+                    StreamEvent::ToolInputJson { index, partial_json } if !partial_json.is_empty() => {
+                        if let Some(idx) = tool_wire_idx.get(&index).copied().or(last_tool_wire) {
                             if let Some(seen) = tool_has_args.get_mut(idx) {
                                 *seen = true;
                             }
                             yield Ok(make_chunk(json!({
                                 "tool_calls": [{
                                     "index": idx,
-                                    "function": { "arguments": ev.text }
+                                    "function": { "arguments": partial_json }
                                 }]
                             }), None));
                         }
                     }
-                    se::MESSAGE_DELTA => {
-                        if !ev.stop_reason.is_empty() {
-                            stop_reason.clone_from(&ev.stop_reason);
+                    StreamEvent::MessageDelta {
+                        stop_reason: delta_stop,
+                        usage: delta_usage,
+                    } => {
+                        if let Some(reason) = delta_stop
+                            && !reason.is_empty()
+                        {
+                            stop_reason = reason;
                         }
-                        usage.merge_echo(ev.usage);
+                        usage.merge_echo(delta_usage);
                     }
-                    se::MESSAGE_STOP => break,
+                    StreamEvent::MessageStop => break,
                     _ => {}
                 },
                 Err(err) => {
                     let classified = classify_error(&err);
-                    yield Ok(sse_data(json!({
+                    yield Ok(sse_data(&json!({
                         "error": {
                             "message": classified.message,
                             "type": classified.error_type
@@ -512,7 +503,7 @@ pub fn encode_stream(
             }
         }
 
-        for (idx, has_args) in tool_has_args.iter().enumerate() {
+        for (idx, &has_args) in tool_has_args.iter().enumerate() {
             if !has_args {
                 yield Ok(make_chunk(json!({
                     "tool_calls": [{
@@ -525,7 +516,7 @@ pub fn encode_stream(
         let finish = map_finish_reason(&stop_reason, has_tool_calls);
         yield Ok(make_chunk(json!({}), Some(finish)));
         if include_usage {
-            yield Ok(sse_data(json!({
+            yield Ok(sse_data(&json!({
                 "id": id,
                 "object": "chat.completion.chunk",
                 "created": created,
@@ -542,13 +533,21 @@ pub fn encode_stream(
 }
 
 /// Formats an OpenAI error envelope for `/v1/chat/completions`.
+#[must_use]
 pub fn error_response(status: u16, err_type: &str, message: &str) -> Response {
     openai_error_response(status, err_type, message)
 }
 
-fn sse_data(payload: Value) -> Bytes {
-    let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
-    Bytes::from(format!("data: {body}\n\n"))
+fn sse_data(payload: &Value) -> Bytes {
+    let mut buf = Vec::with_capacity(128);
+    buf.extend_from_slice(b"data: ");
+    let prefix_len = buf.len();
+    if serde_json::to_writer(&mut buf, payload).is_err() {
+        buf.truncate(prefix_len);
+        buf.extend_from_slice(b"{}");
+    }
+    buf.extend_from_slice(b"\n\n");
+    Bytes::from(buf)
 }
 
 fn map_finish_reason(stop_reason: &str, has_tool_calls: bool) -> &'static str {
@@ -576,49 +575,38 @@ fn build_usage(u: Usage) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use noruma_llm::context::{Ctx, Error};
+    use noruma_llm::{Ctx, Result as LlmResult};
 
     use super::super::test_support::{
-        Frame, delta, ev, fail, frames, start, stream_of, tool_input, tool_start,
+        Frame, delta, fail, frames, start, stream_of, tool_input, tool_start,
     };
     use super::*;
 
-    fn parse_ok(body: Value) -> ParsedRequest {
-        parse(&body, &HeaderMap::new()).unwrap()
+    fn parse_ok(body: &Value) -> ParsedRequest {
+        parse(body, &HeaderMap::new()).unwrap()
     }
 
-    fn parse_err(body: Value) -> String {
-        parse(&body, &HeaderMap::new()).unwrap_err()
+    fn parse_err(body: &Value) -> String {
+        parse(body, &HeaderMap::new()).unwrap_err().to_string()
     }
 
-    fn msgs(messages: Value) -> Vec<Message> {
-        parse_ok(json!({"model": "m", "messages": messages}))
+    fn msgs(messages: &Value) -> Vec<Message> {
+        parse_ok(&json!({"model": "m", "messages": messages}))
             .req
             .messages
     }
 
     fn tool_use(id: &str, name: &str, input: &str) -> ContentBlock {
-        ContentBlock {
-            r#type: BLOCK_TOOL_USE.into(),
-            id: id.to_owned(),
-            name: name.to_owned(),
-            input: Some(raw_json_or_empty(input)),
-            ..Default::default()
-        }
+        ContentBlock::tool_use(id, name, Some(raw_json_or_empty(input)))
     }
 
     fn tool_result(id: &str, text: &str) -> ContentBlock {
-        ContentBlock {
-            r#type: BLOCK_TOOL_RESULT.into(),
-            tool_use_id: id.to_owned(),
-            content: vec![text_block(text)],
-            ..Default::default()
-        }
+        ContentBlock::tool_result_text(id, text, false)
     }
 
     async fn run(
         first: Option<StreamEvent>,
-        rest: Vec<Result<StreamEvent, Error>>,
+        rest: Vec<LlmResult<StreamEvent>>,
         include_usage: bool,
     ) -> Vec<Frame> {
         let (_ctx, cancel) = Ctx::background().with_cancel();
@@ -636,26 +624,26 @@ mod tests {
     #[test]
     fn parse_errors() {
         assert_eq!(
-            parse_err(json!({"messages": []})),
+            parse_err(&json!({"messages": []})),
             "missing top-level `model` field"
         );
         assert_eq!(
-            parse_err(json!({"model": "m"})),
+            parse_err(&json!({"model": "m"})),
             "missing or invalid `messages` array"
         );
         assert_eq!(
-            parse_err(json!({"model": "m", "messages": ["hi"]})),
+            parse_err(&json!({"model": "m", "messages": ["hi"]})),
             "each entry in `messages` must be an object"
         );
         assert_eq!(
-            parse_err(json!({"model": "m", "messages": [{"role": "bogus"}]})),
+            parse_err(&json!({"model": "m", "messages": [{"role": "bogus"}]})),
             "unsupported message role: bogus"
         );
     }
 
     #[test]
     fn parse_system_and_developer_join_text_parts() {
-        let p = parse_ok(json!({
+        let p = parse_ok(&json!({
             "model": "m",
             "messages": [
                 {"role": "system", "content": [
@@ -673,7 +661,7 @@ mod tests {
 
     #[test]
     fn parse_user_parts_image_variants() {
-        let m = msgs(json!([{"role": "user", "content": [
+        let m = msgs(&json!([{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,QQ=="}},
             {"type": "image_url", "image_url": "https://x/y.png"},
             {"type": "image_url", "image_url": {}},
@@ -682,16 +670,18 @@ mod tests {
         assert_eq!(
             m[0].blocks(),
             [
-                image_block(json!({"type": "base64", "media_type": "image/png", "data": "QQ=="})),
-                image_block(json!({"type": "url", "url": "https://x/y.png"})),
-                text_block("t"),
+                ContentBlock::image(
+                    json!({"type": "base64", "media_type": "image/png", "data": "QQ=="})
+                ),
+                ContentBlock::image(json!({"type": "url", "url": "https://x/y.png"})),
+                ContentBlock::text("t"),
             ]
         );
     }
 
     #[test]
     fn parse_assistant_with_reasoning_and_tool_calls() {
-        let m = msgs(json!([{
+        let m = msgs(&json!([{
             "role": "assistant",
             "reasoning_content": "r",
             "content": "t",
@@ -702,16 +692,12 @@ mod tests {
                 {"id": "c3", "function": {"name": "g", "arguments": "not json"}}
             ]
         }]));
-        assert_eq!(m[0].role, ROLE_ASSISTANT);
+        assert_eq!(m[0].role, Role::Assistant);
         assert_eq!(
             m[0].blocks(),
             [
-                ContentBlock {
-                    r#type: BLOCK_THINKING.into(),
-                    thinking: "r".into(),
-                    ..Default::default()
-                },
-                text_block("t"),
+                ContentBlock::thinking("r", ""),
+                ContentBlock::text("t"),
                 tool_use("c1", "f", r#"{"a":1}"#),
                 tool_use("c3", "g", "{}"),
             ]
@@ -720,7 +706,7 @@ mod tests {
 
     #[test]
     fn parse_tool_messages_merge_into_single_user_message() {
-        let m = msgs(json!([
+        let m = msgs(&json!([
             {"role": "assistant", "tool_calls": [
                 {"id": "c1", "function": {"name": "f"}},
                 {"id": "c2", "function": {"name": "f"}}
@@ -731,8 +717,8 @@ mod tests {
             {"role": "user", "content": "next"}
         ]));
         assert_eq!(m.len(), 3);
-        assert_eq!(m[0].role, ROLE_ASSISTANT);
-        assert_eq!(m[1].role, ROLE_USER);
+        assert_eq!(m[0].role, Role::Assistant);
+        assert_eq!(m[1].role, Role::User);
         assert_eq!(
             m[1].blocks(),
             [
@@ -741,13 +727,13 @@ mod tests {
                 tool_result("c3", ""),
             ]
         );
-        assert_eq!(m[2].blocks(), [text_block("next")]);
+        assert_eq!(m[2].blocks(), [ContentBlock::text("next")]);
     }
 
     #[test]
     fn parse_tool_choice_matrix() {
         let tc = |choice: Value| {
-            parse_ok(json!({"model": "m", "messages": [], "tool_choice": choice}))
+            parse_ok(&json!({"model": "m", "messages": [], "tool_choice": choice}))
                 .req
                 .tool_choice
         };
@@ -769,29 +755,29 @@ mod tests {
 
     #[test]
     fn parse_max_tokens_precedence() {
-        let p = parse_ok(
-            json!({"model": "m", "messages": [], "max_completion_tokens": 50, "max_tokens": 10}),
-        );
-        assert_eq!(p.req.max_tokens, 50);
-        let p = parse_ok(json!({"model": "m", "messages": [], "max_tokens": 10}));
-        assert_eq!(p.req.max_tokens, 10);
+        let p = parse_ok(&json!(
+            {"model": "m", "messages": [], "max_completion_tokens": 50, "max_tokens": 10}
+        ));
+        assert_eq!(p.req.max_tokens, Some(50));
+        let p = parse_ok(&json!({"model": "m", "messages": [], "max_tokens": 10}));
+        assert_eq!(p.req.max_tokens, Some(10));
     }
 
     #[test]
     fn parse_stop_effort_stream_usage() {
-        let p = parse_ok(json!({"model": "m", "messages": [], "stop": "x"}));
+        let p = parse_ok(&json!({"model": "m", "messages": [], "stop": "x"}));
         assert_eq!(p.req.stop, ["x"]);
-        let p = parse_ok(json!({"model": "m", "messages": [], "stop": ["a", "b"]}));
+        let p = parse_ok(&json!({"model": "m", "messages": [], "stop": ["a", "b"]}));
         assert_eq!(p.req.stop, ["a", "b"]);
 
-        let p = parse_ok(json!({"model": "m", "messages": [], "reasoning_effort": "none"}));
-        assert_eq!(p.req.thinking, "disabled");
-        assert_eq!(p.req.reasoning_effort, "");
-        let p = parse_ok(json!({"model": "m", "messages": [], "reasoning_effort": "high"}));
-        assert_eq!(p.req.reasoning_effort, "high");
-        assert_eq!(p.req.thinking, "");
+        let p = parse_ok(&json!({"model": "m", "messages": [], "reasoning_effort": "none"}));
+        assert_eq!(p.req.thinking.as_deref(), Some("disabled"));
+        assert_eq!(p.req.reasoning_effort, None);
+        let p = parse_ok(&json!({"model": "m", "messages": [], "reasoning_effort": "high"}));
+        assert_eq!(p.req.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(p.req.thinking, None);
 
-        let p = parse_ok(json!({
+        let p = parse_ok(&json!({
             "model": "m",
             "messages": [],
             "stream": true,
@@ -799,14 +785,14 @@ mod tests {
         }));
         assert!(p.stream);
         assert!(p.include_stream_usage);
-        let p = parse_ok(json!({"model": "m", "messages": []}));
+        let p = parse_ok(&json!({"model": "m", "messages": []}));
         assert!(!p.stream);
         assert!(!p.include_stream_usage);
     }
 
     #[test]
     fn parse_tools_requires_function_type_and_name() {
-        let p = parse_ok(json!({
+        let p = parse_ok(&json!({
             "model": "m",
             "messages": [],
             "tools": [
@@ -832,20 +818,12 @@ mod tests {
     fn encode_response_text_reasoning_tool_calls() {
         let comp = Completion {
             message: Message::new(
-                ROLE_ASSISTANT,
+                Role::Assistant,
                 vec![
-                    ContentBlock {
-                        r#type: BLOCK_THINKING.into(),
-                        thinking: "a".into(),
-                        ..Default::default()
-                    },
-                    ContentBlock {
-                        r#type: BLOCK_REDACTED_THINKING.into(),
-                        data: "b".into(),
-                        ..Default::default()
-                    },
-                    text_block("x"),
-                    text_block("y"),
+                    ContentBlock::thinking("a", ""),
+                    ContentBlock::redacted_thinking("b"),
+                    ContentBlock::text("x"),
+                    ContentBlock::text("y"),
                     tool_use("c|item", "n", r#"{"k":1}"#),
                 ],
             ),
@@ -888,7 +866,7 @@ mod tests {
     #[test]
     fn encode_response_tool_only_has_null_content_and_no_reasoning() {
         let comp = Completion {
-            message: Message::new(ROLE_ASSISTANT, vec![tool_use("c", "n", "{}")]),
+            message: Message::new(Role::Assistant, vec![tool_use("c", "n", "{}")]),
             ..Completion::default()
         };
         let v = encode_response(&comp, "m");
@@ -898,7 +876,7 @@ mod tests {
         assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
 
         let comp = Completion {
-            message: Message::new(ROLE_ASSISTANT, vec![text_block("hi")]),
+            message: Message::assistant_text("hi"),
             stop_reason: "end_turn".into(),
             ..Completion::default()
         };
@@ -924,11 +902,11 @@ mod tests {
     async fn stream_chunks_text_and_usage() {
         let events = || {
             vec![
-                Ok(ev(se::TEXT_DELTA, "a")),
-                Ok(ev(se::TEXT_DELTA, "")),
-                Ok(ev(se::THINKING_DELTA, "r")),
+                Ok(StreamEvent::TextDelta("a".into())),
+                Ok(StreamEvent::TextDelta(String::new())),
+                Ok(StreamEvent::ThinkingDelta("r".into())),
                 Ok(delta("end_turn", 2)),
-                Ok(StreamEvent::of(se::MESSAGE_STOP)),
+                Ok(StreamEvent::MessageStop),
             ]
         };
         let f = run(Some(start(4, 0)), events(), true).await;
