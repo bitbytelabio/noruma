@@ -10,7 +10,7 @@ Agent Harness SDK + multi-account OAuth gateway for LLM subscriptions.
 
 [![CI](https://github.com/bitbytelabio/noruma/actions/workflows/ci.yml/badge.svg)](https://github.com/bitbytelabio/noruma/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust 1.97+](https://img.shields.io/badge/rust-1.97%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](https://www.rust-lang.org)
 
 [Quick Start](#quick-start) · [Usage](docs/usage.md) · [Auth Gateway](#auth-gateway) · [Crates](#crates) · [Development](#development)
 
@@ -279,7 +279,7 @@ max_connections = 16
 
 ## Development
 
-Toolchain is pinned in `rust-toolchain.toml`; the MSRV is Rust 1.97 (edition 2024).
+Toolchain is pinned in `rust-toolchain.toml`; the MSRV is Rust 1.100 (edition 2024).
 
 ```sh
 cargo build --workspace

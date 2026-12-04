@@ -884,6 +884,7 @@ impl BeamMemory {
         let bank = self.resolve_bank(bank);
         let working_memory = self.store.list_working(bank, true, None).await?;
         let episodic_memory = self.store.list_episodic(bank, true, None).await?;
+        let scratchpad = self.store.list_scratchpad(bank).await?;
         let annotations = self.store.list_annotations(bank).await?;
         Ok(BankSnapshot {
             version: 1,
@@ -891,13 +892,16 @@ impl BeamMemory {
             exported_at_ms: now_ms(),
             working_memory,
             episodic_memory,
-            scratchpad: Vec::new(),
+            scratchpad,
             annotations,
         })
     }
 
     /// Imports a [`BankSnapshot`] into `bank`, stamping `veracity = Veracity::Imported` and
     /// `consolidated_at` on imported working rows so TTL trim preserves them (OMP #4819).
+    ///
+    /// When `force` is `false`, colliding existing IDs/keys are skipped instead of overwritten so
+    /// derived facts/embeddings/graph edges remain consistent with stored rows.
     pub async fn import_snapshot(
         &self,
         bank: Option<&str>,
@@ -919,21 +923,54 @@ impl BeamMemory {
                     .store
                     .forget_working_cascade(target_bank, &w.id)
                     .await?;
+            } else if self.store.get_working(target_bank, &w.id).await?.is_some() {
+                continue;
             }
             self.store.insert_working(&w).await?;
             count += 1;
         }
         for mut ep in snapshot.episodic_memory {
             ep.bank = target_bank.to_owned();
+            if !force
+                && self
+                    .store
+                    .get_episodic(target_bank, &ep.id)
+                    .await?
+                    .is_some()
+            {
+                continue;
+            }
             self.store.insert_episodic(&ep).await?;
             count += 1;
         }
         for mut sp in snapshot.scratchpad {
             sp.bank = target_bank.to_owned();
+            if !force
+                && self
+                    .store
+                    .scratchpad_read(target_bank, &sp.key)
+                    .await?
+                    .is_some()
+            {
+                continue;
+            }
             self.store.scratchpad_write(&sp).await?;
         }
+        let existing_anns: std::collections::HashSet<String> = if force {
+            std::collections::HashSet::new()
+        } else {
+            self.store
+                .list_annotations(target_bank)
+                .await?
+                .into_iter()
+                .map(|a| a.id)
+                .collect()
+        };
         for mut ann in snapshot.annotations {
             ann.bank = target_bank.to_owned();
+            if !force && existing_anns.contains(&ann.id) {
+                continue;
+            }
             self.store.insert_annotation(&ann).await?;
         }
 
@@ -1322,5 +1359,81 @@ mod tests {
         let on = BeamMemory::from_store(store, on_cfg, bow(), None, None).unwrap();
         assert!(on.embedder().is_some());
         assert_eq!(on.active_embedding_model(), "hashed-bow-256");
+    }
+
+    #[tokio::test]
+    async fn snapshot_exports_scratchpad_and_non_force_import_skips_collisions() {
+        let ctx = Ctx::background();
+        let nemo = mem_nemo(mem_cfg()).await;
+        let beam = nemo.beam();
+        let id = beam
+            .remember(&ctx, "original body", quiet(RememberOptions::default()))
+            .await
+            .unwrap();
+        beam.scratchpad_write(None, "plan", "step 1").await.unwrap();
+
+        let mut snap = beam.export_snapshot(None).await.unwrap();
+        assert_eq!(snap.scratchpad.len(), 1);
+        assert_eq!(snap.scratchpad[0].key, "plan");
+        assert_eq!(snap.scratchpad[0].value, "step 1");
+
+        // Importing into a fresh bank restores both working memory and scratchpad.
+        let imported = beam
+            .import_snapshot(Some("copy"), snap.clone(), false)
+            .await
+            .unwrap();
+        assert_eq!(imported, 1);
+        let sp = beam.scratchpad_read(Some("copy"), "plan").await.unwrap();
+        assert_eq!(sp.unwrap().value, "step 1");
+
+        // Mutating snapshot content and importing with force=false must NOT overwrite existing rows.
+        snap.working_memory[0].content = "overwritten body".into();
+        snap.scratchpad[0].value = "step 2".into();
+        let skipped = beam
+            .import_snapshot(Some("copy"), snap.clone(), false)
+            .await
+            .unwrap();
+        assert_eq!(skipped, 0);
+        assert_eq!(
+            beam.store()
+                .get_working("copy", &id)
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "original body"
+        );
+        assert_eq!(
+            beam.scratchpad_read(Some("copy"), "plan")
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+            "step 1"
+        );
+
+        // force=true cascades and overwrites cleanly.
+        let forced = beam
+            .import_snapshot(Some("copy"), snap, true)
+            .await
+            .unwrap();
+        assert_eq!(forced, 1);
+        assert_eq!(
+            beam.store()
+                .get_working("copy", &id)
+                .await
+                .unwrap()
+                .unwrap()
+                .content,
+            "overwritten body"
+        );
+        assert_eq!(
+            beam.scratchpad_read(Some("copy"), "plan")
+                .await
+                .unwrap()
+                .unwrap()
+                .value,
+            "step 2"
+        );
     }
 }

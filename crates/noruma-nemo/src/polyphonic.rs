@@ -7,8 +7,10 @@
 //! 5. `temporal` voice (timestamp recency & temporal literal matching).
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
+use regex::Regex;
 
 use crate::config::NemoConfig;
 use crate::embeddings::cosine_similarity;
@@ -18,9 +20,13 @@ use crate::recall::{
     BankRecallData, clip_preview, load_bank_recall_data, rank_standard_hybrid, recency_score,
 };
 use crate::store::{NemoStore, now_ms};
-use crate::types::{RecallHit, RecallOptions, StoreKind};
+use crate::types::{RecallHit, RecallOptions, StoreKind, Veracity};
 
 const RRF_K: f64 = 60.0;
+const TEMPORAL_VOICE_CAP: usize = 32;
+
+static YEAR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:19|20)\d{2}\b").expect("valid year regex"));
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct MemKey {
@@ -44,14 +50,18 @@ pub(crate) async fn run_polyphonic_recall(
         .content_preview_chars
         .unwrap_or(cfg.content_preview_chars);
 
-    // Index all loaded rows so every voice can materialize full `RecallHit` metadata.
+    // Index eligible (non-contradicted) loaded rows so no voice can resurrect `Veracity::False`.
     let mut working_by_id = HashMap::with_capacity(data.working.len());
     for w in &data.working {
-        working_by_id.insert(w.id.clone(), w);
+        if w.veracity != Veracity::False {
+            working_by_id.insert(w.id.clone(), w);
+        }
     }
     let mut episodic_by_id = HashMap::with_capacity(data.episodic.len());
     for e in &data.episodic {
-        episodic_by_id.insert(e.id.clone(), e);
+        if e.veracity != Veracity::False {
+            episodic_by_id.insert(e.id.clone(), e);
+        }
     }
 
     // Voice 1: hybrid (veracity + tier weighted).
@@ -186,6 +196,9 @@ fn rank_vector_voice(data: &BankRecallData, query_vec: Option<&[f32]>) -> Vec<Me
     };
     let mut scored: Vec<(MemKey, f64)> = Vec::new();
     for w in &data.working {
+        if w.veracity == Veracity::False {
+            continue;
+        }
         if let Some(dv) = data.embeddings.get(&(StoreKind::Working, w.id.clone())) {
             let s = cosine_similarity(qv, dv);
             if s >= 0.25 {
@@ -200,6 +213,9 @@ fn rank_vector_voice(data: &BankRecallData, query_vec: Option<&[f32]>) -> Vec<Me
         }
     }
     for ep in &data.episodic {
+        if ep.veracity == Veracity::False {
+            continue;
+        }
         if let Some(dv) = data.embeddings.get(&(StoreKind::Episodic, ep.id.clone())) {
             let s = cosine_similarity(qv, dv);
             if s >= 0.25 {
@@ -318,10 +334,13 @@ fn rank_temporal_voice(data: &BankRecallData, query: &str, now: i64) -> Vec<MemK
         || lower.contains("hôm nay")
         || lower.contains("hôm qua")
         || lower.contains("gần đây")
-        || lower.contains("202");
+        || YEAR_RE.is_match(&lower);
 
     let mut scored: Vec<(MemKey, f64)> = Vec::new();
     for w in &data.working {
+        if w.veracity == Veracity::False {
+            continue;
+        }
         let date_str = DateTime::<Utc>::from_timestamp_millis(w.created_at)
             .map(|dt| dt.format("%Y-%m-%d").to_string())
             .unwrap_or_default();
@@ -339,6 +358,9 @@ fn rank_temporal_voice(data: &BankRecallData, query: &str, now: i64) -> Vec<MemK
         ));
     }
     for ep in &data.episodic {
+        if ep.veracity == Veracity::False {
+            continue;
+        }
         let date_str = DateTime::<Utc>::from_timestamp_millis(ep.created_at)
             .map(|dt| dt.format("%Y-%m-%d").to_string())
             .unwrap_or_default();
@@ -356,6 +378,7 @@ fn rank_temporal_voice(data: &BankRecallData, query: &str, now: i64) -> Vec<MemK
         ));
     }
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scored.truncate(TEMPORAL_VOICE_CAP);
     scored.into_iter().map(|(k, _)| k).collect()
 }
 
@@ -531,5 +554,40 @@ mod tests {
         assert!((hits[0].score - (1.25 / 61.0 + 1.0 / 61.0)).abs() < 1e-9);
         assert_eq!(hits[1].id, w2);
         assert_eq!(hits[1].fact_id, None);
+    }
+
+    #[tokio::test]
+    async fn polyphonic_excludes_false_veracity_and_tightens_temporal_cue() {
+        let cfg = mem_cfg();
+        let nemo = mem_nemo(cfg.clone()).await;
+        let store = nemo.beam().store();
+
+        let mut false_row = wm("wm_false", "default", "redis cache false", NOW);
+        false_row.veracity = Veracity::False;
+        store.insert_working(&false_row).await.unwrap();
+        let true_row = wm("wm_true", "default", "redis cache true", NOW);
+        store.insert_working(&true_row).await.unwrap();
+
+        let hits = run_polyphonic_recall(
+            store,
+            &cfg,
+            "default",
+            "recent redis cache",
+            None,
+            &opts(8, true),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "wm_true");
+
+        // Substring "202" in non-year contexts must not trigger temporal voice, while 4-digit year does.
+        let many: Vec<_> = (0..50)
+            .map(|i| wm(&format!("w{i}"), "b", "x", NOW - i * 1_000))
+            .collect();
+        let d = data(many, vec![]);
+        assert!(rank_temporal_voice(&d, "HTTP 202 accepted on port 20200", NOW).is_empty());
+        let year_hits = rank_temporal_voice(&d, "migrated in 2024", NOW);
+        assert_eq!(year_hits.len(), TEMPORAL_VOICE_CAP);
     }
 }

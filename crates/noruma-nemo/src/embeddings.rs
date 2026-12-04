@@ -4,6 +4,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
 
 use lru::LruCache;
 use noruma_llm::context::{BoxFuture, Ctx};
@@ -199,8 +200,13 @@ impl HttpEmbedder {
         } else {
             format!("{trimmed}/embeddings")
         };
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
-            client: Client::new(),
+            client,
             api_url: endpoint,
             api_key: api_key.filter(|k| !k.trim().is_empty()),
             model: model.into(),
@@ -226,7 +232,7 @@ impl Embedder for HttpEmbedder {
 
     fn embed_batch<'a>(
         &'a self,
-        _ctx: &'a Ctx,
+        ctx: &'a Ctx,
         texts: &'a [String],
         kind: EmbedInputKind,
     ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, String>> {
@@ -245,6 +251,9 @@ impl Embedder for HttpEmbedder {
             if inputs.is_empty() {
                 return Ok(Vec::new());
             }
+            if let Some(err) = ctx.err() {
+                return Err(format!("http embeddings cancelled: {err}"));
+            }
             let body = OpenAiEmbedReq {
                 model: &self.model,
                 input: inputs,
@@ -254,19 +263,31 @@ impl Embedder for HttpEmbedder {
             if let Some(key) = &self.api_key {
                 req = req.bearer_auth(key);
             }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("http embeddings request failed: {e}"))?;
+            let resp = tokio::select! {
+                biased;
+                () = ctx.done() => {
+                    let msg = ctx.err().map_or_else(|| "context canceled".to_owned(), |e| e.to_string());
+                    return Err(format!("http embeddings cancelled: {msg}"));
+                }
+                res = req.send() => res.map_err(|e| format!("http embeddings request failed: {e}"))?,
+            };
             let status = resp.status();
             if !status.is_success() {
-                let msg = resp.text().await.unwrap_or_default();
+                let msg = tokio::select! {
+                    biased;
+                    () = ctx.done() => String::new(),
+                    res = resp.text() => res.unwrap_or_default(),
+                };
                 return Err(format!("http embeddings returned {status}: {msg}"));
             }
-            let mut parsed: OpenAiEmbedResp = resp
-                .json()
-                .await
-                .map_err(|e| format!("decode http embeddings response: {e}"))?;
+            let mut parsed: OpenAiEmbedResp = tokio::select! {
+                biased;
+                () = ctx.done() => {
+                    let msg = ctx.err().map_or_else(|| "context canceled".to_owned(), |e| e.to_string());
+                    return Err(format!("http embeddings cancelled: {msg}"));
+                }
+                res = resp.json() => res.map_err(|e| format!("decode http embeddings response: {e}"))?,
+            };
             parsed.data.sort_by_key(|d| d.index);
             Ok(parsed.data.into_iter().map(|d| d.embedding).collect())
         })

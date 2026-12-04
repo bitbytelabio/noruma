@@ -667,6 +667,15 @@ impl NemoStore {
         }
     }
 
+    pub async fn list_scratchpad(&self, bank: &str) -> Result<Vec<ScratchpadEntry>, String> {
+        match self {
+            #[cfg(feature = "sqlite")]
+            NemoStore::Sqlite(s) => s.list_scratchpad(bank).await,
+            #[cfg(feature = "postgres")]
+            NemoStore::Postgres(p) => p.list_scratchpad(bank).await,
+        }
+    }
+
     pub async fn scratchpad_write(&self, entry: &ScratchpadEntry) -> Result<(), String> {
         match self {
             #[cfg(feature = "sqlite")]

@@ -58,8 +58,16 @@ pub type LlmCallback = Arc<
         + Sync,
 >;
 
+fn default_llm_http_client() -> Client {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
 /// Unified text-generation invoker for extraction, consolidation, and relevance judging.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct LlmClient {
     mode: LlmMode,
     provider: Option<Arc<dyn Provider>>,
@@ -68,6 +76,20 @@ pub struct LlmClient {
     remote_api_key: Option<String>,
     remote_model: Option<String>,
     http: Client,
+}
+
+impl Default for LlmClient {
+    fn default() -> Self {
+        Self {
+            mode: LlmMode::default(),
+            provider: None,
+            callback: None,
+            remote_base_url: None,
+            remote_api_key: None,
+            remote_model: None,
+            http: default_llm_http_client(),
+        }
+    }
 }
 
 impl LlmClient {
@@ -83,7 +105,7 @@ impl LlmClient {
             remote_base_url: cfg.llm_base_url.clone(),
             remote_api_key: cfg.llm_api_key.clone(),
             remote_model: cfg.llm_model.clone(),
-            http: Client::new(),
+            http: default_llm_http_client(),
         }
     }
 
@@ -123,16 +145,20 @@ impl LlmClient {
                     .map_err(|e| format!("host llm complete: {e}"))?;
                 Ok(resp.message.text())
             }
-            LlmMode::Remote => self.call_remote(prompt, max_tokens, temperature).await,
+            LlmMode::Remote => self.call_remote(ctx, prompt, max_tokens, temperature).await,
         }
     }
 
     async fn call_remote(
         &self,
+        ctx: &Ctx,
         prompt: String,
         max_tokens: i64,
         temperature: f64,
     ) -> Result<String, String> {
+        if let Some(err) = ctx.err() {
+            return Err(format!("remote llm cancelled: {err}"));
+        }
         let base = self
             .remote_base_url
             .as_deref()
@@ -187,19 +213,31 @@ impl LlmClient {
         {
             req = req.bearer_auth(key);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("remote llm request: {e}"))?;
+        let resp = tokio::select! {
+            biased;
+            () = ctx.done() => {
+                let msg = ctx.err().map_or_else(|| "context canceled".to_owned(), |e| e.to_string());
+                return Err(format!("remote llm cancelled: {msg}"));
+            }
+            res = req.send() => res.map_err(|e| format!("remote llm request: {e}"))?,
+        };
         let status = resp.status();
         if !status.is_success() {
-            let txt = resp.text().await.unwrap_or_default();
+            let txt = tokio::select! {
+                biased;
+                () = ctx.done() => String::new(),
+                res = resp.text() => res.unwrap_or_default(),
+            };
             return Err(format!("remote llm returned {status}: {txt}"));
         }
-        let parsed: Resp = resp
-            .json()
-            .await
-            .map_err(|e| format!("decode remote llm response: {e}"))?;
+        let parsed: Resp = tokio::select! {
+            biased;
+            () = ctx.done() => {
+                let msg = ctx.err().map_or_else(|| "context canceled".to_owned(), |e| e.to_string());
+                return Err(format!("remote llm cancelled: {msg}"));
+            }
+            res = resp.json() => res.map_err(|e| format!("decode remote llm response: {e}"))?,
+        };
         Ok(parsed
             .choices
             .into_iter()

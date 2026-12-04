@@ -5,8 +5,8 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use noruma_llm::context::{BoxFuture, Ctx};
@@ -15,7 +15,7 @@ use noruma_memory::{LearnedLessonOutcome, LearnedLessonRequest, MemoryBackend, M
 use noruma_tool::tool::Tool;
 use serde_json::json;
 
-use crate::config::RecallRelevanceMode;
+use crate::config::{RecallRelevanceMode, Scoping};
 use crate::extraction::judge_candidate_relevance;
 use crate::nemo::Nemo;
 use crate::scoping::ScopedBanks;
@@ -30,13 +30,15 @@ You have persistent scoped long-term memory backed by Nemo.
 - Recalled `<memories>` blocks provide background context, not live code state — verify code claims against current source files before acting.
 - Use `recall` to search scoped memories, `read_memory` with `memory://<id>` to read full unclipped content when a preview is truncated, `retain` to save durable facts, `reflect` to gather context on a topic, and `memory_edit` to update, forget, or invalidate outdated entries."#;
 
+const MAX_BUFFERED_RETAIN_MESSAGES: usize = 64;
+
 /// Shared session state for Nemo (aliased cleanly to subagents via [`Arc::clone`]).
 pub struct NemoSessionState {
     nemo: Nemo,
     banks: ScopedBanks,
     cwd: Option<PathBuf>,
     first_turn_injected: AtomicBool,
-    turns_since_retain: AtomicUsize,
+    retain_buf: Mutex<(usize, Vec<Message>)>,
 }
 
 impl NemoSessionState {
@@ -49,7 +51,7 @@ impl NemoSessionState {
             banks,
             cwd: effective_cwd,
             first_turn_injected: AtomicBool::new(false),
-            turns_since_retain: AtomicUsize::new(0),
+            retain_buf: Mutex::new((0, Vec::new())),
         }
     }
 
@@ -280,7 +282,8 @@ impl NemoSessionState {
     }
 
     /// Retains completed conversation turns into the project bank every `retain_every_n_turns`
-    /// user turns (`veracity = Veracity::Unknown`, weight `0.8`).
+    /// user turns (`veracity = Veracity::Unknown`, weight `0.8`), buffering intermediate turns
+    /// `1..N-1` so none are lost when `retain_every_n_turns > 1`.
     pub async fn retain_completed_turn(
         &self,
         ctx: &Ctx,
@@ -291,22 +294,35 @@ impl NemoSessionState {
         if !force && !cfg.auto_retain {
             return Ok(None);
         }
-        let user_turns = new_messages
-            .iter()
-            .filter(|m| m.role == ROLE_USER)
-            .count()
-            .max(1);
-        let acc = self
-            .turns_since_retain
-            .fetch_add(user_turns, Ordering::AcqRel)
-            + user_turns;
+        let user_turns = if new_messages.is_empty() {
+            0
+        } else {
+            new_messages
+                .iter()
+                .filter(|m| m.role == ROLE_USER)
+                .count()
+                .max(1)
+        };
         let threshold = cfg.retain_every_n_turns.max(1);
-        if !force && acc < threshold {
-            return Ok(None);
-        }
-        self.turns_since_retain.store(0, Ordering::Release);
+        let batch = {
+            let mut g = self
+                .retain_buf
+                .lock()
+                .expect("nemo retain_buf mutex poisoned");
+            g.1.extend(new_messages.iter().cloned());
+            if g.1.len() > MAX_BUFFERED_RETAIN_MESSAGES {
+                let excess = g.1.len() - MAX_BUFFERED_RETAIN_MESSAGES;
+                g.1.drain(..excess);
+            }
+            g.0 = g.0.saturating_add(user_turns);
+            if !force && g.0 < threshold {
+                return Ok(None);
+            }
+            g.0 = 0;
+            std::mem::take(&mut g.1)
+        };
 
-        let transcript = render_turn_transcript(new_messages);
+        let transcript = render_turn_transcript(&batch);
         if transcript.is_empty() {
             return Ok(None);
         }
@@ -331,15 +347,22 @@ impl NemoSessionState {
         Ok(Some(id))
     }
 
-    /// Programmatic equivalent of `/memory enqueue`: forces retention (if `messages` non-empty),
-    /// flushes pending extractions, and runs sleep/consolidation across owned banks.
+    /// Programmatic equivalent of `/memory enqueue`: forces retention (if `messages` or buffered
+    /// turns are non-empty), flushes pending extractions, and runs sleep/consolidation across
+    /// owned banks.
     pub async fn enqueue(
         &self,
         ctx: &Ctx,
         messages: &[Message],
         force_age_gate: bool,
     ) -> Result<Vec<SleepReport>, String> {
-        if !messages.is_empty() {
+        let has_buffered = !self
+            .retain_buf
+            .lock()
+            .expect("nemo retain_buf mutex poisoned")
+            .1
+            .is_empty();
+        if !messages.is_empty() || has_buffered {
             let _ = self.retain_completed_turn(ctx, messages, true).await?;
         }
         self.nemo.flush_extractions().await;
@@ -371,7 +394,12 @@ impl NemoSessionState {
 
     pub fn reset_session(&self) {
         self.first_turn_injected.store(false, Ordering::Release);
-        self.turns_since_retain.store(0, Ordering::Release);
+        let mut g = self
+            .retain_buf
+            .lock()
+            .expect("nemo retain_buf mutex poisoned");
+        g.0 = 0;
+        g.1.clear();
     }
 }
 
@@ -410,7 +438,7 @@ impl MemoryBackend for NemoBackend {
     }
 
     fn requires_write_approval_for_learn(&self, scope: MemoryScope) -> bool {
-        scope == MemoryScope::Global
+        scope == MemoryScope::Global || self.state.banks.scoping == Scoping::Global
     }
 
     fn developer_instructions(&self) -> Option<String> {
@@ -773,7 +801,7 @@ mod tests {
         })
         .await;
         assert_eq!(
-            st.retain_completed_turn(&ctx, &[user_text("a")], false)
+            st.retain_completed_turn(&ctx, &[user_text("  ")], false)
                 .await,
             Ok(None)
         );
@@ -787,6 +815,40 @@ mod tests {
                 .await,
             Ok(None)
         );
+
+        // Intermediate turns 1..N-1 are buffered and flushed together on turn N.
+        let st = state(NemoConfig {
+            retain_every_n_turns: 3,
+            ..mem_cfg()
+        })
+        .await;
+        assert_eq!(
+            st.retain_completed_turn(&ctx, &[user_text("turn1")], false)
+                .await,
+            Ok(None)
+        );
+        assert_eq!(
+            st.retain_completed_turn(&ctx, &[user_text("turn2")], false)
+                .await,
+            Ok(None)
+        );
+        let id = st
+            .retain_completed_turn(&ctx, &[user_text("turn3")], false)
+            .await
+            .unwrap()
+            .expect("flushed on 3rd turn");
+        st.nemo().flush_extractions().await;
+        let row = st
+            .nemo()
+            .beam()
+            .store()
+            .get_working("default", &id)
+            .await
+            .unwrap()
+            .expect("buffered row");
+        assert!(row.content.contains("turn1"), "{}", row.content);
+        assert!(row.content.contains("turn2"), "{}", row.content);
+        assert!(row.content.contains("turn3"), "{}", row.content);
 
         // An assistant-only batch still counts as one turn.
         let st = state(NemoConfig {

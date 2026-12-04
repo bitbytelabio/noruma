@@ -39,7 +39,9 @@
 
 use std::io::{self, Write as _};
 use std::mem;
+use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use futures::StreamExt as _;
@@ -58,8 +60,8 @@ use noruma::tool::registry::default_tools_with;
 use noruma::tool::sys::OsSys;
 use noruma::tool::tool::Tool;
 use noruma::transcript::transcript::{Store as TranscriptStore, new_store};
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
+use tokio::sync::{Mutex, Notify};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -102,16 +104,24 @@ struct Agent {
     cwd: String,
     yolo: bool,
     input: Input,
+    turn_abort: Arc<Notify>,
+    turn_cancelled: Arc<AtomicBool>,
     ida: Option<Ida>,
 }
 
 /// A running ida-mcp server and what each session needs to use it.
 struct Ida {
     /// Owns the server process; the tools call through it.
-    _client: Client,
+    client: Client,
     tools: Vec<Tool>,
     hooks: Arc<dyn HookRunner>,
     transcript: Arc<TranscriptStore>,
+}
+
+impl Drop for Ida {
+    fn drop(&mut self) {
+        let _ = self.client.close();
+    }
 }
 
 impl Ida {
@@ -137,7 +147,7 @@ impl Ida {
         let mut hooks = Registry::new();
         hooks.on(PRE_TOOL_USE, mcp_session_meta("ida", "noruma"));
         Ok(Ida {
-            _client: client,
+            client,
             tools,
             hooks: Arc::new(hooks),
             transcript: new_store(home.join("transcripts")),
@@ -163,7 +173,11 @@ impl Agent {
         } else {
             (
                 mode::DEFAULT,
-                Some(approval_prompt(Arc::clone(&self.input))),
+                Some(approval_prompt(
+                    Arc::clone(&self.input),
+                    Arc::clone(&self.turn_abort),
+                    Arc::clone(&self.turn_cancelled),
+                )),
             )
         };
         let (tools, hooks, transcript) = match &self.ida {
@@ -230,6 +244,8 @@ async fn main() -> Result<(), BoxError> {
         cwd: std::env::current_dir()?.display().to_string(),
         yolo,
         input: read_stdin_lines(),
+        turn_abort: Arc::new(Notify::new()),
+        turn_cancelled: Arc::new(AtomicBool::new(false)),
         ida: if ida {
             Some(Ida::start(&home).await?)
         } else {
@@ -245,8 +261,17 @@ async fn main() -> Result<(), BoxError> {
     let mut session = agent.session(backend, &model).await?;
 
     if !one_shot.is_empty() {
-        run_turn(&mut session, &one_shot).await;
+        run_turn(
+            &mut session,
+            &one_shot,
+            &agent.turn_abort,
+            &agent.turn_cancelled,
+        )
+        .await;
         session.close_async().await?;
+        if let Some(ida) = &agent.ida {
+            let _ = ida.client.close();
+        }
         return Ok(());
     }
 
@@ -295,11 +320,22 @@ async fn main() -> Result<(), BoxError> {
                     Err(e) => println!("error: {e}"),
                 }
             }
-            _ => run_turn(&mut session, input).await,
+            _ => {
+                run_turn(
+                    &mut session,
+                    input,
+                    &agent.turn_abort,
+                    &agent.turn_cancelled,
+                )
+                .await;
+            }
         }
     }
 
     session.close_async().await?;
+    if let Some(ida) = &agent.ida {
+        let _ = ida.client.close();
+    }
     Ok(())
 }
 
@@ -340,13 +376,33 @@ fn read_stdin_lines() -> Input {
 }
 
 /// Asks on the terminal before a non-read-only tool runs.
-fn approval_prompt(lines: Input) -> CanUseTool {
-    // The harness calls this inside `spawn_blocking`, so blocking on the queue is fine;
-    // the REPL does not hold the lock while a turn runs.
+fn approval_prompt(
+    lines: Input,
+    turn_abort: Arc<Notify>,
+    turn_cancelled: Arc<AtomicBool>,
+) -> CanUseTool {
+    // The harness calls this inside `spawn_blocking`. Wait asynchronously on both stdin and the
+    // turn abort signal so Ctrl-C immediately releases `lines` instead of deadlocking the REPL.
     Arc::new(move |name, input, _ctx| {
         eprint!("\n? allow {name} {}? [y/N] ", trunc(input.get(), 200));
-        let Some(answer) = lines.blocking_lock().blocking_recv() else {
-            return denied("stdin closed");
+        let _ = io::stderr().flush();
+        let answer = tokio::runtime::Handle::current().block_on(async {
+            let mut cancelled = pin!(turn_abort.notified());
+            cancelled.as_mut().enable();
+            if turn_cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                () = &mut cancelled => None,
+                line = async {
+                    let mut rx = lines.lock().await;
+                    rx.recv().await
+                } => line,
+            }
+        });
+        let Some(answer) = answer else {
+            return denied("cancelled or stdin closed");
         };
         match answer.trim().to_ascii_lowercase().as_str() {
             "y" | "yes" => allowed(),
@@ -356,10 +412,20 @@ fn approval_prompt(lines: Input) -> CanUseTool {
 }
 
 /// Runs one prompt and renders its events; Ctrl-C cancels this turn only.
-async fn run_turn(session: &mut Session, input: &str) {
+async fn run_turn(
+    session: &mut Session,
+    input: &str,
+    turn_abort: &Arc<Notify>,
+    turn_cancelled: &Arc<AtomicBool>,
+) {
+    turn_cancelled.store(false, Ordering::Release);
     let (ctx, cancel) = Ctx::background().with_cancel();
+    let abort_sig = Arc::clone(turn_abort);
+    let cancel_flag = Arc::clone(turn_cancelled);
     let on_ctrl_c = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
+            cancel_flag.store(true, Ordering::Release);
+            abort_sig.notify_waiters();
             cancel.cancel();
         }
     });
@@ -420,6 +486,8 @@ async fn run_turn(session: &mut Session, input: &str) {
         }
     }
     drop(events);
+    turn_cancelled.store(true, Ordering::Release);
+    turn_abort.notify_waiters();
     on_ctrl_c.abort();
 }
 

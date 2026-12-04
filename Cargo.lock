@@ -2611,6 +2611,7 @@ dependencies = [
  "noruma-plan",
  "noruma-skill",
  "noruma-subagent",
+ "noruma-syntax",
  "noruma-tool",
  "noruma-transcript",
  "noruma-ttsr",

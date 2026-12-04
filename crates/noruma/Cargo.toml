@@ -9,12 +9,12 @@ description = "Agent core of the RedTeam Platform: pure-Rust agent harness SDK a
 
 [features]
 default = ["auth", "auth-sqlite", "auth-postgres", "nemo", "nemo-sqlite", "nemo-postgres", "noa-adapter", "transcript-sqlite", "transcript-postgres"]
-auth = ["dep:noruma-auth"]
-auth-sqlite = ["auth", "noruma-auth?/sqlite"]
-auth-postgres = ["auth", "noruma-auth?/postgres"]
-nemo = ["dep:noruma-nemo"]
-nemo-sqlite = ["nemo", "noruma-nemo?/sqlite"]
-nemo-postgres = ["nemo", "noruma-nemo?/postgres"]
+auth = ["auth-sqlite"]
+auth-sqlite = ["dep:noruma-auth", "noruma-auth?/sqlite"]
+auth-postgres = ["dep:noruma-auth", "noruma-auth?/postgres"]
+nemo = ["nemo-sqlite"]
+nemo-sqlite = ["dep:noruma-nemo", "noruma-nemo?/sqlite"]
+nemo-postgres = ["dep:noruma-nemo", "noruma-nemo?/postgres"]
 nemo-local-embeddings = ["nemo", "noruma-nemo?/local-embeddings"]
 noa-adapter = ["dep:noruma-noa-adapter"]
 transcript-sqlite = ["noruma-transcript/sqlite"]
@@ -38,6 +38,7 @@ noruma-permission.workspace = true
 noruma-plan.workspace = true
 noruma-skill.workspace = true
 noruma-subagent.workspace = true
+noruma-syntax.workspace = true
 noruma-tool.workspace = true
 noruma-transcript.workspace = true
 noruma-ttsr.workspace = true

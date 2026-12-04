@@ -70,34 +70,24 @@ impl PgNemoStore {
     }
 
     async fn init_schema(&self) -> Result<(), String> {
-        let mut conn = self
+        let mut tx = self
             .pool
-            .acquire()
+            .begin()
             .await
-            .map_err(|e| format!("acquire postgres conn for nemo schema: {e}"))?;
+            .map_err(|e| format!("begin postgres tx for nemo schema: {e}"))?;
 
-        sqlx::query("SELECT pg_advisory_lock($1)")
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(PG_NEMO_SCHEMA_LOCK_KEY)
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("postgres nemo schema advisory lock: {e}"))?;
 
-        let init_res = self.apply_schema_locked(&mut conn).await;
+        self.apply_schema_locked(&mut tx).await?;
 
-        let unlock_res = sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(PG_NEMO_SCHEMA_LOCK_KEY)
-            .execute(&mut *conn)
-            .await;
-
-        if let Err(unlock_err) = unlock_res {
-            let _ = conn.detach();
-            if init_res.is_ok() {
-                return Err(format!(
-                    "postgres nemo schema advisory unlock: {unlock_err}"
-                ));
-            }
-        }
-        init_res
+        tx.commit()
+            .await
+            .map_err(|e| format!("commit postgres nemo schema: {e}"))?;
+        Ok(())
     }
 
     async fn apply_schema_locked(&self, conn: &mut sqlx::PgConnection) -> Result<(), String> {
@@ -965,7 +955,15 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
                 "INSERT INTO {tbl_facts}
                  (id, bank, source_memory_id, subject, predicate, object, content, category, confidence, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-                 ON CONFLICT (bank, id) DO NOTHING"
+                 ON CONFLICT (bank, id) DO UPDATE SET
+                   source_memory_id = EXCLUDED.source_memory_id,
+                   subject = EXCLUDED.subject,
+                   predicate = EXCLUDED.predicate,
+                   object = EXCLUDED.object,
+                   content = EXCLUDED.content,
+                   category = EXCLUDED.category,
+                   confidence = EXCLUDED.confidence,
+                   created_at = EXCLUDED.created_at"
             )))
             .bind(&f.id)
             .bind(bank)
@@ -987,7 +985,13 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
                 "INSERT INTO {tbl_triples}
                  (id, bank, source_memory_id, subject, predicate, object, confidence, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                 ON CONFLICT (bank, id) DO NOTHING"
+                 ON CONFLICT (bank, id) DO UPDATE SET
+                   source_memory_id = EXCLUDED.source_memory_id,
+                   subject = EXCLUDED.subject,
+                   predicate = EXCLUDED.predicate,
+                   object = EXCLUDED.object,
+                   confidence = EXCLUDED.confidence,
+                   created_at = EXCLUDED.created_at"
             )))
             .bind(&t.id)
             .bind(bank)
@@ -1007,7 +1011,12 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
                 "INSERT INTO {tbl_prefs}
                  (id, bank, source_memory_id, key, value, confidence, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (bank, id) DO NOTHING"
+                 ON CONFLICT (bank, id) DO UPDATE SET
+                   source_memory_id = EXCLUDED.source_memory_id,
+                   key = EXCLUDED.key,
+                   value = EXCLUDED.value,
+                   confidence = EXCLUDED.confidence,
+                   created_at = EXCLUDED.created_at"
             )))
             .bind(&p.id)
             .bind(bank)
@@ -1026,7 +1035,12 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
                 "INSERT INTO {tbl_inst}
                  (id, bank, source_memory_id, rule, scope, confidence, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (bank, id) DO NOTHING"
+                 ON CONFLICT (bank, id) DO UPDATE SET
+                   source_memory_id = EXCLUDED.source_memory_id,
+                   rule = EXCLUDED.rule,
+                   scope = EXCLUDED.scope,
+                   confidence = EXCLUDED.confidence,
+                   created_at = EXCLUDED.created_at"
             )))
             .bind(&inst.id)
             .bind(bank)
@@ -1045,7 +1059,11 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
                 "INSERT INTO {tbl_tl}
                  (id, bank, source_memory_id, event_time, description, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6)
-                 ON CONFLICT (bank, id) DO NOTHING"
+                 ON CONFLICT (bank, id) DO UPDATE SET
+                   source_memory_id = EXCLUDED.source_memory_id,
+                   event_time = EXCLUDED.event_time,
+                   description = EXCLUDED.description,
+                   created_at = EXCLUDED.created_at"
             )))
             .bind(&tl.id)
             .bind(bank)
@@ -1063,7 +1081,13 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
                 "INSERT INTO {tbl_kg}
                  (id, bank, source_memory_id, entity, entity_type, relation, target, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                 ON CONFLICT (bank, id) DO NOTHING"
+                 ON CONFLICT (bank, id) DO UPDATE SET
+                   source_memory_id = EXCLUDED.source_memory_id,
+                   entity = EXCLUDED.entity,
+                   entity_type = EXCLUDED.entity_type,
+                   relation = EXCLUDED.relation,
+                   target = EXCLUDED.target,
+                   created_at = EXCLUDED.created_at"
             )))
             .bind(&kg.id)
             .bind(bank)
@@ -1401,6 +1425,26 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             value: r.get("value"),
             updated_at: r.get("updated_at"),
         }))
+    }
+
+    pub(crate) async fn list_scratchpad(&self, bank: &str) -> Result<Vec<ScratchpadEntry>, String> {
+        let tbl = self.q("nemo_scratchpad");
+        let rows = sqlx::query(AssertSqlSafe(format!(
+            "SELECT bank, key, value, updated_at FROM {tbl} WHERE bank = $1 ORDER BY key ASC"
+        )))
+        .bind(bank)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("pg list scratchpad: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ScratchpadEntry {
+                bank: r.get("bank"),
+                key: r.get("key"),
+                value: r.get("value"),
+                updated_at: r.get("updated_at"),
+            })
+            .collect())
     }
 
     pub(crate) async fn scratchpad_write(&self, entry: &ScratchpadEntry) -> Result<(), String> {

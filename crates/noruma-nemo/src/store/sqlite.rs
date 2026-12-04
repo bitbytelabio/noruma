@@ -271,7 +271,8 @@ impl SqliteNemoStore {
                 .map_err(|e| format!("sqlite memory options: {e}"))?
         };
 
-        let is_memory = url.is_some_and(|u| u.contains(":memory:"));
+        let is_memory =
+            url.is_some_and(|u| u.contains(":memory:")) || (url.is_none() && path.is_none());
         opts = opts
             .create_if_missing(true)
             .synchronous(SqliteSynchronous::Normal)
@@ -614,9 +615,13 @@ impl SqliteNemoStore {
             return Ok(Vec::new());
         };
         let rows = sqlx::query(
-            "SELECT memory_id, bm25(nemo_working_fts) AS rank
+            "SELECT nemo_working_fts.memory_id AS memory_id, bm25(nemo_working_fts) AS rank
              FROM nemo_working_fts
-             WHERE bank = ?1 AND nemo_working_fts MATCH ?2
+             JOIN nemo_working_memory m
+               ON m.bank = nemo_working_fts.bank AND m.id = nemo_working_fts.memory_id
+             WHERE nemo_working_fts.bank = ?1
+               AND m.valid_until IS NULL
+               AND nemo_working_fts MATCH ?2
              ORDER BY rank ASC
              LIMIT ?3",
         )
@@ -800,9 +805,13 @@ impl SqliteNemoStore {
             return Ok(Vec::new());
         };
         let rows = sqlx::query(
-            "SELECT memory_id, bm25(nemo_episodic_fts) AS rank
+            "SELECT nemo_episodic_fts.memory_id AS memory_id, bm25(nemo_episodic_fts) AS rank
              FROM nemo_episodic_fts
-             WHERE bank = ?1 AND nemo_episodic_fts MATCH ?2
+             JOIN nemo_episodic_memory m
+               ON m.bank = nemo_episodic_fts.bank AND m.id = nemo_episodic_fts.memory_id
+             WHERE nemo_episodic_fts.bank = ?1
+               AND m.valid_until IS NULL
+               AND nemo_episodic_fts MATCH ?2
              ORDER BY rank ASC
              LIMIT ?3",
         )
@@ -1335,6 +1344,26 @@ impl SqliteNemoStore {
         }))
     }
 
+    pub(crate) async fn list_scratchpad(&self, bank: &str) -> Result<Vec<ScratchpadEntry>, String> {
+        let rows = sqlx::query(
+            "SELECT bank, key, value, updated_at
+             FROM nemo_scratchpad WHERE bank = ?1 ORDER BY key ASC",
+        )
+        .bind(bank)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("list scratchpad: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ScratchpadEntry {
+                bank: r.get("bank"),
+                key: r.get("key"),
+                value: r.get("value"),
+                updated_at: r.get("updated_at"),
+            })
+            .collect())
+    }
+
     pub(crate) async fn scratchpad_write(&self, entry: &ScratchpadEntry) -> Result<(), String> {
         sqlx::query(
             "INSERT OR REPLACE INTO nemo_scratchpad (bank, key, value, updated_at)
@@ -1767,5 +1796,49 @@ fn map_fact_row(r: &SqliteRow) -> FactRow {
         category: r.get("category"),
         confidence: r.get("confidence"),
         created_at: r.get("created_at"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{ep, wm};
+
+    #[tokio::test]
+    async fn sqlite_connect_none_none_is_in_memory_and_fts_filters_invalidated() {
+        let store = SqliteNemoStore::connect(None, None, 5, Duration::from_secs(5), true)
+            .await
+            .expect("in-memory connect");
+        let w1 = wm("w1", "b", "walrus telemetry active", 100);
+        let w2 = wm("w2", "b", "walrus telemetry stale", 100);
+        store.insert_working(&w1).await.unwrap();
+        store.insert_working(&w2).await.unwrap();
+        store
+            .invalidate_working("b", "w2", 200, Some("w1"))
+            .await
+            .unwrap();
+
+        let hits = store
+            .fts_search_working("b", "walrus", &HashMap::new(), 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "w1");
+
+        let e1 = ep("e1", "b", "narwhal episode active", 1, 100);
+        let e2 = ep("e2", "b", "narwhal episode stale", 1, 100);
+        store.insert_episodic(&e1).await.unwrap();
+        store.insert_episodic(&e2).await.unwrap();
+        store
+            .invalidate_episodic("b", "e2", 200, Some("e1"))
+            .await
+            .unwrap();
+
+        let ehits = store
+            .fts_search_episodic("b", "narwhal", &HashMap::new(), 10)
+            .await
+            .unwrap();
+        assert_eq!(ehits.len(), 1);
+        assert_eq!(ehits[0].0, "e1");
     }
 }

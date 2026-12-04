@@ -12,6 +12,7 @@ use serde_json::json;
 use serde_json::value::RawValue;
 
 use crate::backend::NemoSessionState;
+use crate::config::Scoping;
 use crate::types::{EditOp, EditRequest, EditStatus, RememberOptions, Veracity};
 
 /// Builds the full Nemo toolset bound to `state`:
@@ -115,9 +116,12 @@ fn retain_has_global_scope(input: &RawValue) -> bool {
     })
 }
 
-/// Builds the `retain` tool (`veracity: tool`, dynamic read/write approval based on `scope: global`).
+/// Builds the `retain` tool (`veracity: tool`, dynamic read/write approval based on `scope: global`
+/// or `Scoping::Global`).
 pub fn retain_tool(state: Arc<NemoSessionState>) -> Tool {
-    let global_enabled = state.banks().scoping.supports_global_scope();
+    let scoping = state.banks().scoping;
+    let global_enabled = scoping.supports_global_scope();
+    let always_global = scoping == Scoping::Global;
     let mut item_props = map([
         (
             "content",
@@ -175,11 +179,13 @@ pub fn retain_tool(state: Arc<NemoSessionState>) -> Tool {
             ),
             ("required", any_strings(&["items"])),
         ])),
-        read_only: Some(Arc::new(|input: &RawValue| !retain_has_global_scope(input))),
+        read_only: Some(Arc::new(move |input: &RawValue| {
+            !(always_global || retain_has_global_scope(input))
+        })),
         concurrent: constant(false),
         permissions: Some(Arc::new(
-            |_: &Ctx, input: &RawValue, _: &PermissionContext| {
-                if retain_has_global_scope(input) {
+            move |_: &Ctx, input: &RawValue, _: &PermissionContext| {
+                if always_global || retain_has_global_scope(input) {
                     permission::ask_user("approve retaining global cross-project memory?")
                 } else {
                     permission::allowed()
@@ -649,5 +655,48 @@ mod tests {
         let md = r.flatten();
         assert!(md.starts_with(&format!("---\nid: {id}\n")), "{md}");
         assert!(md.ends_with("---\n\nfull body"));
+    }
+
+    #[tokio::test]
+    async fn global_scoping_requires_approval_for_retain_and_learn() {
+        use noruma_memory::MemoryBackend as _;
+        use noruma_permission::pipeline::{ALLOW, ASK};
+
+        let global_cfg = NemoConfig {
+            scoping: Scoping::Global,
+            ..mem_cfg()
+        };
+        let global_nemo = mem_nemo(global_cfg).await;
+        let global_backend = crate::backend::NemoBackend::new(global_nemo.clone(), None);
+        assert!(global_backend.requires_write_approval_for_learn(MemoryScope::Project));
+        assert!(global_backend.requires_write_approval_for_learn(MemoryScope::Global));
+
+        let global_retain = retain_tool(Arc::clone(global_backend.state()));
+        let input = raw(r#"{"items":[{"content":"fact"}]}"#);
+        assert!(!global_retain.is_read_only(&input));
+        assert_eq!(
+            global_retain
+                .check_permissions(&Ctx::background(), &input, &PermissionContext::default())
+                .behavior,
+            ASK
+        );
+
+        let tagged_cfg = NemoConfig {
+            scoping: Scoping::PerProjectTagged,
+            ..mem_cfg()
+        };
+        let tagged_nemo = mem_nemo(tagged_cfg).await;
+        let tagged_backend = crate::backend::NemoBackend::new(tagged_nemo, None);
+        assert!(!tagged_backend.requires_write_approval_for_learn(MemoryScope::Project));
+        assert!(tagged_backend.requires_write_approval_for_learn(MemoryScope::Global));
+
+        let tagged_retain = retain_tool(Arc::clone(tagged_backend.state()));
+        assert!(tagged_retain.is_read_only(&input));
+        assert_eq!(
+            tagged_retain
+                .check_permissions(&Ctx::background(), &input, &PermissionContext::default())
+                .behavior,
+            ALLOW
+        );
     }
 }

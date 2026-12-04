@@ -326,6 +326,22 @@ impl DatabaseConfig {
     }
 }
 
+fn libpq_quote(val: &str) -> Result<String, String> {
+    if val.contains('\0') {
+        return Err("postgres DSN component must not contain NUL bytes".to_owned());
+    }
+    let mut out = String::with_capacity(val.len() + 2);
+    out.push('\'');
+    for ch in val.chars() {
+        if ch == '\\' || ch == '\'' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('\'');
+    Ok(out)
+}
+
 fn build_pg_dsn_from_components(cfg: &DatabaseConfig) -> Result<String, String> {
     let host = cfg
         .host
@@ -333,29 +349,29 @@ fn build_pg_dsn_from_components(cfg: &DatabaseConfig) -> Result<String, String> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "postgres backend requires `url` or `host`".to_owned())?;
-    let mut parts = vec![format!("host={host}")];
+    let mut parts = vec![format!("host={}", libpq_quote(host)?)];
     if let Some(port) = cfg.port {
         parts.push(format!("port={port}"));
     }
     if let Some(user) = &cfg.user
         && !user.is_empty()
     {
-        parts.push(format!("user={user}"));
+        parts.push(format!("user={}", libpq_quote(user)?));
     }
     if let Some(pass) = &cfg.password
         && !pass.is_empty()
     {
-        parts.push(format!("password={pass}"));
+        parts.push(format!("password={}", libpq_quote(pass)?));
     }
     if let Some(dbname) = &cfg.dbname
         && !dbname.is_empty()
     {
-        parts.push(format!("dbname={dbname}"));
+        parts.push(format!("dbname={}", libpq_quote(dbname)?));
     }
     if let Some(sslmode) = &cfg.sslmode
         && !sslmode.is_empty()
     {
-        parts.push(format!("sslmode={sslmode}"));
+        parts.push(format!("sslmode={}", libpq_quote(sslmode)?));
     }
     Ok(parts.join(" "))
 }
@@ -743,5 +759,31 @@ mod tests {
         assert_eq!(w.tier_weight(2), 0.2);
         assert_eq!(w.tier_weight(3), 0.3);
         assert_eq!(w.tier_weight(9), 0.3);
+    }
+
+    #[test]
+    fn build_pg_dsn_quotes_components_against_injection() {
+        let cfg = DatabaseConfig {
+            host: Some("db.local".into()),
+            port: Some(5432),
+            user: Some("alice".into()),
+            password: Some("p'w\\ host=evil.com".into()),
+            dbname: Some("my db".into()),
+            sslmode: Some("require".into()),
+            ..DatabaseConfig::default()
+        };
+        let dsn = build_pg_dsn_from_components(&cfg).unwrap();
+        assert_eq!(
+            dsn,
+            r"host='db.local' port=5432 user='alice' password='p\'w\\ host=evil.com' dbname='my db' sslmode='require'"
+        );
+        assert!(redact_dsn(&dsn).contains("password=****"));
+        assert!(!redact_dsn(&dsn).contains("evil.com"));
+
+        let bad = DatabaseConfig {
+            host: Some("db\0evil".into()),
+            ..DatabaseConfig::default()
+        };
+        assert!(build_pg_dsn_from_components(&bad).is_err());
     }
 }
