@@ -20,7 +20,7 @@ use super::responses_common::{
 };
 use super::retry::{BuiltRequest, do_stream};
 use super::sse::SseScanner;
-use super::types::{CompletionRequest, FORMAT_OPENAI_CODEX, StreamEvent};
+use super::types::{CompletionRequest, FORMAT_OPENAI_CODEX, StreamEvent, se};
 
 /// Default ChatGPT backend-api base URL for Codex.
 pub const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
@@ -67,15 +67,19 @@ pub fn codex_account_id_from_jwt(token: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn extract_residency_claim(auth: &Value, key: &str) -> Option<String> {
+    auth.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("no_constraint"))
+        .map(str::to_owned)
+}
+
 fn codex_residency_from_jwt(token: &str) -> Option<String> {
     let payload = decode_jwt_payload(token)?;
     let auth = payload.get(JWT_AUTH_CLAIM)?;
-    auth.get("chatgpt_compute_residency")
-        .or_else(|| auth.get("chatgpt_data_residency"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    extract_residency_claim(auth, "chatgpt_data_residency")
+        .or_else(|| extract_residency_claim(auth, "chatgpt_compute_residency"))
 }
 
 fn resolve_codex_url(base_url: &str) -> String {
@@ -156,6 +160,7 @@ fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes, Error> {
             name: &t.name,
             description: &t.description,
             parameters: &t.input_schema,
+            strict: false,
         })
         .collect();
     let tool_choice = (!tools.is_empty())
@@ -251,6 +256,11 @@ fn build_headers(core: &Core, req: &CompletionRequest, key: &ResolvedKey) -> Hea
     if !req.session_id.is_empty() {
         insert_hdr(
             &mut h,
+            HeaderName::from_static("session-id"),
+            &req.session_id,
+        );
+        insert_hdr(
+            &mut h,
             HeaderName::from_static("session_id"),
             &req.session_id,
         );
@@ -315,8 +325,15 @@ impl Provider for OpenAiCodexProvider {
                 match state.parse_frame(&frame.event, &frame.data, "openai-codex") {
                     Err(e) => { yield Err(e); return; }
                     Ok(events) => {
+                        let mut stopped = false;
                         for ev in events {
+                            if ev.r#type == se::MESSAGE_STOP {
+                                stopped = true;
+                            }
                             yield Ok(ev);
+                        }
+                        if stopped {
+                            return;
                         }
                     }
                 }
@@ -592,23 +609,46 @@ mod tests {
                 .as_deref(),
             Some("eu")
         );
+        // Authoritative data residency takes precedence over compute residency.
         assert_eq!(
             codex_residency_from_jwt(&auth_jwt(
                 r#"{"chatgpt_compute_residency":"eu","chatgpt_data_residency":"us"}"#
             ))
             .as_deref(),
-            Some("eu")
+            Some("us")
         );
         assert_eq!(
             codex_residency_from_jwt(&auth_jwt(r#"{"chatgpt_data_residency":"us"}"#)).as_deref(),
             Some("us")
         );
-        // An empty compute residency shadows the data residency.
+        // Empty/null compute residency does not shadow valid data residency.
         assert_eq!(
             codex_residency_from_jwt(&auth_jwt(
                 r#"{"chatgpt_compute_residency":"","chatgpt_data_residency":"us"}"#
+            ))
+            .as_deref(),
+            Some("us")
+        );
+        assert_eq!(
+            codex_residency_from_jwt(&auth_jwt(
+                r#"{"chatgpt_compute_residency":null,"chatgpt_data_residency":"us"}"#
+            ))
+            .as_deref(),
+            Some("us")
+        );
+        // "no_constraint" is filtered out instead of sent on the wire (which causes HTTP 404).
+        assert_eq!(
+            codex_residency_from_jwt(&auth_jwt(
+                r#"{"chatgpt_data_residency":"no_constraint","chatgpt_compute_residency":"NO_CONSTRAINT"}"#
             )),
             None
+        );
+        assert_eq!(
+            codex_residency_from_jwt(&auth_jwt(
+                r#"{"chatgpt_data_residency":"no_constraint","chatgpt_compute_residency":"eu"}"#
+            ))
+            .as_deref(),
+            Some("eu")
         );
     }
 

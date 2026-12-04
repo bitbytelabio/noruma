@@ -1,6 +1,6 @@
 //! Anthropic Messages API provider adapter, including Claude Code OAuth shaping.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use bytes::Bytes;
@@ -18,9 +18,10 @@ use super::provider::{Completion, Core, Provider, join_system};
 use super::retry::{BuiltRequest, do_stream};
 use super::sse::SseScanner;
 use super::types::{
-    BLOCK_REDACTED_THINKING, BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_USE, CompletionRequest,
-    ContentBlock, FORMAT_ANTHROPIC, JsonObject, Message, ROLE_ASSISTANT, ROLE_USER, RawJson,
-    StreamEvent, ToolChoice, Usage, de_null_default, empty_raw_json, se, text_block,
+    BLOCK_IMAGE, BLOCK_REDACTED_THINKING, BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT,
+    BLOCK_TOOL_USE, CompletionRequest, ContentBlock, FORMAT_ANTHROPIC, JsonObject, Message,
+    ROLE_ASSISTANT, ROLE_USER, RawJson, StreamEvent, ToolChoice, Usage, de_null_default,
+    empty_raw_json, raw_json_or_empty, se, text_block,
 };
 
 /// Default Claude Code CLI version fallback (self-heals on `claude_code_version_too_old`).
@@ -137,6 +138,13 @@ struct Metadata {
 }
 
 #[derive(Serialize)]
+struct AnthropicThinking<'a> {
+    r#type: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    budget_tokens: Option<i64>,
+}
+
+#[derive(Serialize)]
 struct AnthropicReq<'a> {
     model: &'a str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -156,7 +164,7 @@ struct AnthropicReq<'a> {
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     stop_sequences: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
-    thinking: Option<TypeOnly<'a>>,
+    thinking: Option<AnthropicThinking<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_config: Option<Effort<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -288,18 +296,44 @@ fn build_request(
     stream: bool,
 ) -> Result<BuiltRequest, Error> {
     let oauth = key.oauth || is_anthropic_oauth_token(&key.token);
-    let max_tokens = if req.max_tokens == 0 {
+    let mut max_tokens = if req.max_tokens == 0 {
         8192
     } else {
         req.max_tokens
     };
-    let thinking_type = if req.thinking.is_empty() {
+    let tool_choice = (!req.tools.is_empty())
+        .then_some(req.tool_choice.as_ref())
+        .flatten();
+    // Anthropic rejects forced tool_choice (any / tool) when extended thinking is enabled.
+    let forced_tool_choice = matches!(tool_choice, Some(ToolChoice::Any | ToolChoice::Tool(_)));
+    let raw_thinking_type = if req.thinking.is_empty() {
         core.cfg.thinking_type.as_str()
     } else {
         req.thinking.as_str()
     };
+    let thinking_type = if forced_tool_choice && matches!(raw_thinking_type, "enabled" | "adaptive")
+    {
+        ""
+    } else {
+        raw_thinking_type
+    };
     let thinking_enabled = matches!(thinking_type, "enabled" | "adaptive");
-    let effort = if req.reasoning_effort.is_empty() {
+    let thinking_budget = if thinking_type == "enabled" {
+        let budget = if req.thinking_budget_tokens > 0 {
+            req.thinking_budget_tokens.max(1024)
+        } else {
+            (max_tokens - 1).clamp(1024, 10_000)
+        };
+        if max_tokens <= budget {
+            max_tokens = budget + 1;
+        }
+        Some(budget)
+    } else {
+        None
+    };
+    let effort = if raw_thinking_type == "disabled" {
+        ""
+    } else if req.reasoning_effort.is_empty() {
         core.cfg.reasoning_effort.as_str()
     } else {
         req.reasoning_effort.as_str()
@@ -320,21 +354,10 @@ fn build_request(
             cache_control: ephemeral(),
         });
     }
-    let user_system = build_system(req);
-    if oauth {
-        for block in user_system {
-            let trimmed = block.text.trim();
-            if trimmed.starts_with(CLAUDE_BILLING_PREFIX) || trimmed == CLAUDE_CODE_IDENTITY {
-                continue;
-            }
-            system.push(block);
-        }
-    } else {
-        system.extend(user_system);
-    }
+    let user_system = build_system(req, oauth);
+    system.extend(user_system);
 
-    let mut messages =
-        merge_adjacent_same_role(filter_thinking_blocks(&req.messages, thinking_enabled));
+    let mut messages = prepare_anthropic_messages(&req.messages, thinking_enabled);
     if oauth {
         for m in &mut messages {
             if let Some(blocks) = &mut m.content {
@@ -379,17 +402,15 @@ fn build_request(
         system,
         messages,
         tools,
-        tool_choice: req
-            .tool_choice
-            .as_ref()
-            .map(|tc| encode_tool_choice(tc, oauth)),
+        tool_choice: tool_choice.map(|tc| encode_tool_choice(tc, oauth)),
         max_tokens,
         temperature: (!thinking_enabled).then_some(req.temperature).flatten(),
         top_p: (!thinking_enabled).then_some(req.top_p).flatten(),
         top_k: (!thinking_enabled).then_some(req.top_k).flatten(),
         stop_sequences: &req.stop,
-        thinking: (!thinking_type.is_empty()).then_some(TypeOnly {
+        thinking: (!thinking_type.is_empty()).then_some(AnthropicThinking {
             r#type: thinking_type,
+            budget_tokens: thinking_budget,
         }),
         output_config: (!effort.is_empty()).then_some(Effort { effort }),
         metadata,
@@ -402,6 +423,7 @@ fn build_request(
     }
 
     let base = core.cfg.base_url.trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
     let url = if oauth {
         format!("{base}/v1/messages?beta=true")
     } else {
@@ -421,6 +443,7 @@ fn build_request(
         oauth,
         cc_version.as_deref(),
         thinking_or_effort,
+        !effort.is_empty(),
         accept,
     );
 
@@ -436,38 +459,56 @@ fn ephemeral() -> Option<Value> {
     Some(json!({ "type": "ephemeral" }))
 }
 
-fn build_system(req: &CompletionRequest) -> Vec<SystemBlock> {
+fn is_oauth_boilerplate_segment(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    trimmed.starts_with(CLAUDE_BILLING_PREFIX) || trimmed == CLAUDE_CODE_IDENTITY
+}
+
+fn build_system(req: &CompletionRequest, strip_oauth_boilerplate: bool) -> Vec<SystemBlock> {
     if req.system.is_empty() {
         return Vec::new();
     }
-    let b = req.dynamic_boundary;
+    let mut segments: Vec<String> = Vec::with_capacity(req.system.len());
+    let mut boundary = req.dynamic_boundary;
+    for (idx, seg) in req.system.iter().enumerate() {
+        if strip_oauth_boilerplate && is_oauth_boilerplate_segment(seg) {
+            if boundary > 0 && (idx as i64) < boundary {
+                boundary -= 1;
+            }
+            continue;
+        }
+        segments.push(seg.clone());
+    }
+    if segments.is_empty() {
+        return Vec::new();
+    }
     let block = |text, cache_control| SystemBlock {
         r#type: "text",
         text,
         cache_control,
     };
-    if b <= 0 {
-        let joined = join_system(&req.system);
+    if boundary <= 0 {
+        let joined = join_system(&segments);
         if joined.is_empty() {
             return Vec::new();
         }
         return vec![block(joined, None)];
     }
-    match usize::try_from(b) {
-        Ok(b) if b < req.system.len() => {
+    match usize::try_from(boundary) {
+        Ok(b) if b < segments.len() => {
             let mut out = Vec::new();
-            let head = join_system(&req.system[..b]);
+            let head = join_system(&segments[..b]);
             if !head.is_empty() {
                 out.push(block(head, ephemeral()));
             }
-            let tail = join_system(&req.system[b..]);
+            let tail = join_system(&segments[b..]);
             if !tail.is_empty() {
                 out.push(block(tail, None));
             }
             out
         }
         _ => {
-            let joined = join_system(&req.system);
+            let joined = join_system(&segments);
             if joined.is_empty() {
                 return Vec::new();
             }
@@ -525,6 +566,7 @@ fn merge_betas(base: &[&str], caller: &[&str], strip_context_1m: bool) -> String
     out.join(",")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_headers(
     core: &Core,
     req: &CompletionRequest,
@@ -532,6 +574,7 @@ fn build_headers(
     oauth: bool,
     cc_version: Option<&str>,
     thinking_or_effort: bool,
+    has_effort: bool,
     accept: &str,
 ) -> HeaderMap {
     let mut h = HeaderMap::new();
@@ -648,8 +691,12 @@ fn build_headers(
             HeaderName::from_static("anthropic-version"),
             &core.cfg.api_version,
         );
-        if !caller_betas.is_empty() {
-            let merged = merge_betas(&[], &caller_betas, false);
+        let mut base_betas: Vec<&str> = Vec::new();
+        if has_effort {
+            base_betas.push(EFFORT_BETA);
+        }
+        if !base_betas.is_empty() || !caller_betas.is_empty() {
+            let merged = merge_betas(&base_betas, &caller_betas, false);
             if !merged.is_empty() {
                 insert_header(&mut h, HeaderName::from_static("anthropic-beta"), &merged);
             }
@@ -678,6 +725,7 @@ impl Provider for AnthropicProvider {
             };
             let oauth = used_key.oauth || is_anthropic_oauth_token(&used_key.token);
             let mut scan = SseScanner::new(resp.body);
+            let mut state = AnthropicStreamState::default();
             loop {
                 let frame = match scan.next().await {
                     Ok(Some(f)) => f,
@@ -687,9 +735,15 @@ impl Provider for AnthropicProvider {
                 if frame.data.is_empty() {
                     continue;
                 }
-                match parse_frame(&frame.data, oauth) {
+                match state.parse_frame(&frame.event, &frame.data, oauth) {
                     Err(e) => { yield Err(e); return; }
-                    Ok(Some(ev)) => yield Ok(ev),
+                    Ok(Some(ev)) => {
+                        let stop = ev.r#type == se::MESSAGE_STOP;
+                        yield Ok(ev);
+                        if stop {
+                            return;
+                        }
+                    }
                     Ok(None) => {}
                 }
             }
@@ -769,6 +823,8 @@ struct RespBlock {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ErrBody {
+    #[serde(deserialize_with = "de_null_default")]
+    r#type: String,
     #[serde(deserialize_with = "de_null_default")]
     message: String,
 }
@@ -908,6 +964,7 @@ struct FrameMessage {
 struct Frame {
     #[serde(deserialize_with = "de_null_default")]
     r#type: String,
+    index: Option<i64>,
     #[serde(deserialize_with = "de_null_default")]
     content_block: FrameBlock,
     #[serde(deserialize_with = "de_null_default")]
@@ -918,58 +975,175 @@ struct Frame {
     error: Option<ErrBody>,
 }
 
-fn parse_frame(data: &str, oauth: bool) -> Result<Option<StreamEvent>, Error> {
-    let Ok(f) = serde_json::from_str::<Frame>(data) else {
-        return Ok(None);
-    };
-    Ok(match f.r#type.as_str() {
-        "message_start" => f.message.usage.map(|u| {
-            let mut usage = u.norm();
-            usage.output_tokens = 0;
-            StreamEvent {
-                usage,
-                ..StreamEvent::of(se::MESSAGE_START)
+/// Per-stream Anthropic SSE state tracking `content_block` indices so parallel `tool_use` blocks
+/// get distinct `tool_index` values and `server_tool_use` deltas never corrupt `tool_use` JSON.
+#[derive(Default)]
+struct AnthropicStreamState {
+    tool_index_by_block: HashMap<i64, i64>,
+    next_tool_index: i64,
+    /// Fallback for synthetic frames that omit `index`: tracks whether the latest started block is
+    /// a client `tool_use` block (and its assigned `tool_index`).
+    active_unindexed_tool: Option<i64>,
+}
+
+impl AnthropicStreamState {
+    fn parse_frame(
+        &mut self,
+        event: &str,
+        data: &str,
+        oauth: bool,
+    ) -> Result<Option<StreamEvent>, Error> {
+        let f = match serde_json::from_str::<Frame>(data) {
+            Ok(f) => f,
+            Err(_) => {
+                if event == "error" {
+                    return Err(errorf(format!("anthropic: {}", data.trim())));
+                }
+                return Ok(None);
             }
-        }),
-        "content_block_start" => match f.content_block.r#type.as_str() {
-            BLOCK_TOOL_USE => Some(StreamEvent {
-                tool_id: f.content_block.id,
-                tool_name: decode_tool_name(f.content_block.name, oauth),
-                ..StreamEvent::of(se::TOOL_USE_START)
+        };
+        let kind = if f.r#type.is_empty() {
+            event
+        } else {
+            f.r#type.as_str()
+        };
+        Ok(match kind {
+            "message_start" => f.message.usage.map(|u| {
+                let mut usage = u.norm();
+                usage.output_tokens = 0;
+                StreamEvent {
+                    usage,
+                    ..StreamEvent::of(se::MESSAGE_START)
+                }
             }),
-            BLOCK_REDACTED_THINKING => Some(StreamEvent::text(
-                se::REDACTED_THINKING,
-                f.content_block.data,
-            )),
-            _ => None,
-        },
-        "content_block_delta" => match f.delta.r#type.as_str() {
-            "text_delta" => Some(StreamEvent::text(se::TEXT_DELTA, f.delta.text)),
-            "thinking_delta" => Some(StreamEvent::text(se::THINKING_DELTA, f.delta.thinking)),
-            "signature_delta" => Some(StreamEvent::text(se::THINKING_SIGNATURE, f.delta.signature)),
-            "input_json_delta" => {
-                Some(StreamEvent::text(se::TOOL_INPUT_JSON, f.delta.partial_json))
+            "content_block_start" => match f.content_block.r#type.as_str() {
+                BLOCK_TOOL_USE => {
+                    let tool_index = self.next_tool_index;
+                    self.next_tool_index += 1;
+                    if let Some(block_idx) = f.index {
+                        self.tool_index_by_block.insert(block_idx, tool_index);
+                    }
+                    self.active_unindexed_tool = Some(tool_index);
+                    Some(StreamEvent {
+                        tool_id: f.content_block.id,
+                        tool_name: decode_tool_name(f.content_block.name, oauth),
+                        tool_index,
+                        ..StreamEvent::of(se::TOOL_USE_START)
+                    })
+                }
+                BLOCK_REDACTED_THINKING => {
+                    if let Some(block_idx) = f.index {
+                        self.tool_index_by_block.remove(&block_idx);
+                    }
+                    self.active_unindexed_tool = None;
+                    Some(StreamEvent::text(
+                        se::REDACTED_THINKING,
+                        f.content_block.data,
+                    ))
+                }
+                _ => {
+                    if let Some(block_idx) = f.index {
+                        self.tool_index_by_block.remove(&block_idx);
+                    }
+                    self.active_unindexed_tool = None;
+                    None
+                }
+            },
+            "content_block_delta" => match f.delta.r#type.as_str() {
+                "text_delta" => Some(StreamEvent::text(se::TEXT_DELTA, f.delta.text)),
+                "thinking_delta" => Some(StreamEvent::text(se::THINKING_DELTA, f.delta.thinking)),
+                "signature_delta" => {
+                    Some(StreamEvent::text(se::THINKING_SIGNATURE, f.delta.signature))
+                }
+                "input_json_delta" => {
+                    let tool_index = match f.index {
+                        Some(block_idx) => self.tool_index_by_block.get(&block_idx).copied(),
+                        None => self.active_unindexed_tool,
+                    };
+                    tool_index.map(|idx| StreamEvent {
+                        tool_index: idx,
+                        ..StreamEvent::text(se::TOOL_INPUT_JSON, f.delta.partial_json)
+                    })
+                }
+                _ => None,
+            },
+            "content_block_stop" => {
+                if let Some(block_idx) = f.index {
+                    self.tool_index_by_block.remove(&block_idx);
+                }
+                self.active_unindexed_tool = None;
+                None
+            }
+            "message_delta" => Some(StreamEvent {
+                stop_reason: f.delta.stop_reason,
+                usage: f
+                    .usage
+                    .as_ref()
+                    .map(AnthropicUsage::norm)
+                    .unwrap_or_default(),
+                ..StreamEvent::of(se::MESSAGE_DELTA)
+            }),
+            "message_stop" => Some(StreamEvent::of(se::MESSAGE_STOP)),
+            "error" => {
+                let msg = match f.error {
+                    Some(e) if !e.r#type.is_empty() && !e.message.is_empty() => {
+                        format!("{}: {}", e.r#type, e.message)
+                    }
+                    Some(e) if !e.message.is_empty() => e.message,
+                    Some(e) if !e.r#type.is_empty() => e.r#type,
+                    _ => "stream error".to_owned(),
+                };
+                return Err(errorf(format!("anthropic: {msg}")));
             }
             _ => None,
-        },
-        "message_delta" => Some(StreamEvent {
-            stop_reason: f.delta.stop_reason,
-            usage: f
-                .usage
-                .as_ref()
-                .map(AnthropicUsage::norm)
-                .unwrap_or_default(),
-            ..StreamEvent::of(se::MESSAGE_DELTA)
-        }),
-        "message_stop" => Some(StreamEvent::of(se::MESSAGE_STOP)),
-        "error" => {
-            let msg = f
-                .error
-                .map_or_else(|| "stream error".to_owned(), |e| e.message);
-            return Err(errorf(format!("anthropic: {msg}")));
+        })
+    }
+}
+
+fn is_valid_anthropic_thinking(b: &ContentBlock) -> bool {
+    match b.r#type.as_str() {
+        BLOCK_THINKING => {
+            let sig = b.signature.trim();
+            !sig.is_empty() && sig != "reasoning_content" && !sig.starts_with('{')
         }
-        _ => None,
-    })
+        BLOCK_REDACTED_THINKING => !b.data.is_empty(),
+        _ => false,
+    }
+}
+
+fn sanitize_anthropic_block(
+    mut b: ContentBlock,
+    hoisted: &mut Vec<ContentBlock>,
+) -> Option<ContentBlock> {
+    b.thought_signature.clear();
+    match b.r#type.as_str() {
+        BLOCK_TEXT if b.text.is_empty() => None,
+        BLOCK_TOOL_USE => {
+            let raw = b
+                .input
+                .as_deref()
+                .map(|r| raw_json_or_empty(r.get()))
+                .unwrap_or_else(empty_raw_json);
+            b.input = Some(raw);
+            Some(b)
+        }
+        BLOCK_TOOL_RESULT => {
+            let mut clean = Vec::with_capacity(b.content.len());
+            for child in b.content {
+                match child.r#type.as_str() {
+                    BLOCK_TEXT if child.text.is_empty() => {}
+                    BLOCK_IMAGE if b.is_error => hoisted.push(child),
+                    _ => clean.push(child),
+                }
+            }
+            if b.is_error && clean.is_empty() {
+                clean.push(text_block("(tool returned an error with no details)"));
+            }
+            b.content = clean;
+            Some(b)
+        }
+        _ => Some(b),
+    }
 }
 
 fn filter_thinking_blocks(msgs: &[Message], thinking_enabled: bool) -> Vec<Message> {
@@ -977,24 +1151,24 @@ fn filter_thinking_blocks(msgs: &[Message], thinking_enabled: bool) -> Vec<Messa
         |b: &ContentBlock| b.r#type == BLOCK_THINKING || b.r#type == BLOCK_REDACTED_THINKING;
     msgs.iter()
         .filter_map(|m| {
-            let blocks = m.blocks();
-            let mut content: Vec<ContentBlock> = if thinking_enabled {
-                let (mut thinking, other): (Vec<ContentBlock>, Vec<ContentBlock>) =
-                    blocks.iter().cloned().partition(|b| is_thinking(b));
-                if thinking.is_empty() || other.is_empty() {
-                    blocks.to_vec()
-                } else {
-                    thinking.extend(other);
-                    thinking
+            let mut hoisted = Vec::new();
+            let mut content: Vec<ContentBlock> = Vec::with_capacity(m.blocks().len());
+            for b in m.blocks() {
+                if is_thinking(b) {
+                    if thinking_enabled && is_valid_anthropic_thinking(b) {
+                        let mut c = b.clone();
+                        c.thought_signature.clear();
+                        content.push(c);
+                    }
+                    continue;
                 }
-            } else {
-                blocks.iter().filter(|b| !is_thinking(b)).cloned().collect()
-            };
+                if let Some(clean) = sanitize_anthropic_block(b.clone(), &mut hoisted) {
+                    content.push(clean);
+                }
+            }
+            content.extend(hoisted);
             if content.is_empty() {
                 return None;
-            }
-            for b in &mut content {
-                b.thought_signature.clear();
             }
             Some(Message::new(m.role.clone(), content))
         })
@@ -1017,6 +1191,23 @@ fn merge_adjacent_same_role(msgs: Vec<Message>) -> Vec<Message> {
     out
 }
 
+fn prepare_anthropic_messages(msgs: &[Message], thinking_enabled: bool) -> Vec<Message> {
+    let mut merged = merge_adjacent_same_role(filter_thinking_blocks(msgs, thinking_enabled));
+    if thinking_enabled {
+        let is_thinking =
+            |b: &ContentBlock| b.r#type == BLOCK_THINKING || b.r#type == BLOCK_REDACTED_THINKING;
+        for m in &mut merged {
+            if let Some(blocks) = &mut m.content {
+                let (mut thinking, other): (Vec<ContentBlock>, Vec<ContentBlock>) =
+                    std::mem::take(blocks).into_iter().partition(is_thinking);
+                thinking.extend(other);
+                *blocks = thinking;
+            }
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -1034,16 +1225,51 @@ mod tests {
         let think = ContentBlock {
             r#type: BLOCK_THINKING.into(),
             thinking: "only thinking".into(),
+            signature: "valid-sig".into(),
+            ..Default::default()
+        };
+        let unsigned = ContentBlock {
+            r#type: BLOCK_THINKING.into(),
+            thinking: "unsigned".into(),
+            ..Default::default()
+        };
+        let synthetic = ContentBlock {
+            r#type: BLOCK_THINKING.into(),
+            thinking: "chat".into(),
+            signature: "reasoning_content".into(),
+            ..Default::default()
+        };
+        let responses_json = ContentBlock {
+            r#type: BLOCK_THINKING.into(),
+            thinking: "resp".into(),
+            signature: r#"{"type":"reasoning","id":"rs_1"}"#.into(),
             ..Default::default()
         };
         let msgs = vec![
             user_text("hi"),
-            Message::new(ROLE_ASSISTANT, vec![think]),
+            Message::new(
+                ROLE_ASSISTANT,
+                vec![think.clone(), unsigned, synthetic, responses_json],
+            ),
             Message::new(ROLE_ASSISTANT, vec![]),
             user_text("bye"),
         ];
         assert_eq!(filter_thinking_blocks(&msgs, false).len(), 2);
-        assert_eq!(filter_thinking_blocks(&msgs, true).len(), 3);
+        let kept = filter_thinking_blocks(&msgs, true);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(kept[1].blocks().len(), 1);
+        assert_eq!(kept[1].blocks()[0].signature, "valid-sig");
+        // Thinking blocks are re-partitioned ahead of text even after merging adjacent assistant turns.
+        let merged_think = prepare_anthropic_messages(
+            &[
+                Message::new(ROLE_ASSISTANT, vec![text_block("first")]),
+                Message::new(ROLE_USER, vec![text_block("")]),
+                Message::new(ROLE_ASSISTANT, vec![think, text_block("second")]),
+            ],
+            true,
+        );
+        assert_eq!(merged_think.len(), 1);
+        assert_eq!(merged_think[0].blocks()[0].r#type, BLOCK_THINKING);
         let history = vec![
             Message::new(ROLE_ASSISTANT, vec![text_block("calling")]),
             Message::new(ROLE_USER, vec![tool_result_text("c1", "file.txt", false)]),
@@ -1404,5 +1630,87 @@ mod tests {
             !beta1.contains(EFFORT_BETA),
             "disabled thinking must not add effort beta"
         );
+    }
+
+    #[test]
+    fn parallel_tool_calls_track_distinct_indices_and_ignore_server_tool_use() {
+        let mut st = AnthropicStreamState::default();
+        let e1 = st
+            .parse_frame(
+                "content_block_start",
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"Read"}}"#,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let d1 = st
+            .parse_frame(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"a\":1}"}}"#,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let _ = st
+            .parse_frame(
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":1}"#,
+                false,
+            )
+            .unwrap();
+        let s_start = st
+            .parse_frame(
+                "content_block_start",
+                r#"{"type":"content_block_start","index":2,"content_block":{"type":"server_tool_use","id":"srv1","name":"web_search"}}"#,
+                false,
+            )
+            .unwrap();
+        assert!(s_start.is_none());
+        let s_delta = st
+            .parse_frame(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"x\"}"}}"#,
+                false,
+            )
+            .unwrap();
+        assert!(
+            s_delta.is_none(),
+            "server_tool_use delta must not leak into tool_use"
+        );
+        let e2 = st
+            .parse_frame(
+                "content_block_start",
+                r#"{"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"t2","name":"Glob"}}"#,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let d2 = st
+            .parse_frame(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"b\":2}"}}"#,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(e1.tool_index, 0);
+        assert_eq!(d1.tool_index, 0);
+        assert_eq!(e2.tool_index, 1);
+        assert_eq!(d2.tool_index, 1);
+    }
+
+    #[test]
+    fn oauth_system_preserves_user_prompt_when_billing_header_present() {
+        let req = CompletionRequest {
+            system: vec![
+                "x-anthropic-billing-header: cc_version=2.1; cch=abcde".into(),
+                CLAUDE_CODE_IDENTITY.into(),
+                "Real user system prompt".into(),
+            ],
+            ..Default::default()
+        };
+        let blocks = build_system(&req, true);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].text, "Real user system prompt");
     }
 }

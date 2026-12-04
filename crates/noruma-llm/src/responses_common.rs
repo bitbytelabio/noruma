@@ -1,6 +1,6 @@
 //! Shared input conversion, tool encoding, and SSE frame parsing for OpenAI Responses and Codex.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,6 +21,7 @@ pub(crate) struct OrTool<'a> {
     pub(crate) description: &'a str,
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub(crate) parameters: &'a JsonObject,
+    pub(crate) strict: bool,
 }
 
 #[derive(Serialize, Default)]
@@ -291,7 +292,20 @@ pub(crate) struct Reason {
 #[serde(default)]
 pub(crate) struct ErrMsg {
     #[serde(deserialize_with = "de_null_default")]
+    pub(crate) code: String,
+    #[serde(deserialize_with = "de_null_default")]
     pub(crate) message: String,
+}
+
+impl ErrMsg {
+    fn format(&self) -> Option<String> {
+        match (!self.code.is_empty(), !self.message.is_empty()) {
+            (true, true) => Some(format!("({}) {}", self.code, self.message)),
+            (false, true) => Some(self.message.clone()),
+            (true, false) => Some(self.code.clone()),
+            (false, false) => None,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -303,11 +317,15 @@ struct FrameItem {
     call_id: String,
     #[serde(deserialize_with = "de_null_default")]
     name: String,
+    #[serde(deserialize_with = "de_null_default")]
+    arguments: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct FrameResponse {
+    #[serde(deserialize_with = "de_null_default")]
+    status: String,
     incomplete_details: Option<Reason>,
     usage: Option<OrUsage>,
     error: Option<ErrMsg>,
@@ -324,6 +342,12 @@ struct Frame {
     #[serde(deserialize_with = "de_null_default")]
     delta: String,
     #[serde(deserialize_with = "de_null_default")]
+    text: String,
+    #[serde(deserialize_with = "de_null_default")]
+    refusal: String,
+    #[serde(deserialize_with = "de_null_default")]
+    arguments: String,
+    #[serde(deserialize_with = "de_null_default")]
     response: FrameResponse,
     error: Option<ErrMsg>,
     #[serde(deserialize_with = "de_null_default")]
@@ -338,6 +362,9 @@ struct Frame {
 pub(crate) struct ResponsesStreamState {
     seen_tool_call: bool,
     tool_index_by_output: HashMap<i64, i64>,
+    tool_has_args: HashSet<i64>,
+    seen_text_delta: HashSet<i64>,
+    seen_reasoning_delta: HashSet<i64>,
     next_tool_index: i64,
 }
 
@@ -348,8 +375,14 @@ impl ResponsesStreamState {
         data: &str,
         err_prefix: &str,
     ) -> Result<Vec<StreamEvent>, Error> {
-        let Ok(f) = serde_json::from_str::<Frame>(data) else {
-            return Ok(Vec::new());
+        let f = match serde_json::from_str::<Frame>(data) {
+            Ok(f) => f,
+            Err(_) => {
+                if event == "error" || event == "response.failed" {
+                    return Err(errorf(format!("{err_prefix}: {}", data.trim())));
+                }
+                return Ok(Vec::new());
+            }
         };
         let kind = if event.is_empty() {
             f.r#type.as_str()
@@ -371,31 +404,115 @@ impl ResponsesStreamState {
                     ..StreamEvent::of(se::TOOL_USE_START)
                 }])
             }
+            "response.output_item.done" if f.item.r#type == "function_call" => {
+                let mut out = Vec::new();
+                let idx = match f
+                    .output_index
+                    .and_then(|oi| self.tool_index_by_output.get(&oi).copied())
+                {
+                    Some(existing) => existing,
+                    None => {
+                        self.seen_tool_call = true;
+                        let idx = self.next_tool_index;
+                        self.next_tool_index += 1;
+                        if let Some(oi) = f.output_index {
+                            self.tool_index_by_output.insert(oi, idx);
+                        }
+                        out.push(StreamEvent {
+                            tool_id: f.item.call_id,
+                            tool_name: f.item.name,
+                            tool_index: idx,
+                            ..StreamEvent::of(se::TOOL_USE_START)
+                        });
+                        idx
+                    }
+                };
+                if !f.item.arguments.is_empty() && self.tool_has_args.insert(idx) {
+                    out.push(StreamEvent {
+                        tool_index: idx,
+                        ..StreamEvent::text(se::TOOL_INPUT_JSON, f.item.arguments)
+                    });
+                }
+                Ok(out)
+            }
             "response.output_text.delta" | "response.refusal.delta" if !f.delta.is_empty() => {
+                self.seen_text_delta.insert(f.output_index.unwrap_or(-1));
                 Ok(vec![StreamEvent::text(se::TEXT_DELTA, f.delta)])
+            }
+            "response.output_text.done" | "response.refusal.done" => {
+                let txt = if !f.text.is_empty() {
+                    f.text
+                } else {
+                    f.refusal
+                };
+                let oi = f.output_index.unwrap_or(-1);
+                if !txt.is_empty() && self.seen_text_delta.insert(oi) {
+                    Ok(vec![StreamEvent::text(se::TEXT_DELTA, txt)])
+                } else {
+                    Ok(Vec::new())
+                }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta"
                 if !f.delta.is_empty() =>
             {
+                self.seen_reasoning_delta
+                    .insert(f.output_index.unwrap_or(-1));
                 Ok(vec![StreamEvent::text(se::THINKING_DELTA, f.delta)])
+            }
+            "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
+                let oi = f.output_index.unwrap_or(-1);
+                if !f.text.is_empty() && self.seen_reasoning_delta.insert(oi) {
+                    Ok(vec![StreamEvent::text(se::THINKING_DELTA, f.text)])
+                } else {
+                    Ok(Vec::new())
+                }
             }
             "response.function_call_arguments.delta" if !f.delta.is_empty() => {
                 let tool_index = f
                     .output_index
                     .and_then(|oi| self.tool_index_by_output.get(&oi).copied())
                     .unwrap_or_else(|| (self.next_tool_index - 1).max(0));
+                self.tool_has_args.insert(tool_index);
                 Ok(vec![StreamEvent {
                     tool_index,
                     ..StreamEvent::text(se::TOOL_INPUT_JSON, f.delta)
                 }])
             }
-            "response.completed" | "response.incomplete" => {
-                let max = f
+            "response.function_call_arguments.done" if !f.arguments.is_empty() => {
+                let tool_index = f
+                    .output_index
+                    .and_then(|oi| self.tool_index_by_output.get(&oi).copied())
+                    .unwrap_or_else(|| (self.next_tool_index - 1).max(0));
+                if self.tool_has_args.insert(tool_index) {
+                    Ok(vec![StreamEvent {
+                        tool_index,
+                        ..StreamEvent::text(se::TOOL_INPUT_JSON, f.arguments)
+                    }])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            "response.completed" | "response.incomplete" | "response.done" => {
+                if f.response.status == "failed" {
+                    let msg = f
+                        .response
+                        .error
+                        .and_then(|e| e.format())
+                        .unwrap_or_else(|| "response failed".to_owned());
+                    return Err(errorf(format!("{err_prefix}: {msg}")));
+                }
+                let reason = f
                     .response
                     .incomplete_details
-                    .is_some_and(|d| d.reason == "max_output_tokens");
-                let stop_reason = if max {
+                    .as_ref()
+                    .map(|d| d.reason.as_str())
+                    .unwrap_or("");
+                let stop_reason = if f.response.status == "cancelled" {
+                    "cancelled"
+                } else if reason == "max_output_tokens" {
                     "max_tokens"
+                } else if reason == "content_filter" {
+                    "content_filter"
                 } else if self.seen_tool_call {
                     "tool_use"
                 } else {
@@ -419,9 +536,8 @@ impl ResponsesStreamState {
                 let msg = f
                     .response
                     .error
-                    .map(|e| e.message)
-                    .filter(|m| !m.is_empty())
-                    .or_else(|| f.error.map(|e| e.message).filter(|m| !m.is_empty()))
+                    .and_then(|e| e.format())
+                    .or_else(|| f.error.and_then(|e| e.format()))
                     .or_else(|| (!f.message.is_empty()).then_some(f.message))
                     .unwrap_or_else(|| "stream error".to_owned());
                 Err(errorf(format!("{err_prefix}: {msg}")))

@@ -174,13 +174,13 @@ fn parse_input_items(items: &[Value], req: &mut CompletionRequest) -> Result<(),
             "message" => {
                 let role = obj.get("role").and_then(Value::as_str).unwrap_or("user");
                 match role {
-                    "system" => {
+                    "system" | "developer" => {
                         let text = collect_message_text(obj.get("content"));
                         if !text.is_empty() {
                             req.system.push(text);
                         }
                     }
-                    "developer" | "user" => {
+                    "user" => {
                         let blocks = parse_user_content(obj.get("content"));
                         req.messages.push(Message::new(ROLE_USER, blocks));
                     }
@@ -527,6 +527,13 @@ pub fn encode_stream(
                         usage.add(ev.usage);
                     }
                     se::THINKING_DELTA => {
+                        for k in call_order.drain(..) {
+                            if let Some(c) = open_calls.remove(&k) {
+                                for frame in close_call_frames(&c, &mut next_seq, &mut finished_items) {
+                                    yield Ok(frame);
+                                }
+                            }
+                        }
                         if let Some(m) = open_msg.take() {
                             for frame in close_msg_frames(&m, &mut next_seq, &mut finished_items) {
                                 yield Ok(frame);
@@ -565,6 +572,13 @@ pub fn encode_stream(
                         }
                     }
                     se::TEXT_DELTA => {
+                        for k in call_order.drain(..) {
+                            if let Some(c) = open_calls.remove(&k) {
+                                for frame in close_call_frames(&c, &mut next_seq, &mut finished_items) {
+                                    yield Ok(frame);
+                                }
+                            }
+                        }
                         if let Some(r) = open_reason.take() {
                             for frame in close_reason_frames(&r, &mut next_seq, &mut finished_items) {
                                 yield Ok(frame);
@@ -617,6 +631,12 @@ pub fn encode_stream(
                         }
                         if let Some(m) = open_msg.take() {
                             for frame in close_msg_frames(&m, &mut next_seq, &mut finished_items) {
+                                yield Ok(frame);
+                            }
+                        }
+                        if let Some(prev) = open_calls.remove(&ev.tool_index) {
+                            call_order.retain(|k| *k != ev.tool_index);
+                            for frame in close_call_frames(&prev, &mut next_seq, &mut finished_items) {
                                 yield Ok(frame);
                             }
                         }
@@ -1090,7 +1110,8 @@ mod tests {
         let req = input(json!([
             {"role": "system", "content": "s"},
             {"role": "system", "content": [{"type": "input_text", "text": "x"}, {"text": "y"}]},
-            {"type": "message", "role": "developer", "content": [
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "dev"}]},
+            {"type": "message", "role": "user", "content": [
                 {"type": "input_text", "text": "d"},
                 {"type": "input_image", "image_url": "data:image/png;base64,QQ=="}
             ]},
@@ -1101,7 +1122,7 @@ mod tests {
             {"role": "tool"},
             {"role": "assistant", "content": ""}
         ]));
-        assert_eq!(req.system, ["s", "xy"]);
+        assert_eq!(req.system, ["s", "xy", "dev"]);
         assert_eq!(
             req.messages,
             [

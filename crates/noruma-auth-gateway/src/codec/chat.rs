@@ -78,7 +78,6 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
                     blocks.push(ContentBlock {
                         r#type: BLOCK_THINKING.into(),
                         thinking: rc.to_owned(),
-                        signature: "reasoning_content".into(),
                         ..Default::default()
                     });
                 }
@@ -421,6 +420,7 @@ pub fn encode_stream(
         yield Ok::<Bytes, std::io::Error>(make_chunk(json!({ "role": "assistant" }), None));
 
         let mut tool_wire_idx: HashMap<i64, usize> = HashMap::new();
+        let mut tool_has_args: Vec<bool> = Vec::new();
         let mut next_tool_idx: usize = 0;
         let mut last_tool_wire: Option<usize> = None;
         let mut has_tool_calls = false;
@@ -461,6 +461,7 @@ pub fn encode_stream(
                         has_tool_calls = true;
                         let idx = next_tool_idx;
                         next_tool_idx += 1;
+                        tool_has_args.push(false);
                         tool_wire_idx.insert(ev.tool_index, idx);
                         last_tool_wire = Some(idx);
                         yield Ok(make_chunk(json!({
@@ -477,6 +478,9 @@ pub fn encode_stream(
                     }
                     se::TOOL_INPUT_JSON if !ev.text.is_empty() => {
                         if let Some(idx) = tool_wire_idx.get(&ev.tool_index).copied().or(last_tool_wire) {
+                            if let Some(seen) = tool_has_args.get_mut(idx) {
+                                *seen = true;
+                            }
                             yield Ok(make_chunk(json!({
                                 "tool_calls": [{
                                     "index": idx,
@@ -508,6 +512,16 @@ pub fn encode_stream(
             }
         }
 
+        for (idx, has_args) in tool_has_args.iter().enumerate() {
+            if !has_args {
+                yield Ok(make_chunk(json!({
+                    "tool_calls": [{
+                        "index": idx,
+                        "function": { "arguments": "{}" }
+                    }]
+                }), None));
+            }
+        }
         let finish = map_finish_reason(&stop_reason, has_tool_calls);
         yield Ok(make_chunk(json!({}), Some(finish)));
         if include_usage {
@@ -695,7 +709,6 @@ mod tests {
                 ContentBlock {
                     r#type: BLOCK_THINKING.into(),
                     thinking: "r".into(),
-                    signature: "reasoning_content".into(),
                     ..Default::default()
                 },
                 text_block("t"),

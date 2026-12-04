@@ -15,10 +15,11 @@ pub fn empty_raw_json() -> RawJson {
     RawValue::from_string("{}".to_owned()).expect("static JSON object is valid")
 }
 
-/// Builds a [`RawJson`] from `s`, falling back to `{}` if `s` is empty or invalid JSON.
+/// Builds a [`RawJson`] from `s`, falling back to `{}` if `s` is empty, invalid JSON, or not a
+/// JSON object (Anthropic rejects non-object `tool_use.input` values with HTTP 400).
 pub fn raw_json_or_empty(s: &str) -> RawJson {
     let trimmed = s.trim();
-    if trimmed.is_empty() {
+    if !trimmed.starts_with('{') {
         return empty_raw_json();
     }
     RawValue::from_string(trimmed.to_owned()).unwrap_or_else(|_| empty_raw_json())
@@ -129,7 +130,7 @@ impl Serialize for ContentBlock {
         }
         let mut st = s.serialize_struct("ContentBlock", 13)?;
         st.serialize_field("type", &self.r#type)?;
-        if !self.text.is_empty() {
+        if self.r#type == BLOCK_TEXT || !self.text.is_empty() {
             st.serialize_field("text", &self.text)?;
         }
         if let Some(source) = &self.source {
@@ -146,7 +147,12 @@ impl Serialize for ContentBlock {
                 st.serialize_field(key, v)?;
             }
         }
-        if let Some(input) = &self.input
+        if self.r#type == BLOCK_TOOL_USE {
+            match &self.input {
+                Some(input) if !input.get().is_empty() => st.serialize_field("input", input)?,
+                _ => st.serialize_field("input", &empty_raw_json())?,
+            }
+        } else if let Some(input) = &self.input
             && !input.get().is_empty()
         {
             st.serialize_field("input", input)?;
@@ -349,6 +355,9 @@ pub struct CompletionRequest {
     /// Per-request thinking override: `""` inherits `Config.thinking_type`.
     #[serde(alias = "Thinking")]
     pub thinking: String,
+    /// Thinking token budget for Anthropic `"thinking": {"type": "enabled", "budget_tokens": N}`;
+    /// `0` uses the provider default when enabled.
+    pub thinking_budget_tokens: i64,
     /// Per-request reasoning effort override: `""` inherits `Config.reasoning_effort`.
     pub reasoning_effort: String,
     /// Session identifier for prompt caching, credential stickiness, and Codex headers.

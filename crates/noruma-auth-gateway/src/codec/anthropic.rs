@@ -161,7 +161,15 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest, String>
         && let Some(kind) = thinking.get("type").and_then(Value::as_str)
     {
         match kind {
-            "enabled" | "adaptive" | "disabled" => req.thinking = kind.to_owned(),
+            "enabled" | "adaptive" | "disabled" => {
+                req.thinking = kind.to_owned();
+                if kind == "enabled"
+                    && let Some(budget) = thinking.get("budget_tokens").and_then(Value::as_i64)
+                    && budget > 0
+                {
+                    req.thinking_budget_tokens = budget;
+                }
+            }
             _ => {}
         }
     }
@@ -595,6 +603,11 @@ pub fn encode_stream(
                                         open_indices.remove(&tidx);
                                         yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": tidx })));
                                     }
+                                    for (_, tidx) in std::mem::take(&mut open_tools) {
+                                        if open_indices.remove(&tidx).is_some() {
+                                            yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": tidx })));
+                                        }
+                                    }
                                     let i = next_index;
                                     next_index += 1;
                                     active_thinking = Some(i);
@@ -648,6 +661,11 @@ pub fn encode_stream(
                             if let Some(idx) = active_thinking.take() {
                                 open_indices.remove(&idx);
                                 yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": idx })));
+                            }
+                            if let Some(prev_idx) = open_tools.remove(&ev.tool_index)
+                                && open_indices.remove(&prev_idx).is_some()
+                            {
+                                yield Ok(sse_frame("content_block_stop", json!({ "type": "content_block_stop", "index": prev_idx })));
                             }
                             let idx = next_index;
                             next_index += 1;
@@ -771,8 +789,15 @@ fn message_start_payload(id: &str, model: &str, usage: Usage) -> Value {
 }
 
 fn encode_usage(usage: Usage) -> Value {
+    // Internal `Usage.input_tokens` is total input tokens (cached included); Anthropic wire
+    // specifies `input_tokens` as uncached input tokens only.
+    let uncached = usage
+        .input_tokens
+        .saturating_sub(usage.cache_read_tokens)
+        .saturating_sub(usage.cache_write_tokens)
+        .max(0);
     json!({
-        "input_tokens": usage.input_tokens,
+        "input_tokens": uncached,
         "output_tokens": usage.output_tokens,
         "cache_read_input_tokens": usage.cache_read_tokens,
         "cache_creation_input_tokens": usage.cache_write_tokens,
@@ -1105,7 +1130,7 @@ mod tests {
     fn encode_response_usage_keys() {
         let mut comp = completion(vec![text_block("x")], "end_turn");
         comp.usage = Usage {
-            input_tokens: 1,
+            input_tokens: 10,
             output_tokens: 2,
             cache_read_tokens: 3,
             cache_write_tokens: 4,
@@ -1114,13 +1139,17 @@ mod tests {
         assert_eq!(
             v["usage"],
             json!({
-                "input_tokens": 1,
+                "input_tokens": 3,
                 "output_tokens": 2,
                 "cache_read_input_tokens": 3,
                 "cache_creation_input_tokens": 4
             })
         );
         assert_eq!(v["stop_reason"], "end_turn");
+        // Underflow clamps to 0.
+        comp.usage.input_tokens = 1;
+        let clamped = encode_response(&comp, "m");
+        assert_eq!(clamped["usage"]["input_tokens"], 0);
     }
 
     #[test]

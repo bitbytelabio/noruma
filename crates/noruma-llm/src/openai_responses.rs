@@ -21,7 +21,7 @@ use super::retry::{BuiltRequest, do_stream};
 use super::sse::SseScanner;
 use super::types::{
     BLOCK_THINKING, BLOCK_TOOL_USE, CompletionRequest, ContentBlock, FORMAT_OPENAI_RESPONSES,
-    Message, ROLE_ASSISTANT, StreamEvent, de_null_default, raw_json_or_empty, text_block,
+    Message, ROLE_ASSISTANT, StreamEvent, de_null_default, raw_json_or_empty, se, text_block,
 };
 
 pub(crate) struct OpenAiResponsesProvider(Arc<Core>);
@@ -74,6 +74,7 @@ fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Byte
             name: &t.name,
             description: &t.description,
             parameters: &t.input_schema,
+            strict: false,
         })
         .collect();
     let tool_choice = (!tools.is_empty())
@@ -153,8 +154,15 @@ impl Provider for OpenAiResponsesProvider {
                 match state.parse_frame(&frame.event, &frame.data, "openai-responses") {
                     Err(e) => { yield Err(e); return; }
                     Ok(events) => {
+                        let mut stopped = false;
                         for ev in events {
+                            if ev.r#type == se::MESSAGE_STOP {
+                                stopped = true;
+                            }
                             yield Ok(ev);
+                        }
+                        if stopped {
+                            return;
                         }
                     }
                 }
@@ -204,6 +212,8 @@ struct Part {
     r#type: String,
     #[serde(deserialize_with = "de_null_default")]
     text: String,
+    #[serde(deserialize_with = "de_null_default")]
+    refusal: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -251,12 +261,17 @@ fn parse_response(raw: &[u8]) -> Result<Completion, Error> {
     let mut has_tool_call = false;
     for item in r.output {
         match item.r#type.as_str() {
-            "message" => blocks.extend(
-                item.content
-                    .into_iter()
-                    .filter(|c| c.r#type == "output_text" && !c.text.is_empty())
-                    .map(|c| text_block(c.text)),
-            ),
+            "message" => {
+                blocks.extend(
+                    item.content
+                        .into_iter()
+                        .filter_map(|c| match c.r#type.as_str() {
+                            "output_text" if !c.text.is_empty() => Some(text_block(c.text)),
+                            "refusal" if !c.refusal.is_empty() => Some(text_block(c.refusal)),
+                            _ => None,
+                        }),
+                )
+            }
             "reasoning" => {
                 let mut think: String = item.summary.iter().map(|s| s.text.as_str()).collect();
                 think.extend(

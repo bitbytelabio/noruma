@@ -56,7 +56,7 @@ impl Accumulator {
                     self.flush_text();
                     self.think_buf = Some(String::new());
                 }
-                self.think_sig.clone_from(&ev.text);
+                self.think_sig.push_str(&ev.text);
             }
             se::REDACTED_THINKING => {
                 self.flush_text();
@@ -194,5 +194,15 @@ mod tests {
             acc.message().blocks()[0].input.as_deref().map(|r| r.get()),
             Some("{}")
         );
+    }
+
+    #[test]
+    fn chunked_thinking_signature_concatenates() {
+        let mut acc = Accumulator::new();
+        acc.add(&StreamEvent::text(se::THINKING_DELTA, "step"));
+        acc.add(&StreamEvent::text(se::THINKING_SIGNATURE, "sig-part-1"));
+        acc.add(&StreamEvent::text(se::THINKING_SIGNATURE, "-part-2"));
+        let msg = acc.message();
+        assert_eq!(msg.blocks()[0].signature, "sig-part-1-part-2");
     }
 }

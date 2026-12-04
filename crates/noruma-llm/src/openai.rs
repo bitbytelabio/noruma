@@ -200,6 +200,7 @@ fn to_openai_messages(system: String, msgs: &[Message]) -> Vec<OaMessage> {
             let mut text = String::new();
             let mut parts: Vec<Value> = Vec::new();
             let mut has_image = false;
+            let mut deferred_tool_images: Vec<Value> = Vec::new();
             for b in m.blocks() {
                 match b.r#type.as_str() {
                     BLOCK_TEXT => {
@@ -232,7 +233,7 @@ fn to_openai_messages(system: String, msgs: &[Message]) -> Vec<OaMessage> {
                     }
                     BLOCK_TOOL_RESULT => {
                         let mut tr_text = String::new();
-                        let mut tr_images = Vec::new();
+                        let mut tr_has_image = false;
                         for child in &b.content {
                             match child.r#type.as_str() {
                                 BLOCK_TEXT => tr_text.push_str(&child.text),
@@ -240,7 +241,8 @@ fn to_openai_messages(system: String, msgs: &[Message]) -> Vec<OaMessage> {
                                     if let Some(src) = &child.source
                                         && let Some(url) = image_source_to_url(src)
                                     {
-                                        tr_images.push(json!({
+                                        tr_has_image = true;
+                                        deferred_tool_images.push(json!({
                                             "type": "image_url",
                                             "image_url": { "url": url },
                                         }));
@@ -249,22 +251,28 @@ fn to_openai_messages(system: String, msgs: &[Message]) -> Vec<OaMessage> {
                                 _ => {}
                             }
                         }
+                        if tr_text.is_empty() && tr_has_image {
+                            tr_text.push_str("(see attached image)");
+                        }
                         out.push(OaMessage {
                             role: "tool",
                             tool_call_id: b.tool_use_id.clone(),
                             content: Some(Value::String(tr_text)),
                             ..Default::default()
                         });
-                        if !tr_images.is_empty() {
-                            out.push(OaMessage {
-                                role: "user",
-                                content: Some(Value::Array(tr_images)),
-                                ..Default::default()
-                            });
-                        }
                     }
                     _ => {}
                 }
+            }
+            if !deferred_tool_images.is_empty() {
+                if !has_image && !text.is_empty() {
+                    parts.push(json!({
+                        "type": "text",
+                        "text": std::mem::take(&mut text),
+                    }));
+                }
+                has_image = true;
+                parts.extend(deferred_tool_images);
             }
             if has_image {
                 if !text.is_empty() {
@@ -330,11 +338,16 @@ pub(crate) fn flatten_text(blocks: &[ContentBlock]) -> String {
 
 fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Bytes, Error> {
     let thinking_type = if req.thinking.is_empty() {
-        &core.cfg.thinking_type
+        core.cfg.thinking_type.as_str()
+    } else if req.thinking == "disabled" && core.cfg.thinking_type.is_empty() {
+        // Standard OpenAI Chat Completions rejects an unknown top-level `thinking` field.
+        // Only emit `thinking: {"type":"disabled"}` when the provider explicitly configures
+        // a `thinking_type` dialect (e.g. DeepSeek / GLM / Kimi).
+        ""
     } else {
-        &req.thinking
+        req.thinking.as_str()
     };
-    let effort = if req.thinking == "disabled" {
+    let effort = if req.thinking == "disabled" || thinking_type == "disabled" {
         ""
     } else if req.reasoning_effort.is_empty() {
         core.cfg.reasoning_effort.as_str()
@@ -442,7 +455,13 @@ impl Provider for OpenAiProvider {
                     if data == "[DONE]" {
                         break;
                     }
-                    let parsed = parse_frame(data, &mut started);
+                    let parsed = match parse_frame(data, &mut started) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            yield Err(e);
+                            return;
+                        }
+                    };
                     if !parsed.stop_reason.is_empty() {
                         stop_reason = parsed.stop_reason;
                     }
@@ -582,6 +601,23 @@ impl OaUsage {
 struct OaError {
     #[serde(deserialize_with = "de_null_default")]
     message: String,
+    code: Option<Value>,
+}
+
+impl OaError {
+    fn format(&self) -> String {
+        let code = self.code.as_ref().and_then(|v| match v {
+            Value::String(s) if !s.is_empty() => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+        match (code, !self.message.is_empty()) {
+            (Some(c), true) => format!("({c}) {}", self.message),
+            (None, true) => self.message.clone(),
+            (Some(c), false) => c,
+            (None, false) => "stream error".to_owned(),
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -612,7 +648,7 @@ fn parse_response(raw: &[u8]) -> Result<Completion, Error> {
         )
     })?;
     if let Some(e) = r.error {
-        return Err(errorf(format!("openai: {}", e.message)));
+        return Err(errorf(format!("openai: {}", e.format())));
     }
     let usage = r.usage.as_ref().map(OaUsage::norm).unwrap_or_default();
     let Some(ch) = r.choices.into_iter().next() else {
@@ -660,6 +696,7 @@ struct ChunkFrame {
     #[serde(deserialize_with = "de_null_default")]
     choices: Vec<ChunkChoice>,
     usage: Option<OaUsage>,
+    error: Option<OaError>,
 }
 
 struct ParsedFrame {
@@ -668,18 +705,21 @@ struct ParsedFrame {
     usage: Option<Usage>,
 }
 
-fn parse_frame(data: &str, started: &mut HashMap<i64, bool>) -> ParsedFrame {
+fn parse_frame(data: &str, started: &mut HashMap<i64, bool>) -> Result<ParsedFrame, Error> {
     let mut out = ParsedFrame {
         events: Vec::new(),
         stop_reason: String::new(),
         usage: None,
     };
     let Ok(f) = serde_json::from_str::<ChunkFrame>(data) else {
-        return out;
+        return Ok(out);
     };
+    if let Some(err) = f.error {
+        return Err(errorf(format!("openai: {}", err.format())));
+    }
     out.usage = f.usage.as_ref().map(OaUsage::norm);
     let Some(ch) = f.choices.into_iter().next() else {
-        return out;
+        return Ok(out);
     };
     let d = ch.delta;
     let think = pick_reasoning([&d.reasoning_content, &d.reasoning, &d.reasoning_text]);
@@ -724,7 +764,7 @@ fn parse_frame(data: &str, started: &mut HashMap<i64, bool>) -> ParsedFrame {
     if !ch.finish_reason.is_empty() {
         out.stop_reason = map_finish(&ch.finish_reason);
     }
-    out
+    Ok(out)
 }
 
 fn map_finish(r: &str) -> String {
@@ -789,10 +829,59 @@ mod tests {
         let f = parse_frame(
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"Read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
             &mut started,
-        );
+        )
+        .unwrap();
         assert_eq!(f.events.len(), 2);
         assert_eq!(f.stop_reason, "tool_use");
-        assert!(parse_frame("garbage", &mut started).events.is_empty());
+        assert!(
+            parse_frame("garbage", &mut started)
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        assert!(
+            parse_frame(
+                r#"{"error":{"message":"upstream down","code":502}}"#,
+                &mut started
+            )
+            .is_err()
+        );
         assert_eq!(map_finish("weird"), "weird");
+    }
+
+    #[test]
+    fn parallel_tool_results_with_image_keep_tool_run_contiguous() {
+        let img = crate::types::image_block(json!({
+            "type": "base64",
+            "media_type": "image/png",
+            "data": "QQ=="
+        }));
+        let msgs = vec![
+            Message::new(ROLE_ASSISTANT, vec![tool_use("c1"), tool_use("c2")]),
+            Message::new(
+                ROLE_USER,
+                vec![
+                    ContentBlock {
+                        r#type: BLOCK_TOOL_RESULT.into(),
+                        tool_use_id: "c1".into(),
+                        content: vec![img],
+                        ..Default::default()
+                    },
+                    tool_result_text("c2", "ok", false),
+                ],
+            ),
+        ];
+        let oa = to_openai_messages(String::new(), &msgs);
+        assert_eq!(oa.len(), 4);
+        assert_eq!(oa[0].role, "assistant");
+        assert_eq!(oa[1].role, "tool");
+        assert_eq!(oa[1].tool_call_id, "c1");
+        assert_eq!(
+            oa[1].content,
+            Some(Value::String("(see attached image)".into()))
+        );
+        assert_eq!(oa[2].role, "tool");
+        assert_eq!(oa[2].tool_call_id, "c2");
+        assert_eq!(oa[3].role, "user");
     }
 }

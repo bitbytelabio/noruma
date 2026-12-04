@@ -2,10 +2,11 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -29,6 +30,8 @@ use crate::token::constant_time_eq;
 
 const GATEWAY_WIDE_FORBIDDEN: &str =
     "client tokens cannot read gateway-wide usage or credential health";
+const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Shared runtime state of the gateway HTTP server.
 pub struct GatewayState {
@@ -114,6 +117,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/v1/chat/completions", post(handle_chat))
         .fallback(handle_fallback)
         .with_state(state)
+        .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn(cors_and_preflight_middleware))
 }
 
@@ -350,7 +354,7 @@ async fn handle_credentials_check(
 async fn handle_messages(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     dispatch_chat(state, WireFormat::Anthropic, headers, body).await
 }
@@ -358,7 +362,7 @@ async fn handle_messages(
 async fn handle_responses(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     dispatch_chat(state, WireFormat::Responses, headers, body).await
 }
@@ -366,7 +370,7 @@ async fn handle_responses(
 async fn handle_chat(
     State(state): State<Arc<GatewayState>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     dispatch_chat(state, WireFormat::Chat, headers, body).await
 }
@@ -409,10 +413,33 @@ async fn dispatch_chat(
     state: Arc<GatewayState>,
     wire: WireFormat,
     headers: HeaderMap,
-    raw_body: Bytes,
+    body: Body,
 ) -> Response {
     let Some(identity) = authenticate(&state, &headers) else {
         return unauthorized_response();
+    };
+
+    let raw_body: Bytes = match tokio::time::timeout(
+        BODY_READ_TIMEOUT,
+        axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            return wire.error(
+                413,
+                "invalid_request_error",
+                &format!("Request body exceeds limit or could not be read: {err}"),
+            );
+        }
+        Err(_) => {
+            return wire.error(
+                408,
+                "invalid_request_error",
+                "Timed out reading request body",
+            );
+        }
     };
 
     let body_val: Value = match serde_json::from_slice(&raw_body) {
@@ -453,6 +480,9 @@ async fn dispatch_chat(
 
     if identity.client().is_none() {
         parsed.req.extra_headers = codec::capture_passthrough_headers(&headers);
+    } else {
+        // Prevent scoped client tokens from spoofing Anthropic OAuth account/device metadata.
+        parsed.req.metadata_user_id.clear();
     }
 
     let format = resolved.format();
