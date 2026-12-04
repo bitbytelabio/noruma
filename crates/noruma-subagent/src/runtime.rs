@@ -10,7 +10,6 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use noruma_harness::Inbox;
 use noruma_harness::query::ModeFn;
-use noruma_llm::Provider;
 use noruma_llm::context::Ctx;
 use noruma_llm::types::Usage;
 use tokio::sync::Semaphore;
@@ -57,8 +56,9 @@ pub struct ChildSpec {
     pub definition: AgentDefinition,
     /// Complete system prompt (preamble, role, context, coop and completion sections).
     pub system_prompt: Vec<String>,
-    /// Model override (`None` = the spawning session's provider).
-    pub provider: Option<Arc<dyn Provider>>,
+    /// Model key selected for this child (`""` = the spawning session's current model, without
+    /// model prompt).
+    pub model: String,
     /// `""`, `low`, `medium` or `high`.
     pub reasoning_effort: String,
     /// Working directory override (an isolated worktree).
@@ -81,7 +81,7 @@ impl fmt::Debug for ChildSpec {
         f.debug_struct("ChildSpec")
             .field("agent_id", &self.agent_id)
             .field("definition", &self.definition.name)
-            .field("provider", &self.provider.is_some())
+            .field("model", &self.model)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("working_dir", &self.working_dir)
             .field("permission_mode", &self.permission_mode)
@@ -103,6 +103,8 @@ pub trait ChildFactory: Send + Sync {
 /// session's inbox. Created once per root session.
 pub struct AgentTree {
     pub(crate) opts: SubagentOptions,
+    /// Model keys a task or definition may select, sorted.
+    models: Vec<String>,
     definitions: Vec<AgentDefinition>,
     default_agent: Option<String>,
     pub(crate) registry: AgentRegistry,
@@ -128,9 +130,10 @@ impl fmt::Debug for AgentTree {
 impl AgentTree {
     /// Validates host definitions, runs discovery (its `cwd` defaults to `cwd`), merges them
     /// (first name wins, host first) and resolves the default agent. Returns the tree and the
-    /// warnings to surface.
+    /// warnings to surface. `models` are the keys a task or definition may select.
     pub fn new(
         opts: SubagentOptions,
+        mut models: Vec<String>,
         cwd: &Path,
         root_session_id: &str,
     ) -> (Arc<AgentTree>, Vec<String>) {
@@ -190,8 +193,11 @@ impl AgentTree {
             opts.artifacts_dir.clone()
         };
         let registry = AgentRegistry::new(opts.max_idle_agents());
+        models.sort();
+        models.dedup();
         let tree = Arc::new(AgentTree {
             opts,
+            models,
             definitions,
             default_agent,
             registry,
@@ -221,6 +227,11 @@ impl AgentTree {
     /// The runtime configuration.
     pub fn options(&self) -> &SubagentOptions {
         &self.opts
+    }
+
+    /// Model keys a task or definition may select, sorted.
+    pub fn models(&self) -> &[String] {
+        &self.models
     }
 
     /// Known definitions, sorted by name.
@@ -344,6 +355,7 @@ mod tests {
                 default_agent: default_agent.into(),
                 ..SubagentOptions::default()
             },
+            Vec::new(),
             Path::new(""),
             "s",
         )
@@ -408,6 +420,7 @@ mod tests {
                     artifacts_dir: dir,
                     ..SubagentOptions::default()
                 },
+                Vec::new(),
                 Path::new(""),
                 sid,
             )

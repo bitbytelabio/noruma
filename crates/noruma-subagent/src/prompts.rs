@@ -33,7 +33,7 @@ pub(crate) fn agent_prompt(sa: &Subagents, tree: &AgentTree) -> String {
     );
     p.push_str("  - `task`: self-contained assignment: target files and non-goals, the change, the observable acceptance result. Children start blank: they see only `context` and `task`.\n");
     p.push_str("  - `name`: id to address the agent later (SendMessage, TaskOutput); auto-generated if omitted.\n");
-    let models = model_names(tree);
+    let models = tree.models();
     if !models.is_empty() {
         let _ = writeln!(
             p,
@@ -69,13 +69,6 @@ pub(crate) fn agent_prompt(sa: &Subagents, tree: &AgentTree) -> String {
         let _ = writeln!(p, "- `{}`{ro}: {}", d.name, d.description);
     }
     p.trim_end().to_owned()
-}
-
-/// Sorted names of `SubagentOptions.models`.
-pub(crate) fn model_names(tree: &AgentTree) -> Vec<String> {
-    let mut names: Vec<String> = tree.opts.models.keys().cloned().collect();
-    names.sort();
-    names
 }
 
 /// Inputs of [`child_system_prompt`].
@@ -134,15 +127,10 @@ pub(crate) fn child_system_prompt(tree: &AgentTree, c: &ChildPrompt<'_>) -> Vec<
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
-    use futures::StreamExt as _;
     use futures::future::BoxFuture;
-    use noruma_llm::Provider;
-    use noruma_llm::context::{BoxStream, Ctx, Error, errorf};
-    use noruma_llm::provider::Completion;
-    use noruma_llm::types::{CompletionRequest, StreamEvent};
+    use noruma_llm::context::Ctx;
 
     use super::super::definition::Spawns;
     use super::super::options::{IsolationOptions, SubagentOptions};
@@ -161,22 +149,6 @@ mod tests {
         }
     }
 
-    struct NoModel;
-
-    impl Provider for NoModel {
-        fn stream(&self, _: &Ctx, _: CompletionRequest) -> BoxStream<StreamEvent> {
-            futures::stream::empty().boxed()
-        }
-
-        fn complete<'a>(
-            &'a self,
-            _: &'a Ctx,
-            _: CompletionRequest,
-        ) -> BoxFuture<'a, Result<Completion, Error>> {
-            Box::pin(async { Err(errorf("unused")) })
-        }
-    }
-
     fn def(name: &str, tools: &[&str]) -> AgentDefinition {
         AgentDefinition {
             name: name.into(),
@@ -187,12 +159,18 @@ mod tests {
         }
     }
 
-    fn setup(opts: SubagentOptions, spawns: Spawns, background: bool) -> String {
+    fn setup(
+        opts: SubagentOptions,
+        models: Vec<String>,
+        spawns: Spawns,
+        background: bool,
+    ) -> String {
         let (tree, _) = AgentTree::new(
             SubagentOptions {
                 agents: vec![def("scout", &["Read"]), def("doer", &[])],
                 ..opts
             },
+            models,
             Path::new(""),
             "s",
         );
@@ -212,6 +190,7 @@ mod tests {
     fn agent_prompt_lists_only_spawnable_agents_and_flags_read_only() {
         let p = setup(
             SubagentOptions::default(),
+            Vec::new(),
             Spawns::Only(vec!["scout".into()]),
             false,
         );
@@ -219,18 +198,18 @@ mod tests {
         assert!(!p.contains("`doer`"), "{p}");
         assert!(p.contains("omit only for the default (`none`)"), "{p}");
 
-        let p = setup(SubagentOptions::default(), Spawns::All, false);
+        let p = setup(SubagentOptions::default(), Vec::new(), Spawns::All, false);
         assert!(p.contains("- `doer`: doer desc"), "{p}");
     }
 
     #[test]
     fn agent_prompt_conditional_sections() {
-        let p = setup(SubagentOptions::default(), Spawns::All, false);
+        let p = setup(SubagentOptions::default(), Vec::new(), Spawns::All, false);
         assert!(!p.contains("run_in_background"), "{p}");
         assert!(!p.contains("`isolated`"), "{p}");
         assert!(!p.contains("`model`"), "{p}");
 
-        let p = setup(SubagentOptions::default(), Spawns::All, true);
+        let p = setup(SubagentOptions::default(), Vec::new(), Spawns::All, true);
         assert!(p.contains("- `run_in_background`:"), "{p}");
 
         let iso = |apply| SubagentOptions {
@@ -240,17 +219,17 @@ mod tests {
             }),
             ..SubagentOptions::default()
         };
-        assert!(setup(iso(false), Spawns::All, false).contains("saved as a patch file"));
-        assert!(setup(iso(true), Spawns::All, false).contains("applied to your working tree"));
+        assert!(
+            setup(iso(false), Vec::new(), Spawns::All, false).contains("saved as a patch file")
+        );
+        assert!(
+            setup(iso(true), Vec::new(), Spawns::All, false)
+                .contains("applied to your working tree")
+        );
 
-        let mut models: HashMap<String, Arc<dyn Provider>> = HashMap::new();
-        models.insert("b".into(), Arc::new(NoModel));
-        models.insert("a".into(), Arc::new(NoModel));
         let p = setup(
-            SubagentOptions {
-                models,
-                ..SubagentOptions::default()
-            },
+            SubagentOptions::default(),
+            vec!["b".into(), "a".into()],
             Spawns::All,
             false,
         );
@@ -264,6 +243,7 @@ mod tests {
                 child_system_prompt: vec!["pre1".into(), "pre2".into()],
                 ..SubagentOptions::default()
             },
+            Vec::new(),
             Path::new(""),
             "s",
         );

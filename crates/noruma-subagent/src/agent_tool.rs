@@ -6,7 +6,6 @@ use std::sync::{Arc, Weak};
 
 use futures::future::{Either, join_all};
 use noruma_harness::Inbox;
-use noruma_llm::Provider;
 use noruma_llm::context::{Ctx, Error};
 use noruma_llm::types::Usage;
 use noruma_permission::pipeline::{self as permission, mode};
@@ -18,7 +17,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::definition::AgentDefinition;
-use super::prompts::{AGENT_DESCRIPTION, agent_prompt, model_names};
+use super::prompts::{AGENT_DESCRIPTION, agent_prompt};
 use super::registry::{AgentInfo, AgentStatus};
 use super::run::{AgentReport, Launch, register_background, run_one};
 use super::runtime::{AgentTree, ChildOutcome, RUNTIME_CLOSED, Subagents};
@@ -87,7 +86,7 @@ fn input_schema(sa: &Subagents, tree: &AgentTree) -> Schema {
         ),
         ("task", prop("string", "Self-contained assignment.")),
     ];
-    let models = model_names(tree);
+    let models = tree.models();
     if !models.is_empty() {
         let names: Vec<&str> = models.iter().map(String::as_str).collect();
         item.push((
@@ -199,7 +198,8 @@ struct Item {
     def: AgentDefinition,
     name: Option<String>,
     task: String,
-    provider: Option<Arc<dyn Provider>>,
+    /// Selected model key (`""` = inherit the spawning session's model).
+    model: String,
     effort: String,
     schema: Option<Schema>,
     isolated: bool,
@@ -225,7 +225,7 @@ fn preflight(
     } else {
         available.join(", ")
     };
-    let models = model_names(tree);
+    let models = tree.models();
     let models_list = if models.is_empty() {
         "(none)".to_owned()
     } else {
@@ -277,15 +277,11 @@ fn preflight(
                 errs.push(format!("tasks[{i}]: duplicate name {name:?}"));
             }
         }
-        let mut provider = None;
         let model = t.model.trim();
-        if !model.is_empty() {
-            match tree.opts.models.get(model) {
-                Some(p) => provider = Some(Arc::clone(p)),
-                None => errs.push(format!(
-                    "tasks[{i}]: model {model:?} is not available; available: {models_list}"
-                )),
-            }
+        if !model.is_empty() && !models.iter().any(|m| m == model) {
+            errs.push(format!(
+                "tasks[{i}]: model {model:?} is not available; available: {models_list}"
+            ));
         }
         let effort = t.effort.trim();
         if !matches!(effort, "" | "lo" | "med" | "hi") {
@@ -311,13 +307,15 @@ fn preflight(
         let Some(def) = def else {
             continue;
         };
-        if provider.is_none() {
-            provider = def
-                .model
+        let model = if model.is_empty() {
+            def.model
                 .iter()
-                .find_map(|m| tree.opts.models.get(m))
-                .map(Arc::clone);
-        }
+                .find(|m| models.contains(m))
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            model.to_owned()
+        };
         let effort = match if effort.is_empty() {
             def.effort.as_str()
         } else {
@@ -333,7 +331,7 @@ fn preflight(
             background: r#in.run_in_background && !def.blocking,
             name: (!name.is_empty()).then(|| name.to_owned()),
             task: t.task.clone(),
-            provider,
+            model,
             effort: effort.to_owned(),
             isolated: t.isolated,
             def,
@@ -412,7 +410,7 @@ async fn run_agent(
             permission_mode: permission_mode(&sa, &item.def),
             task: item.task,
             context: r#in.context.clone(),
-            provider: item.provider,
+            model: item.model,
             effort: item.effort,
             schema: item.schema,
             isolated: item.isolated,
@@ -557,6 +555,7 @@ mod tests {
                     .join(format!("noruma-subagent-{}", uuid::Uuid::new_v4())),
                 ..SubagentOptions::default()
             },
+            Vec::new(),
             std::path::Path::new(""),
             "s",
         );
@@ -610,6 +609,7 @@ mod tests {
                     .join(format!("noruma-subagent-{}", uuid::Uuid::new_v4())),
                 ..SubagentOptions::default()
             },
+            Vec::new(),
             std::path::Path::new(""),
             "s",
         );

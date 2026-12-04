@@ -23,7 +23,7 @@ pub use context::{Ctx, Error, HttpStatusError};
 pub use credentials::{
     CredentialResolver, KeyAttempt, ResolvedKey, is_anthropic_oauth_token, noruma_home,
 };
-pub use provider::{Completion, Config, Provider, new_provider};
+pub use provider::{Completion, Config, ModelEntry, Provider, new_provider};
 pub use ratelimit::{RateLimit, rate_limited};
 pub use types::{
     BLOCK_IMAGE, CompletionRequest, ContentBlock, FORMAT_ANTHROPIC, FORMAT_OPENAI,

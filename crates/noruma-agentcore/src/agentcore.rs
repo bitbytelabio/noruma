@@ -3,7 +3,7 @@
 //! [`Session::prompt`] streams the agent loop; [`run`] is the one-shot form. The SDK injects no
 //! system prompt of its own: the host controls it through [`Options::system_prompt`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error as StdError;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -28,7 +28,7 @@ use noruma_harness::query::{
 };
 use noruma_llm::boundary::{BoundaryMeta, pair_tool_blocks};
 use noruma_llm::context::{BoxFuture, BoxStream, Ctx, Error, errorf};
-use noruma_llm::provider::{Completion, Provider};
+use noruma_llm::provider::{Completion, ModelEntry, Provider};
 use noruma_llm::types::{
     BLOCK_THINKING, CompletionRequest, Message, ROLE_ASSISTANT, StreamEvent, Usage, user_text,
 };
@@ -76,8 +76,15 @@ pub type GoalModeFn = Arc<dyn Fn() -> bool + Send + Sync>;
 /// `Options`: configures a [`Session`] (FR-07). Go's zero value is [`Options::default`].
 #[derive(Clone, Default)]
 pub struct Options {
-    /// `Provider`: the LLM backend.
+    /// `Provider`: the LLM backend when `model` is empty.
     pub provider: Option<Arc<dyn Provider>>,
+    /// Named models: providers plus their prompt segments. The one registry for this session and
+    /// its subagents.
+    pub models: HashMap<String, ModelEntry>,
+    /// Key of `models` the session starts on; `""` = `provider`, no model prompt.
+    pub model: String,
+    /// Turns off every model's prompt segments (this session and its subagents).
+    pub disable_model_prompts: bool,
     /// `SystemPrompt`: host-controlled system prompt segments.
     pub system_prompt: Vec<String>,
     /// `AppendSystemPrompt`: added after `system_prompt`.
@@ -325,6 +332,11 @@ pub struct Session {
     inbox: Option<Arc<Inbox>>,
     /// Owner of the Debug tool's adapter processes.
     debug: Option<Arc<DebugManager>>,
+    /// Current model, shared with the subagent factory so an inheriting child follows a runtime
+    /// switch.
+    model: Arc<Mutex<LiveModel>>,
+    /// Model key last written to the transcript.
+    recorded_model: String,
 }
 
 /// The stream [`Session::prompt`] returns: Go's `iter.Seq2[harness.Event, error]`.
@@ -344,6 +356,23 @@ impl Session {
 
     /// Builds a root session (`link` = `None`) or a subagent child.
     pub(crate) fn build(mut opts: Options, sys: &dyn Sys, link: Option<ChildLink>) -> Session {
+        // Before the compactor: the built-in summarizer captures `opts.provider`.
+        if !opts.model.is_empty() {
+            match opts.models.get(opts.model.as_str()) {
+                Some(e) => opts.provider = Some(Arc::clone(&e.provider)),
+                None => {
+                    warn(
+                        &opts,
+                        &format!("unknown model {:?}; using provider", opts.model),
+                    );
+                    opts.model.clear();
+                }
+            }
+        }
+        let model = Arc::new(Mutex::new(LiveModel {
+            key: opts.model.clone(),
+            switched: false,
+        }));
         let mut tools = opts.tools.clone().unwrap_or_else(default_tools);
         if opts.permission_mode.is_empty() {
             opts.permission_mode = mode::DEFAULT.to_owned();
@@ -664,7 +693,12 @@ impl Session {
                         })
                         .or_else(|| std::env::current_dir().ok())
                         .unwrap_or_default();
-                    let (tree, warnings) = AgentTree::new(sa_opts.clone(), &cwd, &session_id);
+                    let (tree, warnings) = AgentTree::new(
+                        sa_opts.clone(),
+                        opts.models.keys().cloned().collect(),
+                        &cwd,
+                        &session_id,
+                    );
                     for w in &warnings {
                         warn(&opts, w);
                     }
@@ -695,6 +729,7 @@ impl Session {
                         skills: skills_registry.clone(),
                         tree: Arc::downgrade(&tree),
                         background: tasks.is_some(),
+                        model: Arc::clone(&model),
                     });
                     let (depth, owner, spawns) = match &link {
                         Some(l) => (l.depth, l.agent_id.as_str(), l.spawns.clone()),
@@ -750,6 +785,8 @@ impl Session {
             agent_tree,
             inbox,
             debug,
+            model,
+            recorded_model: String::new(),
         }
     }
 
@@ -869,9 +906,31 @@ impl Session {
         self.active_rules.clone()
     }
 
+    /// Current model key (`""` = `Options.provider`).
+    pub fn model(&self) -> String {
+        lock_model(&self.model).key.clone()
+    }
+
+    /// Switches to `key` of `Options.models` from the next prompt on: its provider and prompt
+    /// segments. The built-in compaction summarizer keeps the provider it was built with.
+    pub fn set_model(&mut self, key: &str) -> Result<(), Error> {
+        let Some(e) = self.opts.models.get(key) else {
+            return Err(errorf(format!("agentcore: unknown model {key:?}")));
+        };
+        self.opts.provider = Some(Arc::clone(&e.provider));
+        // An injected call_model would bypass the selected provider.
+        self.opts.deps.call_model = None;
+        self.opts.deps.call_model_sync = None;
+        let mut live = lock_model(&self.model);
+        key.clone_into(&mut live.key);
+        live.switched = true;
+        Ok(())
+    }
+
     /// `Resume`: reloads a transcript from its last compaction boundary on, repairs it
     /// ([`clean_resumed`]) and continues it. [`Session::messages`] then holds only that tail;
-    /// usage and injected TTSR rules cover the whole chain.
+    /// usage and injected TTSR rules cover the whole chain. The last recorded model is restored
+    /// when it is still in `Options.models`; otherwise the current one is kept.
     pub async fn resume(&mut self, session_id: &str) -> Result<(), Error> {
         if let Some(w) = &self.writer {
             let _ = w.flush().await;
@@ -887,6 +946,19 @@ impl Session {
             t.set_session_id(session_id);
         }
         self.writer = Some(Arc::new(store.resume_writer(session_id, &r.last_uuid)));
+        self.recorded_model.clone_from(&r.model);
+        // An unchanged key keeps a host-injected call_model.
+        if !r.model.is_empty() && r.model != self.model() && self.set_model(&r.model).is_err() {
+            // The next prompt records the kept model, as it differs from `recorded_model`.
+            warn(
+                &self.opts,
+                &format!(
+                    "resume: unknown model {:?}; keeping {:?}",
+                    r.model,
+                    self.model()
+                ),
+            );
+        }
         if let Some(mgr) = &self.ttsr_manager {
             mgr.reset_session();
             mgr.restore_injected(&r.injected_rules);
@@ -894,10 +966,24 @@ impl Session {
         Ok(())
     }
 
-    /// `system`.
-    fn system(&self) -> Vec<String> {
+    /// `system`: the segments and the dynamic boundary, shifted past the model prompt when the
+    /// host put it at or after the end of the static segments.
+    fn system(&self) -> (Vec<String>, i64) {
         let mut out = self.opts.system_prompt.clone();
         out.extend(self.opts.append_system_prompt.iter().cloned());
+        let n0 = out.len();
+        if !self.opts.disable_model_prompts
+            && let Some(e) = self.opts.models.get(lock_model(&self.model).key.as_str())
+        {
+            out.extend(e.prompt.iter().cloned());
+        }
+        let added = i64::try_from(out.len() - n0).expect("segment count fits i64");
+        let b = self.opts.dynamic_boundary;
+        let boundary = if b > 0 && b >= i64::try_from(n0).expect("segment count fits i64") {
+            b + added
+        } else {
+            b
+        };
         if let Some(mb) = &self.memory_backend
             && let Some(inst) = mb.developer_instructions()
         {
@@ -919,7 +1005,7 @@ impl Session {
                 out.push(render_rulebook(&self.rulebook_rules));
             }
         }
-        out
+        (out, boundary)
     }
 
     /// Expands a leading `/skill:<name> [args]` token: on a known skill (manual-only included)
@@ -1020,6 +1106,11 @@ impl Session {
         let user_msg = user_text(input);
         let mut ctx = ctx.clone();
         if let Some(w) = &self.writer {
+            let cur = self.model();
+            if cur != self.recorded_model {
+                w.record_model(&cur);
+                self.recorded_model = cur;
+            }
             w.record_message(&user_msg, Usage::default());
             let sid = match &self.link {
                 Some(l) => l.transcript_session_id.clone(),
@@ -1037,7 +1128,7 @@ impl Session {
             .as_ref()
             .map(|f| f())
             .unwrap_or_default();
-        let system_snapshot = self.system();
+        let (system_snapshot, boundary) = self.system();
         let reminder_snapshot = build_system_reminder(&extra);
 
         if let Some(ctrl) = &self.autolearn_ctrl {
@@ -1049,7 +1140,7 @@ impl Session {
         let q_input = QueryInput {
             provider: o.provider.clone(),
             system: system_snapshot.clone(),
-            dynamic_boundary: o.dynamic_boundary,
+            dynamic_boundary: boundary,
             messages: self.messages.clone(),
             system_reminder: reminder_snapshot.clone(),
             tools: Some(Arc::clone(&self.registry)),
@@ -1103,7 +1194,7 @@ impl Session {
         let bg_goal = self.goal_mode_fn.clone();
         let bg_registry = Arc::clone(&self.registry);
         let bg_provider = o.provider.clone();
-        let bg_dynamic_boundary = o.dynamic_boundary;
+        let bg_dynamic_boundary = boundary;
         let bg_deferred = o.deferred_tools.clone();
         let bg_max_tokens = o.max_tokens;
         let bg_temperature = o.temperature;
@@ -1187,6 +1278,20 @@ impl Session {
             })
             .boxed()
     }
+}
+
+/// A session's current model.
+pub(crate) struct LiveModel {
+    /// Key of `Options.models`; `""` = `Options.provider`.
+    pub key: String,
+    /// Set by [`Session::set_model`]: the build-time provider and injected call_model no longer
+    /// apply.
+    pub switched: bool,
+}
+
+pub(crate) fn lock_model(m: &Mutex<LiveModel>) -> std::sync::MutexGuard<'_, LiveModel> {
+    m.lock()
+        .expect("model lock: no code panics while holding it")
 }
 
 /// `warn`: a configuration warning for the host, if it asked for them.

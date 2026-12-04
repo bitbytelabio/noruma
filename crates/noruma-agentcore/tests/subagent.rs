@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use noruma_agentcore::coordinator::{CoordinatorConfig, run_parallel};
-use noruma_agentcore::{AgentDefinition, Options, SubagentOptions, run};
+use noruma_agentcore::{AgentDefinition, ModelEntry, Options, SubagentOptions, run};
 use noruma_harness::QueryDeps;
 use noruma_harness::query::CallModelFn;
 use noruma_hook::hook::{self, HookResult, Registry};
@@ -95,6 +95,10 @@ impl Route {
             }
         }
         s
+    }
+
+    fn system(&self, i: usize) -> Vec<String> {
+        self.reqs.lock().expect("requests lock")[i].system.clone()
     }
 
     fn tool_names(&self, i: usize) -> Vec<String> {
@@ -464,11 +468,23 @@ async fn plan_mode_spawns_only_read_only_agents() {
     );
 }
 
-struct Counting(AtomicUsize);
+/// Records each request and answers with one text turn.
+#[derive(Default)]
+struct Rec(Mutex<Vec<CompletionRequest>>);
 
-impl Provider for Counting {
-    fn stream(&self, _: &Ctx, _: CompletionRequest) -> BoxStream<StreamEvent> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+impl Rec {
+    fn calls(&self) -> usize {
+        self.0.lock().expect("requests lock").len()
+    }
+
+    fn system(&self, i: usize) -> Vec<String> {
+        self.0.lock().expect("requests lock")[i].system.clone()
+    }
+}
+
+impl Provider for Rec {
+    fn stream(&self, _: &Ctx, req: CompletionRequest) -> BoxStream<StreamEvent> {
+        self.0.lock().expect("requests lock").push(req);
         futures::stream::iter(text_turn("from fast").into_iter().map(Ok)).boxed()
     }
 
@@ -497,15 +513,118 @@ async fn model_override_uses_the_named_provider() {
         ),
         route("ROLE-SCOUT", vec![text_turn("default model")]),
     ]);
-    let fast = Arc::new(Counting(AtomicUsize::new(0)));
+    let fast = Arc::new(Rec::default());
     let mut o = opts(&routes, vec![def("scout", "ROLE-SCOUT")], "model");
-    if let Some(sa) = &mut o.subagents {
-        sa.models = HashMap::from([("fast".to_owned(), Arc::clone(&fast) as Arc<dyn Provider>)]);
-    }
+    o.models = HashMap::from([(
+        "fast".to_owned(),
+        ModelEntry {
+            provider: Arc::clone(&fast) as Arc<dyn Provider>,
+            prompt: Vec::new(),
+        },
+    )]);
     go(o).await;
-    assert_eq!(fast.0.load(Ordering::SeqCst), 1);
+    assert_eq!(fast.calls(), 1);
     assert_eq!((routes[0].calls(), routes[1].calls()), (2, 0));
     assert!(routes[0].text(1).contains("from fast"));
+}
+
+fn fast_entry(provider: Arc<dyn Provider>) -> HashMap<String, ModelEntry> {
+    HashMap::from([(
+        "fast".to_owned(),
+        ModelEntry {
+            provider,
+            prompt: vec!["PROFILE-FAST".to_owned()],
+        },
+    )])
+}
+
+fn spawn_routes(input: &str) -> Arc<Vec<Route>> {
+    Arc::new(vec![
+        route("", vec![tool_turn("c1", "Agent", input), text_turn("done")]),
+        route("ROLE-SCOUT", vec![text_turn("default model")]),
+    ])
+}
+
+#[tokio::test]
+async fn explicit_child_model_gets_its_prompt_after_the_role() {
+    let routes = spawn_routes(r#"{"tasks":[{"agent":"scout","task":"t","model":"fast"}]}"#);
+    let fast = Arc::new(Rec::default());
+    let mut o = opts(&routes, vec![def("scout", "ROLE-SCOUT")], "mp-explicit");
+    o.models = fast_entry(Arc::clone(&fast) as Arc<dyn Provider>);
+    go(o).await;
+    assert_eq!(fast.calls(), 1);
+    let sys = fast.system(0);
+    let role = sys.iter().position(|s| s.contains("ROLE-SCOUT"));
+    let profile = sys.iter().position(|s| s == "PROFILE-FAST");
+    assert!(
+        matches!((role, profile), (Some(r), Some(p)) if p > r),
+        "{sys:?}"
+    );
+    assert!(
+        !routes[0].system(0).iter().any(|s| s.contains("PROFILE")),
+        "the main session runs no named model"
+    );
+}
+
+#[tokio::test]
+async fn definition_can_opt_out_of_model_prompt() {
+    let routes = spawn_routes(r#"{"tasks":[{"agent":"scout","task":"t","model":"fast"}]}"#);
+    let fast = Arc::new(Rec::default());
+    let scout = AgentDefinition {
+        disable_model_prompt: true,
+        ..def("scout", "ROLE-SCOUT")
+    };
+    let mut o = opts(&routes, vec![scout], "mp-optout");
+    o.models = fast_entry(Arc::clone(&fast) as Arc<dyn Provider>);
+    go(o).await;
+    assert_eq!(
+        fast.calls(),
+        1,
+        "the selected provider still runs the child"
+    );
+    assert!(!fast.system(0).iter().any(|s| s.contains("PROFILE")));
+}
+
+#[tokio::test]
+async fn child_without_model_gets_no_model_prompt() {
+    let routes = spawn_routes(r#"{"tasks":[{"agent":"scout","task":"t"}]}"#);
+    let fast = Arc::new(Rec::default());
+    let mut o = opts(&routes, vec![def("scout", "ROLE-SCOUT")], "mp-none");
+    o.models = fast_entry(Arc::clone(&fast) as Arc<dyn Provider>);
+    go(o).await;
+    assert_eq!((fast.calls(), routes[1].calls()), (0, 1));
+    assert!(!routes[1].system(0).iter().any(|s| s.contains("PROFILE")));
+}
+
+/// A provider answering through the scripted routes.
+struct Routed(CallModelFn);
+
+impl Provider for Routed {
+    fn stream(&self, ctx: &Ctx, req: CompletionRequest) -> BoxStream<StreamEvent> {
+        (self.0)(ctx, req)
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _: &'a Ctx,
+        _: CompletionRequest,
+    ) -> BoxFuture<'a, Result<Completion, Error>> {
+        Box::pin(async { Err("not used".into()) })
+    }
+}
+
+#[tokio::test]
+async fn inheriting_child_uses_the_parent_model_without_its_prompt() {
+    let routes = spawn_routes(r#"{"tasks":[{"agent":"scout","task":"t"}]}"#);
+    let mut o = opts(&routes, vec![def("scout", "ROLE-SCOUT")], "mp-inherit");
+    // The named model is the only way to reach the scripted routes.
+    o.deps.call_model = None;
+    o.models = fast_entry(Arc::new(Routed(routed(&routes))));
+    o.model = "fast".into();
+    go(o).await;
+    assert_eq!((routes[0].calls(), routes[1].calls()), (2, 1));
+    assert!(routes[0].system(0).iter().any(|s| s == "PROFILE-FAST"));
+    assert!(!routes[1].system(0).iter().any(|s| s.contains("PROFILE")));
 }
 
 #[tokio::test]

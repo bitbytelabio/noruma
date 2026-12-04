@@ -41,8 +41,10 @@ pub struct AgentDefinition {
     pub tools: Vec<String>,
     /// Agents this one may spawn.
     pub spawns: Spawns,
-    /// Priority list of `SubagentOptions.models` keys; the first available one is used.
+    /// Priority list of model keys (`Options.models`); the first available one is used.
     pub model: Vec<String>,
+    /// Children of this definition never get model prompt segments.
+    pub disable_model_prompt: bool,
     /// Default effort: `""`, `lo`, `med` or `hi`.
     pub effort: String,
     /// Tool-turn budget (0 = inherit).
@@ -142,6 +144,8 @@ struct Frontmatter {
     tools: StringOrList,
     spawns: StringOrList,
     model: StringOrList,
+    #[serde(alias = "modelPrompt", alias = "model-prompt")]
+    model_prompt: Option<bool>,
     effort: String,
     #[serde(alias = "thinking-level", alias = "thinkingLevel")]
     thinking: String,
@@ -237,6 +241,7 @@ pub fn parse_agent(
         tools,
         spawns,
         model: fm.model.into_option().unwrap_or_default(),
+        disable_model_prompt: fm.model_prompt == Some(false),
         effort,
         max_turns: fm.max_turns,
         permission_mode: fm.permission_mode.trim().to_owned(),
@@ -286,6 +291,18 @@ mod tests {
             (d.spawns, d.effort.as_str()),
             (Spawns::Only(vec!["scout".into(), "rev".into()]), "lo")
         );
+    }
+
+    #[test]
+    fn parses_model_prompt_toggle() {
+        let d = parse("---\ndescription: d\nmodel_prompt: false\n---\n").expect("valid");
+        assert!(d.disable_model_prompt);
+        let d = parse("---\ndescription: d\n---\n").expect("valid");
+        assert!(!d.disable_model_prompt);
+        let d = parse("---\ndescription: d\nmodelPrompt: true\n---\n").expect("valid");
+        assert!(!d.disable_model_prompt);
+        let d = parse("---\ndescription: d\nmodel-prompt: false\n---\n").expect("valid");
+        assert!(d.disable_model_prompt);
     }
 
     #[test]

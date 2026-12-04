@@ -28,6 +28,8 @@ pub const TYPE_BOUNDARY: &str = "boundary";
 pub const TYPE_TTSR_INJECTION: &str = "ttsr_injection";
 /// Record type closing the copied history of a forked session ([`Store::fork`]).
 pub const TYPE_FORK: &str = "fork";
+/// Record type for a model switch (skipped by [`messages`]); a resume restores the last one.
+pub const TYPE_MODEL: &str = "model";
 
 fn is_false(b: &bool) -> bool {
     !*b
@@ -52,7 +54,8 @@ pub struct Record {
     pub is_sidechain: bool,
     /// UTC RFC3339 timestamp with fractional seconds trimmed.
     pub timestamp: String,
-    /// [`TYPE_MESSAGE`], [`TYPE_BOUNDARY`], [`TYPE_TTSR_INJECTION`] or [`TYPE_FORK`].
+    /// [`TYPE_MESSAGE`], [`TYPE_BOUNDARY`], [`TYPE_TTSR_INJECTION`], [`TYPE_FORK`] or
+    /// [`TYPE_MODEL`].
     pub r#type: String,
     /// Message payload (omitted when `None`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -66,6 +69,9 @@ pub struct Record {
     /// Injected TTSR rule names when `type` is `"ttsr_injection"`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub injected_rules: Vec<String>,
+    /// Model key when `type` is `"model"`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub model: String,
     /// Source session id when `type` is `"fork"`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub parent_session: String,
@@ -101,6 +107,8 @@ struct RecordRef<'a> {
     boundary: Option<&'a BoundaryMeta>,
     #[serde(skip_serializing_if = "is_empty_slice")]
     injected_rules: &'a [String],
+    #[serde(skip_serializing_if = "is_empty_str")]
+    model: &'a str,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -154,6 +162,9 @@ pub struct Resumed {
     pub injected_rules: Vec<String>,
     /// UUID of the last record, `""` for a missing session.
     pub last_uuid: String,
+    /// Model key of the last model record over the whole chain; `""` when none (or when the
+    /// last switch was to the unnamed provider).
+    pub model: String,
 }
 
 /// One main chain in [`Store::list_sessions`].
@@ -518,6 +529,7 @@ enum Item<'a> {
     Message(&'a Message, Usage),
     Boundary(&'a BoundaryMeta),
     Ttsr(&'a [String]),
+    Model(&'a str),
 }
 
 /// Appends timestamped, parent-chained records for one session or subagent sidechain. Write
@@ -604,6 +616,7 @@ impl Writer {
                 usage: None,
                 boundary: None,
                 injected_rules: &[],
+                model: "",
             };
             match item {
                 Item::Message(m, u) => {
@@ -617,6 +630,10 @@ impl Writer {
                 Item::Ttsr(names) => {
                     rec.r#type = TYPE_TTSR_INJECTION;
                     rec.injected_rules = names;
+                }
+                Item::Model(key) => {
+                    rec.r#type = TYPE_MODEL;
+                    rec.model = key;
                 }
             }
             match &self.sink {
@@ -644,6 +661,7 @@ impl Writer {
                             rules: rec.injected_rules.to_vec(),
                             preview,
                             parent_session: String::new(),
+                            model: (rec.r#type == TYPE_MODEL).then(|| rec.model.to_owned()),
                         });
                     }
                     Err(e) => encoded = Err(e),
@@ -694,6 +712,11 @@ impl Writer {
     pub fn record_compaction(&self, meta: &BoundaryMeta, snapshot: &[Message]) {
         let msgs = snapshot.iter().map(|m| Item::Message(m, Usage::default()));
         self.write(std::iter::once(Item::Boundary(meta)).chain(msgs));
+    }
+
+    /// Persists a model switch; `key` may be `""` (the session's unnamed provider).
+    pub fn record_model(&self, key: &str) {
+        self.write([Item::Model(key)]);
     }
 
     /// Persists a TTSR rule-injection audit record.
@@ -814,6 +837,7 @@ mod tests {
             usage: Some(usage),
             boundary: Some(meta.clone()),
             injected_rules: rules.clone(),
+            model: "m".into(),
             parent_session: String::new(),
         };
         let r = RecordRef {
@@ -828,6 +852,7 @@ mod tests {
             usage: Some(usage),
             boundary: Some(&meta),
             injected_rules: &rules,
+            model: "m",
         };
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
@@ -845,6 +870,7 @@ mod tests {
             usage: None,
             boundary: None,
             injected_rules: &[],
+            model: "",
         };
         let bare = Record {
             uuid: "u".into(),

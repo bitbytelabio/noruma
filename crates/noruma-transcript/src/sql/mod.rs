@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 
 use crate::jsonl::MsgProbe;
 use crate::transcript::{
-    LoadError, Record, Resumed, SessionInfo, SharedError, TYPE_BOUNDARY, TYPE_MESSAGE,
+    LoadError, Record, Resumed, SessionInfo, SharedError, TYPE_BOUNDARY, TYPE_MESSAGE, TYPE_MODEL,
     TYPE_TTSR_INJECTION, latch, preview_of, push_rules,
 };
 
@@ -37,6 +37,8 @@ pub(crate) struct Row {
     pub(crate) rules: Vec<String>,
     pub(crate) preview: String,
     pub(crate) parent_session: String,
+    /// Model key; `Some` only for model records.
+    pub(crate) model: Option<String>,
 }
 
 /// The `transcript_chains` row of one chain.
@@ -52,15 +54,28 @@ pub(crate) struct Head {
     rules: Vec<String>,
     preview: String,
     parent_session: String,
+    /// Key of the latest model record, `""` when none.
+    model: String,
 }
 
 /// `transcript_chains` columns in [`HEAD_COLUMNS`] order.
-pub(crate) type HeadTuple = (i64, i64, i64, i64, String, String, String, String, String);
+pub(crate) type HeadTuple = (
+    i64,
+    i64,
+    i64,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+);
 
 /// Column list matching [`HeadTuple`].
 #[cfg(feature = "postgres")]
 pub(crate) const HEAD_COLUMNS: &str = "created_at_ms, updated_at_ms, records, boundary_seq, \
-     last_uuid, usage, injected_rules, preview, parent_session";
+     last_uuid, usage, injected_rules, preview, parent_session, model";
 
 fn decode_err(what: &str, e: serde_json::Error) -> Error {
     context::wrap(format!("transcript: corrupt {what}: {e}"), Box::new(e))
@@ -82,6 +97,7 @@ impl Head {
             rules: Vec::new(),
             preview: String::new(),
             parent_session: String::new(),
+            model: String::new(),
         }
     }
 
@@ -98,6 +114,7 @@ impl Head {
             rules: serde_json::from_str(&rules).map_err(|e| decode_err("chain rules", e))?,
             preview: t.7,
             parent_session: t.8,
+            model: t.9,
         })
     }
 
@@ -130,6 +147,9 @@ impl Head {
             }
             if !row.parent_session.is_empty() {
                 self.parent_session.clone_from(&row.parent_session);
+            }
+            if let Some(m) = &row.model {
+                self.model.clone_from(m);
             }
             self.last_uuid.clone_from(&row.uuid);
             seq += 1;
@@ -267,6 +287,7 @@ impl SqlStore {
                 },
                 preview,
                 parent_session: r.parent_session.clone(),
+                model: (r.r#type == TYPE_MODEL).then(|| r.model.clone()),
             });
         }
         self.append_rows(session_id, agent_id, &mut None, &rows)
@@ -316,6 +337,7 @@ impl SqlStore {
             usage: head.usage,
             injected_rules: head.rules,
             last_uuid: head.last_uuid,
+            model: head.model,
         })
     }
 

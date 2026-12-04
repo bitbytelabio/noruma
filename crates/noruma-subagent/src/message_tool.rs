@@ -229,7 +229,12 @@ mod tests {
     }
 
     fn setup(owner: &str, background: bool) -> (Arc<AgentTree>, Tool) {
-        let (tree, _) = AgentTree::new(SubagentOptions::default(), std::path::Path::new(""), "s");
+        let (tree, _) = AgentTree::new(
+            SubagentOptions::default(),
+            Vec::new(),
+            std::path::Path::new(""),
+            "s",
+        );
         let sa = Subagents::new(
             &tree,
             Arc::new(Refuse),

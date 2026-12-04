@@ -1,13 +1,11 @@
 //! [`SubagentOptions`]: host configuration of the subagent runtime.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use noruma_harness::Compactor;
-use noruma_llm::Provider;
 
 use super::definition::AgentDefinition;
 use super::discovery::AgentDiscoveryOptions;
@@ -43,8 +41,6 @@ pub struct SubagentOptions {
     pub discovery: Option<AgentDiscoveryOptions>,
     /// Agent used when a task names none (`""` = the only definition, if exactly one exists).
     pub default_agent: String,
-    /// Approved model names a task or definition may select.
-    pub models: HashMap<String, Arc<dyn Provider>>,
     /// Maximum nesting depth (0 = 2): the main session is depth 0.
     pub max_depth: usize,
     /// Concurrent agents per spawning session (0 = 8).
@@ -71,13 +67,10 @@ pub struct SubagentOptions {
 
 impl fmt::Debug for SubagentOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut models: Vec<&String> = self.models.keys().collect();
-        models.sort();
         f.debug_struct("SubagentOptions")
             .field("agents", &self.agents)
             .field("discovery", &self.discovery)
             .field("default_agent", &self.default_agent)
-            .field("models", &models)
             .field("max_depth", &self.max_depth)
             .field("max_concurrency", &self.max_concurrency)
             .field("max_turns", &self.max_turns)

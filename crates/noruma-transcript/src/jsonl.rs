@@ -17,8 +17,8 @@ use noruma_llm::types::{Message, Usage};
 use serde::Deserialize;
 
 use crate::transcript::{
-    LoadError, Record, Resumed, SessionInfo, TYPE_BOUNDARY, TYPE_MESSAGE, TYPE_TTSR_INJECTION,
-    lock, preview_of, push_rules,
+    LoadError, Record, Resumed, SessionInfo, TYPE_BOUNDARY, TYPE_MESSAGE, TYPE_MODEL,
+    TYPE_TTSR_INJECTION, lock, preview_of, push_rules,
 };
 
 const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
@@ -49,6 +49,8 @@ struct Probe<'a> {
     injected_rules: Vec<String>,
     #[serde(borrow)]
     parent_session: Cow<'a, str>,
+    #[serde(borrow)]
+    model: Cow<'a, str>,
 }
 
 /// The message of a record, nothing else.
@@ -68,6 +70,7 @@ pub(crate) struct Scan {
     pub(crate) first_ts: String,
     pub(crate) last_ts: String,
     pub(crate) parent_session: String,
+    pub(crate) model: String,
     pub(crate) preview: String,
     /// Raw lines after the last boundary record, each ending in `\n`.
     pub(crate) tail: Vec<u8>,
@@ -236,6 +239,10 @@ impl JsonlStore {
             if p.r#type == TYPE_TTSR_INJECTION {
                 push_rules(&mut s.injected_rules, &p.injected_rules);
             }
+            if p.r#type == TYPE_MODEL {
+                s.model.clear();
+                s.model.push_str(&p.model);
+            }
             s.last_uuid.clear();
             s.last_uuid.push_str(&p.uuid);
             if s.first_ts.is_empty() {
@@ -284,6 +291,7 @@ impl JsonlStore {
             usage: s.usage,
             injected_rules: s.injected_rules,
             last_uuid: s.last_uuid,
+            model: s.model,
         })
     }
 

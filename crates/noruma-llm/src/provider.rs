@@ -107,6 +107,24 @@ impl Config {
     }
 }
 
+/// A named model: its provider plus system prompt segments tuned for it.
+#[derive(Clone)]
+pub struct ModelEntry {
+    /// The LLM backend for this model.
+    pub provider: Arc<dyn Provider>,
+    /// Appended to the system prompt while this model is active; empty = none.
+    pub prompt: Vec<String>,
+}
+
+impl fmt::Debug for ModelEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelEntry")
+            .field("provider", &"<dyn Provider>")
+            .field("prompt", &self.prompt)
+            .finish()
+    }
+}
+
 /// A finished non-streaming completion.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Completion {

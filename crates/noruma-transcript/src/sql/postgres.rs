@@ -26,6 +26,7 @@ type ListTuple = (
     String,
     String,
     String,
+    String,
 );
 
 #[derive(Clone)]
@@ -126,7 +127,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_schema_version (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     version INTEGER NOT NULL
 );
-INSERT INTO \"{s}\".transcript_schema_version (id, version) VALUES (1, 1)
+INSERT INTO \"{s}\".transcript_schema_version (id, version) VALUES (1, 2)
     ON CONFLICT (id) DO NOTHING;
 CREATE TABLE IF NOT EXISTS \"{s}\".transcript_chains (
     session_id TEXT NOT NULL,
@@ -140,8 +141,11 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_chains (
     injected_rules TEXT NOT NULL,
     preview TEXT NOT NULL,
     parent_session TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (session_id, agent_id)
 );
+ALTER TABLE \"{s}\".transcript_chains ADD COLUMN IF NOT EXISTS model TEXT NOT NULL DEFAULT '';
+UPDATE \"{s}\".transcript_schema_version SET version = 2 WHERE id = 1 AND version < 2;
 CREATE INDEX IF NOT EXISTS idx_transcript_chains_recent
     ON \"{s}\".transcript_chains (agent_id, updated_at_ms);
 CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
@@ -214,13 +218,14 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
         let (usage, rules) = next.encoded();
         let upsert = format!(
             "INSERT INTO {} (session_id, agent_id, created_at_ms, updated_at_ms, records, \
-             boundary_seq, last_uuid, usage, injected_rules, preview, parent_session) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+             boundary_seq, last_uuid, usage, injected_rules, preview, parent_session, model) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
              ON CONFLICT (session_id, agent_id) DO UPDATE SET \
              updated_at_ms = EXCLUDED.updated_at_ms, records = EXCLUDED.records, \
              boundary_seq = EXCLUDED.boundary_seq, last_uuid = EXCLUDED.last_uuid, \
              usage = EXCLUDED.usage, injected_rules = EXCLUDED.injected_rules, \
-             preview = EXCLUDED.preview, parent_session = EXCLUDED.parent_session",
+             preview = EXCLUDED.preview, parent_session = EXCLUDED.parent_session, \
+             model = EXCLUDED.model",
             self.q("transcript_chains")
         );
         sqlx::query(AssertSqlSafe(upsert))
@@ -235,6 +240,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
             .bind(rules)
             .bind(next.preview.as_str())
             .bind(next.parent_session.as_str())
+            .bind(next.model.as_str())
             .execute(&mut *tx)
             .await
             .map_err(err)?;
@@ -282,7 +288,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
         .await?;
         Ok(rows
             .into_iter()
-            .map(|t| (t.0, (t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8, t.9)))
+            .map(|t| (t.0, (t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8, t.9, t.10)))
             .collect())
     }
 }

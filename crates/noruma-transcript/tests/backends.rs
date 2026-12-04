@@ -13,7 +13,7 @@ use std::time::Duration;
 use noruma_llm::boundary::{BoundaryMeta, boundary_message, is_boundary_marker};
 use noruma_llm::types::{Message, ROLE_ASSISTANT, Usage, text_block, user_text};
 use noruma_transcript::{
-    Resumed, Store, TYPE_FORK, last_uuid, messages, new_session_id, new_store,
+    Record, Resumed, Store, TYPE_FORK, TYPE_MESSAGE, last_uuid, messages, new_session_id, new_store,
 };
 
 type Case = for<'a> fn(&'a Arc<Store>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
@@ -111,6 +111,7 @@ backend_tests!(
     list_sessions,
     fork,
     import_session,
+    model_resume,
 );
 
 mod cases {
@@ -291,4 +292,128 @@ mod cases {
         assert_eq!(r.usage, usage(4, 2));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    pub(super) async fn model_resume(s: &Arc<Store>) {
+        let sid = new_session_id();
+        let w = s.new_writer(&sid, "");
+        w.record_message(&user_text("a"), Usage::default());
+        w.record_model("opus");
+        w.record_message(&assistant("b"), Usage::default());
+        w.record_model("deepseek");
+        let meta = BoundaryMeta {
+            trigger: "auto".into(),
+            ..BoundaryMeta::default()
+        };
+        w.record_compaction(&meta, &[boundary_message(&meta), user_text("summary")]);
+        w.record_message(&assistant("c"), Usage::default());
+        w.flush().await.expect("flush");
+        let r = s.resume(&sid).await.expect("resume");
+        assert_eq!(r.model, "deepseek", "the last switch survives the boundary");
+        assert_eq!(texts(&r.messages[1..]), ["summary", "c"]);
+
+        let plain = new_session_id();
+        let w = s.new_writer(&plain, "");
+        w.record_message(&user_text("a"), Usage::default());
+        w.flush().await.expect("flush");
+        assert_eq!(s.resume(&plain).await.expect("resume").model, "");
+    }
+}
+
+/// A v1 SQLite file (no `transcript_chains.model`) gains the column on open and keeps working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_v1_db_migrates() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    const V1_SCHEMA: &str = "
+CREATE TABLE transcript_schema_version (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    version INTEGER NOT NULL
+);
+INSERT INTO transcript_schema_version (id, version) VALUES (1, 1);
+CREATE TABLE transcript_chains (
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    created_at_ms BIGINT NOT NULL,
+    updated_at_ms BIGINT NOT NULL,
+    records BIGINT NOT NULL,
+    boundary_seq BIGINT NOT NULL,
+    last_uuid TEXT NOT NULL,
+    usage TEXT NOT NULL,
+    injected_rules TEXT NOT NULL,
+    preview TEXT NOT NULL,
+    parent_session TEXT NOT NULL,
+    PRIMARY KEY (session_id, agent_id)
+);
+CREATE INDEX idx_transcript_chains_recent ON transcript_chains (agent_id, updated_at_ms);
+CREATE TABLE transcript_records (
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    seq BIGINT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (session_id, agent_id, seq)
+);
+";
+    let dir = temp_dir("v1");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("t.db");
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .expect("create v1 db");
+    sqlx::raw_sql(V1_SCHEMA)
+        .execute(&pool)
+        .await
+        .expect("v1 schema");
+    let sid = "sv1";
+    let rec = Record {
+        uuid: "u1".into(),
+        session_id: sid.into(),
+        timestamp: "2024-01-01T00:00:00Z".into(),
+        r#type: TYPE_MESSAGE.into(),
+        message: Some(user_text("hi")),
+        ..Record::default()
+    };
+    sqlx::query(
+        "INSERT INTO transcript_records (session_id, agent_id, seq, payload) VALUES (?1, '', 0, ?2)",
+    )
+    .bind(sid)
+    .bind(serde_json::to_string(&rec).expect("encode record"))
+    .execute(&pool)
+    .await
+    .expect("insert record");
+    sqlx::query(
+        "INSERT INTO transcript_chains VALUES (?1, '', 1, 1, 1, -1, 'u1', ?2, '[]', 'hi', '')",
+    )
+    .bind(sid)
+    .bind(serde_json::to_string(&Usage::default()).expect("encode usage"))
+    .execute(&pool)
+    .await
+    .expect("insert head");
+
+    let s = Arc::new(Store::open_sqlite(&path).await.expect("open migrated"));
+    let r = s.resume(sid).await.expect("resume v1 chain");
+    assert_eq!(texts(&r.messages), ["hi"]);
+    assert_eq!(r.model, "");
+    let w = s.resume_writer(sid, &r.last_uuid);
+    w.record_model("x");
+    w.flush().await.expect("flush");
+    let r = s.resume(sid).await.expect("resume");
+    assert_eq!(r.model, "x");
+    assert_eq!(texts(&r.messages), ["hi"]);
+    let version: i64 = sqlx::query_scalar("SELECT version FROM transcript_schema_version")
+        .fetch_one(&pool)
+        .await
+        .expect("version");
+    assert_eq!(version, 2);
+    let again = Store::open_sqlite(&path)
+        .await
+        .expect("reopen is idempotent");
+    assert_eq!(again.resume(sid).await.expect("resume").model, "x");
+    pool.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

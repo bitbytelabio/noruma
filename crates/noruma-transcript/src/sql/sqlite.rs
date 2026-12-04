@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS transcript_schema_version (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     version INTEGER NOT NULL
 );
-INSERT OR IGNORE INTO transcript_schema_version (id, version) VALUES (1, 1);
+INSERT OR IGNORE INTO transcript_schema_version (id, version) VALUES (1, 2);
 CREATE TABLE IF NOT EXISTS transcript_chains (
     session_id TEXT NOT NULL,
     agent_id TEXT NOT NULL,
@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS transcript_chains (
     injected_rules TEXT NOT NULL,
     preview TEXT NOT NULL,
     parent_session TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (session_id, agent_id)
 );
 CREATE INDEX IF NOT EXISTS idx_transcript_chains_recent
@@ -48,17 +49,17 @@ CREATE TABLE IF NOT EXISTS transcript_records (
 ";
 
 const SELECT_HEAD: &str = "SELECT created_at_ms, updated_at_ms, records, boundary_seq, last_uuid, \
-     usage, injected_rules, preview, parent_session \
+     usage, injected_rules, preview, parent_session, model \
      FROM transcript_chains WHERE session_id = ?1 AND agent_id = ?2";
 
 const UPSERT_HEAD: &str = "INSERT INTO transcript_chains (session_id, agent_id, created_at_ms, \
      updated_at_ms, records, boundary_seq, last_uuid, usage, injected_rules, preview, \
-     parent_session) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+     parent_session, model) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
      ON CONFLICT (session_id, agent_id) DO UPDATE SET updated_at_ms = excluded.updated_at_ms, \
      records = excluded.records, boundary_seq = excluded.boundary_seq, \
      last_uuid = excluded.last_uuid, usage = excluded.usage, \
      injected_rules = excluded.injected_rules, preview = excluded.preview, \
-     parent_session = excluded.parent_session";
+     parent_session = excluded.parent_session, model = excluded.model";
 
 type ListTuple = (
     String,
@@ -66,6 +67,7 @@ type ListTuple = (
     i64,
     i64,
     i64,
+    String,
     String,
     String,
     String,
@@ -101,6 +103,9 @@ impl SqliteStore {
             .execute(&pool)
             .await
             .map_err(|e| db_err("apply sqlite schema", e))?;
+        migrate_v2(&pool)
+            .await
+            .map_err(|e| db_err("migrate sqlite schema", e))?;
         Ok(SqliteStore {
             pool,
             rt: Handle::current(),
@@ -168,6 +173,7 @@ impl SqliteStore {
             .bind(rules)
             .bind(next.preview.as_str())
             .bind(next.parent_session.as_str())
+            .bind(next.model.as_str())
             .execute(&mut *tx)
             .await
             .map_err(err)?;
@@ -206,7 +212,7 @@ impl SqliteStore {
     pub(crate) async fn list(&self, limit: i64) -> Result<Vec<(String, HeadTuple)>, sqlx::Error> {
         let rows: Vec<ListTuple> = sqlx::query_as(
             "SELECT session_id, created_at_ms, updated_at_ms, records, boundary_seq, last_uuid, \
-             usage, injected_rules, preview, parent_session FROM transcript_chains \
+             usage, injected_rules, preview, parent_session, model FROM transcript_chains \
              WHERE agent_id = '' ORDER BY updated_at_ms DESC LIMIT ?1",
         )
         .bind(limit)
@@ -214,9 +220,29 @@ impl SqliteStore {
         .await?;
         Ok(rows
             .into_iter()
-            .map(|t| (t.0, (t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8, t.9)))
+            .map(|t| (t.0, (t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8, t.9, t.10)))
             .collect())
     }
+}
+
+/// Adds `transcript_chains.model` to a v1 database. `BEGIN IMMEDIATE` serializes concurrent
+/// openers, so the column is added exactly once (SQLite has no `ADD COLUMN IF NOT EXISTS`).
+async fn migrate_v2(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let has_model: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('transcript_chains') WHERE name = 'model'",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if has_model == 0 {
+        sqlx::query("ALTER TABLE transcript_chains ADD COLUMN model TEXT NOT NULL DEFAULT ''")
+            .execute(&mut *tx)
+            .await?;
+    }
+    sqlx::query("UPDATE transcript_schema_version SET version = 2 WHERE id = 1 AND version < 2")
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
 }
 
 /// Creates the parent directory (`0700`) and the database file (`0600`) before SQLite does.

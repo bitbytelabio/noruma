@@ -2,7 +2,7 @@
 //! [`Session`] derived from its spawning session's [`Options`].
 
 use std::collections::HashSet;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::StreamExt as _;
 use noruma_harness::Inbox;
@@ -17,7 +17,7 @@ use noruma_tool::sys::OsSys;
 use noruma_tool::todo::TodoStore;
 use noruma_transcript::transcript::session_id_from;
 
-use super::agentcore::{Options, Session};
+use super::agentcore::{LiveModel, Options, Session, lock_model};
 
 /// What a child session knows about its place in the tree.
 pub(crate) struct ChildLink {
@@ -38,6 +38,8 @@ pub(crate) struct SessionFactory {
     pub tree: Weak<AgentTree>,
     /// Whether the spawning session has background tasks; children never get them otherwise.
     pub background: bool,
+    /// The spawning session's current model; an inheriting child follows a runtime switch.
+    pub model: Arc<Mutex<LiveModel>>,
 }
 
 impl ChildFactory for SessionFactory {
@@ -87,11 +89,30 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
     let base = &f.base;
     let def = &spec.definition;
     let mut o = base.clone();
-    if let Some(p) = &spec.provider {
-        o.provider = Some(Arc::clone(p));
+    let (inherited, switched) = {
+        let live = lock_model(&f.model);
+        (live.key.clone(), live.switched)
+    };
+    let key = if spec.model.is_empty() {
+        inherited.as_str()
+    } else {
+        spec.model.as_str()
+    };
+    // `base` is the build-time snapshot: after a switch its provider and call_model are stale.
+    if (key != base.model || switched)
+        && let Some(e) = base.models.get(key)
+    {
+        o.provider = Some(Arc::clone(&e.provider));
+        // An injected call_model would bypass the selected provider.
         o.deps.call_model = None;
         o.deps.call_model_sync = None;
     }
+    // Only an explicit selection brings the model's prompt; an empty key keeps `o.provider`.
+    o.model = if !spec.model.is_empty() && !def.disable_model_prompt {
+        spec.model.clone()
+    } else {
+        String::new()
+    };
     o.system_prompt.clone_from(&spec.system_prompt);
     o.append_system_prompt = Vec::new();
     o.dynamic_boundary = 0;
@@ -197,13 +218,16 @@ impl ChildSession for SessionChild {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::Path;
-    use std::sync::Mutex;
     use std::time::Duration;
 
     use noruma_compaction::compaction::Config;
     use noruma_harness::Compactor;
-    use noruma_llm::types::Message;
+    use noruma_llm::context::{BoxStream, Error, errorf};
+    use noruma_llm::provider::Completion;
+    use noruma_llm::types::{CompletionRequest, Message, StreamEvent};
+    use noruma_llm::{ModelEntry, Provider};
     use noruma_subagent::{AgentDefinition, SubagentOptions};
     use noruma_tool::deferred::UnlockSet;
     use noruma_ttsr::{Settings as TtsrSettings, TtsrManager};
@@ -236,6 +260,10 @@ mod tests {
 
     fn factory(base: Options, background: bool) -> SessionFactory {
         SessionFactory {
+            model: Arc::new(Mutex::new(LiveModel {
+                key: base.model.clone(),
+                switched: false,
+            })),
             base,
             skills: None,
             tree: Weak::new(),
@@ -244,7 +272,7 @@ mod tests {
     }
 
     fn tree(opts: SubagentOptions) -> Arc<AgentTree> {
-        AgentTree::new(opts, Path::new(""), "s").0
+        AgentTree::new(opts, Vec::new(), Path::new(""), "s").0
     }
 
     fn spec(def: AgentDefinition) -> ChildSpec {
@@ -252,7 +280,7 @@ mod tests {
             agent_id: "scout-1".into(),
             definition: def,
             system_prompt: vec!["role".into()],
-            provider: None,
+            model: String::new(),
             reasoning_effort: String::new(),
             working_dir: None,
             permission_mode: "bypassPermissions".into(),
@@ -469,5 +497,68 @@ mod tests {
         let o = child_options(&factory(Options::default(), true), &s, &plain);
         assert!(o.compactor.is_none());
         assert!(o.compaction.is_none());
+    }
+
+    struct Stub;
+
+    impl Provider for Stub {
+        fn stream(&self, _: &Ctx, _: CompletionRequest) -> BoxStream<StreamEvent> {
+            futures::stream::empty().boxed()
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _: &'a Ctx,
+            _: CompletionRequest,
+        ) -> BoxFuture<'a, Result<Completion, Error>> {
+            Box::pin(async { Err(errorf("unused")) })
+        }
+    }
+
+    #[test]
+    fn inheriting_child_follows_the_parent_live_model() {
+        let (a, b): (Arc<dyn Provider>, Arc<dyn Provider>) = (Arc::new(Stub), Arc::new(Stub));
+        let entry = |p: &Arc<dyn Provider>| ModelEntry {
+            provider: Arc::clone(p),
+            prompt: vec!["P".into()],
+        };
+        let mut base = Options {
+            provider: Some(Arc::clone(&a)),
+            models: HashMap::from([("a".to_owned(), entry(&a)), ("b".to_owned(), entry(&b))]),
+            model: "a".into(),
+            ..Options::default()
+        };
+        base.deps.call_model = Some(Arc::new(|_, _| futures::stream::empty().boxed()));
+        let f = factory(base, true);
+        *f.model.lock().unwrap() = LiveModel {
+            key: "b".into(),
+            switched: true,
+        };
+        let t = tree(SubagentOptions::default());
+        let mut s = spec(def("scout", &[]));
+        let o = child_options(&f, &s, &t);
+        assert!(Arc::ptr_eq(o.provider.as_ref().expect("provider"), &b));
+        assert_eq!(o.model, "", "inheriting brings no model prompt");
+
+        assert!(
+            o.deps.call_model.is_none(),
+            "the parent dropped it on switch"
+        );
+
+        s.model = "a".into();
+        let o = child_options(&f, &s, &t);
+        assert!(Arc::ptr_eq(o.provider.as_ref().expect("provider"), &a));
+        assert_eq!(o.model, "a");
+        assert!(
+            o.deps.call_model.is_none(),
+            "a switch back to the start model drops the injected call_model too"
+        );
+
+        let unswitched = factory(f.base.clone(), true);
+        let o = child_options(&unswitched, &s, &t);
+        assert!(
+            o.deps.call_model.is_some(),
+            "without a switch the host's call_model stays"
+        );
     }
 }

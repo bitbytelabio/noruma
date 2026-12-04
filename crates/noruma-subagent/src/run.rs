@@ -12,7 +12,6 @@ use noruma_harness::event::{
     REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS, REASON_BLOCKING_LIMIT, REASON_COMPLETED,
     REASON_IMAGE_ERROR, REASON_MODEL_ERROR, REASON_PROMPT_TOO_LONG,
 };
-use noruma_llm::Provider;
 use noruma_llm::context::Ctx;
 use noruma_llm::types::Usage;
 use noruma_tool::schema::Schema;
@@ -117,7 +116,8 @@ pub(crate) struct Launch {
     pub def: AgentDefinition,
     pub task: String,
     pub context: String,
-    pub provider: Option<Arc<dyn Provider>>,
+    /// Selected model key (`""` = inherit the spawning session's model).
+    pub model: String,
     pub effort: String,
     pub permission_mode: String,
     pub schema: Option<Schema>,
@@ -253,7 +253,7 @@ pub(crate) async fn run_one(
         agent_id: l.id.clone(),
         definition: l.def.clone(),
         system_prompt,
-        provider: l.provider,
+        model: l.model,
         reasoning_effort: l.effort,
         working_dir: worktree
             .as_ref()
