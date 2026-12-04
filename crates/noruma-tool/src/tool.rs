@@ -1,17 +1,26 @@
 //! Tool execution contracts: [`CoreTool`], [`ToolContext`], [`ToolResult`], and [`build`].
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use noruma_llm::context::{BoxFuture, Ctx, Error};
-use noruma_llm::types::{BLOCK_TEXT, ContentBlock, Message, text_block};
-use noruma_permission::pipeline::{self as permission, Context as PermissionContext, Decision};
-use serde::Deserialize;
-use serde::ser::{Serialize, SerializeStruct as _, Serializer};
+use noruma_llm::context::{BoxFuture, Ctx};
+use noruma_llm::types::{ContentBlock, Message};
+use noruma_permission::pipeline::{Context as PermissionContext, Decision};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
-use super::schema::Schema;
-use super::task::Manager;
+use crate::error::{Result, ToolError};
+use crate::schema::Schema;
+use crate::task::Manager;
+
+fn de_null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
 
 /// Incremental progress update emitted during a long tool run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -25,14 +34,14 @@ pub type EmitFn = Arc<dyn Fn(ProgressInfo) + Send + Sync>;
 /// Per-call execution state handed to a tool.
 #[derive(Clone, Default)]
 pub struct ToolContext {
-    /// Relative tool paths resolve against this directory; empty means process cwd.
-    pub working_dir: String,
+    /// Relative tool paths resolve against this directory; `None` means process cwd.
+    pub working_dir: Option<PathBuf>,
     pub agent_id: String,
     pub tool_use_id: String,
-    /// Output cap in bytes; 0 or less uses the 30,000-byte default.
-    pub max_output_chars: i64,
+    /// Output cap in bytes; `None` uses the 30,000-byte default.
+    pub max_output_chars: Option<usize>,
     /// When set, oversized output spills to a file here instead of truncating.
-    pub output_dir: String,
+    pub output_dir: Option<PathBuf>,
     /// Progress callback, if any.
     pub emit: Option<EmitFn>,
     /// Session background-task manager; `None` disables background execution.
@@ -66,75 +75,79 @@ pub fn progress(tc: Option<&ToolContext>, msg: &str) {
 }
 
 /// Outcome of a tool invocation.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// Serializes as `snake_case` and accepts legacy Go `PascalCase` aliases on deserialize.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ToolResult {
+    #[serde(
+        alias = "Content",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "de_null_default"
+    )]
     pub content: Vec<ContentBlock>,
+    #[serde(alias = "IsError", deserialize_with = "de_null_default")]
     pub is_error: bool,
+    #[serde(
+        alias = "Extra",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "de_null_default"
+    )]
     pub extra: Vec<Message>,
 }
 
-impl Serialize for ToolResult {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut st = s.serialize_struct("Result", 3)?;
-        st.serialize_field(
-            "Content",
-            &(!self.content.is_empty()).then_some(&self.content),
-        )?;
-        st.serialize_field("IsError", &self.is_error)?;
-        st.serialize_field("Extra", &(!self.extra.is_empty()).then_some(&self.extra))?;
-        st.end()
-    }
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct ResultIn {
-    #[serde(alias = "Content")]
-    content: Option<Vec<ContentBlock>>,
-    #[serde(alias = "IsError")]
-    is_error: bool,
-    #[serde(alias = "Extra")]
-    extra: Option<Vec<Message>>,
-}
-
 impl ToolResult {
+    /// Builds a successful text [`ToolResult`].
+    #[must_use]
+    pub fn text(s: impl Into<String>) -> Self {
+        Self {
+            content: vec![ContentBlock::text(s)],
+            ..Self::default()
+        }
+    }
+
+    /// Builds an error text [`ToolResult`].
+    #[must_use]
+    pub fn error(s: impl Into<String>) -> Self {
+        Self {
+            content: vec![ContentBlock::text(s)],
+            is_error: true,
+            ..Self::default()
+        }
+    }
+
     /// Decodes a JSON [`ToolResult`].
-    pub fn decode(data: &[u8]) -> Result<ToolResult, String> {
-        let r: ResultIn = serde_json::from_slice(data).map_err(|e| e.to_string())?;
-        Ok(ToolResult {
-            content: r.content.unwrap_or_default(),
-            is_error: r.is_error,
-            extra: r.extra.unwrap_or_default(),
-        })
+    pub fn decode(data: &[u8]) -> Result<Self> {
+        serde_json::from_slice(data).map_err(ToolError::Json)
     }
 
     /// Concatenation of all `text` blocks in `content`.
+    #[must_use]
     pub fn flatten(&self) -> String {
-        let mut s = String::new();
-        for b in &self.content {
-            if b.r#type == BLOCK_TEXT {
-                s.push_str(&b.text);
-            }
+        let cap: usize = self
+            .content
+            .iter()
+            .filter_map(ContentBlock::as_text)
+            .map(str::len)
+            .sum();
+        let mut s = String::with_capacity(cap);
+        for t in self.content.iter().filter_map(ContentBlock::as_text) {
+            s.push_str(t);
         }
         s
     }
 }
 
 /// Builds a successful text [`ToolResult`].
+#[must_use]
 pub fn text(s: impl Into<String>) -> ToolResult {
-    ToolResult {
-        content: vec![text_block(s)],
-        ..ToolResult::default()
-    }
+    ToolResult::text(s)
 }
 
 /// Builds an error text [`ToolResult`].
-pub fn errorf(s: impl Into<String>) -> ToolResult {
-    ToolResult {
-        content: vec![text_block(s)],
-        is_error: true,
-        ..ToolResult::default()
-    }
+#[must_use]
+pub fn error_result(s: impl Into<String>) -> ToolResult {
+    ToolResult::error(s)
 }
 
 /// Capability the agent can invoke.
@@ -151,7 +164,7 @@ pub trait CoreTool: Send + Sync {
         ctx: &'a Ctx,
         input: &'a RawValue,
         tc: Option<&'a ToolContext>,
-    ) -> BoxFuture<'a, Result<ToolResult, Error>>;
+    ) -> BoxFuture<'a, Result<ToolResult>>;
     fn accepts_raw_input(&self) -> bool {
         false
     }
@@ -172,7 +185,7 @@ pub type RunFn = Arc<
             &'a Ctx,
             &'a RawValue,
             Option<&'a ToolContext>,
-        ) -> BoxFuture<'a, Result<ToolResult, Error>>
+        ) -> BoxFuture<'a, Result<ToolResult>>
         + Send
         + Sync,
 >;
@@ -184,7 +197,7 @@ where
             &'a Ctx,
             &'a RawValue,
             Option<&'a ToolContext>,
-        ) -> BoxFuture<'a, Result<ToolResult, Error>>
+        ) -> BoxFuture<'a, Result<ToolResult>>
         + Send
         + Sync
         + 'static,
@@ -207,6 +220,7 @@ pub struct Spec {
 }
 
 /// Turns a [`Spec`] into a [`Tool`].
+#[must_use]
 pub fn build(spec: Spec) -> Tool {
     Arc::new(BuiltTool { spec })
 }
@@ -237,7 +251,7 @@ impl CoreTool for BuiltTool {
     fn check_permissions(&self, ctx: &Ctx, input: &RawValue, pc: &PermissionContext) -> Decision {
         match &self.spec.permissions {
             Some(f) => f(ctx, input, pc),
-            None => permission::ask_user(&format!("approve {}?", self.spec.name)),
+            None => Decision::ask(format!("approve {}?", self.spec.name)),
         }
     }
     fn call<'a>(
@@ -245,7 +259,7 @@ impl CoreTool for BuiltTool {
         ctx: &'a Ctx,
         input: &'a RawValue,
         tc: Option<&'a ToolContext>,
-    ) -> BoxFuture<'a, Result<ToolResult, Error>> {
+    ) -> BoxFuture<'a, Result<ToolResult>> {
         (self.spec.run)(ctx, input, tc)
     }
     fn accepts_raw_input(&self) -> bool {
@@ -254,19 +268,22 @@ impl CoreTool for BuiltTool {
 }
 
 /// Predicate that is always true.
+#[must_use]
 pub fn always() -> Option<BoolFn> {
     Some(Arc::new(|_: &RawValue| true))
 }
 
 /// Predicate that always returns `v`.
+#[must_use]
 pub fn constant(v: bool) -> Option<BoolFn> {
     Some(Arc::new(move |_: &RawValue| v))
 }
 
 /// Permission check that always allows the call.
+#[must_use]
 pub fn allow_read_only() -> Option<PermissionsFn> {
     Some(Arc::new(|_: &Ctx, _: &RawValue, _: &PermissionContext| {
-        permission::allowed()
+        Decision::allow()
     }))
 }
 
@@ -274,7 +291,8 @@ pub fn allow_read_only() -> Option<PermissionsFn> {
 mod tests {
     use std::sync::Mutex;
 
-    use noruma_llm::types::BLOCK_IMAGE;
+    use noruma_permission::Behavior;
+    use serde_json::json;
 
     use super::*;
 
@@ -291,17 +309,17 @@ mod tests {
             read_only: None,
             concurrent: None,
             permissions: None,
-            run: run_fn(|_, _, _| Box::pin(async { Ok(text("x")) })),
+            run: run_fn(|_, _, _| Box::pin(async { Ok(ToolResult::text("x")) })),
             raw_input: false,
         }
     }
 
     #[test]
-    fn decode_accepts_pascal_and_camel() {
+    fn decode_accepts_pascal_and_snake() {
         let r = ToolResult::decode(br#"{"Content":[{"type":"text","text":"a"}],"IsError":true}"#)
             .unwrap();
         assert_eq!(r.content.len(), 1);
-        assert_eq!(r.content[0].text, "a");
+        assert_eq!(r.content[0].as_text(), Some("a"));
         assert!(r.is_error);
         let r = ToolResult::decode(br#"{"content":[{"type":"text","text":"b"}],"is_error":true}"#)
             .unwrap();
@@ -313,7 +331,7 @@ mod tests {
         );
         assert_eq!(ToolResult::decode(b"{}").unwrap(), ToolResult::default());
         for bad in [&b"{"[..], b"\"x\"", b"{\"IsError\":1}"] {
-            assert!(!ToolResult::decode(bad).unwrap_err().is_empty());
+            assert!(matches!(ToolResult::decode(bad), Err(ToolError::Json(_))));
         }
     }
 
@@ -321,13 +339,9 @@ mod tests {
     fn flatten_skips_non_text() {
         let r = ToolResult {
             content: vec![
-                text_block("a"),
-                ContentBlock {
-                    r#type: BLOCK_IMAGE.into(),
-                    text: "ignored".into(),
-                    ..ContentBlock::default()
-                },
-                text_block("b"),
+                ContentBlock::text("a"),
+                ContentBlock::image(json!({"type": "url", "url": "https://example.com/a.png"})),
+                ContentBlock::text("b"),
             ],
             ..ToolResult::default()
         };
@@ -335,15 +349,15 @@ mod tests {
     }
 
     #[test]
-    fn serialize_omits_empty_vecs() {
+    fn serialize_snake_case_omits_empty_vecs() {
         assert_eq!(
             serde_json::to_string(&ToolResult::default()).unwrap(),
-            r#"{"Content":null,"IsError":false,"Extra":null}"#
+            r#"{"is_error":false}"#
         );
-        let v = serde_json::to_value(errorf("x")).unwrap();
-        assert_eq!(v["IsError"], true);
-        assert!(v["Content"].is_array());
-        assert!(v["Extra"].is_null());
+        let v = serde_json::to_value(ToolResult::error("x")).unwrap();
+        assert_eq!(v["is_error"], true);
+        assert!(v["content"].is_array());
+        assert!(v.get("extra").is_none());
     }
 
     #[test]
@@ -354,7 +368,7 @@ mod tests {
         assert!(!t.is_concurrency_safe(&input));
         assert!(!t.accepts_raw_input());
         let d = t.check_permissions(&Ctx::background(), &input, &PermissionContext::default());
-        assert_eq!(d.behavior, permission::ASK);
+        assert_eq!(d.behavior, Behavior::Ask);
         assert_eq!(d.message, "approve NAME?");
     }
 
@@ -366,8 +380,7 @@ mod tests {
         assert!(always().unwrap()(&input));
         let d =
             allow_read_only().unwrap()(&Ctx::background(), &input, &PermissionContext::default());
-        assert_eq!(d.behavior, permission::allowed().behavior);
-        assert_eq!(d.behavior, permission::ALLOW);
+        assert_eq!(d.behavior, Behavior::Allow);
     }
 
     #[test]

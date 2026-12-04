@@ -2,30 +2,55 @@
 //! [`HookRunner`], [`HookFirer`], and [`SubagentStarter`].
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 
 use noruma_harness::{HookFirer, HookRunner, PreToolUse, StopOutcome, SubagentStarter};
 use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::types::{Message, RawJson};
-use noruma_transcript::transcript::transcript_path_from;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-pub type EventType = String;
+/// Lifecycle point of the agent loop at which a hook can fire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HookEventKind {
+    PreToolUse,
+    PostToolUse,
+    PostToolUseFailure,
+    UserPromptSubmit,
+    SessionStart,
+    SessionEnd,
+    Stop,
+    SubagentStart,
+}
 
-pub const PRE_TOOL_USE: &str = "PreToolUse";
-pub const POST_TOOL_USE: &str = "PostToolUse";
-pub const POST_TOOL_USE_FAILURE: &str = "PostToolUseFailure";
-pub const USER_PROMPT_SUBMIT: &str = "UserPromptSubmit";
-pub const SESSION_START: &str = "SessionStart";
-pub const SESSION_END: &str = "SessionEnd";
-pub const STOP: &str = "Stop";
-pub const SUBAGENT_START: &str = "SubagentStart";
+impl HookEventKind {
+    /// Canonical PascalCase hook event name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreToolUse => "PreToolUse",
+            Self::PostToolUse => "PostToolUse",
+            Self::PostToolUseFailure => "PostToolUseFailure",
+            Self::UserPromptSubmit => "UserPromptSubmit",
+            Self::SessionStart => "SessionStart",
+            Self::SessionEnd => "SessionEnd",
+            Self::Stop => "Stop",
+            Self::SubagentStart => "SubagentStart",
+        }
+    }
+}
+
+impl fmt::Display for HookEventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Payload passed to a hook callback.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Event {
-    pub r#type: EventType,
+    pub kind: HookEventKind,
     pub tool_name: String,
     pub input: Option<RawJson>,
     pub result: String,
@@ -35,9 +60,26 @@ pub struct Event {
     pub messages: Vec<Message>,
 }
 
+impl Event {
+    /// Creates an empty event payload for `kind`.
+    #[must_use]
+    pub fn new(kind: HookEventKind) -> Self {
+        Self {
+            kind,
+            tool_name: String::new(),
+            input: None,
+            result: String::new(),
+            is_error: false,
+            prompt: String::new(),
+            agent_type: String::new(),
+            messages: Vec::new(),
+        }
+    }
+}
+
 impl PartialEq for Event {
     fn eq(&self, other: &Self) -> bool {
-        self.r#type == other.r#type
+        self.kind == other.kind
             && self.tool_name == other.tool_name
             && self.input.as_deref().map(RawValue::get) == other.input.as_deref().map(RawValue::get)
             && self.result == other.result
@@ -48,11 +90,21 @@ impl PartialEq for Event {
     }
 }
 
+/// Decision returned by a hook callback inside [`HookResult`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HookDecision {
+    /// Proceed with the lifecycle action.
+    #[default]
+    Continue,
+    /// Halt/block the lifecycle action (`PreToolUse` denial or `Stop` continuation block).
+    Block,
+}
+
 /// Hook callback response.
 #[derive(Clone, Debug, Default)]
 pub struct HookResult {
-    /// `"block"` halts the action; anything else continues.
-    pub decision: String,
+    /// Whether the hook allows the action to continue or blocks it.
+    pub decision: HookDecision,
     pub message: String,
     /// Optional rewritten tool input JSON (`PreToolUse`).
     pub updated_input: Option<RawJson>,
@@ -75,8 +127,26 @@ impl PartialEq for HookResult {
 impl Eq for HookResult {}
 
 impl HookResult {
-    fn blocked(&self) -> bool {
-        self.decision == "block"
+    /// Returns a continuing ([`HookDecision::Continue`]) hook result.
+    #[must_use]
+    pub fn allow() -> Self {
+        Self::default()
+    }
+
+    /// Returns a blocking ([`HookDecision::Block`]) hook result with `message`.
+    #[must_use]
+    pub fn block(message: impl Into<String>) -> Self {
+        Self {
+            decision: HookDecision::Block,
+            message: message.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when this result blocks the action.
+    #[must_use]
+    pub const fn is_blocked(&self) -> bool {
+        matches!(self.decision, HookDecision::Block)
     }
 }
 
@@ -93,9 +163,10 @@ where
 
 /// `PreToolUse` hook that links calls to MCP server `server` to the active transcript: it sets
 /// `_meta.<agent>_session_path` in the tool input to the transcript file path from `ctx`
-/// (see [`noruma_transcript::transcript::with_transcript_path`]) and drops any other
-/// `*_session_path` key already in `_meta`. Other tools, inputs that are not JSON objects, and
-/// contexts without a transcript path pass through unchanged.
+/// (see [`Ctx::with_transcript_path`]) and drops any other `*_session_path` key already in
+/// `_meta`. Other tools, inputs that are not JSON objects, and contexts without a transcript
+/// path pass through unchanged.
+#[must_use]
 pub fn mcp_session_meta(server: &str, agent: &str) -> Func {
     let prefix = format!("mcp__{server}__");
     let key = format!("{agent}_session_path");
@@ -114,7 +185,7 @@ fn session_meta_input(ctx: &Ctx, ev: &Event, prefix: &str, key: &str) -> Option<
     if !ev.tool_name.starts_with(prefix) {
         return None;
     }
-    let path = transcript_path_from(ctx)?;
+    let path = ctx.transcript_path()?;
     let mut input = match ev.input.as_deref().map(RawValue::get) {
         None | Some("") => serde_json::Map::new(),
         Some(s) => match serde_json::from_str::<Value>(s).ok()? {
@@ -135,36 +206,39 @@ fn session_meta_input(ctx: &Ctx, ev: &Event, prefix: &str, key: &str) -> Option<
     serde_json::value::to_raw_value(&input).ok()
 }
 
-/// Hook registry keyed by event type.
+/// Hook registry keyed by [`HookEventKind`].
 #[derive(Clone, Default)]
 pub struct Registry {
-    by_type: HashMap<EventType, Vec<Func>>,
+    by_kind: HashMap<HookEventKind, Vec<Func>>,
 }
 
-impl std::fmt::Debug for Registry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Registry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut m = f.debug_map();
-        for (t, fs) in &self.by_type {
-            m.entry(t, &fs.len());
+        for (kind, fs) in &self.by_kind {
+            m.entry(kind, &fs.len());
         }
         m.finish()
     }
 }
 
 impl Registry {
-    pub fn new() -> Registry {
-        Registry::default()
+    /// Creates an empty hook registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn on(&mut self, t: &str, f: Func) -> &mut Registry {
-        self.by_type.entry(t.to_owned()).or_default().push(f);
+    /// Registers `f` to run whenever `kind` fires.
+    pub fn on(&mut self, kind: HookEventKind, f: Func) -> &mut Self {
+        self.by_kind.entry(kind).or_default().push(f);
         self
     }
 
-    async fn run(&self, ctx: &Ctx, t: &str, mut ev: Event) -> Vec<HookResult> {
-        ev.r#type = t.to_owned();
+    async fn run(&self, ctx: &Ctx, kind: HookEventKind, mut ev: Event) -> Vec<HookResult> {
+        ev.kind = kind;
         let mut out = Vec::new();
-        for f in self.by_type.get(t).into_iter().flatten() {
+        for f in self.by_kind.get(&kind).into_iter().flatten() {
             out.push(f(ctx, ev.clone()).await);
         }
         out
@@ -174,11 +248,11 @@ impl Registry {
         let ev = Event {
             tool_name: name.to_owned(),
             input: Some(input.to_owned()),
-            ..Event::default()
+            ..Event::new(HookEventKind::PreToolUse)
         };
         let mut updated = None;
-        for res in self.run(ctx, PRE_TOOL_USE, ev).await {
-            if res.blocked() {
+        for res in self.run(ctx, HookEventKind::PreToolUse, ev).await {
+            if res.is_blocked() {
                 return PreToolUse {
                     block: true,
                     message: res.message,
@@ -211,23 +285,23 @@ impl Registry {
             input: Some(input.to_owned()),
             result: result.to_owned(),
             is_error: is_err,
-            ..Event::default()
+            ..Event::new(HookEventKind::PostToolUse)
         };
         if is_err {
-            self.run(ctx, POST_TOOL_USE, ev.clone()).await;
-            self.run(ctx, POST_TOOL_USE_FAILURE, ev).await;
+            self.run(ctx, HookEventKind::PostToolUse, ev.clone()).await;
+            self.run(ctx, HookEventKind::PostToolUseFailure, ev).await;
         } else {
-            self.run(ctx, POST_TOOL_USE, ev).await;
+            self.run(ctx, HookEventKind::PostToolUse, ev).await;
         }
     }
 
     pub async fn stop(&self, ctx: &Ctx, messages: &[Message]) -> StopOutcome {
         let ev = Event {
             messages: messages.to_vec(),
-            ..Event::default()
+            ..Event::new(HookEventKind::Stop)
         };
         let mut blocking_errors = Vec::new();
-        for res in self.run(ctx, STOP, ev).await {
+        for res in self.run(ctx, HookEventKind::Stop, ev).await {
             if res.prevent_continuation {
                 return StopOutcome {
                     prevent: true,
@@ -235,7 +309,7 @@ impl Registry {
                     message: res.message,
                 };
             }
-            if res.blocked() {
+            if res.is_blocked() {
                 let msg = if res.additional_context.is_empty() {
                     res.message
                 } else {
@@ -254,10 +328,10 @@ impl Registry {
     pub async fn fire_user_prompt_submit(&self, ctx: &Ctx, prompt: &str) -> String {
         let ev = Event {
             prompt: prompt.to_owned(),
-            ..Event::default()
+            ..Event::new(HookEventKind::UserPromptSubmit)
         };
         let mut ctx_add = String::new();
-        for res in self.run(ctx, USER_PROMPT_SUBMIT, ev).await {
+        for res in self.run(ctx, HookEventKind::UserPromptSubmit, ev).await {
             if !res.additional_context.is_empty() {
                 ctx_add.push_str(&res.additional_context);
                 ctx_add.push('\n');
@@ -267,19 +341,29 @@ impl Registry {
     }
 
     pub async fn fire_session_start(&self, ctx: &Ctx) {
-        self.run(ctx, SESSION_START, Event::default()).await;
+        self.run(
+            ctx,
+            HookEventKind::SessionStart,
+            Event::new(HookEventKind::SessionStart),
+        )
+        .await;
     }
 
     pub async fn fire_session_end(&self, ctx: &Ctx) {
-        self.run(ctx, SESSION_END, Event::default()).await;
+        self.run(
+            ctx,
+            HookEventKind::SessionEnd,
+            Event::new(HookEventKind::SessionEnd),
+        )
+        .await;
     }
 
     pub async fn fire_subagent_start(&self, ctx: &Ctx, agent_type: &str) {
         let ev = Event {
             agent_type: agent_type.to_owned(),
-            ..Event::default()
+            ..Event::new(HookEventKind::SubagentStart)
         };
-        self.run(ctx, SUBAGENT_START, ev).await;
+        self.run(ctx, HookEventKind::SubagentStart, ev).await;
     }
 }
 
@@ -290,7 +374,7 @@ impl HookRunner for Registry {
         name: &'a str,
         input: &'a RawValue,
     ) -> BoxFuture<'a, PreToolUse> {
-        Box::pin(Registry::pre_tool_use(self, ctx, name, input))
+        Box::pin(Self::pre_tool_use(self, ctx, name, input))
     }
 
     fn post_tool_use<'a>(
@@ -301,13 +385,11 @@ impl HookRunner for Registry {
         result: &'a str,
         is_err: bool,
     ) -> BoxFuture<'a, ()> {
-        Box::pin(Registry::post_tool_use(
-            self, ctx, name, input, result, is_err,
-        ))
+        Box::pin(Self::post_tool_use(self, ctx, name, input, result, is_err))
     }
 
     fn stop<'a>(&'a self, ctx: &'a Ctx, messages: &'a [Message]) -> BoxFuture<'a, StopOutcome> {
-        Box::pin(Registry::stop(self, ctx, messages))
+        Box::pin(Self::stop(self, ctx, messages))
     }
 
     fn as_hook_firer(&self) -> Option<&dyn HookFirer> {
@@ -321,7 +403,7 @@ impl HookRunner for Registry {
 
 impl HookFirer for Registry {
     fn fire_session_start<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, ()> {
-        Box::pin(Registry::fire_session_start(self, ctx))
+        Box::pin(Self::fire_session_start(self, ctx))
     }
 
     fn fire_user_prompt_submit<'a>(
@@ -329,12 +411,12 @@ impl HookFirer for Registry {
         ctx: &'a Ctx,
         prompt: &'a str,
     ) -> BoxFuture<'a, String> {
-        Box::pin(Registry::fire_user_prompt_submit(self, ctx, prompt))
+        Box::pin(Self::fire_user_prompt_submit(self, ctx, prompt))
     }
 }
 
 impl SubagentStarter for Registry {
     fn fire_subagent_start<'a>(&'a self, ctx: &'a Ctx, agent_type: &'a str) -> BoxFuture<'a, ()> {
-        Box::pin(Registry::fire_subagent_start(self, ctx, agent_type))
+        Box::pin(Self::fire_subagent_start(self, ctx, agent_type))
     }
 }

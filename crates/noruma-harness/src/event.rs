@@ -1,19 +1,11 @@
 //! Events yielded by the agent loop and the terminal state that ends a run.
 
-use std::borrow::Cow;
+use std::fmt;
 
-use noruma_llm::context::Error;
 use noruma_llm::types::{ContentBlock, Message, Usage};
+use serde::{Deserialize, Serialize};
 
-pub type EventKind = Cow<'static, str>;
-pub const KIND_TEXT: &str = "text";
-pub const KIND_THINKING: &str = "thinking";
-pub const KIND_TOOL_USE: &str = "tool_use";
-pub const KIND_TOOL_RESULT: &str = "tool_result";
-pub const KIND_PROGRESS: &str = "progress";
-pub const KIND_USAGE: &str = "usage";
-pub const KIND_TTSR: &str = "ttsr";
-pub const KIND_RESULT: &str = "result";
+use crate::error::HarnessError;
 
 /// Action taken by TTSR when one or more rules matched.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,7 +33,7 @@ pub struct TtsrRuleInfo {
     pub skills: Vec<String>,
 }
 
-/// Payload carried by a [`KIND_TTSR`] event.
+/// Payload carried by [`Event::Ttsr`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TtsrEvent {
     pub action: TtsrAction,
@@ -51,65 +43,162 @@ pub struct TtsrEvent {
 }
 
 /// One item of the agent loop's output stream.
-#[derive(Debug, Default)]
-pub struct Event {
-    pub kind: EventKind,
-    pub text: String,
-    pub tool_use: Option<ContentBlock>,
-    pub tool_result: Option<ContentBlock>,
-    pub terminal: Option<Box<Terminal>>,
-    pub usage: Option<Usage>,
-    pub ttsr: Option<TtsrEvent>,
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Event {
+    /// Assistant text delta.
+    Text(String),
+    /// Assistant thinking delta.
+    Thinking(String),
+    /// Dispatched tool call block (`ContentBlock::ToolUse`).
+    ToolUse(ContentBlock),
+    /// Completed or synthesized tool result block (`ContentBlock::ToolResult`).
+    ToolResult(ContentBlock),
+    /// Incremental progress update from a running tool.
+    Progress(String),
+    /// Cumulative token usage snapshot for the run.
+    Usage(Usage),
+    /// Time-Traveling Stream Rules trigger event.
+    Ttsr(TtsrEvent),
+    /// Final terminal event ending the run.
+    Result(Box<Terminal>),
 }
 
 impl Event {
-    pub(crate) fn of(kind: &'static str) -> Event {
-        Event {
-            kind: Cow::Borrowed(kind),
-            ..Event::default()
+    /// Canonical lowercase kind string for logging and display.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Text(_) => "text",
+            Self::Thinking(_) => "thinking",
+            Self::ToolUse(_) => "tool_use",
+            Self::ToolResult(_) => "tool_result",
+            Self::Progress(_) => "progress",
+            Self::Usage(_) => "usage",
+            Self::Ttsr(_) => "ttsr",
+            Self::Result(_) => "result",
         }
     }
 
-    pub(crate) fn text(kind: &'static str, text: impl Into<String>) -> Event {
-        Event {
-            text: text.into(),
-            ..Event::of(kind)
+    /// Borrows the [`Terminal`] payload if this is [`Event::Result`].
+    #[must_use]
+    pub fn as_terminal(&self) -> Option<&Terminal> {
+        match self {
+            Self::Result(t) => Some(t.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Extracts the [`Terminal`] payload if this is [`Event::Result`].
+    #[must_use]
+    pub fn into_terminal(self) -> Option<Box<Terminal>> {
+        match self {
+            Self::Result(t) => Some(t),
+            _ => None,
         }
     }
 }
 
-pub type TerminalReason = Cow<'static, str>;
-pub const REASON_COMPLETED: &str = "completed";
-pub const REASON_BLOCKING_LIMIT: &str = "blocking_limit";
-pub const REASON_IMAGE_ERROR: &str = "image_error";
-pub const REASON_MODEL_ERROR: &str = "model_error";
-pub const REASON_ABORTED_STREAMING: &str = "aborted_streaming";
-pub const REASON_ABORTED_TOOLS: &str = "aborted_tools";
-pub const REASON_PROMPT_TOO_LONG: &str = "prompt_too_long";
-pub const REASON_STOP_HOOK_PREVENTED: &str = "stop_hook_prevented";
-pub const REASON_HOOK_STOPPED: &str = "hook_stopped";
-pub const REASON_MAX_TURNS: &str = "max_turns";
-pub const REASON_TIMEOUT: &str = "timeout";
+/// Why an agent loop run ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum TerminalReason {
+    #[default]
+    Completed,
+    BlockingLimit,
+    ImageError,
+    ModelError,
+    AbortedStreaming,
+    AbortedTools,
+    PromptTooLong,
+    StopHookPrevented,
+    HookStopped,
+    MaxTurns,
+    Timeout,
+}
 
-pub type ContinueReason = Cow<'static, str>;
-pub const CONTINUE_NEXT_TURN: &str = "next_turn";
-pub const CONTINUE_REACTIVE_COMPACT_RETRY: &str = "reactive_compact_retry";
-pub const CONTINUE_MAX_OUTPUT_TOKENS_ESCALATE: &str = "max_output_tokens_escalate";
-pub const CONTINUE_MAX_OUTPUT_TOKENS_RECOVERY: &str = "max_output_tokens_recovery";
-pub const CONTINUE_STOP_HOOK_BLOCKING: &str = "stop_hook_blocking";
-pub const CONTINUE_TOKEN_BUDGET: &str = "token_budget_continuation";
-pub const CONTINUE_TASK_NOTIFICATION: &str = "task_notification";
-pub const CONTINUE_INBOX_MESSAGE: &str = "inbox_message";
-pub const CONTINUE_TTSR_RETRY: &str = "ttsr_retry";
-pub const CONTINUE_TTSR_PROSE: &str = "ttsr_prose_notice";
+impl TerminalReason {
+    /// Canonical snake_case identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::BlockingLimit => "blocking_limit",
+            Self::ImageError => "image_error",
+            Self::ModelError => "model_error",
+            Self::AbortedStreaming => "aborted_streaming",
+            Self::AbortedTools => "aborted_tools",
+            Self::PromptTooLong => "prompt_too_long",
+            Self::StopHookPrevented => "stop_hook_prevented",
+            Self::HookStopped => "hook_stopped",
+            Self::MaxTurns => "max_turns",
+            Self::Timeout => "timeout",
+        }
+    }
 
-/// Final state of a run, carried by the [`KIND_RESULT`] event.
+    /// Returns `true` when the run was aborted by cancellation during streaming or tool execution.
+    #[must_use]
+    pub const fn is_aborted(self) -> bool {
+        matches!(self, Self::AbortedStreaming | Self::AbortedTools)
+    }
+}
+
+impl fmt::Display for TerminalReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Internal reason the loop continued into another iteration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ContinueReason {
+    #[default]
+    NextTurn,
+    ReactiveCompactRetry,
+    MaxOutputTokensEscalate,
+    MaxOutputTokensRecovery,
+    StopHookBlocking,
+    TokenBudget,
+    TaskNotification,
+    InboxMessage,
+    TtsrRetry,
+    TtsrProse,
+}
+
+impl ContinueReason {
+    /// Canonical snake_case identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NextTurn => "next_turn",
+            Self::ReactiveCompactRetry => "reactive_compact_retry",
+            Self::MaxOutputTokensEscalate => "max_output_tokens_escalate",
+            Self::MaxOutputTokensRecovery => "max_output_tokens_recovery",
+            Self::StopHookBlocking => "stop_hook_blocking",
+            Self::TokenBudget => "token_budget_continuation",
+            Self::TaskNotification => "task_notification",
+            Self::InboxMessage => "inbox_message",
+            Self::TtsrRetry => "ttsr_retry",
+            Self::TtsrProse => "ttsr_prose_notice",
+        }
+    }
+}
+
+impl fmt::Display for ContinueReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Final state of a run, carried by [`Event::Result`].
 #[derive(Debug, Default)]
 pub struct Terminal {
     pub reason: TerminalReason,
-    pub err: Option<Error>,
+    pub err: Option<HarnessError>,
     pub usage: Usage,
-    pub turns: i64,
+    pub turns: usize,
     pub messages: Vec<Message>,
     pub text: String,
 }

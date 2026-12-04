@@ -14,9 +14,10 @@ use sqlx::sqlite::{
 use sqlx::{Connection as _, Row as _};
 
 use super::{
-    OAuthCredential, StoredBlock, StoredCredential, compute_identity_key, identity_base, now_ms,
-    now_secs, parse_cred_row,
+    AuthProvider, OAuthCredential, StoredBlock, StoredCredential, compute_identity_key,
+    identity_base, now_ms, now_secs, parse_cred_row,
 };
+use crate::error::{AuthError, Result};
 
 const SQLITE_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS auth_schema_version (
@@ -108,15 +109,14 @@ impl SqliteStore {
         max_connections: u32,
         acquire_timeout: Duration,
         auto_migrate: bool,
-    ) -> Result<(Self, Option<PathBuf>, String), String> {
+    ) -> Result<(Self, Option<PathBuf>, String)> {
         let mut opts = if let Some(raw_url) = url {
             SqliteConnectOptions::from_str(raw_url)
-                .map_err(|e| format!("parse sqlite url {raw_url:?}: {e}"))?
+                .map_err(|e| AuthError::invalid_config(format!("parse sqlite url {raw_url:?}: {e}")))?
         } else if let Some(p) = path {
             SqliteConnectOptions::new().filename(p)
         } else {
-            SqliteConnectOptions::from_str("sqlite::memory:")
-                .map_err(|e| format!("sqlite memory options: {e}"))?
+            SqliteConnectOptions::from_str("sqlite::memory:")?
         };
 
         if let Some(p) = path {
@@ -139,7 +139,7 @@ impl SqliteStore {
                     || url.unwrap_or("sqlite::memory:").to_owned(),
                     |p| p.display().to_string(),
                 );
-                format!("open sqlite {target}: {e}")
+                AuthError::database(format!("open sqlite {target}: {e}"))
             })?;
 
         #[cfg(unix)]
@@ -155,7 +155,7 @@ impl SqliteStore {
         Ok((store, path.map(Path::to_path_buf), display_target))
     }
 
-    pub(crate) async fn from_pool(pool: SqlitePool, auto_migrate: bool) -> Result<Self, String> {
+    pub(crate) async fn from_pool(pool: SqlitePool, auto_migrate: bool) -> Result<Self> {
         let store = SqliteStore { pool };
         if auto_migrate {
             store.init_schema().await?;
@@ -163,27 +163,21 @@ impl SqliteStore {
         Ok(store)
     }
 
-    async fn init_schema(&self) -> Result<(), String> {
-        let mut conn = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|e| format!("acquire sqlite conn for schema: {e}"))?;
+    async fn init_schema(&self) -> Result<()> {
+        let mut conn = self.pool.acquire().await?;
 
         // Auto-migrate legacy `cache` table -> `auth_cache` on existing `~/.noruma/auth.db` files.
         let has_legacy_cache: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cache'",
         )
         .fetch_optional(&mut *conn)
-        .await
-        .map_err(|e| format!("inspect legacy sqlite cache table: {e}"))?;
+        .await?;
 
         let has_auth_cache: Option<i64> = sqlx::query_scalar(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_cache'",
         )
         .fetch_optional(&mut *conn)
-        .await
-        .map_err(|e| format!("inspect sqlite auth_cache table: {e}"))?;
+        .await?;
 
         if has_legacy_cache.is_some() && has_auth_cache.is_none() {
             sqlx::raw_sql(
@@ -191,14 +185,10 @@ impl SqliteStore {
                  DROP INDEX IF EXISTS idx_cache_expires;",
             )
             .execute(&mut *conn)
-            .await
-            .map_err(|e| format!("migrate legacy sqlite cache table: {e}"))?;
+            .await?;
         }
 
-        sqlx::raw_sql(SQLITE_SCHEMA_SQL)
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| format!("init sqlite schema: {e}"))?;
+        sqlx::raw_sql(SQLITE_SCHEMA_SQL).execute(&mut *conn).await?;
 
         let now = now_ms();
         let _ = sqlx::query("DELETE FROM auth_credential_blocks WHERE blocked_until_ms <= ?1")
@@ -221,47 +211,45 @@ impl SqliteStore {
             .flatten()
     }
 
-    pub(crate) async fn list(&self, provider: &str) -> Result<Vec<StoredCredential>, String> {
+    pub(crate) async fn list(&self, provider: AuthProvider) -> Result<Vec<StoredCredential>> {
         let rows = sqlx::query(
             "SELECT id, provider, credential_type, data, disabled_cause, identity_key, created_at, updated_at
              FROM auth_credentials
              WHERE provider = ?1
              ORDER BY id ASC",
         )
-        .bind(provider)
+        .bind(provider.as_str())
         .fetch_all(&self.pool)
-        .await
-        .map_err(|e| format!("query list: {e}"))?;
+        .await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            if let Some(c) = map_cred_row(&row).map_err(|e| format!("read list row: {e}"))? {
+            if let Some(c) = map_cred_row(&row)? {
                 out.push(c);
             }
         }
         Ok(out)
     }
 
-    pub(crate) async fn list_all(&self) -> Result<Vec<StoredCredential>, String> {
+    pub(crate) async fn list_all(&self) -> Result<Vec<StoredCredential>> {
         let rows = sqlx::query(
             "SELECT id, provider, credential_type, data, disabled_cause, identity_key, created_at, updated_at
              FROM auth_credentials
              ORDER BY provider ASC, id ASC",
         )
         .fetch_all(&self.pool)
-        .await
-        .map_err(|e| format!("query list_all: {e}"))?;
+        .await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            if let Some(c) = map_cred_row(&row).map_err(|e| format!("read list_all row: {e}"))? {
+            if let Some(c) = map_cred_row(&row)? {
                 out.push(c);
             }
         }
         Ok(out)
     }
 
-    pub(crate) async fn get(&self, id: i64) -> Result<Option<StoredCredential>, String> {
+    pub(crate) async fn get(&self, id: i64) -> Result<Option<StoredCredential>> {
         let row = sqlx::query(
             "SELECT id, provider, credential_type, data, disabled_cause, identity_key, created_at, updated_at
              FROM auth_credentials
@@ -269,29 +257,25 @@ impl SqliteStore {
         )
         .bind(id)
         .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| format!("get credential {id}: {e}"))?;
+        .await?;
 
         match row {
-            Some(r) => map_cred_row(&r).map_err(|e| format!("read credential {id}: {e}")),
+            Some(r) => Ok(map_cred_row(&r)?),
             None => Ok(None),
         }
     }
 
     pub(crate) async fn upsert(
         &self,
-        provider: &str,
+        provider: AuthProvider,
         cred: &OAuthCredential,
-    ) -> Result<i64, String> {
+    ) -> Result<i64> {
+        let provider_str = provider.as_str();
         let id_key = compute_identity_key(cred);
-        let data = serde_json::to_string(cred).map_err(|e| format!("serialize cred: {e}"))?;
+        let data = serde_json::to_string(cred)?;
         let now = now_secs();
 
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|e| format!("begin upsert tx: {e}"))?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let existing: Option<i64> = if let Some(ref key) = id_key {
             let exact: Option<i64> = sqlx::query_scalar(
@@ -300,11 +284,10 @@ impl SqliteStore {
                  ORDER BY CASE WHEN disabled_cause IS NULL THEN 0 ELSE 1 END ASC, id ASC
                  LIMIT 1",
             )
-            .bind(provider)
+            .bind(provider_str)
             .bind(key)
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| format!("lookup identity_key: {e}"))?;
+            .await?;
 
             if exact.is_some() {
                 exact
@@ -317,11 +300,10 @@ impl SqliteStore {
                          ORDER BY CASE WHEN disabled_cause IS NULL THEN 0 ELSE 1 END ASC, id ASC
                          LIMIT 1",
                     )
-                    .bind(provider)
+                    .bind(provider_str)
                     .bind(base)
                     .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| format!("lookup pre-org identity_key: {e}"))?
+                    .await?
                 } else {
                     None
                 }
@@ -341,8 +323,7 @@ impl SqliteStore {
             .bind(now)
             .bind(id)
             .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("update credential {id}: {e}"))?;
+            .await?;
             id
         } else {
             sqlx::query_scalar(
@@ -350,18 +331,15 @@ impl SqliteStore {
                  VALUES (?1, 'oauth', ?2, NULL, ?3, ?4, ?4)
                  RETURNING id",
             )
-            .bind(provider)
+            .bind(provider_str)
             .bind(&data)
             .bind(&id_key)
             .bind(now)
             .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| format!("insert credential: {e}"))?
+            .await?
         };
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("upsert commit: {e}"))?;
+        tx.commit().await?;
         Ok(id)
     }
 
@@ -371,12 +349,8 @@ impl SqliteStore {
         expected_access: &str,
         new_cred: &OAuthCredential,
         lease_owner: Option<&str>,
-    ) -> Result<bool, String> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|e| format!("begin cas tx: {e}"))?;
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         if let Some(owner) = lease_owner {
             let held: Option<String> = sqlx::query_scalar(
@@ -384,8 +358,7 @@ impl SqliteStore {
             )
             .bind(id)
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| format!("cas lease check {id}: {e}"))?;
+            .await?;
             if held.as_deref() != Some(owner) {
                 return Ok(false);
             }
@@ -394,29 +367,22 @@ impl SqliteStore {
         let row = sqlx::query("SELECT data, disabled_cause FROM auth_credentials WHERE id = ?1")
             .bind(id)
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| format!("cas read {id}: {e}"))?;
+            .await?;
 
         let Some(row) = row else {
             return Ok(false);
         };
-        let raw: String = row
-            .try_get(0)
-            .map_err(|e| format!("cas decode data: {e}"))?;
-        let disabled_cause: Option<String> = row
-            .try_get(1)
-            .map_err(|e| format!("cas decode disabled_cause: {e}"))?;
+        let raw: String = row.try_get(0)?;
+        let disabled_cause: Option<String> = row.try_get(1)?;
         if disabled_cause.is_some() {
             return Ok(false);
         }
-        let current: OAuthCredential =
-            serde_json::from_str(&raw).map_err(|e| format!("cas parse {id}: {e}"))?;
+        let current: OAuthCredential = serde_json::from_str(&raw)?;
         if current.access != expected_access {
             return Ok(false);
         }
 
-        let new_data =
-            serde_json::to_string(new_cred).map_err(|e| format!("cas serialize: {e}"))?;
+        let new_data = serde_json::to_string(new_cred)?;
         let id_key = compute_identity_key(new_cred);
         let now = now_secs();
         sqlx::query(
@@ -429,10 +395,9 @@ impl SqliteStore {
         .bind(now)
         .bind(id)
         .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("cas update {id}: {e}"))?;
+        .await?;
 
-        tx.commit().await.map_err(|e| format!("cas commit: {e}"))?;
+        tx.commit().await?;
         Ok(true)
     }
 
@@ -442,12 +407,8 @@ impl SqliteStore {
         expected_access: &str,
         cause: &str,
         lease_owner: Option<&str>,
-    ) -> Result<bool, String> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|e| format!("begin cas disable tx: {e}"))?;
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         if let Some(owner) = lease_owner {
             let held: Option<String> = sqlx::query_scalar(
@@ -455,8 +416,7 @@ impl SqliteStore {
             )
             .bind(id)
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| format!("cas disable lease check {id}: {e}"))?;
+            .await?;
             if held.as_deref() != Some(owner) {
                 return Ok(false);
             }
@@ -465,18 +425,13 @@ impl SqliteStore {
         let row = sqlx::query("SELECT data, disabled_cause FROM auth_credentials WHERE id = ?1")
             .bind(id)
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| format!("cas disable read {id}: {e}"))?;
+            .await?;
 
         let Some(row) = row else {
             return Ok(false);
         };
-        let raw: String = row
-            .try_get(0)
-            .map_err(|e| format!("cas disable decode data: {e}"))?;
-        let disabled_cause: Option<String> = row
-            .try_get(1)
-            .map_err(|e| format!("cas disable decode disabled_cause: {e}"))?;
+        let raw: String = row.try_get(0)?;
+        let disabled_cause: Option<String> = row.try_get(1)?;
         if disabled_cause.is_some() {
             return Ok(false);
         }
@@ -494,16 +449,13 @@ impl SqliteStore {
         .bind(now_secs())
         .bind(id)
         .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("cas disable {id}: {e}"))?;
+        .await?;
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("cas disable commit: {e}"))?;
+        tx.commit().await?;
         Ok(true)
     }
 
-    pub(crate) async fn disable(&self, id: i64, cause: &str) -> Result<(), String> {
+    pub(crate) async fn disable(&self, id: i64, cause: &str) -> Result<()> {
         sqlx::query(
             "UPDATE auth_credentials SET disabled_cause = ?1, updated_at = ?2 WHERE id = ?3",
         )
@@ -511,17 +463,12 @@ impl SqliteStore {
         .bind(now_secs())
         .bind(id)
         .execute(&self.pool)
-        .await
-        .map_err(|e| format!("disable {id}: {e}"))?;
+        .await?;
         Ok(())
     }
 
-    pub(crate) async fn remove(&self, id: i64) -> Result<bool, String> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|e| format!("begin remove tx {id}: {e}"))?;
+    pub(crate) async fn remove(&self, id: i64) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let _ = sqlx::query("DELETE FROM auth_credential_blocks WHERE credential_id = ?1")
             .bind(id)
             .execute(&mut *tx)
@@ -533,11 +480,8 @@ impl SqliteStore {
         let res = sqlx::query("DELETE FROM auth_credentials WHERE id = ?1")
             .bind(id)
             .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("remove {id}: {e}"))?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("remove commit: {e}"))?;
+            .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -547,7 +491,7 @@ impl SqliteStore {
         &self,
         provider_key: &str,
         now_ms: i64,
-    ) -> Result<Vec<StoredBlock>, String> {
+    ) -> Result<Vec<StoredBlock>> {
         let rows = sqlx::query(
             "SELECT credential_id, provider_key, block_scope, blocked_until_ms, updated_at
              FROM auth_credential_blocks
@@ -556,27 +500,16 @@ impl SqliteStore {
         .bind(provider_key)
         .bind(now_ms)
         .fetch_all(&self.pool)
-        .await
-        .map_err(|e| format!("blocks_load query: {e}"))?;
+        .await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             out.push(StoredBlock {
-                credential_id: r
-                    .try_get(0)
-                    .map_err(|e| format!("blocks_load col 0: {e}"))?,
-                provider_key: r
-                    .try_get(1)
-                    .map_err(|e| format!("blocks_load col 1: {e}"))?,
-                block_scope: r
-                    .try_get(2)
-                    .map_err(|e| format!("blocks_load col 2: {e}"))?,
-                blocked_until_ms: r
-                    .try_get(3)
-                    .map_err(|e| format!("blocks_load col 3: {e}"))?,
-                updated_at: r
-                    .try_get(4)
-                    .map_err(|e| format!("blocks_load col 4: {e}"))?,
+                credential_id: r.try_get(0)?,
+                provider_key: r.try_get(1)?,
+                block_scope: r.try_get(2)?,
+                blocked_until_ms: r.try_get(3)?,
+                updated_at: r.try_get(4)?,
             });
         }
         Ok(out)
@@ -589,7 +522,7 @@ impl SqliteStore {
         block_scope: &str,
         blocked_until_ms: i64,
         now_secs: i64,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         sqlx::query(
             "INSERT INTO auth_credential_blocks (credential_id, provider_key, block_scope, blocked_until_ms, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -602,8 +535,7 @@ impl SqliteStore {
         .bind(blocked_until_ms)
         .bind(now_secs)
         .execute(&self.pool)
-        .await
-        .map_err(|e| format!("blocks_upsert: {e}"))?;
+        .await?;
         Ok(())
     }
 
@@ -612,7 +544,7 @@ impl SqliteStore {
         credential_id: i64,
         provider_key: &str,
         block_scope: &str,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         sqlx::query(
             "DELETE FROM auth_credential_blocks
              WHERE credential_id = ?1 AND provider_key = ?2 AND block_scope = ?3",
@@ -621,8 +553,7 @@ impl SqliteStore {
         .bind(provider_key)
         .bind(block_scope)
         .execute(&self.pool)
-        .await
-        .map_err(|e| format!("blocks_delete_scope: {e}"))?;
+        .await?;
         Ok(())
     }
 
@@ -630,7 +561,7 @@ impl SqliteStore {
         &self,
         credential_id: i64,
         provider_key: &str,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         sqlx::query(
             "DELETE FROM auth_credential_blocks
              WHERE credential_id = ?1 AND provider_key = ?2",
@@ -638,17 +569,15 @@ impl SqliteStore {
         .bind(credential_id)
         .bind(provider_key)
         .execute(&self.pool)
-        .await
-        .map_err(|e| format!("blocks_delete_for_credential: {e}"))?;
+        .await?;
         Ok(())
     }
 
-    pub(crate) async fn blocks_delete_expired(&self, now_ms: i64) -> Result<(), String> {
+    pub(crate) async fn blocks_delete_expired(&self, now_ms: i64) -> Result<()> {
         sqlx::query("DELETE FROM auth_credential_blocks WHERE blocked_until_ms <= ?1")
             .bind(now_ms)
             .execute(&self.pool)
-            .await
-            .map_err(|e| format!("blocks_delete_expired: {e}"))?;
+            .await?;
         Ok(())
     }
 
@@ -660,20 +589,15 @@ impl SqliteStore {
         owner: &str,
         ttl_ms: i64,
         now_ms: i64,
-    ) -> Result<(bool, bool), String> {
+    ) -> Result<(bool, bool)> {
         let exp = now_ms + ttl_ms;
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|e| format!("lease acquire begin: {e}"))?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let existing: Option<(String, i64)> = sqlx::query_as(
             "SELECT owner, expires_at_ms FROM auth_credential_refresh_leases WHERE credential_id = ?1",
         )
         .bind(credential_id)
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| format!("lease acquire read: {e}"))?;
+        .await?;
         let taken_over = matches!(
             existing.as_ref(),
             Some((prev_owner, prev_exp)) if prev_owner != owner && *prev_exp <= now_ms
@@ -694,11 +618,8 @@ impl SqliteStore {
         .bind(now_ms / 1000)
         .bind(now_ms)
         .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("lease acquire: {e}"))?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("lease acquire commit: {e}"))?;
+        .await?;
+        tx.commit().await?;
         let acquired = res.rows_affected() > 0;
         Ok((acquired, acquired && taken_over))
     }
@@ -778,7 +699,7 @@ impl SqliteStore {
     }
 }
 
-fn prepare_sqlite_file(db_path: &Path) -> Result<(), String> {
+fn prepare_sqlite_file(db_path: &Path) -> Result<()> {
     if let Some(parent) = db_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -787,14 +708,12 @@ fn prepare_sqlite_file(db_path: &Path) -> Result<(), String> {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
-                .create(parent)
-                .map_err(|e| format!("create auth home {}: {e}", parent.display()))?;
+                .create(parent)?;
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
         #[cfg(not(unix))]
         {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create auth home {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent)?;
         }
     }
     if !db_path.exists() {
@@ -817,12 +736,14 @@ fn prepare_sqlite_file(db_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn map_cred_row(r: &SqliteRow) -> Result<Option<StoredCredential>, sqlx::Error> {
+fn map_cred_row(r: &SqliteRow) -> std::result::Result<Option<StoredCredential>, sqlx::Error> {
+    let provider: String = r.try_get(1)?;
+    let data: String = r.try_get(3)?;
     Ok(parse_cred_row(
         r.try_get(0)?,
-        r.try_get(1)?,
+        &provider,
         r.try_get(2)?,
-        r.try_get(3)?,
+        &data,
         r.try_get(4)?,
         r.try_get(5)?,
         r.try_get(6)?,
@@ -833,33 +754,31 @@ fn map_cred_row(r: &SqliteRow) -> Result<Option<StoredCredential>, sqlx::Error> 
 /// Reads non-disabled `anthropic` and `openai-codex` OAuth rows from an omp SQLite database.
 pub(crate) async fn read_omp_credentials(
     omp_db_path: &Path,
-) -> Result<Vec<(String, OAuthCredential)>, String> {
+) -> Result<Vec<(AuthProvider, OAuthCredential)>> {
     let opts = SqliteConnectOptions::new()
         .filename(omp_db_path)
         .read_only(true);
     let mut src = SqliteConnection::connect_with(&opts)
         .await
-        .map_err(|e| format!("open {}: {e}", omp_db_path.display()))?;
+        .map_err(|e| AuthError::database(format!("open {}: {e}", omp_db_path.display())))?;
 
     let has_table: Option<i64> = sqlx::query_scalar(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auth_credentials'",
     )
     .fetch_optional(&mut src)
-    .await
-    .map_err(|e| format!("inspect {}: {e}", omp_db_path.display()))?;
+    .await?;
 
     if has_table.is_none() {
         let _ = src.close().await;
-        return Err(format!(
+        return Err(AuthError::database(format!(
             "no auth_credentials table in {}",
             omp_db_path.display()
-        ));
+        )));
     }
 
     let col_rows = sqlx::query("PRAGMA table_info(auth_credentials)")
         .fetch_all(&mut src)
-        .await
-        .map_err(|e| format!("inspect columns: {e}"))?;
+        .await?;
     let has_salt_col = col_rows
         .iter()
         .any(|r| r.try_get::<String, _>(1).is_ok_and(|c| c == "salt"));
@@ -876,22 +795,22 @@ pub(crate) async fn read_omp_credentials(
            AND disabled_cause IS NULL"
     };
 
-    let rows = sqlx::query(query)
-        .fetch_all(&mut src)
-        .await
-        .map_err(|e| format!("query {}: {e}", omp_db_path.display()))?;
+    let rows = sqlx::query(query).fetch_all(&mut src).await?;
     let _ = src.close().await;
 
     let mut out = Vec::new();
     let mut sealed = 0usize;
     for row in rows {
-        let provider: String = row.try_get(0).map_err(|e| format!("row error: {e}"))?;
-        let data: String = row.try_get(1).map_err(|e| format!("row error: {e}"))?;
-        let salt: Option<String> = row.try_get(2).map_err(|e| format!("row error: {e}"))?;
+        let provider_raw: String = row.try_get(0)?;
+        let data: String = row.try_get(1)?;
+        let salt: Option<String> = row.try_get(2)?;
         if salt.as_deref().is_some_and(|s| !s.is_empty()) {
             sealed += 1;
             continue;
         }
+        let Ok(provider) = provider_raw.parse::<AuthProvider>() else {
+            continue;
+        };
         let Ok(cred) = serde_json::from_str::<OAuthCredential>(&data) else {
             continue;
         };
@@ -901,10 +820,10 @@ pub(crate) async fn read_omp_credentials(
         out.push((provider, cred));
     }
     if out.is_empty() && sealed > 0 {
-        return Err(format!(
+        return Err(AuthError::database(format!(
             "{} contains {sealed} vault-encrypted credential(s) (non-null salt) that cannot be imported directly; re-login with `noruma-auth-gateway login`",
             omp_db_path.display()
-        ));
+        )));
     }
     Ok(out)
 }

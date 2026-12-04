@@ -17,5 +17,7 @@ pub mod write;
 pub(crate) mod test_support;
 
 pub use env::{EDIT_FAMILY, EditEnv};
+pub use hashline::tool::hashline_edit_tool;
+pub use replace::ReplaceError;
 pub use settings::{AutoRepairSettings, EditMode, EditSettings};
 pub use tools::edit_tools;

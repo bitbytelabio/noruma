@@ -1,14 +1,15 @@
 //! [`CredentialResolver`] implementation backed by the pool.
 
+use std::borrow::Cow;
+
 use futures::future::BoxFuture;
 use http::HeaderMap;
-use noruma_llm::context::{Ctx, Error, HttpStatusError, find_in_chain};
-use noruma_llm::{CredentialResolver, KeyAttempt, ResolvedKey};
+use noruma_llm::{CredentialResolver, Ctx, KeyAttempt, LlmError, ResolvedKey};
 
-use crate::Pool;
 use crate::refresh::Refresher;
-use crate::store::{PROVIDER_ANTHROPIC, now_ms};
+use crate::store::{AuthProvider, now_ms};
 use crate::usage::{cache, claude, codex};
+use crate::{Pool, contains_ascii_ignore_case};
 
 impl CredentialResolver for Pool {
     fn resolve<'a>(
@@ -18,8 +19,11 @@ impl CredentialResolver for Pool {
         model: &'a str,
         session_id: &'a str,
         attempt: KeyAttempt<'a>,
-    ) -> BoxFuture<'a, Result<Option<ResolvedKey>, Error>> {
+    ) -> BoxFuture<'a, noruma_llm::Result<Option<ResolvedKey>>> {
         Box::pin(async move {
+            let Ok(provider) = provider.parse::<AuthProvider>() else {
+                return Ok(None);
+            };
             match attempt {
                 KeyAttempt::Initial => Ok(self.resolve(provider, model, session_id, false).await),
                 KeyAttempt::AfterFailure {
@@ -70,38 +74,39 @@ impl CredentialResolver for Pool {
 
     fn observe_headers(&self, provider: &str, credential_id: Option<i64>, headers: &HeaderMap) {
         let Some(id) = credential_id else { return };
-        let limits = if provider == PROVIDER_ANTHROPIC {
-            claude::ingest_headers(headers)
-        } else {
-            codex::ingest_headers(headers, Some(200))
+        let Ok(provider) = provider.parse::<AuthProvider>() else {
+            return;
+        };
+        let limits = match provider {
+            AuthProvider::Anthropic => claude::ingest_headers(headers),
+            AuthProvider::OpenAiCodex => codex::ingest_headers(headers, Some(200)),
         };
         if let Some(limits) = limits
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let store = self.0.store.clone();
-            let provider = provider.to_owned();
             let now = now_ms();
             handle.spawn(async move {
-                cache::ingest_headers(&store, &provider, id, &limits, now).await;
+                cache::ingest_headers(&store, provider, id, &limits, now).await;
             });
         }
     }
 }
 
-fn extract_body(error: &Error) -> String {
-    find_in_chain::<HttpStatusError>(error.as_ref())
-        .map(|h| h.body.clone())
-        .unwrap_or_else(|| error.to_string())
+fn extract_body(error: &LlmError) -> Cow<'_, str> {
+    match error.as_http_status() {
+        Some(h) => Cow::Borrowed(h.body.as_str()),
+        None => Cow::Owned(error.to_string()),
+    }
 }
 
 fn should_refresh_on_failure(status: Option<u16>, body: &str) -> bool {
     match status {
         Some(401) => true,
         Some(403) => {
-            let lower = body.to_ascii_lowercase();
-            lower.contains("revoked")
-                || lower.contains("token_expired")
-                || lower.contains("invalid_token")
+            contains_ascii_ignore_case(body, "revoked")
+                || contains_ascii_ignore_case(body, "token_expired")
+                || contains_ascii_ignore_case(body, "invalid_token")
         }
         _ => false,
     }
@@ -111,7 +116,7 @@ impl Pool {
     /// Force-refreshes the failing credential; returns `None` when the token did not change.
     async fn refresh_failed_credential(
         &self,
-        provider: &str,
+        provider: AuthProvider,
         session_id: &str,
         failed_token: &str,
         credential_id: Option<i64>,
@@ -187,6 +192,7 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noruma_llm::HttpStatusError;
 
     #[test]
     fn refresh_on_401_always() {
@@ -207,5 +213,21 @@ mod tests {
         assert!(!should_refresh_on_failure(Some(429), "token_expired"));
         assert!(!should_refresh_on_failure(Some(500), "invalid_token"));
         assert!(!should_refresh_on_failure(None, "revoked"));
+    }
+
+    #[test]
+    fn extract_body_borrows_http_status_and_falls_back_to_display() {
+        let http_err = LlmError::HttpStatus(Box::new(HttpStatusError {
+            status: 403,
+            body: "token_expired".to_owned(),
+            headers: HeaderMap::new(),
+            message: "HTTP 403".to_owned(),
+        }));
+        let borrowed = extract_body(&http_err);
+        assert!(matches!(borrowed, Cow::Borrowed("token_expired")));
+
+        let msg_err = LlmError::message("plain failure");
+        let owned = extract_body(&msg_err);
+        assert_eq!(owned.as_ref(), "plain failure");
     }
 }

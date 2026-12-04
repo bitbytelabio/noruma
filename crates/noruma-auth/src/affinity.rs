@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
 
-use crate::store::Store;
+use crate::store::{AuthProvider, Store};
 
 const LRU_CAP: usize = 256;
 const PIN_TTL_MS: i64 = 30 * 86_400_000;
@@ -24,12 +24,12 @@ pub struct Pin {
 
 #[derive(Clone)]
 struct RestrictionEntry {
-    provider: String,
+    provider: AuthProvider,
     session_prefix: String,
     keys: Arc<HashSet<String>>,
 }
 
-type ProviderLru<V> = HashMap<String, LruCache<String, V>>;
+type ProviderLru<V> = HashMap<AuthProvider, LruCache<String, V>>;
 
 /// Per-provider in-memory session pin LRU (256/provider) plus persisted pins and restrictions.
 pub struct Affinity {
@@ -56,7 +56,7 @@ impl Affinity {
         }
     }
 
-    fn pin_key(provider: &str, session_id: &str) -> String {
+    fn pin_key(provider: AuthProvider, session_id: &str) -> String {
         format!("session:sticky:{provider}:{session_id}")
     }
 
@@ -78,7 +78,7 @@ impl Affinity {
     pub async fn pinned_info(
         &self,
         store: &Store,
-        provider: &str,
+        provider: AuthProvider,
         session_id: &str,
         now: i64,
     ) -> Option<Pin> {
@@ -87,7 +87,7 @@ impl Affinity {
         }
         {
             if let Ok(mut map) = self.pins.lock()
-                && let Some(lru) = map.get_mut(provider)
+                && let Some(lru) = map.get_mut(&provider)
                 && let Some(&pin) = lru.get(session_id)
             {
                 return Some(pin);
@@ -98,7 +98,7 @@ impl Affinity {
         let pin: Pin = serde_json::from_str(&raw).ok()?;
         {
             if let Ok(mut map) = self.pins.lock() {
-                map.entry(provider.to_owned())
+                map.entry(provider)
                     .or_insert_with(|| LruCache::new(Self::lru_cap()))
                     .put(session_id.to_owned(), pin);
             }
@@ -110,7 +110,7 @@ impl Affinity {
     pub async fn pinned(
         &self,
         store: &Store,
-        provider: &str,
+        provider: AuthProvider,
         session_id: &str,
         now: i64,
     ) -> Option<i64> {
@@ -124,7 +124,7 @@ impl Affinity {
     pub async fn set_pin(
         &self,
         store: &Store,
-        provider: &str,
+        provider: AuthProvider,
         session_id: &str,
         credential_id: i64,
         now: i64,
@@ -138,7 +138,7 @@ impl Affinity {
         };
         {
             if let Ok(mut map) = self.pins.lock() {
-                map.entry(provider.to_owned())
+                map.entry(provider)
                     .or_insert_with(|| LruCache::new(Self::lru_cap()))
                     .put(session_id.to_owned(), pin);
             }
@@ -149,7 +149,7 @@ impl Affinity {
                 .lock()
                 .ok()
                 .and_then(|mut map| {
-                    map.get_mut(provider)
+                    map.get_mut(&provider)
                         .and_then(|lru| lru.get(session_id).copied())
                 })
                 .is_some_and(|(written_id, at)| {
@@ -165,7 +165,7 @@ impl Affinity {
         }
         {
             if let Ok(mut map) = self.written.lock() {
-                map.entry(provider.to_owned())
+                map.entry(provider)
                     .or_insert_with(|| LruCache::new(Self::lru_cap()))
                     .put(session_id.to_owned(), (credential_id, now));
             }
@@ -173,18 +173,18 @@ impl Affinity {
     }
 
     /// Drops a session pin from memory and store.
-    pub async fn clear_pin(&self, store: &Store, provider: &str, session_id: &str) {
+    pub async fn clear_pin(&self, store: &Store, provider: AuthProvider, session_id: &str) {
         if session_id.is_empty() {
             return;
         }
         {
             if let Ok(mut map) = self.pins.lock()
-                && let Some(lru) = map.get_mut(provider)
+                && let Some(lru) = map.get_mut(&provider)
             {
                 lru.pop(session_id);
             }
             if let Ok(mut map) = self.written.lock()
-                && let Some(lru) = map.get_mut(provider)
+                && let Some(lru) = map.get_mut(&provider)
             {
                 lru.pop(session_id);
             }
@@ -198,7 +198,7 @@ impl Affinity {
     /// to `identity_keys`. Dropping the returned [`Lease`] lifts the restriction.
     pub fn restrict(
         self: &Arc<Self>,
-        provider: &str,
+        provider: AuthProvider,
         session_id: &str,
         identity_keys: Vec<String>,
     ) -> Lease {
@@ -213,7 +213,7 @@ impl Affinity {
             map.insert(
                 token.clone(),
                 RestrictionEntry {
-                    provider: provider.to_owned(),
+                    provider,
                     session_prefix: session_id.to_owned(),
                     keys: Arc::new(identity_keys.into_iter().collect()),
                 },
@@ -226,9 +226,17 @@ impl Affinity {
     }
 
     /// Returns the allowlist of identity keys applying to `(provider, session_id)`, if any.
-    pub fn allowed(&self, provider: &str, session_id: &str) -> Option<Arc<HashSet<String>>> {
+    #[must_use]
+    pub fn allowed(
+        &self,
+        provider: AuthProvider,
+        session_id: &str,
+    ) -> Option<Arc<HashSet<String>>> {
         // Recover from lock poisoning rather than failing open and dropping client restrictions.
-        let map = self.restrictions.read().unwrap_or_else(|e| e.into_inner());
+        let map = self
+            .restrictions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.values()
             .filter(|e| e.provider == provider && session_id.starts_with(e.session_prefix.as_str()))
             .max_by_key(|e| e.session_prefix.len())
@@ -280,7 +288,10 @@ mod tests {
         })
     }
 
-    async fn stored_pin(store: &Store, provider: &str, session: &str) -> Option<Pin> {
+    const P: AuthProvider = AuthProvider::Anthropic;
+    const Q: AuthProvider = AuthProvider::OpenAiCodex;
+
+    async fn stored_pin(store: &Store, provider: AuthProvider, session: &str) -> Option<Pin> {
         let raw = store
             .cache_get(&format!("session:sticky:{provider}:{session}"), T)
             .await?;
@@ -290,49 +301,49 @@ mod tests {
     #[test]
     fn allowed_longest_prefix_wins_and_provider_scoped() {
         let aff = Arc::new(Affinity::new());
-        let _short = aff.restrict("p", "s", vec!["short".to_owned()]);
-        let _long = aff.restrict("p", "sess-1", vec!["long".to_owned()]);
+        let _short = aff.restrict(P, "s", vec!["short".to_owned()]);
+        let _long = aff.restrict(P, "sess-1", vec!["long".to_owned()]);
         assert_eq!(
-            keys(aff.allowed("p", "sess-1x")),
+            keys(aff.allowed(P, "sess-1x")),
             Some(vec!["long".to_owned()])
         );
-        assert_eq!(keys(aff.allowed("p", "sx")), Some(vec!["short".to_owned()]));
-        assert_eq!(keys(aff.allowed("q", "sess-1x")), None);
-        assert_eq!(keys(aff.allowed("p", "other")), None);
+        assert_eq!(keys(aff.allowed(P, "sx")), Some(vec!["short".to_owned()]));
+        assert_eq!(keys(aff.allowed(Q, "sess-1x")), None);
+        assert_eq!(keys(aff.allowed(P, "other")), None);
     }
 
     #[test]
     fn lease_drop_and_release_lift_restriction() {
         let aff = Arc::new(Affinity::new());
-        let lease = aff.restrict("p", "s", vec!["k".to_owned()]);
-        assert!(aff.allowed("p", "s").is_some());
+        let lease = aff.restrict(P, "s", vec!["k".to_owned()]);
+        assert!(aff.allowed(P, "s").is_some());
         drop(lease);
-        assert!(aff.allowed("p", "s").is_none());
+        assert!(aff.allowed(P, "s").is_none());
 
-        let lease = aff.restrict("p", "s", vec!["k".to_owned()]);
-        assert!(aff.allowed("p", "s").is_some());
+        let lease = aff.restrict(P, "s", vec!["k".to_owned()]);
+        assert!(aff.allowed(P, "s").is_some());
         lease.release();
-        assert!(aff.allowed("p", "s").is_none());
+        assert!(aff.allowed(P, "s").is_none());
     }
 
     #[test]
     fn empty_prefix_matches_every_session() {
         let aff = Arc::new(Affinity::new());
-        let _lease = aff.restrict("p", "", vec!["k".to_owned()]);
+        let _lease = aff.restrict(P, "", vec!["k".to_owned()]);
         assert_eq!(
-            keys(aff.allowed("p", "anything")),
+            keys(aff.allowed(P, "anything")),
             Some(vec!["k".to_owned()])
         );
-        assert_eq!(keys(aff.allowed("p", "")), Some(vec!["k".to_owned()]));
+        assert_eq!(keys(aff.allowed(P, "")), Some(vec!["k".to_owned()]));
     }
 
     #[tokio::test]
     async fn set_pin_empty_session_is_noop() {
         let (store, dir) = temp_store("empty").await;
         let aff = Affinity::new();
-        aff.set_pin(&store, "p", "", 7, T).await;
-        assert_eq!(aff.pinned_info(&store, "p", "", T).await, None);
-        assert_eq!(stored_pin(&store, "p", "").await, None);
+        aff.set_pin(&store, P, "", 7, T).await;
+        assert_eq!(aff.pinned_info(&store, P, "", T).await, None);
+        assert_eq!(stored_pin(&store, P, "").await, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -340,26 +351,26 @@ mod tests {
     async fn set_pin_throttles_same_credential_rewrites() {
         let (store, dir) = temp_store("throttle").await;
         let aff = Affinity::new();
-        aff.set_pin(&store, "p", "s", 7, T).await;
-        aff.set_pin(&store, "p", "s", 7, T + 30_000).await;
-        assert_eq!(stored_pin(&store, "p", "s").await.unwrap().last_used_ms, T);
+        aff.set_pin(&store, P, "s", 7, T).await;
+        aff.set_pin(&store, P, "s", 7, T + 30_000).await;
+        assert_eq!(stored_pin(&store, P, "s").await.unwrap().last_used_ms, T);
         assert_eq!(
-            aff.pinned_info(&store, "p", "s", T).await,
+            aff.pinned_info(&store, P, "s", T).await,
             Some(Pin {
                 credential_id: 7,
                 last_used_ms: T + 30_000
             })
         );
 
-        aff.set_pin(&store, "p", "s", 7, T + 61_000).await;
+        aff.set_pin(&store, P, "s", 7, T + 61_000).await;
         assert_eq!(
-            stored_pin(&store, "p", "s").await.unwrap().last_used_ms,
+            stored_pin(&store, P, "s").await.unwrap().last_used_ms,
             T + 61_000
         );
 
-        aff.set_pin(&store, "p", "s", 8, T + 62_000).await;
+        aff.set_pin(&store, P, "s", 8, T + 62_000).await;
         assert_eq!(
-            stored_pin(&store, "p", "s").await,
+            stored_pin(&store, P, "s").await,
             Some(Pin {
                 credential_id: 8,
                 last_used_ms: T + 62_000
@@ -372,17 +383,17 @@ mod tests {
     async fn clear_memory_falls_back_to_store() {
         let (store, dir) = temp_store("memory").await;
         let aff = Affinity::new();
-        aff.set_pin(&store, "p", "s", 7, T).await;
-        aff.set_pin(&store, "p", "s", 7, T + 1_000).await;
+        aff.set_pin(&store, P, "s", 7, T).await;
+        aff.set_pin(&store, P, "s", 7, T + 1_000).await;
         aff.clear_memory();
         assert_eq!(
-            aff.pinned_info(&store, "p", "s", T + 2_000).await,
+            aff.pinned_info(&store, P, "s", T + 2_000).await,
             Some(Pin {
                 credential_id: 7,
                 last_used_ms: T
             })
         );
-        assert_eq!(aff.pinned(&store, "p", "s", T + 2_000).await, Some(7));
+        assert_eq!(aff.pinned(&store, P, "s", T + 2_000).await, Some(7));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -390,15 +401,15 @@ mod tests {
     async fn clear_pin_removes_both() {
         let (store, dir) = temp_store("clear").await;
         let aff = Affinity::new();
-        aff.set_pin(&store, "p", "s", 7, T).await;
-        aff.clear_pin(&store, "p", "s").await;
-        assert_eq!(aff.pinned_info(&store, "p", "s", T).await, None);
-        assert_eq!(stored_pin(&store, "p", "s").await, None);
+        aff.set_pin(&store, P, "s", 7, T).await;
+        aff.clear_pin(&store, P, "s").await;
+        assert_eq!(aff.pinned_info(&store, P, "s", T).await, None);
+        assert_eq!(stored_pin(&store, P, "s").await, None);
 
         // The written-throttle entry is gone too, so re-pinning persists immediately.
-        aff.set_pin(&store, "p", "s", 7, T + 1_000).await;
+        aff.set_pin(&store, P, "s", 7, T + 1_000).await;
         assert_eq!(
-            stored_pin(&store, "p", "s").await.unwrap().last_used_ms,
+            stored_pin(&store, P, "s").await.unwrap().last_used_ms,
             T + 1_000
         );
         let _ = std::fs::remove_dir_all(dir);

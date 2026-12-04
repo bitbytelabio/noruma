@@ -346,7 +346,7 @@ fn scenario_022_update_file_end_of_file_marker() {
 #[test]
 fn apply_patch_create_file() {
     let s = Sandbox::new("apply-patch-unit");
-    s.apply(create("add.txt", "ab\ncd")).expect("applies");
+    s.apply(&create("add.txt", "ab\ncd")).expect("applies");
     assert_eq!(s.read("add.txt"), "ab\ncd\n");
 }
 
@@ -358,7 +358,7 @@ fn apply_patch_create_with_allow_create_overwrite_replaces_an_existing_file() {
         allow_create_overwrite: true,
         ..s.options()
     };
-    s.apply_with(create("exists.txt", "replacement\n"), options)
+    s.apply_with(&create("exists.txt", "replacement\n"), &options)
         .expect("applies");
     assert_eq!(s.read("exists.txt"), "replacement\n");
 }
@@ -367,7 +367,7 @@ fn apply_patch_create_with_allow_create_overwrite_replaces_an_existing_file() {
 fn apply_patch_delete_file() {
     let s = Sandbox::new("apply-patch-unit");
     s.write("del.txt", "x");
-    s.apply(delete("del.txt")).expect("applies");
+    s.apply(&delete("del.txt")).expect("applies");
     assert!(!s.exists("del.txt"));
 }
 
@@ -385,7 +385,7 @@ fn apply_patch_update_with_move() {
     let s = Sandbox::new("apply-patch-unit");
     s.write("src.txt", "line\n");
     let result = s
-        .apply(update_rename("src.txt", "dst.txt", "@@\n-line\n+line2"))
+        .apply(&update_rename("src.txt", "dst.txt", "@@\n-line\n+line2"))
         .expect("applies");
     assert_eq!(result.change.new_path, Some(s.path("dst.txt")));
     assert!(!s.exists("src.txt"));
@@ -443,7 +443,7 @@ fn apply_patch_dry_run_does_not_modify_files() {
         ..s.options()
     };
     let result = s
-        .apply_with(update("dryrun.txt", "@@\n-original\n+modified"), options)
+        .apply_with(&update("dryrun.txt", "@@\n-original\n+modified"), &options)
         .expect("applies");
     assert_eq!(result.change.new_content.as_deref(), Some("modified\n"));
     assert_eq!(s.read("dryrun.txt"), "original\n");
@@ -463,7 +463,7 @@ fn apply_patch_update_without_diff_fails() {
     let s = Sandbox::new("apply-patch-unit");
     s.write("nodiff.txt", "content\n");
     let err = s
-        .apply(PatchInput {
+        .apply(&PatchInput {
             diff: None,
             ..update("nodiff.txt", "")
         })
@@ -474,7 +474,7 @@ fn apply_patch_update_without_diff_fails() {
 #[test]
 fn apply_patch_creates_parent_directories_for_create() {
     let s = Sandbox::new("apply-patch-unit");
-    s.apply(create("nested/deep/file.txt", "content"))
+    s.apply(&create("nested/deep/file.txt", "content"))
         .expect("applies");
     assert_eq!(s.read("nested/deep/file.txt"), "content\n");
 }
@@ -483,7 +483,7 @@ fn apply_patch_creates_parent_directories_for_create() {
 fn apply_patch_creates_parent_directories_for_move() {
     let s = Sandbox::new("apply-patch-unit");
     s.write("src.txt", "line\n");
-    s.apply(update_rename(
+    s.apply(&update_rename(
         "src.txt",
         "nested/deep/dst.txt",
         "@@\n-line\n+newline",
@@ -701,7 +701,7 @@ fn codex_apply_patch_create_refuses_to_overwrite_an_existing_file() {
     let s = Sandbox::new("codex-patch");
     s.write("exists.txt", "original\n");
     let err = s
-        .apply(create("exists.txt", "replacement\n"))
+        .apply(&create("exists.txt", "replacement\n"))
         .expect_err("exists");
     assert!(matches!(err, PatchError::Apply(_)), "{err:?}");
     assert_eq!(s.read("exists.txt"), "original\n");
@@ -713,7 +713,7 @@ fn codex_apply_patch_rename_refuses_to_overwrite_an_existing_destination() {
     s.write("src.txt", "source\n");
     s.write("dst.txt", "destination\n");
     let err = s
-        .apply(update_rename("src.txt", "dst.txt", "@@\n-source\n+source2"))
+        .apply(&update_rename("src.txt", "dst.txt", "@@\n-source\n+source2"))
         .expect_err("destination exists");
     assert!(matches!(err, PatchError::Apply(_)), "{err:?}");
     assert_eq!(s.read("src.txt"), "source\n");
@@ -754,7 +754,7 @@ fn create_overwrite_option_is_a_full_file_overwrite() {
         allow_create_overwrite: true,
         ..s.options()
     };
-    s.apply_with(create("exists.txt", "replacement\n"), options)
+    s.apply_with(&create("exists.txt", "replacement\n"), &options)
         .expect("applies");
     assert_eq!(s.read("exists.txt"), "replacement\n");
 }

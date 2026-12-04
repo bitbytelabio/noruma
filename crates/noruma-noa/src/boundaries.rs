@@ -1,36 +1,69 @@
-//! Ports `boundaries.go`, `tier.go`, `toolpairs.go` and `turnintegrity.go`: resolving a
-//! requested range onto the view, choosing its tier, and keeping tool exchanges, reasoning runs
-//! and turns whole.
+//! Boundary resolution onto the visible view, tier selection, tool/reasoning pair widening,
+//! and turn-integrity withdrawal.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use super::error::{NoaError, Result};
 use super::prune::{is_assistant_act, is_rendered_summary_message};
 use super::refs::{find_block, index_to_ref, parse_block_id, ref_to_index, summary_message_id};
 use super::types::{
-    COMPRESS_TOOL_NAME, CT_REASONING, CT_TOOL_CALL, CT_TOOL_RESULT, CompressionState, Config,
-    CoreMessage, TOOL_PAIR_MAX_SCAN, Tier, nil_if_empty,
+    COMPRESS_TOOL_NAME, CompressionState, Config, CoreMessage, NoaContentType, TOOL_PAIR_MAX_SCAN,
+    Tier, de_null_default,
 };
 
-/// Mirrors `BoundaryKind`.
-pub type BoundaryKind = String;
-/// Mirrors `BoundaryMessage`.
-pub const BOUNDARY_MESSAGE: &str = "message";
-/// Mirrors `BoundaryBlock`.
-pub const BOUNDARY_BLOCK: &str = "block";
+/// Kind of a parsed compression boundary endpoint or resolved range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BoundaryKind {
+    #[default]
+    Message,
+    Block,
+}
 
-/// Mirrors the unexported `boundaryRef`: a parsed endpoint.
-#[derive(Clone, Debug, Default, PartialEq)]
+impl BoundaryKind {
+    /// Wire string representation (`"message"` or `"block"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::Block => "block",
+        }
+    }
+}
+
+impl fmt::Display for BoundaryKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for BoundaryKind {
+    type Err = NoaError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "message" => Ok(Self::Message),
+            "block" => Ok(Self::Block),
+            other => Err(NoaError::parse(format!(
+                "unknown boundary kind {other:?}: expected \"message\" or \"block\""
+            ))),
+        }
+    }
+}
+
+/// Parsed compression boundary endpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BoundaryRef {
     pub kind: BoundaryKind,
     pub raw: String,
-    pub num: i64,
+    pub num: u64,
 }
 
 impl fmt::Display for BoundaryRef {
-    /// Go's `%+v` of the struct.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -40,93 +73,98 @@ impl fmt::Display for BoundaryRef {
     }
 }
 
-/// Mirrors `ParseBoundary`.
+/// Parses a message ref (`mNNNNN`) or block ID (`bN`, `N`, `bN(TN)`) into a [`BoundaryRef`].
+#[must_use]
 pub fn parse_boundary(s: &str) -> Option<BoundaryRef> {
     if let Some(n) = ref_to_index(s) {
         return Some(BoundaryRef {
-            kind: BOUNDARY_MESSAGE.into(),
+            kind: BoundaryKind::Message,
             raw: index_to_ref(n),
-            num: n,
+            num: n as u64,
         });
     }
     let id = parse_block_id(s)?;
-    // fmt.Sscanf(id, "b%d", &n): id is "b" + a positive decimal int.
     let num = id[1..].parse().unwrap_or(0);
     Some(BoundaryRef {
-        kind: BOUNDARY_BLOCK.into(),
+        kind: BoundaryKind::Block,
         raw: id,
         num,
     })
 }
 
-/// Mirrors `BoundaryNotFoundKind`.
-pub type BoundaryNotFoundKind = String;
-/// Mirrors `NotFoundUnknown`.
-pub const NOT_FOUND_UNKNOWN: &str = "unknown";
-/// Mirrors `NotFoundConsumed`.
-pub const NOT_FOUND_CONSUMED: &str = "consumed";
-/// Mirrors `NotFoundInvalid`.
-pub const NOT_FOUND_INVALID: &str = "invalid";
-
-/// Mirrors `BoundaryNotFoundError`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct BoundaryNotFoundError {
-    #[serde(rename = "Ref")]
-    pub r#ref: String,
-    #[serde(rename = "Kind")]
-    pub kind: BoundaryNotFoundKind,
-    #[serde(rename = "Msg")]
-    pub msg: String,
+/// Structured reason a boundary reference could not be resolved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BoundaryNotFoundKind {
+    #[default]
+    Unknown,
+    Consumed,
+    Invalid,
 }
 
-impl fmt::Display for BoundaryNotFoundError {
+impl BoundaryNotFoundKind {
+    /// Wire string representation (`"unknown"`, `"consumed"`, or `"invalid"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Consumed => "consumed",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
+impl fmt::Display for BoundaryNotFoundKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.msg)
+        f.write_str(self.as_str())
     }
 }
 
-impl std::error::Error for BoundaryNotFoundError {}
+impl FromStr for BoundaryNotFoundKind {
+    type Err = NoaError;
 
-fn not_found(r: &str, kind: &str, msg: String) -> BoundaryNotFoundError {
-    BoundaryNotFoundError {
-        r#ref: r.to_owned(),
-        kind: kind.to_owned(),
-        msg,
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "unknown" => Ok(Self::Unknown),
+            "consumed" => Ok(Self::Consumed),
+            "invalid" => Ok(Self::Invalid),
+            other => Err(NoaError::parse(format!(
+                "unknown boundary-not-found kind {other:?}: expected \"unknown\", \"consumed\", or \"invalid\""
+            ))),
+        }
     }
 }
 
-fn invalid(r: &str) -> BoundaryNotFoundError {
-    not_found(
+fn invalid_boundary(r: &str) -> NoaError {
+    NoaError::boundary_not_found(
         r,
-        NOT_FOUND_INVALID,
+        BoundaryNotFoundKind::Invalid,
         format!("{r:?} is neither a message ref (mNNNNN) nor a block id (bN)"),
     )
 }
 
-/// Mirrors `ResolvedRange`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// A resolved index span over the current message view.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResolvedRange {
-    #[serde(rename = "StartIndex")]
-    pub start_index: i64,
-    #[serde(rename = "EndIndex")]
-    pub end_index: i64,
-    #[serde(rename = "Kind")]
+    #[serde(alias = "StartIndex", deserialize_with = "de_null_default")]
+    pub start_index: usize,
+    #[serde(alias = "EndIndex", deserialize_with = "de_null_default")]
+    pub end_index: usize,
+    #[serde(alias = "Kind", deserialize_with = "de_null_default")]
     pub kind: BoundaryKind,
-    #[serde(rename = "MessageIDs")]
-    pub message_ids: Option<Vec<String>>,
-    #[serde(rename = "NestedBlockIDs")]
-    pub nested_block_ids: Option<Vec<String>>,
-    #[serde(rename = "Warnings")]
-    pub warnings: Option<Vec<String>>,
+    #[serde(alias = "MessageIDs", deserialize_with = "de_null_default")]
+    pub message_ids: Vec<String>,
+    #[serde(alias = "NestedBlockIDs", deserialize_with = "de_null_default")]
+    pub nested_block_ids: Vec<String>,
+    #[serde(alias = "Warnings", deserialize_with = "de_null_default")]
+    pub warnings: Vec<String>,
 }
 
-/// Mirrors `resolveContext`.
 pub(crate) struct ResolveContext<'a> {
     state: &'a CompressionState,
-    index_of: HashMap<&'a str, i64>,
-    block_anchor: HashMap<&'a str, i64>,
+    index_of: HashMap<&'a str, usize>,
+    block_anchor: HashMap<&'a str, usize>,
 }
 
 impl<'a> ResolveContext<'a> {
@@ -134,17 +172,17 @@ impl<'a> ResolveContext<'a> {
         let mut index_of = HashMap::with_capacity(messages.len());
         for (i, m) in messages.iter().enumerate() {
             if !m.id.is_empty() {
-                index_of.entry(m.id.as_str()).or_insert(i as i64);
+                index_of.entry(m.id.as_str()).or_insert(i);
             }
         }
         let mut block_anchor = HashMap::new();
-        for b in state.blocks().iter().filter(|b| b.active) {
+        for b in state.blocks.iter().filter(|b| b.active) {
             if let Some(&i) = index_of.get(summary_message_id(&b.block_id).as_str()) {
                 block_anchor.insert(b.block_id.as_str(), i);
                 continue;
             }
             let earliest = b
-                .effective()
+                .effective_message_ids
                 .iter()
                 .filter_map(|id| index_of.get(id.as_str()))
                 .min();
@@ -152,24 +190,23 @@ impl<'a> ResolveContext<'a> {
                 block_anchor.insert(b.block_id.as_str(), e);
             }
         }
-        ResolveContext {
+        Self {
             state,
             index_of,
             block_anchor,
         }
     }
 
-    /// Mirrors `resolveContext.activeOwnerAnchor`.
-    fn active_owner_anchor(&self, raw_id: &str) -> Option<(i64, &'a str)> {
-        for owner in self.state.blocks() {
-            if !owner.active || owner.direct_blocks().is_empty() {
+    fn active_owner_anchor(&self, raw_id: &str) -> Option<(usize, &'a str)> {
+        for owner in &self.state.blocks {
+            if !owner.active || owner.direct_block_ids.is_empty() {
                 continue;
             }
-            for child_id in owner.direct_blocks() {
+            for child_id in &owner.direct_block_ids {
                 let Some(child) = find_block(self.state, child_id) else {
                     continue;
                 };
-                for id in child.effective() {
+                for id in &child.effective_message_ids {
                     if id != raw_id {
                         continue;
                     }
@@ -182,222 +219,215 @@ impl<'a> ResolveContext<'a> {
         None
     }
 
-    /// Mirrors `resolveContext.resolveAnchorIndex`.
-    fn resolve_anchor_index(
-        &self,
-        r: &BoundaryRef,
-    ) -> Result<(i64, String), BoundaryNotFoundError> {
+    fn resolve_anchor_index(&self, r: &BoundaryRef) -> Result<(usize, Option<String>)> {
         let snapped =
             |raw: &str, owner: &str| format!("Snapped {raw} to block {owner}, which absorbed it.");
-        match r.kind.as_str() {
-            BOUNDARY_MESSAGE => {
+        match r.kind {
+            BoundaryKind::Message => {
                 let refs = &self.state.message_refs.by_ref;
-                let raw_id = refs.get(&r.raw).or_else(|| refs.get(&index_to_ref(r.num)));
+                let raw_id = refs.get(&r.raw).or_else(|| {
+                    usize::try_from(r.num)
+                        .ok()
+                        .and_then(|n| refs.get(&index_to_ref(n)))
+                });
                 let Some(raw_id) = raw_id else {
-                    return Err(not_found(
+                    return Err(NoaError::boundary_not_found(
                         &r.raw,
-                        NOT_FOUND_UNKNOWN,
+                        BoundaryNotFoundKind::Unknown,
                         format!("{} does not exist in this session", r.raw),
                     ));
                 };
                 if let Some(&i) = self.index_of.get(raw_id.as_str()) {
-                    return Ok((i, String::new()));
+                    return Ok((i, None));
                 }
                 if let Some((at, owner)) = self.active_owner_anchor(raw_id) {
-                    return Ok((at, snapped(&r.raw, owner)));
+                    return Ok((at, Some(snapped(&r.raw, owner))));
                 }
-                Err(not_found(
+                Err(NoaError::boundary_not_found(
                     &r.raw,
-                    NOT_FOUND_CONSUMED,
+                    BoundaryNotFoundKind::Consumed,
                     format!("{} is already covered by an active block", r.raw),
                 ))
             }
-            BOUNDARY_BLOCK => {
+            BoundaryKind::Block => {
                 let Some(b) = find_block(self.state, &r.raw) else {
-                    return Err(not_found(
+                    return Err(NoaError::boundary_not_found(
                         &r.raw,
-                        NOT_FOUND_UNKNOWN,
+                        BoundaryNotFoundKind::Unknown,
                         format!("block {} does not exist in this session", r.raw),
                     ));
                 };
                 if b.active {
                     if let Some(&at) = self.block_anchor.get(r.raw.as_str()) {
-                        return Ok((at, String::new()));
+                        return Ok((at, None));
                     }
-                    return Err(not_found(
+                    return Err(NoaError::boundary_not_found(
                         &r.raw,
-                        NOT_FOUND_CONSUMED,
+                        BoundaryNotFoundKind::Consumed,
                         format!(
                             "block {} is active but has no visible content to compress",
                             r.raw
                         ),
                     ));
                 }
-                for id in b.effective() {
+                for id in &b.effective_message_ids {
                     if let Some((at, owner)) = self.active_owner_anchor(id) {
-                        return Ok((at, snapped(&r.raw, owner)));
+                        return Ok((at, Some(snapped(&r.raw, owner))));
                     }
                 }
-                Err(not_found(
+                Err(NoaError::boundary_not_found(
                     &r.raw,
-                    NOT_FOUND_CONSUMED,
+                    BoundaryNotFoundKind::Consumed,
                     format!(
                         "block {} was already consumed by a higher-tier block",
                         r.raw
                     ),
                 ))
             }
-            _ => Err(invalid(&r.raw)),
         }
     }
 }
 
-/// Mirrors `ResolveBoundaries`.
+/// Resolves `start_ref` and `end_ref` onto the current `messages` view.
 pub fn resolve_boundaries(
     start_ref: &str,
     end_ref: &str,
     messages: &[CoreMessage],
     state: &CompressionState,
-) -> Result<ResolvedRange, BoundaryNotFoundError> {
-    let start = parse_boundary(start_ref).ok_or_else(|| invalid(start_ref))?;
-    let end = parse_boundary(end_ref).ok_or_else(|| invalid(end_ref))?;
+) -> Result<ResolvedRange> {
+    let start = parse_boundary(start_ref).ok_or_else(|| invalid_boundary(start_ref))?;
+    let end = parse_boundary(end_ref).ok_or_else(|| invalid_boundary(end_ref))?;
     let rc = ResolveContext::new(messages, state);
     let mut warnings = Vec::new();
     let (mut si, w1) = rc.resolve_anchor_index(&start)?;
-    if !w1.is_empty() {
-        warnings.push(w1);
+    if let Some(w) = w1 {
+        warnings.push(w);
     }
     let (mut ei, w2) = rc.resolve_anchor_index(&end)?;
-    if !w2.is_empty() {
-        warnings.push(w2);
+    if let Some(w) = w2 {
+        warnings.push(w);
     }
     if si > ei {
         std::mem::swap(&mut si, &mut ei);
     }
-    let kind = if start.kind == BOUNDARY_BLOCK || end.kind == BOUNDARY_BLOCK {
-        BOUNDARY_BLOCK
+    let kind = if start.kind == BoundaryKind::Block || end.kind == BoundaryKind::Block {
+        BoundaryKind::Block
     } else {
-        BOUNDARY_MESSAGE
+        BoundaryKind::Message
     };
     Ok(ResolvedRange {
         start_index: si,
         end_index: ei,
-        kind: kind.to_owned(),
+        kind,
         message_ids: range_message_ids(messages, si, ei),
         nested_block_ids: nested_active_blocks(&rc, si, ei),
-        warnings: nil_if_empty(warnings),
+        warnings,
     })
 }
 
-/// The ids in `[si, ei]` without rendered summaries (nil when none).
-pub(crate) fn range_message_ids(messages: &[CoreMessage], si: i64, ei: i64) -> Option<Vec<String>> {
-    let mut ids = Vec::new();
-    let mut i = si;
-    while i <= ei && i < messages.len() as i64 {
-        let m = &messages[i as usize];
-        if !m.id.is_empty() && !is_rendered_summary_message(m) {
-            ids.push(m.id.clone());
-        }
-        i += 1;
+/// Non-summary message IDs in `[si, ei]`.
+pub(crate) fn range_message_ids(messages: &[CoreMessage], si: usize, ei: usize) -> Vec<String> {
+    let end = ei.min(messages.len().saturating_sub(1));
+    if si > end || messages.is_empty() {
+        return Vec::new();
     }
-    nil_if_empty(ids)
+    messages[si..=end]
+        .iter()
+        .filter(|m| !m.id.is_empty() && !is_rendered_summary_message(m))
+        .map(|m| m.id.clone())
+        .collect()
 }
 
-/// Mirrors `nestedActiveBlocks`.
-pub(crate) fn nested_active_blocks(
-    rc: &ResolveContext<'_>,
-    si: i64,
-    ei: i64,
-) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    for b in rc.state.blocks().iter().filter(|b| b.active) {
-        if let Some(&at) = rc.block_anchor.get(b.block_id.as_str())
-            && at >= si
-            && at <= ei
-        {
-            out.push(b.block_id.clone());
-        }
-    }
-    nil_if_empty(out)
+/// Active block IDs anchored within `[si, ei]`.
+pub(crate) fn nested_active_blocks(rc: &ResolveContext<'_>, si: usize, ei: usize) -> Vec<String> {
+    rc.state
+        .blocks
+        .iter()
+        .filter(|b| {
+            b.active
+                && rc
+                    .block_anchor
+                    .get(b.block_id.as_str())
+                    .is_some_and(|&at| at >= si && at <= ei)
+        })
+        .map(|b| b.block_id.clone())
+        .collect()
 }
 
-/// Mirrors `TierDecision`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Output of [`decide_tier`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TierDecision {
-    #[serde(rename = "TargetTier")]
+    #[serde(alias = "TargetTier", deserialize_with = "de_null_default")]
     pub target_tier: Tier,
-    #[serde(rename = "OutputTier")]
+    #[serde(alias = "OutputTier", deserialize_with = "de_null_default")]
     pub output_tier: Tier,
-    #[serde(rename = "ConsumedBlockIDs")]
-    pub consumed_block_ids: Option<Vec<String>>,
-    #[serde(rename = "SurvivingBlockIDs")]
-    pub surviving_block_ids: Option<Vec<String>>,
+    #[serde(alias = "ConsumedBlockIDs", deserialize_with = "de_null_default")]
+    pub consumed_block_ids: Vec<String>,
+    #[serde(alias = "SurvivingBlockIDs", deserialize_with = "de_null_default")]
+    pub surviving_block_ids: Vec<String>,
 }
 
 fn max_tier_of(cfg: &Config) -> Tier {
-    if cfg.tiers.max_tier < 2 {
-        3
+    if cfg.tiers.max_tier < Tier::T2 {
+        Tier::T3
     } else {
         cfg.tiers.max_tier
     }
 }
 
-/// Mirrors `DecideTier`: one tier at a time.
+/// Chooses the target and output tier for `r`: one tier at a time, absorbing the lowest present.
+#[must_use]
 pub fn decide_tier(r: &ResolvedRange, state: &CompressionState, cfg: &Config) -> TierDecision {
     let max_tier = max_tier_of(cfg);
     let mut d = TierDecision {
-        target_tier: 1,
-        output_tier: 1,
+        target_tier: Tier::T1,
+        output_tier: Tier::T1,
         ..TierDecision::default()
     };
-    if r.kind != BOUNDARY_BLOCK {
+    if r.kind != BoundaryKind::Block {
         return d;
     }
-    let nested = super::types::sl(&r.nested_block_ids);
     let active = || {
-        nested.iter().filter_map(|id| {
+        r.nested_block_ids.iter().filter_map(|id| {
             find_block(state, id)
                 .filter(|b| b.active)
                 .map(|b| (id, b.tier))
         })
     };
-    let lowest = active().fold(0, |lo, (_, t)| if lo == 0 || t < lo { t } else { lo });
-    if lowest > 0 {
+    if let Some(lowest) = active().map(|(_, t)| t).min() {
         d.target_tier = lowest;
     }
-    d.output_tier = max_tier.min(d.target_tier.wrapping_add(1));
-    let (mut consumed, mut surviving) = (Vec::new(), Vec::new());
+    d.output_tier = max_tier.min(d.target_tier.next());
     for (id, t) in active() {
         if t == d.target_tier {
-            consumed.push(id.clone());
+            d.consumed_block_ids.push(id.clone());
         } else {
-            surviving.push(id.clone());
+            d.surviving_block_ids.push(id.clone());
         }
     }
-    d.consumed_block_ids = nil_if_empty(consumed);
-    d.surviving_block_ids = nil_if_empty(surviving);
     d
 }
 
-/// Mirrors `IsTerminalRewrite`.
-pub fn is_terminal_rewrite(d: &TierDecision, direct_count: i64, cfg: &Config) -> bool {
+/// Returns `true` when `d` would rewrite terminal-tier blocks without any new direct messages.
+#[must_use]
+pub fn is_terminal_rewrite(d: &TierDecision, direct_count: usize, cfg: &Config) -> bool {
     d.target_tier == max_tier_of(cfg) && direct_count == 0
 }
 
-/// Mirrors `AdjustBoundariesForToolPairs`.
+/// Widens `[start, end]` up to `max_scan` messages on each side to keep tool call/result pairs whole.
+#[must_use]
 pub fn adjust_boundaries_for_tool_pairs(
-    mut start: i64,
-    mut end: i64,
+    mut start: usize,
+    mut end: usize,
     msgs: &[CoreMessage],
-    max_scan: i64,
-) -> (i64, i64) {
-    let n = msgs.len() as i64;
-    if start < 0 || end >= n || start > end {
+    max_scan: usize,
+) -> (usize, usize) {
+    if end >= msgs.len() || start > end {
         return (start, end);
     }
     let mut in_range = HashSet::new();
-    for m in &msgs[start as usize..=end as usize] {
+    for m in &msgs[start..=end] {
         if !m.tool_call_id.is_empty() && m.tool_name != COMPRESS_TOOL_NAME {
             in_range.insert(m.tool_call_id.as_str());
         }
@@ -407,66 +437,68 @@ pub fn adjust_boundaries_for_tool_pairs(
     }
     let belongs =
         |m: &CoreMessage| !m.tool_call_id.is_empty() && in_range.contains(m.tool_call_id.as_str());
-    let forward_limit = end.wrapping_add(max_scan).min(n - 1);
-    let backward_limit = start.wrapping_sub(max_scan).max(0);
-    let mut i = end + 1;
-    while i <= forward_limit {
-        if !belongs(&msgs[i as usize]) {
+    let forward_limit = end.saturating_add(max_scan).min(msgs.len() - 1);
+    let backward_limit = start.saturating_sub(max_scan);
+    for (i, m) in msgs
+        .iter()
+        .enumerate()
+        .take(forward_limit + 1)
+        .skip(end + 1)
+    {
+        if !belongs(m) {
             break;
         }
         end = i;
-        i += 1;
     }
-    let mut i = start - 1;
-    while i >= backward_limit {
-        if !belongs(&msgs[i as usize]) {
+    for i in (backward_limit..start).rev() {
+        if !belongs(&msgs[i]) {
             break;
         }
         start = i;
-        i -= 1;
     }
     (start, end)
 }
 
-/// Mirrors `AdjustBoundariesForReasoningPairs`.
+/// Widens `[start, end]` so reasoning runs and their following assistant act stay together.
+#[must_use]
 pub fn adjust_boundaries_for_reasoning_pairs(
-    mut start: i64,
-    mut end: i64,
+    mut start: usize,
+    mut end: usize,
     msgs: &[CoreMessage],
-) -> (i64, i64) {
-    let n = msgs.len() as i64;
-    if start < 0 || end >= n || start > end {
+) -> (usize, usize) {
+    if end >= msgs.len() || start > end {
         return (start, end);
     }
-    let at = |i: i64| &msgs[i as usize];
-    if at(end).content_type == CT_REASONING {
+    if msgs[end].content_type == NoaContentType::Reasoning {
         let mut i = end + 1;
-        while i < n && at(i).content_type == CT_REASONING {
+        while i < msgs.len() && msgs[i].content_type == NoaContentType::Reasoning {
             i += 1;
         }
-        if i < n && is_assistant_act(at(i)) {
-            while i < n && is_assistant_act(at(i)) {
+        if i < msgs.len() && is_assistant_act(&msgs[i]) {
+            while i < msgs.len() && is_assistant_act(&msgs[i]) {
                 end = i;
                 i += 1;
             }
         }
     }
-    if is_assistant_act(at(start)) {
-        let mut i = start - 1;
-        while i >= 0 && at(i).content_type == CT_REASONING {
+    if is_assistant_act(&msgs[start]) {
+        for i in (0..start).rev() {
+            if msgs[i].content_type != NoaContentType::Reasoning {
+                break;
+            }
             start = i;
-            i -= 1;
         }
     }
     (start, end)
 }
 
-/// Mirrors `ApplyPairBoundaryAdjustments`: both widenings, to a fixed point, at most twice.
+/// Applies reasoning-pair and tool-pair widening until fixed point (at most twice).
+#[must_use]
 pub fn apply_pair_boundary_adjustments(
-    mut start: i64,
-    mut end: i64,
+    mut start: usize,
+    mut end: usize,
     msgs: &[CoreMessage],
-) -> (i64, i64) {
+) -> (usize, usize) {
     for _ in 0..2 {
         let (s, e) = adjust_boundaries_for_reasoning_pairs(start, end, msgs);
         let (s, e) = adjust_boundaries_for_tool_pairs(s, e, msgs, TOOL_PAIR_MAX_SCAN);
@@ -478,89 +510,94 @@ pub fn apply_pair_boundary_adjustments(
     (start, end)
 }
 
-/// Mirrors `TurnGroup`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+/// Index groups for one assistant turn (reasoning, acts, matching tool results).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TurnGroup {
-    #[serde(rename = "ReasoningIdx")]
-    pub reasoning_idx: Option<Vec<i64>>,
-    #[serde(rename = "ActIdx")]
-    pub act_idx: Option<Vec<i64>>,
-    #[serde(rename = "ResultIdx")]
-    pub result_idx: Option<Vec<i64>>,
+    #[serde(alias = "ReasoningIdx", deserialize_with = "de_null_default")]
+    pub reasoning_idx: Vec<usize>,
+    #[serde(alias = "ActIdx", deserialize_with = "de_null_default")]
+    pub act_idx: Vec<usize>,
+    #[serde(alias = "ResultIdx", deserialize_with = "de_null_default")]
+    pub result_idx: Vec<usize>,
 }
 
 impl TurnGroup {
     fn all(&self) -> impl Iterator<Item = usize> + '_ {
-        [&self.reasoning_idx, &self.act_idx, &self.result_idx]
-            .into_iter()
-            .flat_map(|v| super::types::sl(v).iter().map(|&i| i as usize))
+        self.reasoning_idx
+            .iter()
+            .chain(&self.act_idx)
+            .chain(&self.result_idx)
+            .copied()
     }
 }
 
-/// Mirrors `ComputeTurnGroups`.
-pub fn compute_turn_groups(msgs: &[CoreMessage]) -> Option<Vec<TurnGroup>> {
+/// Groups contiguous reasoning, assistant act, and matching tool-result message indices into turns.
+#[must_use]
+pub fn compute_turn_groups(msgs: &[CoreMessage]) -> Vec<TurnGroup> {
     let mut groups = Vec::new();
     let mut i = 0;
     while i < msgs.len() {
-        if msgs[i].content_type != CT_REASONING && !is_assistant_act(&msgs[i]) {
+        if msgs[i].content_type != NoaContentType::Reasoning && !is_assistant_act(&msgs[i]) {
             i += 1;
             continue;
         }
         let (mut reasoning, mut acts, mut results) = (Vec::new(), Vec::new(), Vec::new());
-        while i < msgs.len() && msgs[i].content_type == CT_REASONING {
-            reasoning.push(i as i64);
+        while i < msgs.len() && msgs[i].content_type == NoaContentType::Reasoning {
+            reasoning.push(i);
             i += 1;
         }
         let mut call_ids = HashSet::new();
         while i < msgs.len() && is_assistant_act(&msgs[i]) {
-            acts.push(i as i64);
+            acts.push(i);
             if !msgs[i].tool_call_id.is_empty() {
                 call_ids.insert(msgs[i].tool_call_id.as_str());
             }
             i += 1;
         }
         while i < msgs.len()
-            && msgs[i].content_type == CT_TOOL_RESULT
+            && msgs[i].content_type == NoaContentType::ToolResult
             && call_ids.contains(msgs[i].tool_call_id.as_str())
         {
-            results.push(i as i64);
+            results.push(i);
             i += 1;
         }
         if !reasoning.is_empty() || !acts.is_empty() {
             groups.push(TurnGroup {
-                reasoning_idx: nil_if_empty(reasoning),
-                act_idx: nil_if_empty(acts),
-                result_idx: nil_if_empty(results),
+                reasoning_idx: reasoning,
+                act_idx: acts,
+                result_idx: results,
             });
         }
     }
-    nil_if_empty(groups)
+    groups
 }
 
-/// Mirrors `WithdrawSplitTurns` on a Go `map[string]bool` (nil = `None`): the surviving set and
-/// the ids withdrawn. An empty set is returned as given.
+/// Removes messages belonging to any turn that would be split across a visible tool call and
+/// folded reasoning; returns `(surviving, withdrawn)`.
+#[must_use]
 pub fn withdraw_split_turns(
     msgs: &[CoreMessage],
-    folded: Option<&BTreeMap<String, bool>>,
-) -> (Option<BTreeMap<String, bool>>, Option<Vec<String>>) {
-    let Some(folded) = folded.filter(|f| !f.is_empty()) else {
-        return (folded.cloned(), None);
-    };
+    folded: &BTreeSet<String>,
+) -> (BTreeSet<String>, Vec<String>) {
+    if folded.is_empty() {
+        return (BTreeSet::new(), Vec::new());
+    }
     let mut out = folded.clone();
     let withdrawn = withdraw_in(msgs, &mut out);
-    (Some(out), withdrawn)
+    (out, withdrawn)
 }
 
-/// A Go `map[string]bool` used as a set: membership is a true value.
 pub(crate) trait IdSet {
     fn has(&self, id: &str) -> bool;
     fn remove_id(&mut self, id: &str);
 }
 
-impl IdSet for BTreeMap<String, bool> {
+impl IdSet for BTreeSet<String> {
     fn has(&self, id: &str) -> bool {
-        self.get(id).copied().unwrap_or(false)
+        self.contains(id)
     }
+
     fn remove_id(&mut self, id: &str) {
         self.remove(id);
     }
@@ -570,25 +607,35 @@ impl IdSet for HashSet<String> {
     fn has(&self, id: &str) -> bool {
         self.contains(id)
     }
+
     fn remove_id(&mut self, id: &str) {
         self.remove(id);
     }
 }
 
-/// The core of `WithdrawSplitTurns`: removes split turns from `set`, returning their ids.
-pub(crate) fn withdraw_in(msgs: &[CoreMessage], set: &mut impl IdSet) -> Option<Vec<String>> {
+impl IdSet for HashSet<&str> {
+    fn has(&self, id: &str) -> bool {
+        self.contains(id)
+    }
+
+    fn remove_id(&mut self, id: &str) {
+        self.remove(id);
+    }
+}
+
+/// Removes split turns from `set` in place, returning the withdrawn message IDs.
+pub(crate) fn withdraw_in(msgs: &[CoreMessage], set: &mut impl IdSet) -> Vec<String> {
     let mut withdrawn = Vec::new();
-    for g in super::types::sl(&compute_turn_groups(msgs)) {
-        let reasoning = super::types::sl(&g.reasoning_idx);
-        if reasoning.is_empty() {
+    for g in compute_turn_groups(msgs) {
+        if g.reasoning_idx.is_empty() {
             continue;
         }
-        if !reasoning.iter().any(|&i| set.has(&msgs[i as usize].id)) {
+        if !g.reasoning_idx.iter().any(|&i| set.has(&msgs[i].id)) {
             continue;
         }
-        let call_visible = super::types::sl(&g.act_idx).iter().any(|&i| {
-            let m = &msgs[i as usize];
-            m.content_type == CT_TOOL_CALL && !set.has(&m.id)
+        let call_visible = g.act_idx.iter().any(|&i| {
+            let m = &msgs[i];
+            m.content_type == NoaContentType::ToolCall && !set.has(&m.id)
         });
         if !call_visible {
             continue;
@@ -601,18 +648,20 @@ pub(crate) fn withdraw_in(msgs: &[CoreMessage], set: &mut impl IdSet) -> Option<
             }
         }
     }
-    nil_if_empty(withdrawn)
+    withdrawn
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches::assert_matches;
+
     use super::*;
     use crate::prune::render_summary_message;
     use crate::test_support::{asst, block, call, reasoning, refs_for, result, user};
-    use crate::types::{CompressionBlock, default_config};
+    use crate::types::CompressionBlock;
 
-    fn ids(v: &[&str]) -> Option<Vec<String>> {
-        Some(v.iter().map(|s| (*s).to_owned()).collect())
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
     }
 
     fn abcd() -> Vec<CoreMessage> {
@@ -625,14 +674,11 @@ mod tests {
     #[test]
     fn parse_boundary_forms() {
         let r = parse_boundary("m5").unwrap();
-        assert_eq!(
-            (r.kind.as_str(), r.raw.as_str(), r.num),
-            ("message", "m00005", 5)
-        );
+        assert_eq!((r.kind, r.raw.as_str(), r.num), (BoundaryKind::Message, "m00005", 5));
         let r = parse_boundary("b05").unwrap();
-        assert_eq!((r.kind.as_str(), r.raw.as_str(), r.num), ("block", "b5", 5));
+        assert_eq!((r.kind, r.raw.as_str(), r.num), (BoundaryKind::Block, "b5", 5));
         let r = parse_boundary("5").unwrap();
-        assert_eq!((r.kind.as_str(), r.raw.as_str()), ("block", "b5"));
+        assert_eq!((r.kind, r.raw.as_str()), (BoundaryKind::Block, "b5"));
         assert_eq!(parse_boundary("m0"), None);
         assert_eq!(parse_boundary(""), None);
         assert_eq!(r.to_string(), "{kind:block raw:b5 num:5}");
@@ -645,9 +691,9 @@ mod tests {
         let r = resolve_boundaries("m00003", "m00002", &msgs, &st).unwrap();
         assert_eq!((r.start_index, r.end_index), (1, 2));
         assert_eq!(r.message_ids, ids(&["b", "c"]));
-        assert_eq!(r.kind, BOUNDARY_MESSAGE);
-        assert_eq!(r.warnings, None);
-        assert_eq!(r.nested_block_ids, None);
+        assert_eq!(r.kind, BoundaryKind::Message);
+        assert!(r.warnings.is_empty());
+        assert!(r.nested_block_ids.is_empty());
     }
 
     #[test]
@@ -656,40 +702,50 @@ mod tests {
         let mut st = refs_for(&msgs);
 
         let e = resolve_boundaries("zzz", "m00001", &msgs, &st).unwrap_err();
-        assert_eq!(e.kind, NOT_FOUND_INVALID);
+        assert_matches!(
+            e,
+            NoaError::BoundaryNotFound {
+                ref boundary_ref,
+                kind: BoundaryNotFoundKind::Invalid,
+                ref message,
+            } if boundary_ref == "zzz"
+                && message == "\"zzz\" is neither a message ref (mNNNNN) nor a block id (bN)"
+        );
         assert_eq!(
-            e.msg,
+            e.to_string(),
             "\"zzz\" is neither a message ref (mNNNNN) nor a block id (bN)"
         );
-        assert_eq!(e.to_string(), e.msg);
 
         let e = resolve_boundaries("m00099", "m00001", &msgs, &st).unwrap_err();
-        assert_eq!(e.kind, NOT_FOUND_UNKNOWN);
-        assert_eq!(e.msg, "m00099 does not exist in this session");
+        assert_eq!(e.boundary_not_found_kind(), Some(BoundaryNotFoundKind::Unknown));
+        assert_eq!(e.to_string(), "m00099 does not exist in this session");
 
         let e = resolve_boundaries("b9", "m00001", &msgs, &st).unwrap_err();
-        assert_eq!(e.kind, NOT_FOUND_UNKNOWN);
-        assert_eq!(e.msg, "block b9 does not exist in this session");
+        assert_eq!(e.boundary_not_found_kind(), Some(BoundaryNotFoundKind::Unknown));
+        assert_eq!(e.to_string(), "block b9 does not exist in this session");
 
         st.message_refs
             .by_ref
             .insert("m00005".into(), "gone".into());
-        st.blocks = Some(vec![block("b1", 1, true, &["gone"])]);
+        st.blocks = vec![block("b1", Tier::T1, true, &["gone"])];
         let e = resolve_boundaries("m00005", "m00001", &msgs, &st).unwrap_err();
-        assert_eq!(e.kind, NOT_FOUND_CONSUMED);
-        assert_eq!(e.msg, "m00005 is already covered by an active block");
+        assert_eq!(
+            e.boundary_not_found_kind(),
+            Some(BoundaryNotFoundKind::Consumed)
+        );
+        assert_eq!(e.to_string(), "m00005 is already covered by an active block");
     }
 
     #[test]
     fn resolve_snaps_to_absorbing_block() {
         let b2 = CompressionBlock {
             direct_block_ids: ids(&["b1"]),
-            ..block("b2", 2, true, &["a"])
+            ..block("b2", Tier::T2, true, &["a"])
         };
-        let b1 = block("b1", 1, false, &["a"]);
+        let b1 = block("b1", Tier::T1, false, &["a"]);
         let msgs = vec![render_summary_message(&b2), user("x", "x")];
         let mut st = refs_for(&[user("a", ""), user("x", "")]);
-        st.blocks = Some(vec![b1, b2]);
+        st.blocks = vec![b1, b2];
         let r = resolve_boundaries("m00001", "m00002", &msgs, &st).unwrap();
         assert_eq!((r.start_index, r.end_index), (0, 1));
         assert_eq!(
@@ -702,12 +758,12 @@ mod tests {
 
     #[test]
     fn resolve_block_kind_and_nesting() {
-        let b1 = block("b1", 1, true, &["b"]);
+        let b1 = block("b1", Tier::T1, true, &["b"]);
         let msgs = vec![user("a", "x"), render_summary_message(&b1), user("c", "x")];
         let mut st = refs_for(&[user("a", ""), user("b", ""), user("c", "")]);
-        st.blocks = Some(vec![b1]);
+        st.blocks = vec![b1];
         let r = resolve_boundaries("m00001", "b1", &msgs, &st).unwrap();
-        assert_eq!(r.kind, BOUNDARY_BLOCK);
+        assert_eq!(r.kind, BoundaryKind::Block);
         assert_eq!((r.start_index, r.end_index), (0, 1));
         assert_eq!(r.message_ids, ids(&["a"]));
         assert_eq!(r.nested_block_ids, ids(&["b1"]));
@@ -715,7 +771,7 @@ mod tests {
 
     fn block_range(nested: &[&str]) -> ResolvedRange {
         ResolvedRange {
-            kind: BOUNDARY_BLOCK.into(),
+            kind: BoundaryKind::Block,
             nested_block_ids: ids(nested),
             ..ResolvedRange::default()
         }
@@ -723,60 +779,61 @@ mod tests {
 
     #[test]
     fn decide_tier_cases() {
-        let cfg = default_config(100_000);
+        let cfg = Config::new(100_000);
         let st = CompressionState {
-            blocks: Some(vec![
-                block("b1", 1, true, &[]),
-                block("b2", 2, true, &[]),
-                block("b3", 3, true, &[]),
-                block("b4", 1, false, &[]),
-            ]),
+            blocks: vec![
+                block("b1", Tier::T1, true, &[]),
+                block("b2", Tier::T2, true, &[]),
+                block("b3", Tier::T3, true, &[]),
+                block("b4", Tier::T1, false, &[]),
+            ],
             ..CompressionState::default()
         };
 
         let d = decide_tier(&ResolvedRange::default(), &st, &cfg);
-        assert_eq!((d.target_tier, d.output_tier), (1, 1));
-        assert_eq!((d.consumed_block_ids, d.surviving_block_ids), (None, None));
+        assert_eq!((d.target_tier, d.output_tier), (Tier::T1, Tier::T1));
+        assert!(d.consumed_block_ids.is_empty());
+        assert!(d.surviving_block_ids.is_empty());
 
         let d = decide_tier(&block_range(&["b1", "b2"]), &st, &cfg);
-        assert_eq!((d.target_tier, d.output_tier), (1, 2));
+        assert_eq!((d.target_tier, d.output_tier), (Tier::T1, Tier::T2));
         assert_eq!(d.consumed_block_ids, ids(&["b1"]));
         assert_eq!(d.surviving_block_ids, ids(&["b2"]));
 
         let d = decide_tier(&block_range(&["b2"]), &st, &cfg);
-        assert_eq!((d.target_tier, d.output_tier), (2, 3));
+        assert_eq!((d.target_tier, d.output_tier), (Tier::T2, Tier::T3));
 
         let d = decide_tier(&block_range(&["b3"]), &st, &cfg);
-        assert_eq!((d.target_tier, d.output_tier), (3, 3));
+        assert_eq!((d.target_tier, d.output_tier), (Tier::T3, Tier::T3));
 
         let d = decide_tier(&block_range(&["b4", "b99"]), &st, &cfg);
-        assert_eq!(d.target_tier, 1);
-        assert_eq!(d.consumed_block_ids, None);
+        assert_eq!(d.target_tier, Tier::T1);
+        assert!(d.consumed_block_ids.is_empty());
 
-        let mut cfg0 = cfg.clone();
-        cfg0.tiers.max_tier = 0;
-        let d = decide_tier(&block_range(&["b3"]), &st, &cfg0);
-        assert_eq!(d.output_tier, 3);
+        let mut cfg1 = cfg.clone();
+        cfg1.tiers.max_tier = Tier::T1;
+        let d = decide_tier(&block_range(&["b3"]), &st, &cfg1);
+        assert_eq!(d.output_tier, Tier::T3);
 
         let mut cfg2 = cfg.clone();
-        cfg2.tiers.max_tier = 2;
+        cfg2.tiers.max_tier = Tier::T2;
         let d = decide_tier(&block_range(&["b2"]), &st, &cfg2);
-        assert_eq!((d.target_tier, d.output_tier), (2, 2));
+        assert_eq!((d.target_tier, d.output_tier), (Tier::T2, Tier::T2));
     }
 
     #[test]
     fn is_terminal_rewrite_cases() {
-        let cfg = default_config(100_000);
+        let cfg = Config::new(100_000);
         let t = |target| TierDecision {
             target_tier: target,
             ..TierDecision::default()
         };
-        assert!(is_terminal_rewrite(&t(3), 0, &cfg));
-        assert!(!is_terminal_rewrite(&t(3), 1, &cfg));
-        assert!(!is_terminal_rewrite(&t(2), 0, &cfg));
+        assert!(is_terminal_rewrite(&t(Tier::T3), 0, &cfg));
+        assert!(!is_terminal_rewrite(&t(Tier::T3), 1, &cfg));
+        assert!(!is_terminal_rewrite(&t(Tier::T2), 0, &cfg));
         let mut cfg2 = cfg.clone();
-        cfg2.tiers.max_tier = 2;
-        assert!(is_terminal_rewrite(&t(2), 0, &cfg2));
+        cfg2.tiers.max_tier = Tier::T2;
+        assert!(is_terminal_rewrite(&t(Tier::T2), 0, &cfg2));
     }
 
     #[test]
@@ -853,15 +910,15 @@ mod tests {
             asst("a", "t"),
             user("u2", "q"),
         ];
-        let g = compute_turn_groups(&msgs).unwrap();
+        let g = compute_turn_groups(&msgs);
         assert_eq!(g.len(), 2);
-        assert_eq!(g[0].reasoning_idx, Some(vec![1]));
-        assert_eq!(g[0].act_idx, Some(vec![2]));
-        assert_eq!(g[0].result_idx, Some(vec![3]));
+        assert_eq!(g[0].reasoning_idx, vec![1]);
+        assert_eq!(g[0].act_idx, vec![2]);
+        assert_eq!(g[0].result_idx, vec![3]);
         assert_eq!(
             g[1],
             TurnGroup {
-                act_idx: Some(vec![4]),
+                act_idx: vec![4],
                 ..TurnGroup::default()
             }
         );
@@ -872,21 +929,21 @@ mod tests {
             result("ra", "A", "Bash", "o"),
             result("rb", "B", "Bash", "o"),
         ];
-        let g = compute_turn_groups(&two).unwrap();
+        let g = compute_turn_groups(&two);
         assert_eq!(g.len(), 1);
-        assert_eq!(g[0].act_idx, Some(vec![0, 1]));
-        assert_eq!(g[0].result_idx, Some(vec![2, 3]));
+        assert_eq!(g[0].act_idx, vec![0, 1]);
+        assert_eq!(g[0].result_idx, vec![2, 3]);
 
         let mismatch = vec![call("c", "X", "Bash", "{}"), result("r", "Y", "Bash", "o")];
-        let g = compute_turn_groups(&mismatch).unwrap();
+        let g = compute_turn_groups(&mismatch);
         assert_eq!(g.len(), 1);
-        assert_eq!(g[0].result_idx, None);
+        assert!(g[0].result_idx.is_empty());
 
-        assert_eq!(compute_turn_groups(&[user("u", "q")]), None);
+        assert!(compute_turn_groups(&[user("u", "q")]).is_empty());
     }
 
-    fn set(v: &[&str]) -> BTreeMap<String, bool> {
-        v.iter().map(|s| ((*s).to_owned(), true)).collect()
+    fn set(v: &[&str]) -> BTreeSet<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
     }
 
     #[test]
@@ -896,27 +953,54 @@ mod tests {
             call("c", "C", "Bash", "{}"),
             result("res", "C", "Bash", "o"),
         ];
-        let (out, withdrawn) = withdraw_split_turns(&msgs, Some(&set(&["r0", "res"])));
-        assert_eq!(out, Some(BTreeMap::new()));
+        let (out, withdrawn) = withdraw_split_turns(&msgs, &set(&["r0", "res"]));
+        assert!(out.is_empty());
         assert_eq!(withdrawn, ids(&["r0", "res"]));
 
         let all = set(&["r0", "c", "res"]);
-        let (out, withdrawn) = withdraw_split_turns(&msgs, Some(&all));
-        assert_eq!(out, Some(all));
-        assert_eq!(withdrawn, None);
+        let (out, withdrawn) = withdraw_split_turns(&msgs, &all);
+        assert_eq!(out, all);
+        assert!(withdrawn.is_empty());
 
-        let (_, withdrawn) = withdraw_split_turns(&msgs, Some(&set(&["res"])));
-        assert_eq!(withdrawn, None);
+        let (_, withdrawn) = withdraw_split_turns(&msgs, &set(&["res"]));
+        assert!(withdrawn.is_empty());
 
         let text_act = vec![reasoning("r0"), asst("t", "hi")];
-        let (_, withdrawn) = withdraw_split_turns(&text_act, Some(&set(&["r0"])));
-        assert_eq!(withdrawn, None);
+        let (_, withdrawn) = withdraw_split_turns(&text_act, &set(&["r0"]));
+        assert!(withdrawn.is_empty());
 
-        assert_eq!(withdraw_split_turns(&msgs, None), (None, None));
-        let empty = BTreeMap::new();
-        assert_eq!(
-            withdraw_split_turns(&msgs, Some(&empty)),
-            (Some(BTreeMap::new()), None)
-        );
+        let empty = BTreeSet::new();
+        assert_eq!(withdraw_split_turns(&msgs, &empty), (BTreeSet::new(), vec![]));
+    }
+
+    #[test]
+    fn boundary_structs_serde_snake_and_legacy() {
+        let range = ResolvedRange {
+            start_index: 1,
+            end_index: 3,
+            kind: BoundaryKind::Block,
+            message_ids: ids(&["a"]),
+            nested_block_ids: ids(&["b1"]),
+            warnings: ids(&["warn"]),
+        };
+        let snake = serde_json::to_string(&range).unwrap();
+        assert!(snake.contains("\"start_index\":1"), "{snake}");
+        assert!(snake.contains("\"kind\":\"block\""), "{snake}");
+        assert_eq!(serde_json::from_str::<ResolvedRange>(&snake).unwrap(), range);
+
+        let legacy = r#"{"StartIndex":1,"EndIndex":3,"Kind":"block","MessageIDs":["a"],"NestedBlockIDs":["b1"],"Warnings":["warn"]}"#;
+        assert_eq!(serde_json::from_str::<ResolvedRange>(legacy).unwrap(), range);
+
+        let legacy_tier = r#"{"TargetTier":1,"OutputTier":2,"ConsumedBlockIDs":["b1"],"SurvivingBlockIDs":null}"#;
+        let td: TierDecision = serde_json::from_str(legacy_tier).unwrap();
+        assert_eq!((td.target_tier, td.output_tier), (Tier::T1, Tier::T2));
+        assert_eq!(td.consumed_block_ids, ids(&["b1"]));
+        assert!(td.surviving_block_ids.is_empty());
+
+        let legacy_tg = r#"{"ReasoningIdx":[1],"ActIdx":[2],"ResultIdx":null}"#;
+        let tg: TurnGroup = serde_json::from_str(legacy_tg).unwrap();
+        assert_eq!(tg.reasoning_idx, vec![1]);
+        assert_eq!(tg.act_idx, vec![2]);
+        assert!(tg.result_idx.is_empty());
     }
 }

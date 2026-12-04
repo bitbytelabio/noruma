@@ -13,7 +13,7 @@ pub fn edit_tools(env: &Arc<EditEnv>) -> Vec<Tool> {
     match env.mode() {
         EditMode::Replace => replace_tools(env),
         EditMode::ApplyPatch => apply_patch_tools(env),
-        EditMode::Hashline => vec![hashline::tool::new_hashline_edit(env)],
+        EditMode::Hashline => vec![hashline::tool::hashline_edit_tool(env)],
     }
 }
 

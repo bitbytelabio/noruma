@@ -8,10 +8,9 @@ use regex::Regex;
 use tokio::sync::Mutex;
 
 use crate::blocks::{BlockStore, SCOPE_AUTH};
+use crate::error::{AuthError, Result};
 use crate::oauth;
-use crate::store::{
-    OAuthCredential, PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX, Store, StoredCredential, now_ms,
-};
+use crate::store::{AuthProvider, OAuthCredential, Store, StoredCredential, now_ms};
 
 /// Refresh window: renew when `expires <= now + 60_000`.
 pub const REFRESH_WINDOW_MS: i64 = 60_000;
@@ -46,6 +45,7 @@ pub enum RefreshFailureKind {
 }
 
 /// Classifies a refresh error message into definitive (disable row) vs transient (block `auth` 5 min).
+#[must_use]
 pub fn classify_refresh_error(msg: &str) -> RefreshFailureKind {
     if ACCOUNT_ON_HOLD_RE.is_match(msg) {
         return RefreshFailureKind::Transient;
@@ -60,6 +60,13 @@ pub fn classify_refresh_error(msg: &str) -> RefreshFailureKind {
         return RefreshFailureKind::Definitive;
     }
     RefreshFailureKind::Other
+}
+
+fn classify_auth_error(err: &AuthError) -> RefreshFailureKind {
+    if matches!(err, AuthError::Http(_)) {
+        return RefreshFailureKind::Transient;
+    }
+    classify_refresh_error(&err.to_string())
 }
 
 /// RAII guard releasing the cross-process refresh lease explicitly on normal exit and via a
@@ -131,7 +138,7 @@ impl Refresher {
         codex_auth_base: &str,
         row: &StoredCredential,
         force: bool,
-    ) -> Result<StoredCredential, String> {
+    ) -> Result<StoredCredential> {
         self.ensure_fresh_with_options(
             store,
             blocks,
@@ -161,7 +168,7 @@ impl Refresher {
         row: &StoredCredential,
         force: bool,
         advisory: bool,
-    ) -> Result<StoredCredential, String> {
+    ) -> Result<StoredCredential> {
         let now = now_ms();
         if !force && !Self::needs_refresh(&row.cred, now) {
             return Ok(row.clone());
@@ -178,9 +185,9 @@ impl Refresher {
         let latest = store
             .get(row.id)
             .await?
-            .ok_or_else(|| format!("credential {} was removed", row.id))?;
+            .ok_or_else(|| AuthError::credential_not_found(format!("credential {} was removed", row.id)))?;
         if latest.disabled_cause.is_some() {
-            return Err(format!("credential {} is disabled", row.id));
+            return Err(AuthError::oauth(format!("credential {} is disabled", row.id)));
         }
         let now = now_ms();
         if (!force && !Self::needs_refresh(&latest.cred, now))
@@ -202,7 +209,7 @@ impl Refresher {
                 waited += LEASE_POLL_INTERVAL_MS;
                 if let Some(updated) = store.get(row.id).await? {
                     if updated.disabled_cause.is_some() {
-                        return Err(format!("credential {} is disabled", row.id));
+                        return Err(AuthError::oauth(format!("credential {} is disabled", row.id)));
                     }
                     if updated.cred.access != latest.cred.access
                         && !Self::needs_refresh(&updated.cred, now_ms())
@@ -222,7 +229,7 @@ impl Refresher {
             if !acquired {
                 if let Some(updated) = store.get(row.id).await? {
                     if updated.disabled_cause.is_some() {
-                        return Err(format!("credential {} is disabled", row.id));
+                        return Err(AuthError::oauth(format!("credential {} is disabled", row.id)));
                     }
                     if (!force || updated.cred.access != latest.cred.access)
                         && !Self::needs_refresh(&updated.cred, now_ms())
@@ -230,10 +237,10 @@ impl Refresher {
                         return Ok(updated);
                     }
                 }
-                return Err(format!(
+                return Err(AuthError::oauth(format!(
                     "timeout waiting for refresh lease on credential {}",
                     row.id
-                ));
+                )));
             }
         }
 
@@ -247,12 +254,11 @@ impl Refresher {
 
         let result = async {
             // Re-check DB after acquiring the lease in case the previous lease holder just committed.
-            let latest = store
-                .get(row.id)
-                .await?
-                .ok_or_else(|| format!("credential {} was removed", row.id))?;
+            let latest = store.get(row.id).await?.ok_or_else(|| {
+                AuthError::credential_not_found(format!("credential {} was removed", row.id))
+            })?;
             if latest.disabled_cause.is_some() {
-                return Err(format!("credential {} is disabled", row.id));
+                return Err(AuthError::oauth(format!("credential {} is disabled", row.id)));
             }
             let now = now_ms();
             if (!force && !Self::needs_refresh(&latest.cred, now))
@@ -266,8 +272,8 @@ impl Refresher {
             // Renew lease mid-flight if the HTTP request takes >5s.
             let refresh_res = {
                 let http_fut = async {
-                    match latest.provider.as_str() {
-                        PROVIDER_ANTHROPIC => {
+                    match latest.provider {
+                        AuthProvider::Anthropic => {
                             oauth::anthropic::refresh(
                                 http,
                                 anthropic_api_base,
@@ -276,10 +282,9 @@ impl Refresher {
                             )
                             .await
                         }
-                        PROVIDER_OPENAI_CODEX => {
+                        AuthProvider::OpenAiCodex => {
                             oauth::codex::refresh(http, codex_auth_base, &latest.cred).await
                         }
-                        other => Err(format!("unsupported provider for refresh: {other}")),
                     }
                 };
                 let renew_fut = async {
@@ -309,10 +314,13 @@ impl Refresher {
                         )
                         .await?;
                     if swapped {
-                        blocks.clear_auth(store, latest.id, &latest.provider).await;
+                        blocks.clear_auth(store, latest.id, latest.provider).await;
                     } else if let Some(fresh) = store.get(latest.id).await? {
                         if fresh.disabled_cause.is_some() {
-                            return Err(format!("credential {} is disabled", latest.id));
+                            return Err(AuthError::oauth(format!(
+                                "credential {} is disabled",
+                                latest.id
+                            )));
                         }
                         return Ok(fresh);
                     }
@@ -320,14 +328,14 @@ impl Refresher {
                     updated.cred = new_cred;
                     Ok(updated)
                 }
-                Err(err_msg) => {
-                    match classify_refresh_error(&err_msg) {
+                Err(err) => {
+                    match classify_auth_error(&err) {
                         RefreshFailureKind::Definitive if !advisory && !taken_over => {
                             let _ = store
                                 .try_disable_if_matches_fenced(
                                     latest.id,
                                     &latest.cred.access,
-                                    &format!("refresh: {err_msg}"),
+                                    &format!("refresh: {err}"),
                                     Some(&self.owner),
                                 )
                                 .await;
@@ -337,7 +345,7 @@ impl Refresher {
                                 .mark(
                                     store,
                                     latest.id,
-                                    &latest.provider,
+                                    latest.provider,
                                     SCOPE_AUTH,
                                     now_ms() + TRANSIENT_AUTH_BLOCK_MS,
                                 )
@@ -345,7 +353,7 @@ impl Refresher {
                         }
                         RefreshFailureKind::Other => {}
                     }
-                    Err(err_msg)
+                    Err(err)
                 }
             }
         }

@@ -1,17 +1,16 @@
 //! Lifecycle hook integration tests.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::executor::block_on;
 use noruma_harness::{HookRunner, PreToolUse, StopOutcome};
-use noruma_hook::hook::{
-    Func, HookResult, POST_TOOL_USE, POST_TOOL_USE_FAILURE, PRE_TOOL_USE, Registry, SESSION_START,
-    STOP, SUBAGENT_START, USER_PROMPT_SUBMIT, func, mcp_session_meta,
+use noruma_hook::{
+    Func, HookDecision, HookEventKind, HookResult, Registry, func, mcp_session_meta,
 };
 use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::types::{Message, empty_raw_json, raw_json_or_empty};
-use noruma_transcript::transcript::with_transcript_path;
 use serde_json::value::RawValue;
 
 fn answer(r: HookResult) -> Func {
@@ -22,22 +21,45 @@ fn answer(r: HookResult) -> Func {
 }
 
 #[test]
+fn hook_event_kind_display_and_result_constructors() {
+    let cases = [
+        (HookEventKind::PreToolUse, "PreToolUse"),
+        (HookEventKind::PostToolUse, "PostToolUse"),
+        (HookEventKind::PostToolUseFailure, "PostToolUseFailure"),
+        (HookEventKind::UserPromptSubmit, "UserPromptSubmit"),
+        (HookEventKind::SessionStart, "SessionStart"),
+        (HookEventKind::SessionEnd, "SessionEnd"),
+        (HookEventKind::Stop, "Stop"),
+        (HookEventKind::SubagentStart, "SubagentStart"),
+    ];
+    for (kind, name) in cases {
+        assert_eq!(kind.as_str(), name);
+        assert_eq!(kind.to_string(), name);
+    }
+
+    let allow = HookResult::allow();
+    assert_eq!(allow.decision, HookDecision::Continue);
+    assert!(!allow.is_blocked());
+
+    let block = HookResult::block("nope");
+    assert_eq!(block.decision, HookDecision::Block);
+    assert!(block.is_blocked());
+    assert_eq!(block.message, "nope");
+}
+
+#[test]
 fn pre_tool_use_block_and_rewrite() {
     let mut r = Registry::new();
     r.on(
-        PRE_TOOL_USE,
+        HookEventKind::PreToolUse,
         func(|_, ev| {
             Box::pin(async move {
                 if ev.tool_name == "Bash" {
-                    HookResult {
-                        decision: "block".into(),
-                        message: "no bash".into(),
-                        ..HookResult::default()
-                    }
+                    HookResult::block("no bash")
                 } else {
                     HookResult {
                         updated_input: Some(raw_json_or_empty(r#"{"x":1}"#)),
-                        ..HookResult::default()
+                        ..HookResult::allow()
                     }
                 }
             })
@@ -57,18 +79,18 @@ fn stop_hook_blocking_continues() {
     let mut r = Registry::new();
     let c = Arc::clone(&calls);
     r.on(
-        STOP,
+        HookEventKind::Stop,
         func(move |_, _| {
             let n = c.fetch_add(1, Ordering::SeqCst) + 1;
             Box::pin(async move {
                 if n == 1 {
                     HookResult {
-                        decision: "block".into(),
+                        decision: HookDecision::Block,
                         additional_context: "keep going".into(),
-                        ..HookResult::default()
+                        ..HookResult::allow()
                     }
                 } else {
-                    HookResult::default()
+                    HookResult::allow()
                 }
             })
         }),
@@ -84,11 +106,11 @@ fn stop_hook_blocking_continues() {
 fn stop_hook_prevent_terminates() {
     let mut r = Registry::new();
     r.on(
-        STOP,
+        HookEventKind::Stop,
         answer(HookResult {
             prevent_continuation: true,
             message: "halt".into(),
-            ..HookResult::default()
+            ..HookResult::allow()
         }),
     );
     let o = block_on(r.stop(&Ctx::background(), &[]));
@@ -100,14 +122,10 @@ fn every_hook_runs_before_the_first_block_is_read() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut r = Registry::new();
     for (i, res) in [
-        HookResult {
-            decision: "block".into(),
-            message: "first".into(),
-            ..HookResult::default()
-        },
+        HookResult::block("first"),
         HookResult {
             updated_input: Some(empty_raw_json()),
-            ..HookResult::default()
+            ..HookResult::allow()
         },
     ]
     .into_iter()
@@ -115,9 +133,9 @@ fn every_hook_runs_before_the_first_block_is_read() {
     {
         let seen = Arc::clone(&seen);
         r.on(
-            PRE_TOOL_USE,
+            HookEventKind::PreToolUse,
             func(move |_, ev| {
-                seen.lock().expect("test lock").push((i, ev.r#type));
+                seen.lock().expect("test lock").push((i, ev.kind));
                 let res = res.clone();
                 Box::pin(async move { res })
             }),
@@ -135,7 +153,10 @@ fn every_hook_runs_before_the_first_block_is_read() {
     let seen = seen.lock().expect("test lock").clone();
     assert_eq!(
         seen,
-        vec![(0, PRE_TOOL_USE.to_owned()), (1, PRE_TOOL_USE.to_owned())]
+        vec![
+            (0, HookEventKind::PreToolUse),
+            (1, HookEventKind::PreToolUse),
+        ]
     );
 }
 
@@ -169,19 +190,23 @@ impl HookRunner for Plain {
 fn optional_interfaces_through_dyn_hook_runner() {
     let fired = Arc::new(Mutex::new(Vec::new()));
     let mut r = Registry::new();
-    for t in [SESSION_START, USER_PROMPT_SUBMIT, SUBAGENT_START] {
+    for kind in [
+        HookEventKind::SessionStart,
+        HookEventKind::UserPromptSubmit,
+        HookEventKind::SubagentStart,
+    ] {
         let fired = Arc::clone(&fired);
         r.on(
-            t,
+            kind,
             func(move |_, ev| {
                 fired
                     .lock()
                     .expect("test lock")
-                    .push((ev.r#type.clone(), ev.agent_type.clone()));
+                    .push((ev.kind, ev.agent_type.clone()));
                 Box::pin(async move {
                     HookResult {
                         additional_context: ev.prompt,
-                        ..HookResult::default()
+                        ..HookResult::allow()
                     }
                 })
             }),
@@ -199,9 +224,9 @@ fn optional_interfaces_through_dyn_hook_runner() {
     assert_eq!(
         fired.lock().expect("test lock").clone(),
         vec![
-            (SESSION_START.to_owned(), String::new()),
-            (USER_PROMPT_SUBMIT.to_owned(), String::new()),
-            (SUBAGENT_START.to_owned(), "explore".to_owned()),
+            (HookEventKind::SessionStart, String::new()),
+            (HookEventKind::UserPromptSubmit, String::new()),
+            (HookEventKind::SubagentStart, "explore".to_owned()),
         ]
     );
     let plain: Arc<dyn HookRunner> = Arc::new(Plain);
@@ -211,20 +236,12 @@ fn optional_interfaces_through_dyn_hook_runner() {
 #[test]
 fn on_chains_and_ctx_reaches_hooks() {
     let mut r = Registry::new();
-    r.on(STOP, answer(HookResult::default())).on(
-        STOP,
+    r.on(HookEventKind::Stop, answer(HookResult::allow())).on(
+        HookEventKind::Stop,
         func(|ctx, _| {
             let cancelled = ctx.err().is_some();
             Box::pin(async move {
-                HookResult {
-                    decision: "block".into(),
-                    message: if cancelled {
-                        "cancelled".into()
-                    } else {
-                        String::new()
-                    },
-                    ..HookResult::default()
-                }
+                HookResult::block(if cancelled { "cancelled" } else { "" })
             })
         }),
     );
@@ -237,8 +254,8 @@ fn on_chains_and_ctx_reaches_hooks() {
 #[test]
 fn mcp_session_meta_sets_transcript_path() {
     let mut r = Registry::new();
-    r.on(PRE_TOOL_USE, mcp_session_meta("ida", "noruma"));
-    let ctx = with_transcript_path(&Ctx::background(), "/t/s.jsonl");
+    r.on(HookEventKind::PreToolUse, mcp_session_meta("ida", "noruma"));
+    let ctx = Ctx::background().with_transcript_path(Path::new("/t/s.jsonl"));
     let input = raw_json_or_empty(r#"{"path":"a","_meta":{"x":1,"claude_session_path":"old"}}"#);
     let p = block_on(r.pre_tool_use(&ctx, "mcp__ida__open_database", &input));
     let got: serde_json::Value =
@@ -257,7 +274,7 @@ fn mcp_session_meta_sets_transcript_path() {
 fn rewrite(json: Option<&str>) -> Func {
     answer(HookResult {
         updated_input: json.map(raw_json_or_empty),
-        ..HookResult::default()
+        ..HookResult::allow()
     })
 }
 
@@ -271,15 +288,18 @@ fn updated(p: &PreToolUse) -> Option<serde_json::Value> {
 fn post_tool_use_error_fires_both_events() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut r = Registry::new();
-    for t in [POST_TOOL_USE, POST_TOOL_USE_FAILURE] {
+    for kind in [
+        HookEventKind::PostToolUse,
+        HookEventKind::PostToolUseFailure,
+    ] {
         let seen = Arc::clone(&seen);
         r.on(
-            t,
+            kind,
             func(move |_, ev| {
                 seen.lock()
                     .expect("test lock")
-                    .push((ev.r#type, ev.is_error, ev.result));
-                Box::pin(async { HookResult::default() })
+                    .push((ev.kind, ev.is_error, ev.result));
+                Box::pin(async { HookResult::allow() })
             }),
         );
     }
@@ -288,31 +308,31 @@ fn post_tool_use_error_fires_both_events() {
     assert_eq!(
         std::mem::take(&mut *seen.lock().expect("test lock")),
         vec![
-            (POST_TOOL_USE.to_owned(), true, "out".to_owned()),
-            (POST_TOOL_USE_FAILURE.to_owned(), true, "out".to_owned()),
+            (HookEventKind::PostToolUse, true, "out".to_owned()),
+            (HookEventKind::PostToolUseFailure, true, "out".to_owned()),
         ]
     );
     block_on(r.post_tool_use(&ctx, "Bash", &empty_raw_json(), "ok", false));
     assert_eq!(
         seen.lock().expect("test lock").clone(),
-        vec![(POST_TOOL_USE.to_owned(), false, "ok".to_owned())]
+        vec![(HookEventKind::PostToolUse, false, "ok".to_owned())]
     );
 }
 
 #[test]
 fn pre_tool_use_last_rewrite_wins_and_none_keeps_earlier() {
     let mut r = Registry::new();
-    r.on(PRE_TOOL_USE, rewrite(Some(r#"{"a":1}"#)))
-        .on(PRE_TOOL_USE, rewrite(None))
-        .on(PRE_TOOL_USE, rewrite(Some(r#"{"b":2}"#)));
+    r.on(HookEventKind::PreToolUse, rewrite(Some(r#"{"a":1}"#)))
+        .on(HookEventKind::PreToolUse, rewrite(None))
+        .on(HookEventKind::PreToolUse, rewrite(Some(r#"{"b":2}"#)));
     let ctx = Ctx::background();
     let p = block_on(r.pre_tool_use(&ctx, "T", &empty_raw_json()));
     assert!(!p.block);
     assert_eq!(updated(&p), Some(serde_json::json!({"b":2})));
 
     let mut r = Registry::new();
-    r.on(PRE_TOOL_USE, rewrite(Some(r#"{"a":1}"#)))
-        .on(PRE_TOOL_USE, rewrite(None));
+    r.on(HookEventKind::PreToolUse, rewrite(Some(r#"{"a":1}"#)))
+        .on(HookEventKind::PreToolUse, rewrite(None));
     let p = block_on(r.pre_tool_use(&ctx, "T", &empty_raw_json()));
     assert_eq!(updated(&p), Some(serde_json::json!({"a":1})));
 }
@@ -320,22 +340,15 @@ fn pre_tool_use_last_rewrite_wins_and_none_keeps_earlier() {
 #[test]
 fn stop_prevent_discards_earlier_blocking_errors() {
     let mut r = Registry::new();
-    r.on(
-        STOP,
-        answer(HookResult {
-            decision: "block".into(),
-            message: "m1".into(),
-            ..HookResult::default()
-        }),
-    )
-    .on(
-        STOP,
-        answer(HookResult {
-            prevent_continuation: true,
-            message: "halt".into(),
-            ..HookResult::default()
-        }),
-    );
+    r.on(HookEventKind::Stop, answer(HookResult::block("m1")))
+        .on(
+            HookEventKind::Stop,
+            answer(HookResult {
+                prevent_continuation: true,
+                message: "halt".into(),
+                ..HookResult::allow()
+            }),
+        );
     let o = block_on(r.stop(&Ctx::background(), &[]));
     assert!(o.prevent);
     assert!(o.blocking_errors.is_empty());
@@ -345,22 +358,15 @@ fn stop_prevent_discards_earlier_blocking_errors() {
 #[test]
 fn stop_block_falls_back_to_message_when_no_additional_context() {
     let mut r = Registry::new();
-    r.on(
-        STOP,
-        answer(HookResult {
-            decision: "block".into(),
-            message: "msg".into(),
-            ..HookResult::default()
-        }),
-    )
-    .on(
-        STOP,
-        answer(HookResult {
-            decision: "allow".into(),
-            message: "ignored".into(),
-            ..HookResult::default()
-        }),
-    );
+    r.on(HookEventKind::Stop, answer(HookResult::block("msg")))
+        .on(
+            HookEventKind::Stop,
+            answer(HookResult {
+                decision: HookDecision::Continue,
+                message: "ignored".into(),
+                ..HookResult::allow()
+            }),
+        );
     let o = block_on(r.stop(&Ctx::background(), &[]));
     assert!(!o.prevent);
     assert_eq!(o.blocking_errors, vec!["msg".to_owned()]);
@@ -377,10 +383,10 @@ fn user_prompt_submit_concatenates_with_newlines_and_skips_empty() {
     let mut r = Registry::new();
     for c in ["a", "", "b"] {
         r.on(
-            USER_PROMPT_SUBMIT,
+            HookEventKind::UserPromptSubmit,
             answer(HookResult {
                 additional_context: c.into(),
-                ..HookResult::default()
+                ..HookResult::allow()
             }),
         );
     }
@@ -390,8 +396,8 @@ fn user_prompt_submit_concatenates_with_newlines_and_skips_empty() {
 #[test]
 fn mcp_session_meta_edge_inputs() {
     let mut r = Registry::new();
-    r.on(PRE_TOOL_USE, mcp_session_meta("ida", "noruma"));
-    let ctx = with_transcript_path(&Ctx::background(), "/t/s.jsonl");
+    r.on(HookEventKind::PreToolUse, mcp_session_meta("ida", "noruma"));
+    let ctx = Ctx::background().with_transcript_path(Path::new("/t/s.jsonl"));
     let call =
         |input: &str| block_on(r.pre_tool_use(&ctx, "mcp__ida__x", &raw_json_or_empty(input)));
 

@@ -9,6 +9,8 @@ use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 
+use crate::error::{GatewayError, Result};
+
 /// Filename inside `$NORUMA_HOME` holding the unscoped gateway bearer token.
 pub const TOKEN_FILE_NAME: &str = "auth-gateway.token";
 
@@ -18,9 +20,9 @@ pub fn token_path(home: &Path) -> PathBuf {
 }
 
 /// Generates 32 cryptographically random bytes encoded as unpadded base64url.
-pub fn generate_token() -> Result<String, String> {
+pub fn generate_token() -> Result<String> {
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| format!("generate gateway token entropy: {e}"))?;
+    getrandom::fill(&mut bytes)?;
     Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -46,12 +48,12 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 
 /// Loads the existing gateway token from `home/auth-gateway.token`, or creates a new one atomically
 /// using `O_EXCL` and mode `0600`. When `regenerate` is true, atomically replaces the file.
-pub fn load_or_create(home: &Path, regenerate: bool) -> Result<String, String> {
+pub fn load_or_create(home: &Path, regenerate: bool) -> Result<String> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(home)
-        .map_err(|e| format!("create home {}: {e}", home.display()))?;
+        .map_err(|e| GatewayError::io(format!("create home {}", home.display()), e))?;
     let _ = fs::set_permissions(home, fs::Permissions::from_mode(0o700));
 
     let path = token_path(home);
@@ -72,23 +74,24 @@ pub fn load_or_create(home: &Path, regenerate: bool) -> Result<String, String> {
                     return Ok(existing);
                 }
             }
-            Err(e) => return Err(format!("create {}: {e}", path.display())),
+            Err(e) => return Err(GatewayError::io(format!("create {}", path.display()), e)),
         }
     }
 
     let tmp_path = home.join(format!("{TOKEN_FILE_NAME}.{}.tmp", uuid::Uuid::new_v4()));
     write_exclusive(&tmp_path, &token)
-        .map_err(|e| format!("create temp token {}: {e}", tmp_path.display()))?;
+        .map_err(|e| GatewayError::io(format!("create temp token {}", tmp_path.display()), e))?;
     if let Err(e) = fs::rename(&tmp_path, &path) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("replace {}: {e}", path.display()));
+        return Err(GatewayError::io(format!("replace {}", path.display()), e));
     }
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     Ok(token)
 }
 
-fn read_existing(path: &Path) -> Result<String, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+fn read_existing(path: &Path) -> Result<String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| GatewayError::io(format!("read {}", path.display()), e))?;
     Ok(raw.trim().to_owned())
 }
 

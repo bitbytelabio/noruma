@@ -1,18 +1,16 @@
 //! Resolving, validating, permission-checking, running, and capping one tool call.
 
 use noruma_llm::context::Ctx;
-use noruma_llm::types::{
-    BLOCK_TEXT, BLOCK_TOOL_RESULT, ContentBlock, Message, empty_raw_json, text_block,
-    tool_result_text,
-};
-use noruma_permission::pipeline::{self as permission, ALLOW};
+use noruma_llm::types::{ContentBlock, Message, empty_raw_json};
+use noruma_permission::Behavior;
+use noruma_permission::pipeline as permission;
 use noruma_tool::helpers::{capture_once_with, max_output};
 use noruma_tool::schema::validate_input;
 use noruma_tool::sys::Sys;
 use noruma_tool::tool::{self as tool, EmitFn, ToolContext, ToolResult};
 
-use super::query::{Shared, registry};
-use super::untrusted::{boundary_cap, boundary_reserve, new_boundary_nonce, wrap_untrusted};
+use crate::query::{Shared, registry};
+use crate::untrusted::{boundary_cap, boundary_reserve, new_boundary_nonce, wrap_untrusted};
 
 pub(crate) async fn exec_one(
     sh: &Shared,
@@ -20,11 +18,29 @@ pub(crate) async fn exec_one(
     use_: &ContentBlock,
     emit: Option<EmitFn>,
 ) -> (ContentBlock, Vec<Message>) {
-    let refuse = |text: String| (tool_result_text(use_.id.clone(), text, true), Vec::new());
-    let Some(t) = registry(sh).get(&use_.name) else {
-        return refuse(format!("Error: unknown tool {:?}", use_.name));
+    let ContentBlock::ToolUse {
+        id: tool_use_id,
+        name: tool_name,
+        input: raw_input,
+        ..
+    } = use_
+    else {
+        return (
+            ContentBlock::tool_result_text("", "Error: expected tool_use block", true),
+            Vec::new(),
+        );
     };
-    let mut input = use_.input.clone().unwrap_or_else(empty_raw_json);
+
+    let refuse = |text: String| {
+        (
+            ContentBlock::tool_result_text(tool_use_id.clone(), text, true),
+            Vec::new(),
+        )
+    };
+    let Some(t) = registry(sh).get(tool_name) else {
+        return refuse(format!("Error: unknown tool {tool_name:?}"));
+    };
+    let mut input = raw_input.clone().unwrap_or_else(empty_raw_json);
     if !t.accepts_raw_input()
         && let Err(e) = validate_input(t.input_schema(), input.get())
     {
@@ -34,21 +50,26 @@ pub(crate) async fn exec_one(
     let i = &sh.input;
     let mode = match &i.permission_mode_func {
         Some(f) => f(),
-        None => i.permission_mode.clone(),
+        None => i.permission_mode,
     };
+    let working_dir_str = i
+        .working_dir
+        .as_deref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let pc = permission::Context {
         mode,
-        working_dir: i.working_dir.clone(),
+        working_dir: working_dir_str,
         allowed: i.allowed.clone(),
         disallowed: i.disallowed.clone(),
     };
     let is_read_only = t.is_read_only(&input);
     let tool_decision = t.check_permissions(&sh.ctx, &input, &pc);
     let req = permission::Request {
-        tool_name: use_.name.clone(),
+        tool_name: tool_name.clone(),
         input: Some(input.clone()),
         is_read_only,
-        tool_decision,
+        tool_decision: Some(tool_decision),
         ctx: pc,
         ask: i.can_use_tool.clone(),
     };
@@ -60,7 +81,7 @@ pub(crate) async fn exec_one(
     } else {
         permission::evaluate(&req)
     };
-    if dec.behavior != ALLOW {
+    if dec.behavior != Behavior::Allow {
         let msg = if dec.message.is_empty() {
             "denied"
         } else {
@@ -75,7 +96,7 @@ pub(crate) async fn exec_one(
     }
 
     if let Some(hooks) = &i.hooks {
-        let pre = hooks.pre_tool_use(&sh.ctx, &use_.name, &input).await;
+        let pre = hooks.pre_tool_use(&sh.ctx, tool_name, &input).await;
         if pre.block {
             return refuse(format!("Blocked by hook: {}", pre.message));
         } else if let Some(updated) = pre.updated
@@ -88,7 +109,7 @@ pub(crate) async fn exec_one(
     let mut tc = ToolContext {
         working_dir: i.working_dir.clone(),
         agent_id: i.agent_id.clone(),
-        tool_use_id: use_.id.clone(),
+        tool_use_id: tool_use_id.clone(),
         emit,
         output_dir: i.tool_output_dir.clone(),
         max_output_chars: i.max_tool_output_chars,
@@ -96,35 +117,33 @@ pub(crate) async fn exec_one(
         env: i.bash_env.clone(),
     };
     if i.untrusted_output_boundary {
-        tc.max_output_chars = boundary_cap(
+        tc.max_output_chars = Some(boundary_cap(
             max_output(Some(&tc)),
-            boundary_reserve(sh.sys.as_ref(), &i.tool_output_dir),
-        );
+            boundary_reserve(sh.sys.as_ref(), i.tool_output_dir.as_deref()),
+        ));
     }
     let res = match t.call(tool_ctx, &input, Some(&tc)).await {
         Ok(res) => res,
-        Err(e) => tool::errorf(format!("Error: {e}")),
+        Err(e) => tool::error_result(format!("Error: {e}")),
     };
     let res = cap_output(sh.sys.as_ref(), &tc, res, i.untrusted_output_boundary);
 
     if let Some(hooks) = &i.hooks {
         let raw = serde_json::to_string(&res.flatten()).unwrap_or_default();
         hooks
-            .post_tool_use(&sh.ctx, &use_.name, &input, &raw, res.is_error)
+            .post_tool_use(&sh.ctx, tool_name, &input, &raw, res.is_error)
             .await;
     }
 
     let content = if res.content.is_empty() {
-        vec![text_block("(no output)")]
+        vec![ContentBlock::text("(no output)")]
     } else {
         res.content
     };
-    let block = ContentBlock {
-        r#type: BLOCK_TOOL_RESULT.into(),
-        tool_use_id: use_.id.clone(),
+    let block = ContentBlock::ToolResult {
+        tool_use_id: tool_use_id.clone(),
         content,
         is_error: res.is_error,
-        ..ContentBlock::default()
     };
     (block, res.extra)
 }
@@ -136,8 +155,8 @@ pub(crate) fn cap_output(
     boundary: bool,
 ) -> ToolResult {
     for b in &mut res.content {
-        if b.r#type == BLOCK_TEXT {
-            b.text = capture_once_with(sys, Some(tc), &b.text);
+        if let ContentBlock::Text { text } = b {
+            *text = capture_once_with(sys, Some(tc), text);
         }
     }
     if !boundary {
@@ -146,12 +165,14 @@ pub(crate) fn cap_output(
     let nonce = match new_boundary_nonce() {
         Ok(n) => n,
         Err(e) => {
-            return tool::errorf(format!("Error: cannot frame tool output as untrusted: {e}"));
+            return tool::error_result(format!(
+                "Error: cannot frame tool output as untrusted: {e}"
+            ));
         }
     };
     for b in &mut res.content {
-        if b.r#type == BLOCK_TEXT {
-            b.text = wrap_untrusted(&nonce, &b.text);
+        if let ContentBlock::Text { text } = b {
+            *text = wrap_untrusted(&nonce, text);
         }
     }
     res
@@ -163,19 +184,20 @@ mod tests {
     use noruma_tool::sys::OsSys;
     use noruma_tool::tool::text;
 
-    fn tc(max: i64) -> ToolContext {
+    fn tc(max: usize) -> ToolContext {
         ToolContext {
-            max_output_chars: max,
+            max_output_chars: Some(max),
             ..ToolContext::default()
         }
     }
 
-    fn one(res: ToolResult, boundary: bool, max: i64) -> String {
+    fn one(res: ToolResult, boundary: bool, max: usize) -> String {
         let out = cap_output(&OsSys, &tc(max), res, boundary);
         out.content
             .first()
-            .map(|b| b.text.clone())
+            .and_then(ContentBlock::as_text)
             .unwrap_or_default()
+            .to_owned()
     }
 
     #[test]
@@ -195,20 +217,17 @@ mod tests {
     fn boundary_frames_each_text_block_with_one_nonce() {
         let res = ToolResult {
             content: vec![
-                text_block("hello"),
-                ContentBlock {
-                    r#type: "image".into(),
-                    ..ContentBlock::default()
-                },
-                text_block("z".repeat(5000)),
+                ContentBlock::text("hello"),
+                ContentBlock::image(serde_json::json!({"type": "url"})),
+                ContentBlock::text("z".repeat(5000)),
             ],
             ..ToolResult::default()
         };
         let out = cap_output(&OsSys, &tc(100), res, true);
-        let a = &out.content[0].text;
-        let c = &out.content[2].text;
+        let a = out.content[0].as_text().unwrap();
+        let c = out.content[2].as_text().unwrap();
         assert!(
-            out.content[1].text.is_empty(),
+            matches!(out.content[1], ContentBlock::Image { .. }),
             "non-text blocks pass through"
         );
         assert_eq!(a.matches("<<<UNTRUSTED_OUTPUT ").count(), 1);

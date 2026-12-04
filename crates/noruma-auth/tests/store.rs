@@ -9,7 +9,10 @@ use noruma_auth::config::{
 #[cfg(feature = "sqlite")]
 use noruma_auth::store::{OAuthCredential, compute_identity_key};
 #[cfg(feature = "sqlite")]
-use noruma_auth::{Pool, Store};
+use noruma_auth::{AuthProvider, LoginMode, Pool, Store};
+use noruma_auth::AuthError;
+#[cfg(feature = "sqlite")]
+use noruma_llm::ProviderFormat;
 
 #[cfg(feature = "sqlite")]
 fn temp_dir(name: &str) -> PathBuf {
@@ -36,7 +39,10 @@ async fn identity_key_upsert_replaces_same_account_and_separates_orgs() {
         org_id: Some("org-a".into()),
         ..Default::default()
     };
-    let id1 = store.upsert("anthropic", &c1).await.expect("upsert 1");
+    let id1 = store
+        .upsert(AuthProvider::Anthropic, &c1)
+        .await
+        .expect("upsert 1");
     assert_eq!(
         compute_identity_key(&c1).as_deref(),
         Some("email:alice@example.com|org:org-a")
@@ -46,7 +52,7 @@ async fn identity_key_upsert_replaces_same_account_and_separates_orgs() {
     let mut c1_updated = c1.clone();
     c1_updated.access = "tok-1-new".into();
     let id1_again = store
-        .upsert("anthropic", &c1_updated)
+        .upsert(AuthProvider::Anthropic, &c1_updated)
         .await
         .expect("upsert 1b");
     assert_eq!(id1, id1_again);
@@ -55,17 +61,23 @@ async fn identity_key_upsert_replaces_same_account_and_separates_orgs() {
     let mut c2 = c1.clone();
     c2.org_id = Some("org-b".into());
     c2.access = "tok-2".into();
-    let id2 = store.upsert("anthropic", &c2).await.expect("upsert 2");
+    let id2 = store
+        .upsert(AuthProvider::Anthropic, &c2)
+        .await
+        .expect("upsert 2");
     assert_ne!(id1, id2);
-    assert_eq!(store.list("anthropic").await.unwrap().len(), 2);
+    assert_eq!(store.list(AuthProvider::Anthropic).await.unwrap().len(), 2);
 
     assert!(
         store
-            .remove_by_identity_or_id(Some("anthropic"), "email:alice@example.com|org:org-a")
+            .remove_by_identity_or_id(
+                Some(AuthProvider::Anthropic),
+                "email:alice@example.com|org:org-a"
+            )
             .await
             .unwrap()
     );
-    assert_eq!(store.list("anthropic").await.unwrap().len(), 1);
+    assert_eq!(store.list(AuthProvider::Anthropic).await.unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -82,7 +94,10 @@ async fn cas_update_and_disable_protect_concurrent_rotations() {
         email: Some("cas@example.com".into()),
         ..Default::default()
     };
-    let id = store.upsert("openai-codex", &c1).await.expect("upsert");
+    let id = store
+        .upsert(AuthProvider::OpenAiCodex, &c1)
+        .await
+        .expect("upsert");
 
     let c2 = OAuthCredential {
         access: "tok-v2".into(),
@@ -147,7 +162,10 @@ async fn lease_contention_blocks_longest_wins_and_external_change_polling() {
         email: Some("poll@example.com".into()),
         ..Default::default()
     };
-    let id = store_a.upsert("anthropic", &cred).await.expect("upsert");
+    let id = store_a
+        .upsert(AuthProvider::Anthropic, &cred)
+        .await
+        .expect("upsert");
 
     // store_a's own write did not trigger external change on store_a, but DOES on store_b.
     assert!(!store_a.poll_external_changes().await);
@@ -277,8 +295,9 @@ async fn import_omp_copies_enabled_oauth_rows_and_errors_when_table_missing() {
     conn.close().await.unwrap();
 
     let err = pool.import_omp(&empty_db).await.unwrap_err();
+    assert!(matches!(err, AuthError::Database(_)));
     assert!(
-        err.contains("no auth_credentials table in"),
+        err.to_string().contains("no auth_credentials table in"),
         "unexpected error: {err}"
     );
 
@@ -436,6 +455,39 @@ async fn mismatched_backend_and_url_returns_clear_error() {
         .await
         .err()
         .expect("mismatch must error");
-    assert!(err.contains("mismatch"), "unexpected err: {err}");
-    assert!(!err.contains("pass"), "error must redact password: {err}");
+    assert!(matches!(err, AuthError::InvalidConfig(_)));
+    let err_msg = err.to_string();
+    assert!(err_msg.contains("mismatch"), "unexpected err: {err_msg}");
+    assert!(
+        !err_msg.contains("pass"),
+        "error must redact password: {err_msg}"
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn pool_provider_and_unsupported_login_mode_return_typed_errors() {
+    let dir = temp_dir("provider-errors");
+    let pool = Pool::open(&dir).await.expect("open pool");
+
+    assert!(pool.provider(ProviderFormat::Anthropic, "claude-haiku-4-5").is_ok());
+    assert!(pool.provider(ProviderFormat::OpenAiCodex, "gpt-5.3-codex").is_ok());
+    let err = pool
+        .provider(ProviderFormat::OpenAi, "gpt-4o")
+        .err()
+        .expect("unsupported format must error");
+    assert!(matches!(err, AuthError::UnknownProvider(_)));
+
+    let err = pool
+        .login(AuthProvider::Anthropic, LoginMode::Device)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        AuthError::UnsupportedLoginMode {
+            provider: AuthProvider::Anthropic,
+            mode: LoginMode::Device,
+        }
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,16 +1,15 @@
 //! Keyword recall, memory age formatting, and prompt injection rendering.
 
-use std::sync::OnceLock;
+use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
 use regex::Regex;
 
-use super::memory::{Memory, Store};
+use super::memory::{Memory, MemoryKind, Store};
 
-fn word_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new("[a-z0-9_]+").expect("valid pattern"))
-}
+static WORD_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("[a-z0-9_]+").expect("valid pattern"));
 
 const STOP: &[&str] = &[
     "the", "a", "an", "and", "or", "of", "to", "in", "is", "it", "for", "on", "do", "i", "you",
@@ -18,9 +17,10 @@ const STOP: &[&str] = &[
 ];
 
 /// Lower-cased ASCII words of length >= 2 with stop words dropped.
+#[must_use]
 pub fn tokenize(s: &str) -> Vec<String> {
     let lower = s.to_lowercase();
-    word_re()
+    WORD_RE
         .find_iter(&lower)
         .map(|m| m.as_str())
         .filter(|w| w.len() >= 2 && !STOP.contains(w))
@@ -29,7 +29,8 @@ pub fn tokenize(s: &str) -> Vec<String> {
 }
 
 fn score(m: &Memory, tokens: &[String]) -> i64 {
-    let name = format!("{} {}", m.name, m.typ).to_lowercase();
+    let kind = m.kind.map_or("", MemoryKind::as_str);
+    let name = format!("{} {kind}", m.name).to_lowercase();
     let desc = m.description.to_lowercase();
     let body = m.content.to_lowercase();
     let mut s = 0;
@@ -49,7 +50,8 @@ fn score(m: &Memory, tokens: &[String]) -> i64 {
 
 impl Store {
     /// Returns up to `max` memories ranked by keyword relevance (recency breaks ties).
-    /// `max <= 0` returns all matches.
+    /// `max == 0` returns all matches.
+    #[must_use]
     pub fn relevant(&self, query: &str, max: usize) -> Vec<Memory> {
         let mems = self.scan().unwrap_or_default();
         let tokens = tokenize(query);
@@ -71,6 +73,7 @@ impl Store {
     }
 
     /// Memory index block for the system prompt.
+    #[must_use]
     pub fn system_segment(&self) -> String {
         format!(
             "# Memory\nYou have persistent long-term memory. Index of saved memories — call RecallMemory to read full content, and RecordMemory to save a durable fact:\n\n{}",
@@ -80,6 +83,7 @@ impl Store {
 }
 
 /// Formats a memory's age relative to `now`.
+#[must_use]
 pub fn age(m: &Memory, now: DateTime<Utc>) -> String {
     let Some(mt) = m.mod_time else {
         return "unknown age".to_owned();
@@ -103,13 +107,14 @@ fn staleness_note(m: &Memory, now: DateTime<Utc>) -> &'static str {
 }
 
 /// Renders memories for injection before a user turn; empty when `mems` is empty.
+#[must_use]
 pub fn render_for_injection(mems: &[Memory], now: DateTime<Utc>) -> String {
     if mems.is_empty() {
         return String::new();
     }
     let mut b = String::from("Relevant memories (saved earlier):\n");
     for m in mems {
-        b.push_str(&format!("\n--- {} (saved {}) ---\n", m.name, age(m, now)));
+        let _ = writeln!(b, "\n--- {} (saved {}) ---", m.name, age(m, now));
         let note = staleness_note(m, now);
         if !note.is_empty() {
             b.push_str(note);

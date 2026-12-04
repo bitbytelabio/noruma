@@ -139,7 +139,7 @@ fn noop_error(path: &str) -> HashlineError {
 }
 
 fn basename(p: &str) -> Option<&str> {
-    Path::new(p).file_name().and_then(|n| n.to_str())
+    Path::new(p).file_name().and_then(std::ffi::OsStr::to_str)
 }
 
 /// Wires a filesystem and snapshot store to the parsing and applying core.
@@ -170,7 +170,7 @@ impl<'a> Patcher<'a> {
         let mut clipboard = start_clipboard_batch(self.clipboard.as_deref());
         if let [section] = patch.sections.as_slice() {
             let prepared = self.prepare(section, &mut clipboard)?;
-            let result = self.commit(&prepared)?;
+            let result = self.commit(prepared)?;
             if let Some(host) = self.clipboard.as_deref_mut() {
                 commit_clipboard(&clipboard, host);
             }
@@ -190,20 +190,15 @@ impl<'a> Patcher<'a> {
         if let Some(noop) = prepared.iter().find(|p| p.is_noop()) {
             return Err(noop_error(&noop.section.path));
         }
+        let paths: Vec<String> = prepared.iter().map(|p| p.section.path.clone()).collect();
         let mut results = Vec::with_capacity(prepared.len());
-        for (index, entry) in prepared.iter().enumerate() {
+        for (index, entry) in prepared.into_iter().enumerate() {
             match self.commit(entry) {
                 Ok(r) => results.push(r),
                 Err(e) => {
-                    let written: Vec<&str> = prepared[..index]
-                        .iter()
-                        .map(|p| p.section.path.as_str())
-                        .collect();
-                    let not_written: Vec<&str> = prepared[index + 1..]
-                        .iter()
-                        .map(|p| p.section.path.as_str())
-                        .collect();
-                    let mut message = format!("Failed to write {}: {e}", entry.section.path);
+                    let written = &paths[..index];
+                    let not_written = &paths[index + 1..];
+                    let mut message = format!("Failed to write {}: {e}", paths[index]);
                     if !written.is_empty() {
                         message.push_str(&format!(
                             " Sections already written: {}.",
@@ -254,7 +249,7 @@ impl<'a> Patcher<'a> {
             .ok()
             .filter(|r| r.exists)
             .and_then(|r| {
-                let text = normalize_to_lf(strip_bom(&r.raw).text).into_owned();
+                let text = normalize_to_lf(strip_bom(&r.raw).text);
                 resolver(&BlockResolverRequest {
                     path: &section.path,
                     text: &text,
@@ -275,9 +270,9 @@ impl<'a> Patcher<'a> {
         clipboard: &mut Clipboard,
     ) -> HlResult<PreparedSection> {
         let parsed = self.parse_with_range_diagnostics(section)?;
-        let mut parse_warnings = parsed.warnings.clone();
-        let file_op = parsed.file_op.clone();
-        let Some(tag) = section.file_hash.clone() else {
+        let mut parse_warnings = parsed.warnings;
+        let file_op = parsed.file_op;
+        let Some(tag) = section.file_hash.as_deref() else {
             return Err(HashlineError::msg(missing_snapshot_tag_message(
                 &section.path,
             )));
@@ -300,7 +295,7 @@ impl<'a> Patcher<'a> {
             parse_warnings.push(path_recovered_from_tag_message(
                 &target.path,
                 &recovered.path,
-                &tag,
+                tag,
             ));
             target = recovered;
             canonical = recovered_canonical;
@@ -386,7 +381,7 @@ impl<'a> Patcher<'a> {
 
     /// Writes a prepared section (BOM and line endings restored) and records a fresh
     /// snapshot keyed by the canonical path.
-    pub fn commit(&self, prepared: &PreparedSection) -> HlResult<PatchSectionResult> {
+    pub fn commit(&self, prepared: PreparedSection) -> HlResult<PatchSectionResult> {
         let PreparedSection {
             section,
             canonical_path,
@@ -396,30 +391,39 @@ impl<'a> Patcher<'a> {
             line_ending,
             normalized,
             apply_result,
-            parse_warnings,
+            mut parse_warnings,
             file_op,
         } = prepared;
-        let after = &apply_result.text;
-        let mut warnings = parse_warnings.clone();
-        warnings.extend(apply_result.warnings.iter().cloned());
-        let move_dest = match file_op {
-            Some(FileOp::Move { dest }) => Some(dest.clone()),
-            _ => None,
+        let ApplyResult {
+            text: after,
+            first_changed_line,
+            warnings: apply_warnings,
+            block_resolutions,
+        } = apply_result;
+        parse_warnings.extend(apply_warnings);
+        let mut warnings = parse_warnings;
+        let (is_rem, move_dest) = match file_op {
+            Some(FileOp::Rem) => (true, None),
+            Some(FileOp::Move { dest }) => (false, Some(dest)),
+            None => (false, None),
         };
 
-        if *file_op == Some(FileOp::Rem) {
+        if is_rem {
             self.fs.delete(&section.path)?;
-            self.snapshots.invalidate(canonical_path);
-            let hash = compute_file_hash(normalized);
+            self.snapshots.invalidate(&canonical_path);
+            let hash = compute_file_hash(&normalized);
+            let header = format_hashline_header(&section.path, &hash);
+            let after = normalized.clone();
+            let written = raw_content.clone();
             return Ok(PatchSectionResult {
-                path: section.path.clone(),
-                canonical_path: canonical_path.clone(),
+                path: section.path,
+                canonical_path,
                 op: SectionOp::Delete,
-                before: normalized.clone(),
-                after: normalized.clone(),
-                persisted: raw_content.clone(),
-                written: raw_content.clone(),
-                header: format_hashline_header(&section.path, &hash),
+                before: normalized,
+                after,
+                persisted: raw_content,
+                written,
+                header,
                 file_hash: hash,
                 first_changed_line: None,
                 warnings,
@@ -429,16 +433,18 @@ impl<'a> Patcher<'a> {
         }
 
         if after == normalized && move_dest.is_none() {
-            let hash = self.snapshots.record(canonical_path, normalized, None);
+            let hash = self.snapshots.record(&canonical_path, &normalized, None);
+            let header = format_hashline_header(&section.path, &hash);
+            let written = raw_content.clone();
             return Ok(PatchSectionResult {
-                path: section.path.clone(),
-                canonical_path: canonical_path.clone(),
+                path: section.path,
+                canonical_path,
                 op: SectionOp::Noop,
-                before: normalized.clone(),
-                after: normalized.clone(),
-                persisted: raw_content.clone(),
-                written: raw_content.clone(),
-                header: format_hashline_header(&section.path, &hash),
+                before: normalized,
+                after,
+                persisted: raw_content,
+                written,
+                header,
                 file_hash: hash,
                 first_changed_line: None,
                 warnings,
@@ -447,56 +453,64 @@ impl<'a> Patcher<'a> {
             });
         }
 
-        let persisted = format!("{bom}{}", restore_line_endings(after, line_ending));
+        let persisted = if bom.is_empty() {
+            restore_line_endings(&after, line_ending)
+        } else {
+            format!("{bom}{}", restore_line_endings(&after, line_ending))
+        };
 
         if let Some(dest) = move_dest {
             let dest_canonical = self.fs.canonical(&dest);
-            self.snapshots.relocate(canonical_path, &dest_canonical);
+            self.snapshots.relocate(&canonical_path, &dest_canonical);
             self.fs.move_to(&section.path, &dest, Some(&persisted))?;
-            let hash = self.snapshots.record(&dest_canonical, after, None);
+            let hash = self.snapshots.record(&dest_canonical, &after, None);
+            let header = format_hashline_header(&dest, &hash);
             return Ok(PatchSectionResult {
                 path: dest.clone(),
                 canonical_path: dest_canonical,
                 op: SectionOp::Update,
-                before: normalized.clone(),
-                after: after.clone(),
+                before: normalized,
+                after,
                 persisted: persisted.clone(),
                 written: persisted,
-                header: format_hashline_header(&dest, &hash),
+                header,
                 file_hash: hash,
-                first_changed_line: apply_result.first_changed_line,
+                first_changed_line,
                 warnings,
                 move_dest: Some(dest),
-                block_resolutions: apply_result.block_resolutions.clone(),
+                block_resolutions,
             });
         }
 
         let write = self.fs.write_text(&section.path, &persisted)?;
         // Key the snapshot on what actually landed (a client may reformat on save), while
         // `after` stays the content this section asked for.
-        let recorded = normalize_to_lf(strip_bom(&write.text).text).into_owned();
-        if recorded != *after {
-            warnings.push(write_drift_warning(&section.path));
-        }
-        let hash = self.snapshots.record(canonical_path, &recorded, None);
+        let hash = {
+            let recorded = normalize_to_lf(strip_bom(&write.text).text);
+            if recorded.as_ref() != after.as_str() {
+                warnings.push(write_drift_warning(&section.path));
+            }
+            self.snapshots.record(&canonical_path, &recorded, None)
+        };
+        let header = format_hashline_header(&section.path, &hash);
         Ok(PatchSectionResult {
-            path: section.path.clone(),
-            canonical_path: canonical_path.clone(),
-            op: if *exists {
+            path: section.path,
+            canonical_path,
+            op: if exists {
                 SectionOp::Update
             } else {
                 SectionOp::Create
             },
-            before: normalized.clone(),
-            after: after.clone(),
+            before: normalized,
+            after,
             persisted,
             written: write.text,
-            header: format_hashline_header(&section.path, &hash),
+            header,
             file_hash: hash,
-            first_changed_line: apply_result.first_changed_line,
+            first_changed_line,
             warnings,
             move_dest: None,
-            block_resolutions: apply_result.block_resolutions.clone(),
+            block_resolutions,
         })
     }
 
@@ -664,9 +678,9 @@ impl<'a> Patcher<'a> {
         // Surface clipboard sequencing mistakes before recovery, which would otherwise
         // re-surface apply failures as tag mismatches.
         validate_clipboard_sequence(&resolved, clipboard)?;
-        let with_resolve_warnings = |mut result: ApplyResult| -> ApplyResult {
+        let mut with_resolve_warnings = |mut result: ApplyResult| -> ApplyResult {
             if !resolve_warnings.is_empty() {
-                let mut warnings = resolve_warnings.clone();
+                let mut warnings = std::mem::take(&mut resolve_warnings);
                 warnings.append(&mut result.warnings);
                 result.warnings = warnings;
             }

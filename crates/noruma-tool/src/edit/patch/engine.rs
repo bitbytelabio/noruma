@@ -683,12 +683,10 @@ fn get_hunk_hint_index(hunk: &DiffHunk, current_index: usize) -> Option<usize> {
     (hint >= current_index).then_some(hint)
 }
 
-fn pin_single(result: ContextLineResult) -> ContextLineResult {
-    ContextLineResult {
-        match_count: Some(1),
-        match_indices: result.index.map(|i| vec![i]),
-        ..result
-    }
+fn pin_single(mut result: ContextLineResult) -> ContextLineResult {
+    result.match_count = Some(1);
+    result.match_indices = result.index.map(|i| vec![i]);
+    result
 }
 
 fn ambiguous_context(result: ContextLineResult) -> ContextLineResult {
@@ -1155,7 +1153,7 @@ fn compute_replacements(
                             result.match_count.unwrap_or(0)
                         )));
                     } else {
-                        let display = change_context.split('\n').collect::<Vec<_>>().join(" > ");
+                        let display = change_context.replace('\n', " > ");
                         return Err(PatchError::apply(format!(
                             "Failed to find context '{display}' in {path}"
                         )));

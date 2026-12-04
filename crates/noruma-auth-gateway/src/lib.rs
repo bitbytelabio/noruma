@@ -13,5 +13,6 @@ pub mod token;
 
 pub use clients::{ClientConfig, ClientScope, ClientTable, parse_clients_json};
 pub use config::GatewayConfig;
+pub use error::{ClassifiedError, GatewayError, Result};
 pub use models::{MODELS, ModelCatalog, ModelEntry, ModelListRow};
 pub use server::{GatewayState, build_router};

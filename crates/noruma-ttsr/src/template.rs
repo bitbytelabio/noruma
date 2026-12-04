@@ -18,16 +18,16 @@ pub fn bounded_excerpt(haystack: &str, span: Range<usize>) -> String {
     let raw_start = span.start.saturating_sub(half_context);
     let raw_end = (span.end.saturating_add(half_context)).min(haystack.len());
 
-    let start = floor_char_boundary(haystack, raw_start);
-    let mut end = ceil_char_boundary(haystack, raw_end);
+    let start = haystack.floor_char_boundary(raw_start);
+    let mut end = haystack.ceil_char_boundary(raw_end);
     if end.saturating_sub(start) > MAX_EXCERPT_BYTES {
-        end = floor_char_boundary(haystack, start + MAX_EXCERPT_BYTES);
+        end = haystack.floor_char_boundary(start + MAX_EXCERPT_BYTES);
     }
     if end < start {
         return String::new();
     }
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(end - start + 8);
     if start > 0 {
         out.push('…');
     }
@@ -43,22 +43,6 @@ pub fn bounded_excerpt(haystack: &str, span: Range<usize>) -> String {
         out.push('…');
     }
     out
-}
-
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx < s.len() && !s.is_char_boundary(idx) {
-        idx += 1;
-    }
-    idx
 }
 
 /// Renders one or more triggered rules for the given [`TtsrAction`].

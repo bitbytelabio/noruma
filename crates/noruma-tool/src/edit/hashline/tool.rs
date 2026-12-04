@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use noruma_llm::context::{Ctx, Error};
+use noruma_llm::context::Ctx;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -20,15 +20,16 @@ use super::types::{
 use crate::edit::autorepair;
 use crate::edit::env::EditEnv;
 use crate::edit::write::{PlannedWrite, commit};
+use crate::error::Result;
 use crate::input::decode;
 use crate::schema::{Value, any_strings, map, prop, s};
-use crate::tool::{Spec, Tool, ToolContext, ToolResult, build, errorf, run_fn, text};
+use crate::tool::{Spec, Tool, ToolContext, ToolResult, build, run_fn};
 
 /// Model-facing spec of the patch language (the tool description).
 pub const PROMPT: &str = include_str!("prompt.md");
 
 /// Hashline-mode `Edit`.
-pub fn new_hashline_edit(env: &Arc<EditEnv>) -> Tool {
+pub fn hashline_edit_tool(env: &Arc<EditEnv>) -> Tool {
     let e = Arc::clone(env);
     build(Spec {
         name: "Edit".into(),
@@ -74,15 +75,15 @@ async fn run(
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: EditIn = decode(input)?;
     let staged = match stage(env, tc, &r#in.input) {
         Ok(s) => s,
-        Err(e) => return Ok(errorf(e.to_string())),
+        Err(e) => return Ok(ToolResult::error(e.to_string())),
     };
     let written = match commit(env, staged.writes) {
         Ok(w) => w,
-        Err(e) => return Ok(errorf(format!("Error writing: {e}"))),
+        Err(e) => return Ok(ToolResult::error(format!("Error writing: {e}"))),
     };
     // Named registers persist only once the batch landed.
     *env.clipboard
@@ -94,11 +95,14 @@ async fn run(
         out.push_str("\n\n");
         out.push_str(&n);
     }
-    Ok(text(out))
+    Ok(ToolResult::text(out))
 }
 
 fn stage(env: &EditEnv, tc: Option<&ToolContext>, input: &str) -> HlResult<Staged> {
-    let root = tc.map(|t| t.working_dir.clone()).unwrap_or_default();
+    let root = tc
+        .and_then(|t| t.working_dir.as_deref())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let patch = Patch::parse(
         input,
         &SplitOptions {

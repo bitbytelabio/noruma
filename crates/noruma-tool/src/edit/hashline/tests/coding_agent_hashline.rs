@@ -23,7 +23,7 @@ use serde_json::json;
 use crate::edit::env::EditEnv;
 use crate::edit::hashline::format::format_hashline_header;
 use crate::edit::hashline::snapshots::Snapshot;
-use crate::edit::hashline::tool::new_hashline_edit;
+use crate::edit::hashline::tool::hashline_edit_tool;
 use crate::edit::settings::EditSettings;
 use crate::edit::test_support::{TestDir, call};
 use crate::edit::write::snap_key;
@@ -67,7 +67,7 @@ fn make_env() -> Arc<EditEnv> {
 }
 
 async fn exec(env: &Arc<EditEnv>, dir: &TestDir, input: &str) -> ToolResult {
-    call(&new_hashline_edit(env), dir, json!({ "input": input })).await
+    call(&hashline_edit_tool(env), dir, json!({ "input": input })).await
 }
 
 fn final_lines(dir: &TestDir, rel: &str) -> Vec<String> {
@@ -291,12 +291,12 @@ async fn hashline_executor_applies_multiple_same_file_sections_against_the_origi
 #[test]
 fn edit_params_schema_declares_only_input_as_the_model_facing_field() {
     let env = make_env();
-    let tool = new_hashline_edit(&env);
+    let tool = hashline_edit_tool(&env);
     let schema = tool.input_schema().expect("Edit declares a schema");
 
     let props: Vec<&String> = schema
         .get("properties")
-        .and_then(|p| p.as_object())
+        .and_then(serde_json::Value::as_object)
         .map(|p| p.keys().collect())
         .unwrap_or_default();
     assert_eq!(props, ["input"]);
@@ -306,18 +306,15 @@ fn edit_params_schema_declares_only_input_as_the_model_facing_field() {
 #[test]
 fn edit_params_schema_tolerates_provider_extra_fields_without_declaring_path() {
     let env = make_env();
-    let tool = new_hashline_edit(&env);
+    let tool = hashline_edit_tool(&env);
     let data = json!({ "path": "x.ts", "input": format!("[x.ts]\nPUT <1:\n{}", repl("x")) });
-    assert_eq!(
-        validate_input(tool.input_schema(), &data.to_string()),
-        Ok(())
-    );
+    assert!(validate_input(tool.input_schema(), &data.to_string()).is_ok());
 }
 
 #[test]
 fn edit_params_schema_rejects_underscore_input_as_an_alias_for_input() {
     let env = make_env();
-    let tool = new_hashline_edit(&env);
+    let tool = hashline_edit_tool(&env);
     let data = json!({ "_input": format!("[x.ts]\nPUT <1:\n{}", repl("x")) });
     assert!(validate_input(tool.input_schema(), &data.to_string()).is_err());
 }
@@ -325,7 +322,7 @@ fn edit_params_schema_rejects_underscore_input_as_an_alias_for_input() {
 #[test]
 fn edit_params_schema_still_requires_input() {
     let env = make_env();
-    let tool = new_hashline_edit(&env);
+    let tool = hashline_edit_tool(&env);
     let data = json!({ "path": "x.ts" });
     assert!(validate_input(tool.input_schema(), &data.to_string()).is_err());
 }

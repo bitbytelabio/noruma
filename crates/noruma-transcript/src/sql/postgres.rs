@@ -4,12 +4,12 @@
 use std::str::FromStr as _;
 use std::time::Duration;
 
-use noruma_llm::context::{Error, errorf};
 use sqlx::AssertSqlSafe;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use tokio::runtime::Handle;
 
 use super::{HEAD_COLUMNS, Head, HeadTuple, Row, advance, chunks, db_err, record_placeholders};
+use crate::error::{Result, TranscriptError};
 
 /// Advisory lock key for transcript schema initialization; distinct from `noruma-auth`
 /// (`…0001`) and `noruma-nemo` (`…0002`).
@@ -38,7 +38,7 @@ pub(crate) struct PgStore {
 }
 
 /// `""` → `public`; otherwise a plain identifier of at most 63 chars.
-fn valid_schema(schema: &str) -> Result<&str, Error> {
+fn valid_schema(schema: &str) -> Result<&str> {
     if schema.is_empty() {
         return Ok("public");
     }
@@ -51,29 +51,30 @@ fn valid_schema(schema: &str) -> Result<&str, Error> {
     if ok {
         Ok(schema)
     } else {
-        Err(errorf(format!(
+        Err(TranscriptError::InvalidInput(format!(
             "transcript: invalid PostgreSQL schema {schema:?}"
         )))
     }
 }
 
 impl PgStore {
-    pub(crate) async fn open(dsn: &str, schema: &str) -> Result<PgStore, Error> {
+    pub(crate) async fn open(dsn: &str, schema: &str) -> Result<Self> {
         valid_schema(schema)?;
         // Parse errors may quote the DSN, password included: never forward them.
-        let opts = PgConnectOptions::from_str(dsn.trim())
-            .map_err(|_| errorf("transcript: invalid PostgreSQL DSN"))?;
+        let opts = PgConnectOptions::from_str(dsn.trim()).map_err(|_| {
+            TranscriptError::InvalidInput("transcript: invalid PostgreSQL DSN".into())
+        })?;
         let pool = PgPoolOptions::new()
             .max_connections(5)
             .acquire_timeout(Duration::from_secs(30))
             .connect_with(opts)
             .await
             .map_err(|e| db_err("connect postgres", e))?;
-        PgStore::from_pool(pool, schema).await
+        Self::from_pool(pool, schema).await
     }
 
-    pub(crate) async fn from_pool(pool: PgPool, schema: &str) -> Result<PgStore, Error> {
-        let store = PgStore {
+    pub(crate) async fn from_pool(pool: PgPool, schema: &str) -> Result<Self> {
+        let store = Self {
             pool,
             schema: valid_schema(schema)?.to_owned(),
             rt: Handle::current(),
@@ -86,7 +87,7 @@ impl PgStore {
         format!("\"{}\".{table}", self.schema)
     }
 
-    async fn init_schema(&self) -> Result<(), Error> {
+    async fn init_schema(&self) -> Result<()> {
         let mut tx = self
             .pool
             .begin()
@@ -163,7 +164,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
         &self,
         session_id: &str,
         agent_id: &str,
-    ) -> Result<Option<HeadTuple>, sqlx::Error> {
+    ) -> std::result::Result<Option<HeadTuple>, sqlx::Error> {
         sqlx::query_as(AssertSqlSafe(self.select_head()))
             .bind(session_id)
             .bind(agent_id)
@@ -177,7 +178,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
         agent_id: &str,
         rows: &[Row],
         only_if_empty: bool,
-    ) -> Result<bool, Error> {
+    ) -> Result<bool> {
         let err = |e| db_err("append", e);
         let mut tx = self.pool.begin().await.map_err(err)?;
         // Serialize appends per (schema, session_id, agent_id) so concurrent writers cannot
@@ -255,7 +256,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
         session_id: &str,
         agent_id: &str,
         after_seq: i64,
-    ) -> Result<Vec<String>, sqlx::Error> {
+    ) -> std::result::Result<Vec<String>, sqlx::Error> {
         sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT payload FROM {} WHERE session_id = $1 AND agent_id = $2 AND seq > $3 \
              ORDER BY seq",
@@ -268,7 +269,10 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
         .await
     }
 
-    pub(crate) async fn agent_ids(&self, session_id: &str) -> Result<Vec<String>, sqlx::Error> {
+    pub(crate) async fn agent_ids(
+        &self,
+        session_id: &str,
+    ) -> std::result::Result<Vec<String>, sqlx::Error> {
         sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT agent_id FROM {} WHERE session_id = $1 AND agent_id <> '' ORDER BY agent_id",
             self.q("transcript_chains")
@@ -278,7 +282,10 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
         .await
     }
 
-    pub(crate) async fn list(&self, limit: i64) -> Result<Vec<(String, HeadTuple)>, sqlx::Error> {
+    pub(crate) async fn list(
+        &self,
+        limit: i64,
+    ) -> std::result::Result<Vec<(String, HeadTuple)>, sqlx::Error> {
         let rows: Vec<ListTuple> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT session_id, {HEAD_COLUMNS} FROM {} WHERE agent_id = '' \
              ORDER BY updated_at_ms DESC LIMIT $1",

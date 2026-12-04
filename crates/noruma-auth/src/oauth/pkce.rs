@@ -3,6 +3,8 @@
 use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
 
+use crate::error::{AuthError, Result};
+
 /// PKCE verifier + S256 challenge + random state token.
 #[derive(Clone, Debug)]
 pub struct Pkce {
@@ -13,9 +15,10 @@ pub struct Pkce {
 
 impl Pkce {
     /// Generates 96 random bytes base64url verifier, S256 challenge, and 16-byte hex state.
-    pub fn generate() -> Result<Pkce, String> {
+    pub fn generate() -> Result<Pkce> {
         let mut verifier_bytes = [0u8; 96];
-        getrandom::fill(&mut verifier_bytes).map_err(|e| format!("pkce random: {e}"))?;
+        getrandom::fill(&mut verifier_bytes)
+            .map_err(|e| AuthError::oauth(format!("pkce random: {e}")))?;
         let verifier = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(verifier_bytes);
 
         let mut h = Sha256::new();
@@ -23,7 +26,8 @@ impl Pkce {
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(h.finalize());
 
         let mut state_bytes = [0u8; 16];
-        getrandom::fill(&mut state_bytes).map_err(|e| format!("state random: {e}"))?;
+        getrandom::fill(&mut state_bytes)
+            .map_err(|e| AuthError::oauth(format!("state random: {e}")))?;
         let mut state = String::with_capacity(32);
         for b in state_bytes {
             use std::fmt::Write as _;

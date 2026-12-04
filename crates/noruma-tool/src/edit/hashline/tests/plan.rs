@@ -243,7 +243,7 @@ async fn edit_tool_end_to_end_chains_and_moves() {
     let before = "fn main() {\n    let x = 1;\n}\n";
     dir.write("a.rs", before);
     let env = EditEnv::new(EditSettings::default(), None);
-    let tool = crate::edit::hashline::tool::new_hashline_edit(&env);
+    let tool = crate::edit::hashline::tool::hashline_edit_tool(&env);
     let key = snap_key(&dir.path("a.rs"));
     let tag = env.snapshots.record(&key, before, Some(&mut (1..=3)));
 

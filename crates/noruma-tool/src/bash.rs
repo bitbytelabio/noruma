@@ -1,55 +1,57 @@
 //! The Bash tool, its catastrophic-command safety floor, and foreground/background execution.
 
+use std::fmt::Write as _;
 use std::io::Read as _;
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::Duration;
 
-use noruma_llm::context::{Ctx, Error};
-use noruma_permission::pipeline::{self as permission, Context as PermissionContext, Decision};
-use regex::Regex;
+use noruma_llm::context::{Ctx, CtxError};
+use noruma_permission::pipeline::{Context as PermissionContext, Decision};
+use regex::RegexSet;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::oneshot;
 
-use super::edit::apply_patch;
-use super::edit::{EditEnv, EditSettings};
-use super::helpers::capture;
-use super::input::{decode, decode_lenient};
-use super::process::{self, ProcessCommand};
-use super::schema::{Value, any_strings, map, prop, s};
-use super::sys::{OsSys, Sys};
-use super::task::{
+use crate::edit::apply_patch;
+use crate::edit::{EditEnv, EditSettings};
+use crate::error::Result;
+use crate::helpers::capture;
+use crate::input::{decode, decode_lenient};
+use crate::process::{self, ProcessCommand};
+use crate::schema::{Value, any_strings, map, prop, s};
+use crate::sys::{OsSys, Sys};
+use crate::task::{
     KIND_BASH, SpawnSpec, TASK_FAILED, background_tasks_disabled_with, format_duration,
     shell_command, short,
 };
-use super::tool::{
-    PermissionsFn, Spec, Tool, ToolContext, ToolResult, build, errorf, run_fn, text,
+use crate::tool::{
+    PermissionsFn, Spec, Tool, ToolContext, ToolResult, build, error_result, run_fn, text,
 };
 
-static CATASTROPHIC_BASH: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-    [
+static CATASTROPHIC_BASH: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
         r"\brm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*[rf][a-zA-Z]*\s+(-[a-zA-Z]+\s+)*/(\s|$)",
         r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;",
         r"\bmkfs\.\w+\s+/dev/",
         r"\bdd\b[^\n]*\bof=/dev/(sd|nvme|hd)",
-    ]
-    .iter()
-    .map(|p| Regex::new(p).expect("fixed safety-floor pattern compiles"))
-    .collect()
+    ])
+    .expect("fixed safety-floor patterns compile")
 });
 
 const DISALLOWED_AUTO_BACKGROUND: [&str; 1] = ["sleep"];
 
 /// Runs a shell command with a timeout, optionally in the background.
-pub fn new_bash() -> Tool {
-    new_bash_with(Arc::new(OsSys), EditEnv::new(EditSettings::default(), None))
+#[must_use]
+pub fn bash_tool() -> Tool {
+    bash_tool_with(Arc::new(OsSys), EditEnv::new(EditSettings::default(), None))
 }
 
-/// [`new_bash`] reading environment and PATH from `sys`; `apply_patch` invocations are applied
+/// [`bash_tool`] reading environment and PATH from `sys`; `apply_patch` invocations are applied
 /// in-process through `env` instead of running a shell.
-pub fn new_bash_with(sys: Arc<dyn Sys>, env: Arc<EditEnv>) -> Tool {
+#[must_use]
+pub fn bash_tool_with(sys: Arc<dyn Sys>, env: Arc<EditEnv>) -> Tool {
     let mut props = map([
         ("command", prop("string", "The shell command to execute.")),
         (
@@ -80,7 +82,7 @@ pub fn new_bash_with(sys: Arc<dyn Sys>, env: Arc<EditEnv>) -> Tool {
         ])),
         read_only: None,
         concurrent: None,
-        permissions: bash_permissions(),
+        permissions: Some(bash_permissions()),
         run: run_fn(move |ctx, input, tc| {
             let sys = Arc::clone(&sys);
             let env = Arc::clone(&env);
@@ -97,23 +99,23 @@ struct CommandIn {
 }
 
 pub(crate) fn check_catastrophic(command: &str) -> Option<&'static str> {
-    if CATASTROPHIC_BASH.iter().any(|re| re.is_match(command)) {
+    if CATASTROPHIC_BASH.is_match(command) {
         Some("denied: command appears irreversibly destructive and is blocked by the safety floor")
     } else {
         None
     }
 }
 
-pub(crate) fn bash_permissions() -> Option<PermissionsFn> {
-    Some(Arc::new(
+pub(crate) fn bash_permissions() -> PermissionsFn {
+    Arc::new(
         |_: &Ctx, input: &RawValue, _: &PermissionContext| -> Decision {
             let r#in: CommandIn = decode_lenient(input);
             if let Some(msg) = check_catastrophic(&r#in.command) {
-                return permission::denied(msg);
+                return Decision::deny(msg);
             }
-            permission::ask_user(&format!("run shell command: {}", r#in.command))
+            Decision::ask(format!("run shell command: {}", r#in.command))
         },
-    ))
+    )
 }
 
 #[derive(Deserialize, Default)]
@@ -130,10 +132,10 @@ async fn run_bash(
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: BashIn = decode(input)?;
     if r#in.command.trim().is_empty() {
-        return Ok(errorf("Error: command is required"));
+        return Ok(error_result("Error: command is required"));
     }
     if apply_patch::is_bash_apply_patch(&r#in.command)
         && let Some(patch) = apply_patch::extract_from_bash(&r#in.command)
@@ -163,7 +165,7 @@ async fn run_bash_managed(
     explicit_bg: bool,
 ) -> ToolResult {
     let Some(tasks) = tc.tasks.as_ref() else {
-        return errorf("Error: background tasks are not enabled");
+        return error_result("Error: background tasks are not enabled");
     };
     let spec = SpawnSpec {
         command: command.to_owned(),
@@ -175,7 +177,9 @@ async fn run_bash_managed(
     if explicit_bg {
         let t = match tasks.spawn(&spec) {
             Ok(t) => t,
-            Err(e) => return errorf(format!("Error: failed to start background command: {e}")),
+            Err(e) => {
+                return error_result(format!("Error: failed to start background command: {e}"));
+            }
         };
         tasks.background(&t.id);
         return text(format!(
@@ -188,10 +192,10 @@ async fn run_bash_managed(
         if let Some(t) = &t {
             tasks.forget(&t.id);
         }
-        return errorf(format!("Error: {e}"));
+        return error_result(format!("Error: {e}"));
     }
     let Some(t) = t else {
-        return errorf("Error: background tasks are not enabled");
+        return error_result("Error: background tasks are not enabled");
     };
     if finished {
         let info = tasks.get(&t.id);
@@ -202,8 +206,8 @@ async fn run_bash_managed(
             }
             let mut out = capture(Some(tc), &output);
             let code = info.map_or(0, |i| i.exit_code);
-            out.push_str(&format!("\n\n[exit code {code}]"));
-            return errorf(out);
+            let _ = write!(out, "\n\n[exit code {code}]");
+            return error_result(out);
         }
         if output.trim().is_empty() {
             output = "(command produced no output)".to_owned();
@@ -218,12 +222,12 @@ async fn run_bash_managed(
             t.id, t.output_path, t.id
         ));
     }
-    let out = tasks.output(&t.id, 0).unwrap_or_default();
+    let out = tasks.output(&t.id, None).unwrap_or_default();
     tasks.kill(&t.id);
     tasks.forget(&t.id);
     let mut msg = capture(Some(tc), &out);
-    msg.push_str(&format!("\n\n[command timed out after {timeout_str}]"));
-    errorf(msg)
+    let _ = write!(msg, "\n\n[command timed out after {timeout_str}]");
+    error_result(msg)
 }
 
 enum SyncEnd {
@@ -241,35 +245,32 @@ async fn run_bash_sync(
 ) -> ToolResult {
     let (cctx, _cancel) = ctx.with_timeout(timeout);
     let (dir, env) = match tc {
-        Some(tc) => (tc.working_dir.as_str(), tc.env.as_slice()),
-        None => ("", &[][..]),
+        Some(tc) => (tc.working_dir.as_deref(), tc.env.as_slice()),
+        None => (None, &[][..]),
     };
     let cmd = shell_command(sys, command, dir, env, true);
     let (end, buf) = run_combined(sys, &cmd, &cctx).await;
     let buf_text = String::from_utf8_lossy(&buf);
     let mut out = capture(tc, &buf_text);
-    if cctx.err() == Some(noruma_llm::context::CtxError::DeadlineExceeded) {
-        out.push_str(&format!(
-            "\n\n[command timed out after {}]",
-            format_duration(timeout)
-        ));
-        return errorf(out);
+    if cctx.err() == Some(CtxError::DeadlineExceeded) {
+        let _ = write!(out, "\n\n[command timed out after {}]", format_duration(timeout));
+        return error_result(out);
     }
     if let Some(e) = cctx.err() {
-        out.push_str(&format!("\n\n[command canceled: {e}]"));
-        return errorf(out);
+        let _ = write!(out, "\n\n[command canceled: {e}]");
+        return error_result(out);
     }
     match end {
         SyncEnd::Exit(code) => {
             if out.is_empty() {
                 out = "(no output)".to_owned();
             }
-            out.push_str(&format!("\n\n[exit code {code}]"));
-            errorf(out)
+            let _ = write!(out, "\n\n[exit code {code}]");
+            error_result(out)
         }
         SyncEnd::Failed(e) => {
-            out.push_str(&format!("\n\n[failed to run: {e}]"));
-            errorf(out)
+            let _ = write!(out, "\n\n[failed to run: {e}]");
+            error_result(out)
         }
         SyncEnd::Ok => {
             if out.trim().is_empty() {
@@ -361,7 +362,7 @@ mod tests {
 
     #[test]
     fn safety_floor() {
-        let deny = |c: &str| CATASTROPHIC_BASH.iter().any(|re| re.is_match(c));
+        let deny = |c: &str| CATASTROPHIC_BASH.is_match(c);
         assert!(deny("rm -rf /"));
         assert!(deny("sudo rm -fr / "));
         assert!(deny(":(){ :|:& };:"));
@@ -376,9 +377,12 @@ mod tests {
         let d = crate::edit::test_support::TestDir::new("bash-patch");
         d.write("a.txt", "one\n");
         let cmd = "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: a.txt\n-one\n+two\n*** End Patch\nEOF";
-        let out =
-            crate::edit::test_support::call(&new_bash(), &d, serde_json::json!({ "command": cmd }))
-                .await;
+        let out = crate::edit::test_support::call(
+            &bash_tool(),
+            &d,
+            serde_json::json!({ "command": cmd }),
+        )
+        .await;
         assert_eq!(
             out.flatten(),
             "Success. Updated the following files:\nM a.txt"

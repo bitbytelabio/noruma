@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use noruma_llm::context::{Ctx, Error};
+use noruma_llm::context::Ctx;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -13,10 +13,11 @@ use super::fuzzy::{Level, find_line_windows};
 use super::normalize::{Decoded, to_lf};
 use super::settings::EditSettings;
 use super::write::{PlannedWrite, commit};
+use crate::error::Result;
 use crate::helpers::resolve_path;
 use crate::input::decode;
 use crate::sys;
-use crate::tool::{ToolContext, ToolResult, errorf, text};
+use crate::tool::{ToolContext, ToolResult};
 
 /// A successful replacement.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,13 +29,18 @@ pub struct Replaced {
 }
 
 /// Why a replacement failed.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ReplaceError {
     /// No match; `closest` is a numbered excerpt of the most similar region, when one exists.
+    #[error("old_string not found{}", self.closest_suffix())]
     NotFound { closest: Option<String> },
     /// Several exact matches without `replace_all`.
+    #[error("old_string is not unique ({0} matches); add context or set replace_all")]
     NotUnique(usize),
     /// Several whitespace-normalized matches without `replace_all`.
+    #[error(
+        "old_string matches {0} places after whitespace normalization; add context or set replace_all"
+    )]
     FuzzyAmbiguous(usize),
 }
 
@@ -84,7 +90,7 @@ fn indent_style(lines: &[&str]) -> (Option<char>, bool) {
 /// (mirroring omp's `computeUniformIndentDelta` + `applyIndentDelta`). Non-uniform deltas,
 /// mixed tabs/spaces, or indentation-only rewrites leave `new_lines` untouched.
 fn reindent(needle: &[&str], actual: &[&str], new_lines: &[&str]) -> Vec<String> {
-    let unchanged = || new_lines.iter().map(|&l| l.to_owned()).collect();
+    let unchanged = || new_lines.iter().copied().map(str::to_owned).collect();
     if needle == actual {
         return unchanged();
     }
@@ -109,7 +115,7 @@ fn reindent(needle: &[&str], actual: &[&str], new_lines: &[&str]) -> Vec<String>
         return unchanged();
     }
     let mut delta: Option<isize> = None;
-    for (o, a) in needle.iter().zip(actual.iter()) {
+    for (o, a) in needle.iter().zip(actual) {
         if o.trim().is_empty() || a.trim().is_empty() {
             continue;
         }
@@ -150,7 +156,7 @@ pub fn replace_text(
     new: &str,
     replace_all: bool,
     settings: &EditSettings,
-) -> Result<Replaced, ReplaceError> {
+) -> std::result::Result<Replaced, ReplaceError> {
     let old = to_lf(old);
     let new = to_lf(new);
     let count = content.matches(old.as_ref()).count();
@@ -208,7 +214,7 @@ pub fn replace_text(
     } else {
         new_lines
     };
-    let mut out: Vec<String> = hay.iter().map(|s| (*s).to_owned()).collect();
+    let mut out: Vec<String> = hay.iter().copied().map(str::to_owned).collect();
     for &s in picked.iter().rev() {
         let repl = reindent(&needle, &hay[s..s + needle.len()], &new_lines);
         out.splice(s..s + needle.len(), repl);
@@ -236,11 +242,11 @@ enum Loaded {
     File(Decoded),
 }
 
-fn load(path: &Path, shown: &str) -> Result<Loaded, ToolResult> {
+fn load(path: &Path, shown: &str) -> std::result::Result<Loaded, ToolResult> {
     match sys::read_file(path) {
         Ok(raw) => Ok(Loaded::File(Decoded::new(&String::from_utf8_lossy(&raw)))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Loaded::Missing),
-        Err(e) => Err(errorf(format!(
+        Err(e) => Err(ToolResult::error(format!(
             "Error reading {shown}: {}",
             sys::path_error("read", path, &e)
         ))),
@@ -265,7 +271,7 @@ async fn finish(
 ) -> ToolResult {
     let written = match commit(env, vec![w]) {
         Ok(w) => w,
-        Err(e) => return errorf(format!("Error writing {shown}: {e}")),
+        Err(e) => return ToolResult::error(format!("Error writing {shown}: {e}")),
     };
     let notes = autorepair::check(env, ctx, tc, &written).await;
     let mut out = msg;
@@ -273,7 +279,7 @@ async fn finish(
         out.push('\n');
         out.push_str(&n);
     }
-    text(out)
+    ToolResult::text(out)
 }
 
 #[derive(Deserialize, Default)]
@@ -291,10 +297,12 @@ pub async fn run_edit(
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: EditIn = decode(input)?;
     if r#in.old_string == r#in.new_string {
-        return Ok(errorf("Error: old_string and new_string are identical"));
+        return Ok(ToolResult::error(
+            "Error: old_string and new_string are identical",
+        ));
     }
     let path = resolve_path(tc, &r#in.file_path);
     let shown = r#in.file_path.as_str();
@@ -313,7 +321,7 @@ pub async fn run_edit(
                 "Edited",
             ),
             Loaded::File(_) => {
-                return Ok(errorf(format!(
+                return Ok(ToolResult::error(format!(
                     "Error: old_string is empty but {shown} already has content"
                 )));
             }
@@ -322,7 +330,7 @@ pub async fn run_edit(
         return Ok(finish(env, ctx, tc, shown, w, msg).await);
     }
     let Loaded::File(file) = file else {
-        return Ok(errorf(format!(
+        return Ok(ToolResult::error(format!(
             "Error reading {shown}: {}",
             sys::path_error_text("read", &path, "no such file or directory")
         )));
@@ -338,7 +346,7 @@ pub async fn run_edit(
             let msg = summary(shown, r.count, r.level);
             Ok(finish(env, ctx, tc, shown, planned(&path, &file, r.text), msg).await)
         }
-        Err(e) => Ok(errorf(match &e {
+        Err(e) => Ok(ToolResult::error(match &e {
             ReplaceError::NotFound { .. } => {
                 format!(
                     "Error: old_string not found in {shown}{}",
@@ -376,17 +384,17 @@ pub async fn run_multi_edit(
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: MultiEditIn = decode(input)?;
     if r#in.edits.is_empty() {
-        return Ok(errorf("Error: no edits provided"));
+        return Ok(ToolResult::error("Error: no edits provided"));
     }
     let path = resolve_path(tc, &r#in.file_path);
     let shown = r#in.file_path.as_str();
     let file = match load(&path, shown) {
         Ok(Loaded::File(f)) => f,
         Ok(Loaded::Missing) => {
-            return Ok(errorf(format!(
+            return Ok(ToolResult::error(format!(
                 "Error reading {shown}: {}",
                 sys::path_error_text("read", &path, "no such file or directory")
             )));
@@ -398,12 +406,12 @@ pub async fn run_multi_edit(
     for (i, e) in r#in.edits.iter().enumerate() {
         let n = i + 1;
         if e.old_string.is_empty() {
-            return Ok(errorf(format!(
+            return Ok(ToolResult::error(format!(
                 "Error in edit {n}: old_string must not be empty"
             )));
         }
         if e.old_string == e.new_string {
-            return Ok(errorf(format!(
+            return Ok(ToolResult::error(format!(
                 "Error in edit {n}: old_string and new_string are identical"
             )));
         }
@@ -419,20 +427,7 @@ pub async fn run_multi_edit(
                 total += r.count;
             }
             Err(err) => {
-                return Ok(errorf(match &err {
-                    ReplaceError::NotFound { .. } => {
-                        format!(
-                            "Error in edit {n}: old_string not found{}",
-                            err.closest_suffix()
-                        )
-                    }
-                    ReplaceError::NotUnique(c) => format!(
-                        "Error in edit {n}: old_string is not unique ({c} matches); add context or set replace_all"
-                    ),
-                    ReplaceError::FuzzyAmbiguous(c) => format!(
-                        "Error in edit {n}: old_string matches {c} places after whitespace normalization; add context or set replace_all"
-                    ),
-                }));
+                return Ok(ToolResult::error(format!("Error in edit {n}: {err}")));
             }
         }
     }

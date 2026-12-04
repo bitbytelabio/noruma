@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use noruma_auth::DatabaseConfig;
 use serde::Deserialize;
 
+use crate::error::{GatewayError, Result};
+
 /// Filename inside `$NORUMA_HOME` holding gateway settings.
 pub const GATEWAY_CONFIG_FILE: &str = "gateway.toml";
 
@@ -34,8 +36,8 @@ impl GatewayConfig {
     }
 
     /// Parses a TOML configuration string.
-    pub fn parse(input: &str) -> Result<GatewayConfig, String> {
-        toml::from_str(input).map_err(|e| format!("parse {GATEWAY_CONFIG_FILE}: {e}"))
+    pub fn parse(input: &str) -> Result<GatewayConfig> {
+        toml::from_str(input).map_err(|e| GatewayError::config_parse(GATEWAY_CONFIG_FILE, e))
     }
 
     /// Loads `$home/gateway.toml`.
@@ -43,7 +45,7 @@ impl GatewayConfig {
     /// A missing file yields [`GatewayConfig::default`]. An unreadable or malformed file fails
     /// closed with an error so a typo in `[database]` never silently redirects credentials to
     /// another backend.
-    pub fn load(home: &Path) -> Result<GatewayConfig, String> {
+    pub fn load(home: &Path) -> Result<GatewayConfig> {
         let path = Self::path(home);
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
@@ -51,14 +53,15 @@ impl GatewayConfig {
                 return Ok(GatewayConfig::default());
             }
             Err(err) => {
-                return Err(format!("read {}: {err}", path.display()));
+                return Err(GatewayError::io(format!("read {}", path.display()), err));
             }
         };
-        toml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))
+        toml::from_str(&text)
+            .map_err(|e| GatewayError::config_parse(path.display().to_string(), e))
     }
 
     /// Resolves effective [`DatabaseConfig`] with precedence: `file < env < cli`.
-    pub fn resolve_database(&self, cli_overlay: &DatabaseConfig) -> Result<DatabaseConfig, String> {
+    pub fn resolve_database(&self, cli_overlay: &DatabaseConfig) -> Result<DatabaseConfig> {
         let env_overlay = DatabaseConfig::from_env()?;
         Ok(resolve_database_config(
             &self.database,

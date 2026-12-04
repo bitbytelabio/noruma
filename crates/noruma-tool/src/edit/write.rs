@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::env::EditEnv;
+use crate::error::{Result, ToolError};
 use crate::sys;
 use crate::tool::ToolContext;
 
@@ -53,9 +54,10 @@ pub fn snap_key(path: &Path) -> String {
 
 /// `path` relative to the working directory when under it, else as given.
 pub fn display_path(tc: Option<&ToolContext>, path: &Path) -> String {
-    if let Some(tc) = tc
-        && !tc.working_dir.is_empty()
-        && let Ok(rel) = path.strip_prefix(&tc.working_dir)
+    if let Some(wd) = tc
+        .and_then(|tc| tc.working_dir.as_deref())
+        .filter(|d| !d.as_os_str().is_empty())
+        && let Ok(rel) = path.strip_prefix(wd)
         && !rel.as_os_str().is_empty()
     {
         return rel.to_string_lossy().into_owned();
@@ -63,24 +65,32 @@ pub fn display_path(tc: Option<&ToolContext>, path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn write_one(w: &PlannedWrite, text: &str) -> Result<(), String> {
+fn path_io(op: &'static str, path: &Path, source: std::io::Error) -> ToolError {
+    ToolError::PathIo {
+        op,
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+fn write_one(w: &PlannedWrite, text: &str) -> Result<()> {
     if let Some(parent) = w.path.parent()
         && !parent.as_os_str().is_empty()
     {
-        sys::mkdir_all(parent, 0o755).map_err(|e| sys::path_error("mkdir", parent, &e))?;
+        sys::mkdir_all(parent, 0o755).map_err(|e| path_io("mkdir", parent, e))?;
     }
     // Existing files keep their mode: `write_file` applies `perm` only on create.
     sys::write_file(&w.path, w.encode(text).as_bytes(), 0o644)
-        .map_err(|e| sys::path_error("write", &w.path, &e))
+        .map_err(|e| path_io("write", &w.path, e))
 }
 
-fn write_raw(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn write_raw(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        sys::mkdir_all(parent, 0o755).map_err(|e| sys::path_error("mkdir", parent, &e))?;
+        sys::mkdir_all(parent, 0o755).map_err(|e| path_io("mkdir", parent, e))?;
     }
-    sys::write_file(path, bytes, 0o644).map_err(|e| sys::path_error("write", path, &e))
+    sys::write_file(path, bytes, 0o644).map_err(|e| path_io("write", path, e))
 }
 
 fn restore_raw(path: &Path, orig: Option<&[u8]>) {
@@ -95,17 +105,17 @@ fn restore_raw(path: &Path, orig: Option<&[u8]>) {
 /// Writes every planned change or none: preflight checks run first, and a failed write or
 /// move-source removal rolls back every modified path to its exact pre-commit bytes. Updates the
 /// env's snapshot store for every path touched.
-pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrite>, String> {
+pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrite>> {
     let mut seen_dest: HashSet<PathBuf> = HashSet::with_capacity(files.len());
     let mut written_paths: HashSet<PathBuf> = HashSet::new();
     let mut removed_paths: HashSet<PathBuf> = HashSet::new();
     for w in &files {
         let clean = sys::clean(&w.path);
         if !seen_dest.insert(clean.clone()) {
-            return Err(format!(
+            return Err(ToolError::message(format!(
                 "conflicting writes to the same destination {}",
                 w.path.display()
-            ));
+            )));
         }
         if w.after.is_some() {
             written_paths.insert(clean);
@@ -124,7 +134,10 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
         if let Ok(info) = sys::stat(&w.path)
             && info.is_dir
         {
-            return Err(format!("{} is a directory", w.path.display()));
+            return Err(ToolError::message(format!(
+                "{} is a directory",
+                w.path.display()
+            )));
         }
         let mut dir = w.path.parent();
         while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
@@ -133,7 +146,12 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
                 Ok(_) if removed_paths.contains(&sys::clean(d)) => {
                     dir = d.parent();
                 }
-                Ok(_) => return Err(format!("{} is not a directory", d.display())),
+                Ok(_) => {
+                    return Err(ToolError::message(format!(
+                        "{} is not a directory",
+                        d.display()
+                    )));
+                }
                 Err(_) => dir = d.parent(),
             }
         }
@@ -174,7 +192,7 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
     for w in files.iter().filter(|w| w.after.is_none()) {
         let clean = sys::clean(&w.path);
         if let Err(e) =
-            std::fs::remove_file(&w.path).map_err(|e| sys::path_error("remove", &w.path, &e))
+            std::fs::remove_file(&w.path).map_err(|e| path_io("remove", &w.path, e))
         {
             rollback(&rollback_log, &touched);
             return Err(e);
@@ -197,7 +215,7 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
                 && !sys::stat(d).is_ok_and(|info| info.is_dir)
             {
                 if let Err(e) =
-                    std::fs::remove_file(d).map_err(|e| sys::path_error("remove", d, &e))
+                    std::fs::remove_file(d).map_err(|e| path_io("remove", d, e))
                 {
                     rollback(&rollback_log, &touched);
                     return Err(e);
@@ -227,7 +245,7 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
                 continue;
             }
             if let Err(e) =
-                std::fs::remove_file(src).map_err(|e| sys::path_error("remove", src, &e))
+                std::fs::remove_file(src).map_err(|e| path_io("remove", src, e))
             {
                 rollback(&rollback_log, &touched);
                 return Err(e);
@@ -288,7 +306,7 @@ mod tests {
             ],
         )
         .expect_err("parent is a file");
-        assert!(err.contains("not a directory"), "{err}");
+        assert!(err.to_string().contains("not a directory"), "{err}");
         assert_eq!(std::fs::read_to_string(&a).expect("a"), "old\n");
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -1,13 +1,15 @@
 //! Eval: a persistent Python kernel (state survives across calls), provisioned through uv.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use noruma_llm::context::{Ctx, Error};
-use noruma_permission::pipeline::{self as permission, Context as PermissionContext, Decision};
+use noruma_llm::context::Ctx;
+use noruma_llm::types::ContentBlock;
+use noruma_permission::pipeline::{Context as PermissionContext, Decision};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -15,12 +17,13 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-use super::helpers::capture;
-use super::input::decode;
-use super::process;
-use super::schema::{Value, any_strings, map, prop, s};
-use super::sys::{self, OsSys};
-use super::tool::{Spec, Tool, ToolContext, ToolResult, build, errorf, run_fn};
+use crate::error::Result;
+use crate::helpers::capture;
+use crate::input::decode;
+use crate::process;
+use crate::schema::{Value, any_strings, map, prop, s};
+use crate::sys::{self, OsSys};
+use crate::tool::{Spec, Tool, ToolContext, ToolResult, build, error_result, run_fn};
 
 const DRIVER: &str = include_str!("driver.py");
 const MAX_TIMEOUT: Duration = Duration::from_secs(600);
@@ -104,12 +107,14 @@ impl EvalHandle {
 }
 
 /// Runs Python in a persistent kernel.
-pub fn new_eval(opts: EvalOptions) -> Tool {
-    new_eval_with_handle(opts).0
+#[must_use]
+pub fn eval_tool(opts: EvalOptions) -> Tool {
+    eval_tool_with_handle(opts).0
 }
 
 /// Builds the `Eval` tool together with an [`EvalHandle`] for explicit session shutdown.
-pub fn new_eval_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
+#[must_use]
+pub fn eval_tool_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
     let kernel: Arc<Mutex<Option<Kernel>>> = Arc::new(Mutex::new(None));
     let live_pid = Arc::new(AtomicU32::new(0));
     let handle = EvalHandle {
@@ -144,7 +149,7 @@ pub fn new_eval_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
                     let wd = (!pc.working_dir.is_empty()).then(|| PathBuf::from(&pc.working_dir));
                     let python = local_python(&opts, None, wd)
                         .map_or_else(|| "the managed uv venv".to_owned(), |p| p.display().to_string());
-                    permission::ask_user(&format!("run Python code with {python}"))
+                    Decision::ask(format!("run Python code with {python}"))
                 },
             ))
         },
@@ -180,10 +185,10 @@ fn env_var(tc: Option<&ToolContext>, key: &str) -> Option<String> {
 }
 
 fn working_dir(tc: Option<&ToolContext>) -> PathBuf {
-    match tc {
-        Some(tc) if !tc.working_dir.is_empty() => PathBuf::from(&tc.working_dir),
-        _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-    }
+    tc.and_then(|t| t.working_dir.as_deref())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
 fn venv_python(dir: &Path) -> PathBuf {
@@ -194,7 +199,7 @@ fn uv_path() -> Option<PathBuf> {
     sys::look_path(&OsSys, "uv").ok()
 }
 
-async fn run_cmd(ctx: &Ctx, cmd: &mut Command) -> Result<String, String> {
+async fn run_cmd(ctx: &Ctx, cmd: &mut Command) -> std::result::Result<String, String> {
     if let Some(e) = ctx.err() {
         return Err(e.to_string());
     }
@@ -245,7 +250,7 @@ impl Drop for LockFile {
 /// A lock older than this was left by a process that died mid-creation.
 const STALE_LOCK: Duration = Duration::from_secs(600);
 
-async fn lock(ctx: &Ctx, path: PathBuf) -> Result<LockFile, String> {
+async fn lock(ctx: &Ctx, path: PathBuf) -> std::result::Result<LockFile, String> {
     for _ in 0..600 {
         if let Some(e) = ctx.err() {
             return Err(e.to_string());
@@ -277,7 +282,7 @@ async fn lock(ctx: &Ctx, path: PathBuf) -> Result<LockFile, String> {
     Err(format!("timed out waiting for {}", path.display()))
 }
 
-async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> Result<PathBuf, String> {
+async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> std::result::Result<PathBuf, String> {
     let Some(uv) = uv_path() else {
         return Err(
             "Eval needs uv on PATH (https://docs.astral.sh/uv/) or a project virtualenv (.venv)"
@@ -354,7 +359,7 @@ async fn resolve_python(
     ctx: &Ctx,
     opts: &EvalOptions,
     tc: Option<&ToolContext>,
-) -> Result<PathBuf, String> {
+) -> std::result::Result<PathBuf, String> {
     match local_python(opts, tc, None) {
         Some(p) => Ok(p),
         None => managed_venv(ctx, opts).await,
@@ -365,7 +370,7 @@ async fn spawn(
     python: PathBuf,
     live_pid: Arc<AtomicU32>,
     tc: Option<&ToolContext>,
-) -> Result<Kernel, String> {
+) -> std::result::Result<Kernel, String> {
     let mut cmd = Command::new(&python);
     cmd.args(["-u", "-c", DRIVER])
         .current_dir(working_dir(tc))
@@ -492,7 +497,11 @@ fn preprocess(code: &str) -> (String, Vec<String>) {
     (out.join("\n"), pip)
 }
 
-async fn pip_install(ctx: &Ctx, python: &Path, args: &str) -> Result<String, String> {
+async fn pip_install(
+    ctx: &Ctx,
+    python: &Path,
+    args: &str,
+) -> std::result::Result<String, String> {
     let args: Vec<&str> = args.split_whitespace().collect();
     match uv_path() {
         Some(uv) => {
@@ -570,9 +579,9 @@ async fn run_eval(
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     if let Some(e) = ctx.err() {
-        return Ok(errorf(format!("Eval canceled: {e}")));
+        return Ok(error_result(format!("Eval canceled: {e}")));
     }
     let r#in: EvalIn = decode(input)?;
     let timeout = if r#in.timeout > 0 {
@@ -583,7 +592,7 @@ async fn run_eval(
     let mut guard = tokio::select! {
         g = kernel.lock() => g,
         () = ctx.done() => {
-            return Ok(errorf(format!(
+            return Ok(error_result(format!(
                 "Eval canceled: {}",
                 ctx.err()
                     .map_or_else(|| "context canceled".to_owned(), |e| e.to_string())
@@ -596,22 +605,22 @@ async fn run_eval(
     if guard.is_none() {
         let python = match resolve_python(ctx, opts, tc).await {
             Ok(p) => p,
-            Err(e) => return Ok(errorf(e)),
+            Err(e) => return Ok(error_result(e)),
         };
         match spawn(python, Arc::clone(live_pid), tc).await {
             Ok(k) => *guard = Some(k),
-            Err(e) => return Ok(errorf(format!("Eval: {e}"))),
+            Err(e) => return Ok(error_result(format!("Eval: {e}"))),
         }
     }
     let Some(k) = guard.as_mut() else {
-        return Ok(errorf("Eval: kernel unavailable"));
+        return Ok(error_result("Eval: kernel unavailable"));
     };
     let (code, pip) = preprocess(&r#in.code);
     let mut out = String::new();
     for args in pip {
         match pip_install(ctx, &k.python, &args).await {
             Ok(text) => out.push_str(&text),
-            Err(e) => return Ok(errorf(format!("{out}%pip install {args} failed: {e}"))),
+            Err(e) => return Ok(error_result(format!("{out}%pip install {args} failed: {e}"))),
         }
     }
     k.next_id += 1;
@@ -621,7 +630,7 @@ async fn run_eval(
     if let Err(e) = k.stdin.write_all(req.as_bytes()).await {
         let stderr = k.take_stderr();
         *guard = None;
-        return Ok(errorf(format!(
+        return Ok(error_result(format!(
             "Eval: kernel exited ({e}); restarting on the next call\n{stderr}"
         )));
     }
@@ -641,7 +650,7 @@ async fn run_eval(
             interrupt(k);
             let _ = k.child.start_kill();
             *guard = None;
-            return Ok(errorf(format!(
+            return Ok(error_result(format!(
                 "Eval canceled: {}",
                 ctx.err()
                     .map_or_else(|| "context canceled".to_owned(), |e| e.to_string())
@@ -654,7 +663,7 @@ async fn run_eval(
                 () = tokio::time::sleep(INTERRUPT_GRACE) => {
                     let _ = k.child.start_kill();
                     *guard = None;
-                    return Ok(errorf(format!(
+                    return Ok(error_result(format!(
                         "Eval timed out after {}s; kernel restarted, state lost",
                         timeout.as_secs()
                     )));
@@ -662,7 +671,7 @@ async fn run_eval(
                 () = ctx.done() => {
                     let _ = k.child.start_kill();
                     *guard = None;
-                    return Ok(errorf(format!(
+                    return Ok(error_result(format!(
                         "Eval canceled: {}",
                         ctx.err()
                             .map_or_else(|| "context canceled".to_owned(), |e| e.to_string())
@@ -675,7 +684,7 @@ async fn run_eval(
         Outcome::Reply(r) => r,
         Outcome::Died(stderr) => {
             *guard = None;
-            return Ok(errorf(format!(
+            return Ok(error_result(format!(
                 "Eval: kernel exited unexpectedly; restarting on the next call\n{stderr}"
             )));
         }
@@ -694,7 +703,7 @@ async fn run_eval(
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
-        out.push_str(&format!("→ {v}"));
+        let _ = write!(out, "→ {v}");
     }
     let body = |mut s: String, extra: &str| {
         if !extra.is_empty() {
@@ -706,9 +715,9 @@ async fn run_eval(
         capture(tc, &s)
     };
     Ok(match reply.error {
-        Some(e) => errorf(body(out, &e)),
+        Some(e) => error_result(body(out, &e)),
         None => ToolResult {
-            content: vec![noruma_llm::types::text_block(body(out, ""))],
+            content: vec![ContentBlock::text(body(out, ""))],
             ..ToolResult::default()
         },
     })
@@ -748,7 +757,7 @@ mod tests {
     async fn kernel_state_await_print_errors() {
         let Some(opts) = test_opts() else { return };
         let d = TestDir::new("eval");
-        let tool = new_eval(opts);
+        let tool = eval_tool(opts);
         let out = call(&tool, &d, serde_json::json!({"code":"x = 41"})).await;
         assert_eq!(out.flatten(), "", "{out:?}");
         let out = call(&tool, &d, serde_json::json!({"code":"x + 1"})).await;
@@ -777,7 +786,7 @@ mod tests {
     async fn timeout_interrupts_and_keeps_state() {
         let Some(opts) = test_opts() else { return };
         let d = TestDir::new("eval-timeout");
-        let tool = new_eval(opts);
+        let tool = eval_tool(opts);
         call(&tool, &d, serde_json::json!({"code":"x = 5"})).await;
         let out = call(
             &tool,
@@ -795,7 +804,7 @@ mod tests {
     async fn pip_dry_run() {
         let Some(opts) = test_opts() else { return };
         let d = TestDir::new("eval-pip");
-        let tool = new_eval(opts);
+        let tool = eval_tool(opts);
         let out = call(
             &tool,
             &d,

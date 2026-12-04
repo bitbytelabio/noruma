@@ -42,21 +42,21 @@ impl Sandbox {
         ApplyPatchOptions::new(&self.dir.root)
     }
 
-    pub fn apply(&self, input: PatchInput) -> Result<ApplyPatchResult, PatchError> {
-        self.apply_with(input, self.options())
+    pub fn apply(&self, input: &PatchInput) -> Result<ApplyPatchResult, PatchError> {
+        self.apply_with(input, &self.options())
     }
 
     pub fn apply_with(
         &self,
-        input: PatchInput,
-        options: ApplyPatchOptions,
+        input: &PatchInput,
+        options: &ApplyPatchOptions,
     ) -> Result<ApplyPatchResult, PatchError> {
-        super::apply_patch(&input, &options, &mut OsFileSystem)
+        super::apply_patch(input, options, &mut OsFileSystem)
     }
 
     /// Applies an update of `path` with `diff`.
     pub fn update(&self, path: &str, diff: &str) -> Result<ApplyPatchResult, PatchError> {
-        self.apply(update(path, diff))
+        self.apply(&update(path, diff))
     }
 }
 

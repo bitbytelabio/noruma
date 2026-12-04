@@ -27,7 +27,7 @@ pub(crate) fn command(sys: &dyn Sys, name: &str, args: &[&str]) -> ProcessComman
     let path = if name.contains('/') {
         Ok(PathBuf::from(name))
     } else {
-        sys::look_path(sys, name)
+        sys::look_path(sys, name).map_err(|e| e.to_string())
     };
     ProcessCommand {
         path,

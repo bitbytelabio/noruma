@@ -8,12 +8,12 @@ repository.workspace = true
 description = "Lifecycle hook registry and event runner for noruma"
 
 [dependencies]
-futures.workspace = true
 noruma-harness.workspace = true
 noruma-llm.workspace = true
-noruma-transcript.workspace = true
-serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
 
 [lints]
 workspace = true

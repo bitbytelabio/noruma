@@ -7,9 +7,11 @@ use std::process::Command;
 
 use noruma_tool::sys::{self, Sys};
 
+use crate::error::{McpError, Result};
+
 #[derive(Clone, Debug)]
 pub(crate) struct ProcessCommand {
-    path: Result<PathBuf, String>,
+    path: std::result::Result<PathBuf, String>,
     arg0: String,
     args: Vec<String>,
     pub(crate) env: Option<Vec<(String, String)>>,
@@ -19,7 +21,7 @@ pub(crate) fn command(sys: &dyn Sys, name: &str, args: &[String]) -> ProcessComm
     let path = if name.is_empty() {
         Ok(PathBuf::new())
     } else if !name.contains('/') {
-        sys::look_path(sys, name)
+        sys::look_path(sys, name).map_err(|e| e.to_string())
     } else {
         Ok(PathBuf::from(name))
     };
@@ -39,17 +41,21 @@ impl ProcessCommand {
         }
     }
 
-    pub(crate) fn prepare(&self, sys: &dyn Sys) -> Result<Command, String> {
-        let path = self.path.clone()?;
+    pub(crate) fn prepare(&self, sys: &dyn Sys) -> Result<Command> {
+        let path = self.path.clone().map_err(McpError::Process)?;
         if path.as_os_str().is_empty() {
-            return Err("exec: no command".to_owned());
+            return Err(McpError::Process("exec: no command".to_owned()));
         }
         let env = self.environ(sys)?;
         if self.args.iter().any(|a| a.contains('\0'))
             || self.arg0.contains('\0')
             || path.to_string_lossy().contains('\0')
         {
-            return Err(sys::path_error_text("fork/exec", &path, "invalid argument"));
+            return Err(McpError::Process(sys::path_error_text(
+                "fork/exec",
+                &path,
+                "invalid argument",
+            )));
         }
         let mut cmd = Command::new(&path);
         cmd.arg0(&self.arg0);
@@ -61,18 +67,18 @@ impl ProcessCommand {
         Ok(cmd)
     }
 
-    pub(crate) fn spawn_error(&self, e: &std::io::Error) -> String {
-        sys::path_error("fork/exec", self.path(), e)
+    pub(crate) fn spawn_error(&self, e: &std::io::Error) -> McpError {
+        McpError::Process(sys::path_error("fork/exec", self.path(), e))
     }
 
-    fn environ(&self, sys: &dyn Sys) -> Result<Vec<(String, String)>, String> {
+    fn environ(&self, sys: &dyn Sys) -> Result<Vec<(String, String)>> {
         let env = match &self.env {
             Some(e) => e.clone(),
             None => sys.environ(),
         };
         let (env, err) = dedup_env(env);
         match err {
-            Some(e) => Err(e),
+            Some(e) => Err(McpError::Process(e)),
             None => Ok(env),
         }
     }
@@ -124,13 +130,16 @@ mod tests {
     fn bare_names_only_are_looked_up() {
         let sys = sys::OsSys;
         assert_eq!(
-            command(&sys, "", &[]).prepare(&sys).err().as_deref(),
-            Some("exec: no command")
+            command(&sys, "", &[])
+                .prepare(&sys)
+                .unwrap_err()
+                .to_string(),
+            "exec: no command"
         );
         let missing = command(&sys, "noruma-no-such-mcp-server", &[]);
         assert_eq!(
-            missing.prepare(&sys).err().as_deref(),
-            Some("exec: \"noruma-no-such-mcp-server\": executable file not found in $PATH")
+            missing.prepare(&sys).unwrap_err().to_string(),
+            "exec: \"noruma-no-such-mcp-server\": executable file not found in $PATH"
         );
         assert_eq!(command(&sys, "/tmp/", &[]).path(), Path::new("/tmp/"));
     }

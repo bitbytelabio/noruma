@@ -2,7 +2,6 @@
 //! (port of omp hashline `types.ts`). Nothing here touches a filesystem.
 
 use std::collections::HashMap;
-use std::fmt;
 
 use super::mismatch::MismatchDetails;
 use super::parser::InvalidAbsoluteRangeError;
@@ -24,9 +23,9 @@ pub enum Cursor {
 
 impl Cursor {
     /// The anchor of a `before_anchor` / `after_anchor` cursor.
-    pub fn anchor(&self) -> Option<Anchor> {
+    pub fn anchor(self) -> Option<Anchor> {
         match self {
-            Cursor::BeforeAnchor(a) | Cursor::AfterAnchor(a) => Some(*a),
+            Cursor::BeforeAnchor(a) | Cursor::AfterAnchor(a) => Some(a),
             Cursor::Bof | Cursor::Eof => None,
         }
     }
@@ -261,17 +260,22 @@ pub struct Clipboard {
 }
 
 /// Every failure the hashline pipeline reports. `Display` is the model-facing message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HashlineError {
     /// The section tag does not match the live file and recovery declined.
+    #[error("{}", .0.format_message())]
     Mismatch(Box<MismatchDetails>),
     /// A range whose absolute end precedes its start.
+    #[error("{}", .0.message())]
     InvalidAbsoluteRange(InvalidAbsoluteRangeError),
     /// Any other rejection of authored input or its application.
+    #[error("{0}")]
     Parse(String),
     /// A missing file (`File not found: PATH`).
+    #[error("File not found: {0}")]
     NotFound(String),
     /// A storage failure.
+    #[error("{0}")]
     Io(String),
 }
 
@@ -281,19 +285,6 @@ impl HashlineError {
         HashlineError::Parse(message.into())
     }
 }
-
-impl fmt::Display for HashlineError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HashlineError::Mismatch(d) => f.write_str(&d.format_message()),
-            HashlineError::InvalidAbsoluteRange(e) => f.write_str(&e.message()),
-            HashlineError::Parse(m) | HashlineError::Io(m) => f.write_str(m),
-            HashlineError::NotFound(p) => write!(f, "File not found: {p}"),
-        }
-    }
-}
-
-impl std::error::Error for HashlineError {}
 
 /// Shorthand for hashline results.
 pub type HlResult<T> = Result<T, HashlineError>;

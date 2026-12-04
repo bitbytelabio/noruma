@@ -7,12 +7,6 @@
 //! and the exact pre-order node list (hex bytes, attribute order, links). This test only reads
 //! the file.
 
-#![expect(
-    clippy::expect_used,
-    clippy::panic,
-    reason = "a malformed fixture file is a test failure"
-)]
-
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;

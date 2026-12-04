@@ -2,9 +2,19 @@
 //! in-process client for noruma, with dual-stack automatic fallback to legacy MCP 1.x servers.
 
 mod cache;
+pub mod error;
 pub mod http;
 pub mod mcp;
 mod process;
 pub mod protocol;
 pub mod stdio;
 mod transport;
+
+pub use error::{McpError, Result};
+pub use http::HttpConfig;
+pub use mcp::{
+    Client, ClientConfig, InProcessServer, InProcessTool, InProcessToolSpec, InputHandler,
+    Subscription,
+};
+pub use protocol::RpcError;
+pub use stdio::StdioConfig;

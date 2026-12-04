@@ -7,6 +7,7 @@
 
 use std::path::PathBuf;
 
+use noruma_auth::AuthProvider;
 use noruma_auth::config::{DatabaseConfig, DbBackend};
 use noruma_auth::store::{OAuthCredential, Store, now_ms};
 use sqlx::postgres::PgPoolOptions;
@@ -60,7 +61,10 @@ async fn postgres_store_crud_cas_blocks_leases_cache_and_polling() {
         org_id: Some("org-1".into()),
         ..Default::default()
     };
-    let id1 = store_a.upsert("anthropic", &c1).await.expect("upsert 1");
+    let id1 = store_a
+        .upsert(AuthProvider::Anthropic, &c1)
+        .await
+        .expect("upsert 1");
     assert!(!store_a.poll_external_changes().await);
     assert!(store_b.poll_external_changes().await);
     assert!(!store_b.poll_external_changes().await);
@@ -160,7 +164,7 @@ async fn shared_fujin_pg_pool_does_not_mutate_search_path() {
 
     let _ = store
         .upsert(
-            "openai-codex",
+            AuthProvider::OpenAiCodex,
             &OAuthCredential {
                 access: "shared-tok".into(),
                 refresh: "shared-ref".into(),

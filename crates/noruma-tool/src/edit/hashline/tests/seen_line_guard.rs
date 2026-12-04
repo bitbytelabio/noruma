@@ -18,7 +18,7 @@ use regex::Regex;
 use serde_json::json;
 
 use crate::edit::env::EditEnv;
-use crate::edit::hashline::tool::new_hashline_edit;
+use crate::edit::hashline::tool::hashline_edit_tool;
 use crate::edit::settings::EditSettings;
 use crate::edit::test_support::{TestDir, call};
 use crate::edit::write::snap_key;
@@ -58,7 +58,7 @@ fn seen_lines(env: &EditEnv, path: &Path, tag: &str) -> Vec<usize> {
 }
 
 async fn exec(env: &Arc<EditEnv>, dir: &TestDir, input: &str) -> ToolResult {
-    call(&new_hashline_edit(env), dir, json!({ "input": input })).await
+    call(&hashline_edit_tool(env), dir, json!({ "input": input })).await
 }
 
 fn assert_never_displayed(r: &ToolResult) {

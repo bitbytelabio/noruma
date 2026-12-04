@@ -1,7 +1,7 @@
 //! Port of `doctype.go`.
 
 use super::node::{Attribute, Node, NodeType};
-use super::parse::{WHITESPACE, trim_left_whitespace};
+use super::parse::{WHITESPACE, equal_fold, trim_left_whitespace};
 
 fn to_lower(s: &[u8]) -> Vec<u8> {
     let mut out = String::with_capacity(s.len());
@@ -13,10 +13,6 @@ fn to_lower(s: &[u8]) -> Vec<u8> {
         }
     }
     out.into_bytes()
-}
-
-fn equal_fold(a: &[u8], b: &str) -> bool {
-    String::from_utf8_lossy(a).eq_ignore_ascii_case(b)
 }
 
 /// Go `parseDoctype`: parses a doctype token's data into a doctype node whose data is the name

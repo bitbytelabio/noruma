@@ -3,33 +3,34 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use noruma_llm::context::{Ctx, Error, errorf as llm_errorf};
-use noruma_permission::pipeline::{self as permission, Context as PermissionContext};
+use noruma_llm::context::Ctx;
+use noruma_permission::pipeline::{Context as PermissionContext, Decision};
+use noruma_tool::error::{Result as ToolCallResult, ToolError};
 use noruma_tool::schema::{Value, any_strings, map, prop, s};
-use noruma_tool::tool::{BoolFn, PermissionsFn, Spec, Tool, build, errorf, run_fn, text};
+use noruma_tool::tool::{
+    PermissionsFn, Spec, Tool, ToolResult, allow_read_only, always, build, constant, error_result,
+    run_fn,
+};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::memory::{Memory, Store};
+use super::memory::{Memory, MemoryKind, Store};
 use super::relevant::render_for_injection;
 
 /// Returns `RecallMemory` and `RecordMemory` tools bound to `s`.
+#[must_use]
 pub fn tools(s: &Arc<Store>) -> Vec<Tool> {
     vec![recall_tool(Arc::clone(s)), record_tool(Arc::clone(s))]
 }
 
-fn constant(v: bool) -> Option<BoolFn> {
-    Some(Arc::new(move |_: &RawValue| v))
-}
-
 fn allow() -> Option<PermissionsFn> {
     Some(Arc::new(|_: &Ctx, _: &RawValue, _: &PermissionContext| {
-        permission::allowed()
+        Decision::allow()
     }))
 }
 
-fn unmarshal<T: for<'de> Deserialize<'de>>(input: &RawValue) -> Result<T, Error> {
-    serde_json::from_str(input.get()).map_err(|e| llm_errorf(e.to_string()))
+fn decode_input<T: for<'de> Deserialize<'de>>(input: &RawValue) -> ToolCallResult<T> {
+    serde_json::from_str(input.get()).map_err(ToolError::Json)
 }
 
 #[derive(Deserialize, Default)]
@@ -39,6 +40,7 @@ struct RecallIn {
 }
 
 /// Builds the `RecallMemory` tool.
+#[must_use]
 pub fn recall_tool(store: Arc<Store>) -> Tool {
     build(Spec {
         name: "RecallMemory".into(),
@@ -52,18 +54,18 @@ pub fn recall_tool(store: Arc<Store>) -> Tool {
             ),
             ("required", any_strings(&["query"])),
         ])),
-        read_only: constant(true),
-        concurrent: constant(true),
-        permissions: allow(),
+        read_only: always(),
+        concurrent: always(),
+        permissions: allow_read_only(),
         run: run_fn(move |_, input, _| {
             let store = Arc::clone(&store);
             Box::pin(async move {
-                let a: RecallIn = unmarshal(input)?;
+                let a: RecallIn = decode_input(input)?;
                 let mems = store.relevant(&a.query, 5);
                 if mems.is_empty() {
-                    return Ok(text("No relevant memories found."));
+                    return Ok(ToolResult::text("No relevant memories found."));
                 }
-                Ok(text(render_for_injection(&mems, Utc::now())))
+                Ok(ToolResult::text(render_for_injection(&mems, Utc::now())))
             })
         }),
         raw_input: false,
@@ -80,6 +82,7 @@ struct RecordIn {
 }
 
 /// Builds the `RecordMemory` tool.
+#[must_use]
 pub fn record_tool(store: Arc<Store>) -> Tool {
     build(Spec {
         name: "RecordMemory".into(),
@@ -104,22 +107,30 @@ pub fn record_tool(store: Arc<Store>) -> Tool {
         run: run_fn(move |_, input, _| {
             let store = Arc::clone(&store);
             Box::pin(async move {
-                let a: RecordIn = unmarshal(input)?;
+                let a: RecordIn = decode_input(input)?;
                 if a.name.trim().is_empty() || a.content.trim().is_empty() {
-                    return Ok(errorf("Error: name and content are required"));
+                    return Ok(error_result("Error: name and content are required"));
                 }
+                let kind = if a.r#type.trim().is_empty() {
+                    None
+                } else {
+                    match a.r#type.parse::<MemoryKind>() {
+                        Ok(k) => Some(k),
+                        Err(e) => return Ok(error_result(format!("Error: {e}"))),
+                    }
+                };
                 let quoted = format!("{:?}", a.name);
                 let m = Memory {
                     name: a.name,
                     description: a.description,
-                    typ: a.r#type,
+                    kind,
                     content: a.content,
                     ..Memory::default()
                 };
                 if let Err(e) = store.save(&m) {
-                    return Ok(errorf(format!("Error saving memory: {e}")));
+                    return Ok(error_result(format!("Error saving memory: {e}")));
                 }
-                Ok(text(format!("Saved memory {quoted}.")))
+                Ok(ToolResult::text(format!("Saved memory {quoted}.")))
             })
         }),
         raw_input: false,
@@ -128,9 +139,12 @@ pub fn record_tool(store: Arc<Store>) -> Tool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use futures::executor::block_on;
     use std::path::PathBuf;
+
+    use futures::executor::block_on;
+    use noruma_permission::Behavior;
+
+    use super::*;
 
     fn tmp(tag: &str) -> PathBuf {
         let p =
@@ -143,7 +157,7 @@ mod tests {
         RawValue::from_string(s.to_owned()).unwrap()
     }
 
-    fn call(t: &Tool, input: &str) -> Result<noruma_tool::tool::ToolResult, Error> {
+    fn call(t: &Tool, input: &str) -> ToolCallResult<ToolResult> {
         block_on(t.call(&Ctx::background(), &raw(input), None))
     }
 
@@ -159,7 +173,7 @@ mod tests {
         let pc = PermissionContext::default();
         for t in &ts {
             let d = t.check_permissions(&Ctx::background(), &input, &pc);
-            assert_eq!(d.behavior, permission::ALLOW);
+            assert_eq!(d.behavior, Behavior::Allow);
         }
     }
 
@@ -189,11 +203,12 @@ mod tests {
         assert_eq!(r.flatten(), r#"Saved memory "He said \"hi\""."#);
         let m = s.read("He said \"hi\"").expect("persisted");
         assert_eq!(m.content.trim(), "body");
+        assert_eq!(m.kind, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn record_maps_type_field() {
+    fn record_maps_and_validates_type_field() {
         let dir = tmp("type");
         let s = Arc::new(Store::new(&dir));
         let rec = record_tool(Arc::clone(&s));
@@ -204,8 +219,16 @@ mod tests {
         .expect("call");
         assert!(!r.is_error);
         let m = s.read("Plan").expect("read");
-        assert_eq!(m.typ, "project");
+        assert_eq!(m.kind, Some(MemoryKind::Project));
         assert_eq!(m.description, "d");
+
+        let bad = call(
+            &rec,
+            r#"{"name":"Bad","type":"bogus","content":"c"}"#,
+        )
+        .expect("call");
+        assert!(bad.is_error);
+        assert!(bad.flatten().contains("invalid memory kind"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -248,7 +271,13 @@ mod tests {
     fn invalid_json_is_err_not_tool_error() {
         let dir = tmp("badjson");
         let s = Arc::new(Store::new(&dir));
-        assert!(call(&recall_tool(Arc::clone(&s)), "[1]").is_err());
-        assert!(call(&record_tool(s), "[1]").is_err());
+        assert!(matches!(
+            call(&recall_tool(Arc::clone(&s)), "[1]"),
+            Err(ToolError::Json(_))
+        ));
+        assert!(matches!(
+            call(&record_tool(s), "[1]"),
+            Err(ToolError::Json(_))
+        ));
     }
 }

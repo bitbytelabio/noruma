@@ -1,10 +1,7 @@
 //! Port of `foreign.go`: SVG and MathML adjustments and integration points.
 
 use super::node::{Attribute, Node, NodeType};
-
-fn equal_fold(a: &[u8], b: &str) -> bool {
-    String::from_utf8_lossy(a).eq_ignore_ascii_case(b)
-}
+use super::parse::equal_fold;
 
 /// Go `adjustAttributeNames`: renames the keys found in `name_map`.
 pub(super) fn adjust_attribute_names(

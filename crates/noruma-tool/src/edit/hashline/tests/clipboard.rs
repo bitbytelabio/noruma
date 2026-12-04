@@ -19,6 +19,7 @@ use crate::edit::hashline::types::{
 const PATH: &str = "x.ts";
 
 /// Deterministic stub: the block beginning on line N spans [N, N+1].
+#[allow(clippy::unnecessary_wraps)]
 fn stub_resolver(r: &BlockResolverRequest<'_>) -> Option<BlockSpan> {
     Some(BlockSpan {
         start: r.line,
@@ -72,7 +73,7 @@ fn resolve(
     resolver: &BlockResolver,
     options: ResolveBlockEditsOptions<'_>,
 ) -> HlResult<Vec<Edit>> {
-    resolve_block_edits(edits, text, PATH, Some(resolver), options).map(|c| c.into_owned())
+    resolve_block_edits(edits, text, PATH, Some(resolver), options).map(std::borrow::Cow::into_owned)
 }
 
 // ── clipboard parsing ──

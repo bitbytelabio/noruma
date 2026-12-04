@@ -4,8 +4,8 @@ Automatic context-window management with micro-compact, circuit breaking, reacti
 
 ## Main Types
 
-- `Compactor`, `Config`, `Summarizer`
-- `summarizer::provider_summarizer`
+- `Compactor`, `Config`, `Summarizer`, `CompactionError`
+- `summarizer`, `provider_summarizer`, `estimate_tokens`, `is_overflow`
 
 ## Usage
 

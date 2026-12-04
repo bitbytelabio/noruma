@@ -2,6 +2,7 @@
 //! deduplication, collision namespacing, and dead-last `managed-skills` resolution.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -25,17 +26,24 @@ pub enum SkillProviderKind {
 
 impl SkillProviderKind {
     /// Short namespace prefix used when resolving cross-provider name collisions.
-    pub fn namespace(self) -> &'static str {
+    #[must_use]
+    pub const fn namespace(self) -> &'static str {
         match self {
-            SkillProviderKind::Explicit => "explicit",
-            SkillProviderKind::Native => "native",
-            SkillProviderKind::Claude => "claude",
-            SkillProviderKind::Agents => "agents",
-            SkillProviderKind::Codex => "codex",
-            SkillProviderKind::Github => "github",
-            SkillProviderKind::Custom => "custom",
-            SkillProviderKind::Managed => "managed",
+            Self::Explicit => "explicit",
+            Self::Native => "native",
+            Self::Claude => "claude",
+            Self::Agents => "agents",
+            Self::Codex => "codex",
+            Self::Github => "github",
+            Self::Custom => "custom",
+            Self::Managed => "managed",
         }
+    }
+}
+
+impl fmt::Display for SkillProviderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.namespace())
     }
 }
 
@@ -133,6 +141,7 @@ impl Default for SkillDiscoveryOptions {
 }
 
 /// Default managed-skills root directory (`<noruma_home>/managed-skills`).
+#[must_use]
 pub fn default_managed_skills_dir(user_dir: Option<&Path>) -> PathBuf {
     user_dir
         .map(Path::to_path_buf)
@@ -154,6 +163,7 @@ pub struct SkillDiscoveryResult {
 ///    (displaced Pass 1 skills become `<provider>/<name>` unless identical).
 /// 3. Pass 3: `managed-skills` (priority 5, unconditional), resolved dead-last so any authored
 ///    skill shadows a same-named managed skill.
+#[must_use]
 pub fn discover(opts: &SkillDiscoveryOptions) -> SkillDiscoveryResult {
     if !opts.enabled {
         return SkillDiscoveryResult::default();
@@ -226,7 +236,8 @@ pub fn discover(opts: &SkillDiscoveryOptions) -> SkillDiscoveryResult {
     let is_manual = |name: &str| {
         opts.manual_skills
             .iter()
-            .map(|p| p.trim())
+            .map(String::as_str)
+            .map(str::trim)
             .filter(|p| !p.is_empty())
             .any(|p| manual_match(p, name))
     };
@@ -450,10 +461,7 @@ fn scan_dir_skills(
         };
         let mut skill = parse(&text);
         if skill.name.is_empty() {
-            skill.name = entry_name
-                .strip_suffix(".md")
-                .unwrap_or(&entry_name)
-                .to_owned();
+            skill.name = entry_name.trim_suffix(".md").to_owned();
         }
         if require_description && skill.description.trim().is_empty() {
             warnings.push(format!(

@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use noruma_auth::blocks::{SCOPE_CHAT, provider_key};
-use noruma_auth::{OAuthCredential, Pool, PoolOptions};
+use noruma_auth::{AuthProvider, OAuthCredential, Pool, PoolOptions};
 use serde_json::{Value, json};
 
 struct Mock {
@@ -80,7 +80,7 @@ async fn pool_at(base: &str, name: &str) -> Pool {
 async fn seed(pool: &Pool, access: &str, email: &str) -> i64 {
     pool.store()
         .upsert(
-            "openai-codex",
+            AuthProvider::OpenAiCodex,
             &OAuthCredential {
                 access: access.to_owned(),
                 refresh: format!("{access}-refresh"),
@@ -130,7 +130,7 @@ async fn rotate_429_respects_retry_after_30s_and_isolates_chat_from_spark() {
     mock.set_usage("tok-b", codex_body(40.0, 50.0));
 
     let first = pool
-        .resolve("openai-codex", CHAT_MODEL, "s1", false)
+        .resolve(AuthProvider::OpenAiCodex, CHAT_MODEL, "s1", false)
         .await
         .expect("resolved a");
     assert_eq!(first.token, "tok-a");
@@ -140,7 +140,7 @@ async fn rotate_429_respects_retry_after_30s_and_isolates_chat_from_spark() {
     let before = noruma_auth::store::now_ms();
     let next = pool
         .rotate(
-            "openai-codex",
+            AuthProvider::OpenAiCodex,
             "s1",
             CHAT_MODEL,
             &first.token,
@@ -155,7 +155,7 @@ async fn rotate_429_respects_retry_after_30s_and_isolates_chat_from_spark() {
     // Verify account A is blocked on `chat` for ≈30s (NOT `shared` and NOT `model-policy`).
     let blocks = pool
         .store()
-        .blocks_load(&provider_key("openai-codex"))
+        .blocks_load(provider_key(AuthProvider::OpenAiCodex))
         .await
         .unwrap();
     let a_blocks: Vec<_> = blocks.iter().filter(|b| b.credential_id == id_a).collect();
@@ -169,7 +169,7 @@ async fn rotate_429_respects_retry_after_30s_and_isolates_chat_from_spark() {
 
     // Spark requests are NOT blocked by a chat 429, so account A (5% spark vs 50% spark) still wins!
     let spark = pool
-        .resolve("openai-codex", SPARK_MODEL, "spark-sess", false)
+        .resolve(AuthProvider::OpenAiCodex, SPARK_MODEL, "spark-sess", false)
         .await
         .expect("spark resolved");
     assert_eq!(spark.token, "tok-a");
@@ -186,7 +186,7 @@ async fn body_usage_limit_on_400_and_live_reset_extension() {
     mock.set_usage("tok-b", codex_body(20.0, 20.0));
 
     let first = pool
-        .resolve("openai-codex", CHAT_MODEL, "s1", false)
+        .resolve(AuthProvider::OpenAiCodex, CHAT_MODEL, "s1", false)
         .await
         .unwrap();
     assert_eq!(first.token, "tok-a");
@@ -207,7 +207,7 @@ async fn body_usage_limit_on_400_and_live_reset_extension() {
 
     let next = pool
         .rotate(
-            "openai-codex",
+            AuthProvider::OpenAiCodex,
             "s1",
             CHAT_MODEL,
             &first.token,
@@ -221,7 +221,7 @@ async fn body_usage_limit_on_400_and_live_reset_extension() {
 
     let blocks = pool
         .store()
-        .blocks_load(&provider_key("openai-codex"))
+        .blocks_load(provider_key(AuthProvider::OpenAiCodex))
         .await
         .unwrap();
     let chat_block = blocks
@@ -242,14 +242,14 @@ async fn policy_403_with_model_body_blocks_only_that_model() {
     mock.set_usage("tok-b", codex_body(20.0, 20.0));
 
     let first = pool
-        .resolve("openai-codex", CHAT_MODEL, "s1", false)
+        .resolve(AuthProvider::OpenAiCodex, CHAT_MODEL, "s1", false)
         .await
         .unwrap();
     assert_eq!(first.token, "tok-a");
 
     let next = pool
         .rotate(
-            "openai-codex",
+            AuthProvider::OpenAiCodex,
             "s1",
             CHAT_MODEL,
             &first.token,
@@ -263,8 +263,46 @@ async fn policy_403_with_model_body_blocks_only_that_model() {
 
     // Different model still resolves account A.
     let other_model = pool
-        .resolve("openai-codex", "gpt-6-luna", "s-other", false)
+        .resolve(AuthProvider::OpenAiCodex, "gpt-6-luna", "s-other", false)
         .await
         .expect("a available for other model");
     assert_eq!(other_model.token, "tok-a");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_runs_concurrently_and_preserves_deterministic_order() {
+    let mock = Mock::new();
+    let base = spawn_mock(Arc::clone(&mock)).await;
+    let pool = pool_at(&base, "check-concurrent").await;
+
+    let mut expected_ids = Vec::new();
+    for i in 0..6 {
+        let tok = format!("tok-{i}");
+        let email = format!("user{i}@example.com");
+        let id = seed(&pool, &tok, &email).await;
+        expected_ids.push(id);
+        if i % 2 == 0 {
+            mock.set_usage(&tok, codex_body(10.0, 10.0));
+        }
+    }
+    // Disable the last credential to verify disabled rows report ok=false with their cause.
+    pool.store()
+        .disable(expected_ids[5], "revoked by user")
+        .await
+        .unwrap();
+
+    let rows = pool.check(false).await.expect("check");
+    assert_eq!(rows.len(), 6);
+    let actual_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    assert_eq!(actual_ids, expected_ids);
+    assert!(rows[0].ok);
+    assert!(!rows[1].ok); // 401 from mock
+    assert!(rows[2].ok);
+    assert!(!rows[3].ok);
+    assert!(rows[4].ok);
+    assert!(!rows[5].ok);
+    assert_eq!(rows[5].detail, "revoked by user");
+    for row in &rows {
+        assert_eq!(row.provider, AuthProvider::OpenAiCodex);
+    }
 }

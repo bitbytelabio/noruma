@@ -2,26 +2,28 @@
 //! optionally appends a RECON section when `extract=true`.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use http::StatusCode;
-use noruma_llm::context::{Ctx, Error};
-use noruma_permission::pipeline as permission;
+use noruma_llm::context::Ctx;
+use noruma_permission::Decision;
 use regex::Regex;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use url::Url;
 
-use super::helpers::truncate;
-use super::html::{self, Document, NodeId, NodeType};
-use super::http::{CheckRedirect, FetchClient, Transport, redirect_policy};
-use super::input::{decode, decode_lenient};
-use super::schema::{Value, any_strings, map, prop, s};
-use super::sys;
-use super::tool::{Spec, Tool, ToolResult, build, errorf, run_fn, text};
+use crate::error::{Result, ToolError};
+use crate::helpers::truncate;
+use crate::html::{self, Document, NodeId, NodeType};
+use crate::http::{CheckRedirect, FetchClient, Transport, redirect_policy};
+use crate::input::{decode, decode_lenient};
+use crate::schema::{Value, any_strings, map, prop, s};
+use crate::sys;
+use crate::tool::{Spec, Tool, ToolResult, build, error_result, run_fn, text};
 
 /// Network configuration for the WebFetch tool.
 #[derive(Clone, Default)]
@@ -43,14 +45,16 @@ pub struct WebFetchConfig {
 pub(crate) const MAX_FETCH_BYTES: usize = 2 << 20;
 
 /// Builds the WebFetch tool.
-pub fn new_web_fetch(cfg: WebFetchConfig) -> Tool {
-    new_web_fetch_with(cfg, None)
+#[must_use]
+pub fn web_fetch_tool(cfg: &WebFetchConfig) -> Tool {
+    web_fetch_tool_with(cfg, None)
 }
 
 /// Builds the WebFetch tool with an optional custom [`Transport`] test seam.
-pub fn new_web_fetch_with(cfg: WebFetchConfig, transport: Option<Transport>) -> Tool {
-    let client = new_fetch_client(&cfg, transport.as_ref(), false);
-    let direct = new_direct_client(&cfg, transport.as_ref());
+#[must_use]
+pub fn web_fetch_tool_with(cfg: &WebFetchConfig, transport: Option<&Transport>) -> Tool {
+    let client = new_fetch_client(cfg, transport, false);
+    let direct = new_direct_client(cfg, transport);
     let reject_ip_literals = cfg.resolver.is_some();
     build(Spec {
         name: "WebFetch".into(),
@@ -80,7 +84,7 @@ pub fn new_web_fetch_with(cfg: WebFetchConfig, transport: Option<Transport>) -> 
         concurrent: None,
         permissions: Some(Arc::new(|_, input: &RawValue, _| {
             let r#in: UrlIn = decode_lenient(input);
-            permission::ask_user(&format!("fetch external URL: {}", r#in.url))
+            Decision::ask(format!("fetch external URL: {}", r#in.url))
         })),
         run: run_fn(move |ctx, input, _| {
             let (client, direct) = (client.clone(), direct.clone());
@@ -102,7 +106,7 @@ fn failing_client(reason: String) -> FetchClient {
     let reason = Arc::new(reason);
     FetchClient::from_transport(Arc::new(move |_| {
         let msg = (*reason).clone();
-        Box::pin(async move { Err(msg) })
+        Box::pin(async move { Err(ToolError::Http(msg)) })
     }))
 }
 
@@ -124,7 +128,9 @@ pub(crate) fn new_fetch_client(
         let inner = cfg.check_redirect.clone();
         Some(Arc::new(move |next: &Url, prev: &[Url]| {
             if is_ip_literal(next) {
-                return Err("IP literal URLs are not allowed with a custom DNS resolver".to_owned());
+                return Err(ToolError::Http(
+                    "IP literal URLs are not allowed with a custom DNS resolver".to_owned(),
+                ));
             }
             if let Some(f) = &inner {
                 f(next, prev)?;
@@ -258,19 +264,19 @@ async fn web_fetch(
     reject_ip_literals: bool,
     ctx: &Ctx,
     input: &RawValue,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: FetchIn = decode(input)?;
     if !r#in.url.starts_with("http://") && !r#in.url.starts_with("https://") {
-        return Ok(errorf("Error: url must start with http:// or https://"));
+        return Ok(error_result("Error: url must start with http:// or https://"));
     }
     let ext = static_asset_ext(&r#in.url);
     if !ext.is_empty() {
-        return Ok(errorf(format!(
+        return Ok(error_result(format!(
             "Error: WebFetch does not fetch static assets ({ext} file). It reads HTML pages, documentation, and API responses — not linked resources like scripts, styles, images, or fonts. Fetch the page that references this asset instead."
         )));
     }
     let (cctx, _cancel) = ctx.with_timeout(Duration::from_secs(30));
-    let new_req = || -> Result<reqwest::Request, String> {
+    let new_req = || -> std::result::Result<reqwest::Request, String> {
         let u = Url::parse(&r#in.url).map_err(|e| e.to_string())?;
         if reject_ip_literals && is_ip_literal(&u) {
             return Err("IP literal URLs are not allowed with a custom DNS resolver".to_owned());
@@ -284,25 +290,26 @@ async fn web_fetch(
     };
     let req = match new_req() {
         Ok(r) => r,
-        Err(e) => return Ok(errorf(format!("Error: {e}"))),
+        Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
     let mut resp = client.execute(&cctx, req).await;
     if let (Err(e), Some(direct)) = (&resp, direct)
-        && proxy_likely_err(e)
+        && proxy_likely_err(&e.to_string())
         && let Ok(r2) = new_req()
     {
         resp = direct.execute(&cctx, r2).await;
     }
     let mut resp = match resp {
         Ok(r) => r,
-        Err(e) => return Ok(errorf(format!("Error fetching URL: {e}"))),
+        Err(e) => return Ok(error_result(format!("Error fetching URL: {e}"))),
     };
     let (body, read_err) = resp.read_limited_ctx(&cctx, MAX_FETCH_BYTES).await;
     if cctx.err().is_some() {
         let msg = read_err
+            .map(|e| e.to_string())
             .or_else(|| cctx.err().map(|e| e.to_string()))
             .unwrap_or_else(|| "context canceled".to_owned());
-        return Ok(errorf(format!("Error fetching URL: {msg}")));
+        return Ok(error_result(format!("Error fetching URL: {msg}")));
     }
     let code = resp.status_code;
     let reason = StatusCode::from_u16(code)
@@ -313,7 +320,7 @@ async fn web_fetch(
     if let Some(sv) = resp.header.get("server").and_then(|v| v.to_str().ok())
         && !sv.is_empty()
     {
-        header.push_str(&format!("Server: {sv}\n"));
+        let _ = writeln!(header, "Server: {sv}");
     }
     if let Some(xp) = resp
         .header
@@ -321,7 +328,7 @@ async fn web_fetch(
         .and_then(|v| v.to_str().ok())
         && !xp.is_empty()
     {
-        header.push_str(&format!("X-Powered-By: {xp}\n"));
+        let _ = writeln!(header, "X-Powered-By: {xp}");
     }
     let ct = resp
         .header
@@ -637,11 +644,7 @@ pub(crate) fn text_only(b: &mut Vec<u8>, doc: &Document, id: NodeId) {
 fn one_line(s: &str, max: usize) -> String {
     let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.len() > max {
-        let cut = collapsed
-            .char_indices()
-            .take_while(|(i, c)| *i + c.len_utf8() <= max)
-            .last()
-            .map_or(0, |(i, c)| i + c.len_utf8());
+        let cut = collapsed.floor_char_boundary(max);
         let mut out = collapsed[..cut].to_owned();
         out.push('…');
         return out;
@@ -653,7 +656,7 @@ fn recon_section(b: &mut String, title: &str, items: &[String]) {
     if items.is_empty() {
         return;
     }
-    b.push_str(&format!("\n\n## {title}\n"));
+    let _ = writeln!(b, "\n\n## {title}");
     for it in items {
         b.push_str("- ");
         b.push_str(it);
@@ -737,7 +740,7 @@ mod tests {
             disable_direct_retry: true,
             ..WebFetchConfig::default()
         };
-        let tool = new_web_fetch(cfg);
+        let tool = web_fetch_tool(&cfg);
         let input = RawValue::from_string(r#"{"url":"https://example.com/"}"#.to_owned()).unwrap();
         let res = tool.call(&Ctx::background(), &input, None).await.unwrap();
         assert!(res.is_error);
@@ -763,7 +766,7 @@ mod tests {
             resolver: Some(Arc::new(DenyAll)),
             ..WebFetchConfig::default()
         };
-        let tool = new_web_fetch(cfg);
+        let tool = web_fetch_tool(&cfg);
         let input = RawValue::from_string(r#"{"url":"http://127.0.0.1/"}"#.to_owned()).unwrap();
         let res = tool.call(&Ctx::background(), &input, None).await.unwrap();
         assert!(res.is_error);

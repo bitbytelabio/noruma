@@ -1,28 +1,39 @@
 //! Reqwest-backed HTTP layer for WebFetch and web_search, with an optional in-memory test
 //! transport seam.
 
+use std::fmt;
 use std::sync::Arc;
 
 use http::HeaderMap;
 use noruma_llm::context::{BoxFuture, Ctx};
 use url::Url;
 
-/// Body read result: bytes read and optional stream error.
-pub type BodyRead = (Vec<u8>, Option<String>);
+use crate::error::{Result, ToolError};
 
-/// Redirect policy callback: `(next_url, previous_urls) -> Ok(()) | Err(reason)`.
-pub type CheckRedirect = Arc<dyn Fn(&Url, &[Url]) -> Result<(), String> + Send + Sync>;
+/// Body read result: bytes read and optional stream error.
+pub type BodyRead = (Vec<u8>, Option<ToolError>);
+
+/// Redirect policy callback: `(next_url, previous_urls) -> Ok(()) | Err(ToolError)`.
+pub type CheckRedirect = Arc<dyn Fn(&Url, &[Url]) -> Result<()> + Send + Sync>;
 
 /// Optional custom transport seam for tests.
-pub type Transport = Arc<
-    dyn Fn(reqwest::Request) -> BoxFuture<'static, Result<FetchResponse, String>> + Send + Sync,
->;
+pub type Transport =
+    Arc<dyn Fn(reqwest::Request) -> BoxFuture<'static, Result<FetchResponse>> + Send + Sync>;
 
 /// HTTP response read by WebFetch / web_search.
 pub struct FetchResponse {
     pub status_code: u16,
     pub header: HeaderMap,
     body: Body,
+}
+
+impl fmt::Debug for FetchResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FetchResponse")
+            .field("status_code", &self.status_code)
+            .field("header", &self.header)
+            .finish_non_exhaustive()
+    }
 }
 
 enum Body {
@@ -32,13 +43,14 @@ enum Body {
 
 impl FetchResponse {
     /// Builds an in-memory response for tests.
+    #[must_use]
     pub fn from_bytes(
         status_code: u16,
         header: HeaderMap,
         data: Vec<u8>,
         err: Option<String>,
-    ) -> FetchResponse {
-        FetchResponse {
+    ) -> Self {
+        Self {
             status_code,
             header,
             body: Body::Mem { data, err },
@@ -53,7 +65,7 @@ impl FetchResponse {
     /// Reads up to `limit` bytes from the response body, aborting promptly when `ctx` ends.
     pub async fn read_limited_ctx(&mut self, ctx: &Ctx, limit: usize) -> BodyRead {
         if let Some(e) = ctx.err() {
-            return (Vec::new(), Some(e.to_string()));
+            return (Vec::new(), Some(ToolError::Ctx(e)));
         }
         match &mut self.body {
             Body::Reqwest(resp) => {
@@ -62,10 +74,8 @@ impl FetchResponse {
                     let next = tokio::select! {
                         c = resp.chunk() => c,
                         () = ctx.done() => {
-                            let msg = ctx
-                                .err()
-                                .map_or_else(|| "context canceled".to_owned(), |e| e.to_string());
-                            return (out, Some(msg));
+                            let err = ctx.err().unwrap_or(noruma_llm::CtxError::Canceled);
+                            return (out, Some(ToolError::Ctx(err)));
                         }
                     };
                     match next {
@@ -78,7 +88,7 @@ impl FetchResponse {
                             out.extend_from_slice(&b);
                         }
                         Ok(None) => return (out, None),
-                        Err(e) => return (out, Some(e.to_string())),
+                        Err(e) => return (out, Some(ToolError::Http(format_reqwest_err(&e)))),
                     }
                 }
             }
@@ -86,7 +96,7 @@ impl FetchResponse {
                 if data.len() > limit {
                     return (data[..limit].to_vec(), None);
                 }
-                (data.clone(), err.clone())
+                (data.clone(), err.clone().map(ToolError::Http))
             }
         }
     }
@@ -106,30 +116,32 @@ enum FetchClientInner {
 
 impl FetchClient {
     /// Wraps a `reqwest::Client`.
-    pub fn new(client: reqwest::Client) -> FetchClient {
-        FetchClient {
+    #[must_use]
+    pub fn new(client: reqwest::Client) -> Self {
+        Self {
             inner: FetchClientInner::Reqwest(client),
         }
     }
 
     /// Wraps a custom [`Transport`].
-    pub fn from_transport(t: Transport) -> FetchClient {
-        FetchClient {
+    #[must_use]
+    pub fn from_transport(t: Transport) -> Self {
+        Self {
             inner: FetchClientInner::Custom(t),
         }
     }
 
     /// Executes `req`, cancelling when `ctx` ends.
-    pub async fn execute(&self, ctx: &Ctx, req: reqwest::Request) -> Result<FetchResponse, String> {
+    pub async fn execute(&self, ctx: &Ctx, req: reqwest::Request) -> Result<FetchResponse> {
         if let Some(e) = ctx.err() {
-            return Err(e.to_string());
+            return Err(ToolError::Ctx(e));
         }
         match &self.inner {
             FetchClientInner::Reqwest(client) => {
                 let resp = tokio::select! {
-                    r = client.execute(req) => r.map_err(|e| format_reqwest_err(&e))?,
+                    r = client.execute(req) => r.map_err(|e| ToolError::Http(format_reqwest_err(&e)))?,
                     () = ctx.done() => {
-                        return Err(ctx.err().map_or_else(|| "context canceled".to_owned(), |e| e.to_string()));
+                        return Err(ToolError::Ctx(ctx.err().unwrap_or(noruma_llm::CtxError::Canceled)));
                     }
                 };
                 let status_code = resp.status().as_u16();
@@ -151,7 +163,7 @@ impl FetchClient {
             FetchClientInner::Custom(t) => tokio::select! {
                 r = t(req) => r,
                 () = ctx.done() => {
-                    Err(ctx.err().map_or_else(|| "context canceled".to_owned(), |e| e.to_string()))
+                    Err(ToolError::Ctx(ctx.err().unwrap_or(noruma_llm::CtxError::Canceled)))
                 }
             },
         }
@@ -180,7 +192,7 @@ pub(crate) fn redirect_policy(check: Option<CheckRedirect>) -> reqwest::redirect
             }
             match f(attempt.url(), attempt.previous()) {
                 Ok(()) => attempt.follow(),
-                Err(msg) => attempt.error(msg),
+                Err(err) => attempt.error(err.to_string()),
             }
         }),
     }
@@ -203,22 +215,21 @@ mod tests {
 
     #[tokio::test]
     async fn mem_read_limited_boundaries() {
-        assert_eq!(
-            mem(b"abcde", Some("e")).read_limited(3).await,
-            (b"abc".to_vec(), None)
-        );
-        assert_eq!(
-            mem(b"abcde", Some("e")).read_limited(5).await,
-            (b"abcde".to_vec(), Some("e".to_owned()))
-        );
-        assert_eq!(
-            mem(b"abcde", Some("e")).read_limited(0).await,
-            (Vec::new(), None)
-        );
-        assert_eq!(
-            mem(b"", Some("e")).read_limited(0).await,
-            (Vec::new(), Some("e".to_owned()))
-        );
+        let (b, e) = mem(b"abcde", Some("e")).read_limited(3).await;
+        assert_eq!(b, b"abc");
+        assert!(e.is_none());
+
+        let (b, e) = mem(b"abcde", Some("e")).read_limited(5).await;
+        assert_eq!(b, b"abcde");
+        assert_eq!(e.map(|x| x.to_string()).as_deref(), Some("e"));
+
+        let (b, e) = mem(b"abcde", Some("e")).read_limited(0).await;
+        assert!(b.is_empty());
+        assert!(e.is_none());
+
+        let (b, e) = mem(b"", Some("e")).read_limited(0).await;
+        assert!(b.is_empty());
+        assert_eq!(e.map(|x| x.to_string()).as_deref(), Some("e"));
     }
 
     #[tokio::test]
@@ -231,8 +242,8 @@ mod tests {
         }));
         let (ctx, cancel) = Ctx::background().with_cancel();
         cancel.cancel();
-        let err = client.execute(&ctx, req()).await.err().unwrap();
-        assert!(!err.is_empty());
+        let err = client.execute(&ctx, req()).await.unwrap_err();
+        assert!(err.is_canceled());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
@@ -245,8 +256,8 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
             cancel.cancel();
         });
-        let err = client.execute(&ctx, req()).await.err().unwrap();
-        assert!(!err.is_empty());
+        let err = client.execute(&ctx, req()).await.unwrap_err();
+        assert!(err.is_canceled());
     }
 
     #[tokio::test]
@@ -261,17 +272,18 @@ mod tests {
                 ))
             })
         }));
-        let resp = ok.execute(&Ctx::background(), req()).await.ok().unwrap();
+        let resp = ok.execute(&Ctx::background(), req()).await.unwrap();
         assert_eq!(resp.status_code, 204);
 
-        let bad =
-            FetchClient::from_transport(Arc::new(|_req| Box::pin(async { Err("boom".into()) })));
+        let bad = FetchClient::from_transport(Arc::new(|_req| {
+            Box::pin(async { Err(ToolError::Http("boom".into())) })
+        }));
         assert_eq!(
             bad.execute(&Ctx::background(), req())
                 .await
-                .err()
-                .as_deref(),
-            Some("boom")
+                .unwrap_err()
+                .to_string(),
+            "boom"
         );
     }
 
@@ -281,6 +293,6 @@ mod tests {
         cancel.cancel();
         let (bytes, err) = mem(b"hello", None).read_limited_ctx(&ctx, 10).await;
         assert!(bytes.is_empty());
-        assert!(err.is_some());
+        assert!(err.is_some_and(|e| e.is_canceled()));
     }
 }

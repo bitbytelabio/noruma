@@ -4,13 +4,14 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use noruma_llm::context::{BoxFuture, Ctx, Error, errorf};
+use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::types::RawJson;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::cache::ResponseCache;
+use crate::error::{McpError, Result};
 use crate::protocol::{
     CancelledNotification, GetTaskResult, JSONRPC_VERSION, NegotiatedProtocol,
     ProgressNotification, ProgressToken, RequestId, RpcError, SubscriptionEvent,
@@ -39,7 +40,7 @@ pub(crate) struct CallMeta {
 pub(crate) struct SubscriptionHandle {
     pub(crate) id: RequestId,
     pub(crate) acknowledged: SubscriptionFilter,
-    pub(crate) rx: mpsc::Receiver<Result<SubscriptionEvent, Error>>,
+    pub(crate) rx: mpsc::Receiver<Result<SubscriptionEvent>>,
     pub(crate) cancel: Option<Box<dyn FnOnce() + Send>>,
 }
 
@@ -51,20 +52,20 @@ pub(crate) trait Transport: Send + Sync {
         method: &'static str,
         params: Value,
         meta: CallMeta,
-    ) -> BoxFuture<'a, Result<Option<RawJson>, Error>>;
+    ) -> BoxFuture<'a, Result<Option<RawJson>>>;
 
     fn notify<'a>(
         &'a self,
         ctx: &'a Ctx,
         method: &'static str,
         params: Value,
-    ) -> BoxFuture<'a, Result<(), Error>>;
+    ) -> BoxFuture<'a, Result<()>>;
 
     fn subscribe<'a>(
         &'a self,
         ctx: &'a Ctx,
         params: Value,
-    ) -> BoxFuture<'a, Result<SubscriptionHandle, Error>>;
+    ) -> BoxFuture<'a, Result<SubscriptionHandle>>;
 
     fn set_negotiated(&self, proto: NegotiatedProtocol, legacy_session_id: Option<String>);
 
@@ -74,7 +75,7 @@ pub(crate) trait Transport: Send + Sync {
 
     fn unwatch_task(&self, _task_id: &str) {}
 
-    fn close(&self) -> Result<(), Error>;
+    fn close(&self) -> Result<()>;
 }
 
 // ---------------------------------------------------------------- JSON-RPC wire frames
@@ -146,7 +147,7 @@ struct RawFrame {
 }
 
 /// Parses one JSON-RPC 2.0 frame from UTF-8 bytes.
-pub(crate) fn parse_frame(bytes: &[u8]) -> Result<IncomingFrame, serde_json::Error> {
+pub(crate) fn parse_frame(bytes: &[u8]) -> std::result::Result<IncomingFrame, serde_json::Error> {
     let raw: RawFrame = serde_json::from_slice(bytes)?;
     if let Some(method) = raw.method {
         if let Some(id) = raw.id {
@@ -190,8 +191,8 @@ pub(crate) fn attach_progress_token(params: &mut Value, token: &ProgressToken) {
 #[derive(Default)]
 struct RouterState {
     progress: HashMap<ProgressToken, ProgressCallback>,
-    pending_sub_acks: HashMap<RequestId, oneshot::Sender<Result<SubscriptionFilter, Error>>>,
-    subscriptions: HashMap<RequestId, mpsc::Sender<Result<SubscriptionEvent, Error>>>,
+    pending_sub_acks: HashMap<RequestId, oneshot::Sender<Result<SubscriptionFilter>>>,
+    subscriptions: HashMap<RequestId, mpsc::Sender<Result<SubscriptionEvent>>>,
     task_watchers: HashMap<String, mpsc::Sender<GetTaskResult>>,
 }
 
@@ -215,8 +216,8 @@ impl Drop for ProgressGuard {
     }
 }
 
-pub(crate) type SubAckRx = oneshot::Receiver<Result<SubscriptionFilter, Error>>;
-pub(crate) type SubEventRx = mpsc::Receiver<Result<SubscriptionEvent, Error>>;
+pub(crate) type SubAckRx = oneshot::Receiver<Result<SubscriptionFilter>>;
+pub(crate) type SubEventRx = mpsc::Receiver<Result<SubscriptionEvent>>;
 
 impl NotificationRouter {
     pub(crate) fn new(cache: Arc<ResponseCache>) -> Arc<Self> {
@@ -260,7 +261,7 @@ impl NotificationRouter {
         g.subscriptions.remove(id);
     }
 
-    pub(crate) fn fail_subscription(&self, id: &RequestId, err: Error) {
+    pub(crate) fn fail_subscription(&self, id: &RequestId, err: McpError) {
         let (ack, ev) = {
             let mut g = lock(&self.state);
             (g.pending_sub_acks.remove(id), g.subscriptions.remove(id))
@@ -279,8 +280,8 @@ impl NotificationRouter {
             g.pending_sub_acks.remove(id)
         };
         if let Some(tx) = ack {
-            let _ = tx.send(Err(errorf(
-                "mcp: subscription closed before acknowledgement",
+            let _ = tx.send(Err(McpError::Protocol(
+                "mcp: subscription closed before acknowledgement".into(),
             )));
         }
     }
@@ -377,7 +378,7 @@ impl NotificationRouter {
     pub(crate) fn close_all(&self, msg: &str) {
         let mut g = lock(&self.state);
         for (_, ack) in g.pending_sub_acks.drain() {
-            let _ = ack.send(Err(errorf(msg)));
+            let _ = ack.send(Err(McpError::Transport(msg.to_owned())));
         }
         g.subscriptions.clear();
         g.progress.clear();
@@ -694,7 +695,7 @@ mod tests {
 
         // Before acknowledgement the ack channel errors.
         let (mut ack, _ev) = r.register_subscription(RequestId::Int(7));
-        r.fail_subscription(&RequestId::Int(7), errorf("early"));
+        r.fail_subscription(&RequestId::Int(7), McpError::message("early"));
         assert_eq!(ack.try_recv().unwrap().unwrap_err().to_string(), "early");
 
         // After acknowledgement the error lands on the event stream.
@@ -704,7 +705,7 @@ mod tests {
             json!({"_meta": sub_meta(json!(8))}),
         );
         assert!(ack.try_recv().unwrap().is_ok());
-        r.fail_subscription(&RequestId::Int(8), errorf("late"));
+        r.fail_subscription(&RequestId::Int(8), McpError::message("late"));
         assert_eq!(ev.try_recv().unwrap().unwrap_err().to_string(), "late");
     }
 

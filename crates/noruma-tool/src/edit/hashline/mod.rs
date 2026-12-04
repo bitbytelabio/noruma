@@ -21,5 +21,8 @@ pub mod tokenizer;
 pub mod tool;
 pub mod types;
 
+pub use tool::hashline_edit_tool;
+pub use types::HashlineError;
+
 #[cfg(test)]
 mod tests;

@@ -6,16 +6,9 @@
 //! Fragment parsing is not ported: Go's `fragment` is false and `context` nil throughout.
 
 use std::collections::HashSet;
-use std::fmt;
 use std::mem;
 
 use super::atom::{self as a, Atom};
-
-fn equal_fold(a: &[u8], b: impl AsRef<[u8]>) -> bool {
-    let a = String::from_utf8_lossy(a);
-    let b = String::from_utf8_lossy(b.as_ref());
-    a.eq_ignore_ascii_case(&b)
-}
 use super::consts::is_special_element;
 use super::doctype::parse_doctype;
 use super::foreign::{
@@ -26,9 +19,20 @@ use super::foreign::{
 use super::node::{Attribute, DOCUMENT, Document, Node, NodeId, NodeStack, NodeType, SCOPE_MARKER};
 use super::token::{Token, TokenType, Tokenizer};
 
+pub(super) fn equal_fold(a: &[u8], b: impl AsRef<[u8]>) -> bool {
+    let b = b.as_ref();
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    let a = String::from_utf8_lossy(a);
+    let b = String::from_utf8_lossy(b);
+    a.eq_ignore_ascii_case(&b)
+}
+
 /// The error Go's `Parse` returns: the text of the panic its parser recovered, such as
 /// `html: open stack of elements exceeds 512 nodes`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
 pub struct ParseError {
     message: String,
 }
@@ -71,14 +75,6 @@ impl ParseError {
         &self.message
     }
 }
-
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for ParseError {}
 
 /// A parser step that may hit one of Go's recovered panics.
 pub(super) type PResult<T> = Result<T, ParseError>;

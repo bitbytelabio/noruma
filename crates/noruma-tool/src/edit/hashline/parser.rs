@@ -66,7 +66,7 @@ impl InvalidAbsoluteRangeError {
 }
 
 fn validate_range(
-    range: &ParsedRange,
+    range: ParsedRange,
     line_num: usize,
     op: AbsoluteRangeOp,
     register: Option<&str>,
@@ -258,7 +258,7 @@ fn resolve_minus_rows(payloads: &mut Vec<PayloadRow>, warnings: &mut Vec<String>
     let mut all_bullet_shaped = true;
     let mut has_explicit = false;
     let mut has_explicit_bullet = false;
-    for row in payloads.iter() {
+    for row in &*payloads {
         if row.minus {
             first_minus.get_or_insert(row.line_num);
             all_bullet_shaped &= MD_BULLET_ROW_RE.is_match(&row.text);
@@ -290,7 +290,7 @@ fn resolve_minus_rows(payloads: &mut Vec<PayloadRow>, warnings: &mut Vec<String>
 fn strip_bare_prefixes_if_uniform(payloads: &mut [PayloadRow]) {
     let mut saw_bare = false;
     let mut all_literal_values = true;
-    for row in payloads.iter() {
+    for row in &*payloads {
         if !row.bare || row.text.trim().is_empty() {
             continue;
         }
@@ -304,7 +304,7 @@ fn strip_bare_prefixes_if_uniform(payloads: &mut [PayloadRow]) {
     if !saw_bare || all_literal_values {
         return;
     }
-    for row in payloads.iter_mut() {
+    for row in &mut *payloads {
         if row.bare && !row.text.trim().is_empty() {
             row.text = strip_one_leading_hashline_prefix(&row.text).into_owned();
         }
@@ -388,14 +388,14 @@ impl Executor {
         match &target {
             BlockTarget::Replace { range, register } => {
                 validate_range(
-                    range,
+                    *range,
                     line_num,
                     AbsoluteRangeOp::Replace,
                     register.as_deref(),
                 )?;
             }
             BlockTarget::Cut { range, register } => {
-                validate_range(range, line_num, AbsoluteRangeOp::Cut, register.as_deref())?;
+                validate_range(*range, line_num, AbsoluteRangeOp::Cut, register.as_deref())?;
             }
             _ => {}
         }
@@ -671,7 +671,7 @@ impl Executor {
             return Ok(());
         }
         if let Some(range) = parse_top_level_bare_range_header(text) {
-            validate_range(&range, line_num, AbsoluteRangeOp::Replace, None)?;
+            validate_range(range, line_num, AbsoluteRangeOp::Replace, None)?;
             self.pending = Some(Pending {
                 target: BlockTarget::Replace {
                     range,
@@ -695,7 +695,7 @@ impl Executor {
                 )));
             }
             let range = ParsedRange::new(line, line);
-            validate_range(&range, line_num, AbsoluteRangeOp::Replace, None)?;
+            validate_range(range, line_num, AbsoluteRangeOp::Replace, None)?;
             self.push_insert(
                 Cursor::BeforeAnchor(Anchor { line }),
                 row_text,

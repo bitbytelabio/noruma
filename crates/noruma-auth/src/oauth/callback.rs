@@ -15,6 +15,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use url::Url;
 
+use crate::error::{AuthError, Result};
+
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const SUCCESS_HTML: &str = "<!doctype html><html><body><h1>Login complete</h1><p>You can close this tab.</p></body></html>";
 const ERROR_HTML: &str =
@@ -43,18 +45,15 @@ impl CallbackServer {
         path: &str,
         allow_fallback: bool,
         busy_error: &str,
-    ) -> Result<CallbackServer, String> {
+    ) -> Result<CallbackServer> {
         let v4 = match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port))).await {
             Ok(l) => l,
-            Err(_) if allow_fallback => TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-                .await
-                .map_err(|e| format!("bind callback port: {e}"))?,
-            Err(_) => return Err(busy_error.to_owned()),
+            Err(_) if allow_fallback => {
+                TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?
+            }
+            Err(_) => return Err(AuthError::oauth(busy_error)),
         };
-        let actual_port = v4
-            .local_addr()
-            .map_err(|e| format!("local_addr: {e}"))?
-            .port();
+        let actual_port = v4.local_addr()?.port();
         let mut listeners = vec![v4];
         if let Ok(v6) =
             TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, actual_port))).await
@@ -70,8 +69,8 @@ impl CallbackServer {
 
     /// Waits for either an HTTP callback (matching `expected_state`) or a pasted redirect URL /
     /// `code#state` on stdin.
-    pub async fn wait(self, expected_state: &str) -> Result<CallbackCode, String> {
-        let (tx, rx) = oneshot::channel::<Result<CallbackCode, String>>();
+    pub async fn wait(self, expected_state: &str) -> Result<CallbackCode> {
+        let (tx, rx) = oneshot::channel::<Result<CallbackCode>>();
         let tx = Arc::new(Mutex::new(Some(tx)));
         let expected = Arc::new(expected_state.to_owned());
 
@@ -93,8 +92,9 @@ impl CallbackServer {
                         if let Ok(mut slot) = tx_http.lock()
                             && let Some(sender) = slot.take()
                         {
-                            let _ = sender
-                                .send(Err(format!("oauth error: {err} {desc}").trim().to_owned()));
+                            let _ = sender.send(Err(AuthError::oauth(
+                                format!("oauth error: {err} {desc}").trim(),
+                            )));
                         }
                         return (StatusCode::OK, Html(ERROR_HTML));
                     }
@@ -151,9 +151,9 @@ impl CallbackServer {
         };
 
         let result = tokio::select! {
-            res = rx => res.map_err(|_| "callback channel closed".to_owned())?,
+            res = rx => res.map_err(|_| AuthError::oauth("callback channel closed"))?,
             res = stdin_fut => res,
-            () = tokio::time::sleep(CALLBACK_TIMEOUT) => Err("OAuth login timed out after 5 minutes".to_owned()),
+            () = tokio::time::sleep(CALLBACK_TIMEOUT) => Err(AuthError::oauth("OAuth login timed out after 5 minutes")),
         };
 
         let _ = shutdown_tx.send(true);
@@ -167,7 +167,8 @@ impl CallbackServer {
 /// Parses a pasted redirect URL (`http://...?code=...&state=...`), query string
 /// (`code=...&state=...`), `code#state`, or bare code. Returns `Some(Err(..))` for an OAuth
 /// error redirect URL instead of treating the URL as an authorization code.
-pub fn parse_pasted_code(raw: &str) -> Option<Result<CallbackCode, String>> {
+#[must_use]
+pub fn parse_pasted_code(raw: &str) -> Option<Result<CallbackCode>> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -191,7 +192,7 @@ pub fn parse_pasted_code(raw: &str) -> Option<Result<CallbackCode, String>> {
                 Some(d) => format!("oauth error: {e} {d}"),
                 None => format!("oauth error: {e}"),
             };
-            return Some(Err(msg));
+            return Some(Err(AuthError::oauth(msg)));
         }
         return code.map(|c| Ok(CallbackCode { code: c, state }));
     }
@@ -209,7 +210,7 @@ pub fn parse_pasted_code(raw: &str) -> Option<Result<CallbackCode, String>> {
             }
         }
         if let Some(e) = err {
-            return Some(Err(format!("oauth error: {e}")));
+            return Some(Err(AuthError::oauth(format!("oauth error: {e}"))));
         }
         if let Some(c) = code {
             return Some(Ok(CallbackCode { code: c, state }));

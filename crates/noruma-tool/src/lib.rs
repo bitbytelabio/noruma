@@ -6,6 +6,7 @@ pub mod bash;
 pub mod deferred;
 pub(crate) mod docs;
 pub mod edit;
+pub mod error;
 pub mod eval;
 pub mod files;
 pub mod find;
@@ -32,3 +33,6 @@ pub mod vt10x;
 pub(crate) mod walk;
 pub mod webfetch;
 pub mod websearch;
+
+pub use error::{BadPatternError, Result, ToolError};
+pub use tool::{CoreTool, Tool, ToolContext, ToolResult};

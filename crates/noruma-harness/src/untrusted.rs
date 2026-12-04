@@ -1,5 +1,6 @@
 //! Framing tool output as untrusted data between nonce-tagged markers.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use noruma_tool::sys::{self, Sys};
@@ -19,33 +20,35 @@ pub(crate) fn with_untrusted_note(mut system: Vec<String>) -> Vec<String> {
     system
 }
 
-const BOUNDARY_OVERHEAD: i64 = 256;
-const SPILL_NOTICE_OVERHEAD: i64 = 192;
+const BOUNDARY_OVERHEAD: usize = 256;
+const SPILL_NOTICE_OVERHEAD: usize = 192;
 
-pub(crate) fn boundary_reserve(sys: &dyn Sys, dir: &str) -> i64 {
+pub(crate) fn boundary_reserve(sys: &dyn Sys, dir: Option<&Path>) -> usize {
     let mut reserve = BOUNDARY_OVERHEAD;
-    if !dir.is_empty() {
-        let extra = match sys::abs(sys, Path::new(dir)) {
-            Ok(abs) => i64::try_from(abs.to_string_lossy().len()).unwrap_or(i64::MAX),
-            Err(_) => i64::try_from(dir.len())
-                .unwrap_or(i64::MAX)
-                .wrapping_add(256),
+    if let Some(dir) = dir.filter(|d| !d.as_os_str().is_empty()) {
+        let extra = match sys::abs(sys, dir) {
+            Ok(abs) => abs.to_string_lossy().len(),
+            Err(_) => dir.to_string_lossy().len().saturating_add(256),
         };
         reserve = reserve
-            .wrapping_add(SPILL_NOTICE_OVERHEAD)
-            .wrapping_add(extra);
+            .saturating_add(SPILL_NOTICE_OVERHEAD)
+            .saturating_add(extra);
     }
     reserve
 }
 
-pub(crate) fn boundary_cap(max: i64, reserve: i64) -> i64 {
-    max.wrapping_sub(reserve.min(max / 2))
+pub(crate) fn boundary_cap(max: usize, reserve: usize) -> usize {
+    max.saturating_sub(reserve.min(max / 2))
 }
 
 pub(crate) fn new_boundary_nonce() -> Result<String, getrandom::Error> {
     let mut b = [0u8; 8];
     getrandom::fill(&mut b)?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+    let mut s = String::with_capacity(16);
+    for x in b {
+        let _ = write!(s, "{x:02x}");
+    }
+    Ok(s)
 }
 
 /// Frames `text` between nonce-tagged open and close markers, neutralizing embedded markers.
@@ -106,13 +109,15 @@ mod tests {
     #[test]
     fn cap_holds_back_the_reserve() {
         assert_eq!(
-            boundary_cap(30000, boundary_reserve(&OsSys, "")),
+            boundary_cap(30000, boundary_reserve(&OsSys, None)),
             30000 - 256
         );
-        assert_eq!(boundary_cap(100, boundary_reserve(&OsSys, "")), 50);
-        assert_eq!(boundary_reserve(&OsSys, "/tmp/x"), 256 + 192 + 6);
+        assert_eq!(boundary_cap(100, boundary_reserve(&OsSys, None)), 50);
+        assert_eq!(
+            boundary_reserve(&OsSys, Some(Path::new("/tmp/x"))),
+            256 + 192 + 6
+        );
         assert_eq!(boundary_cap(1, 256), 1);
-        assert_eq!(boundary_cap(-10, 256), -10 - (-5));
     }
 
     #[test]

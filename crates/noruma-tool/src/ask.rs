@@ -1,15 +1,17 @@
 //! The AskUserQuestion tool, bound to a host callback.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
-use noruma_llm::context::{BoxFuture, Ctx, Error};
-use noruma_permission::pipeline as permission;
+use noruma_llm::context::{BoxFuture, Ctx};
+use noruma_permission::Decision;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::input::decode;
-use super::schema::{Value, any_strings, map, prop, s};
-use super::tool::{Spec, Tool, ToolResult, build, errorf, run_fn, text};
+use crate::error::Result;
+use crate::input::decode;
+use crate::schema::{Value, any_strings, map, prop, s};
+use crate::tool::{Spec, Tool, ToolResult, build, error_result, run_fn, text};
 
 /// One selectable choice.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -37,7 +39,8 @@ pub struct Answer {
 pub type AskUserFunc = Arc<dyn Fn(&Ctx, Question) -> BoxFuture<'static, Answer> + Send + Sync>;
 
 /// Pauses a task to ask the user structured questions.
-pub fn new_ask_user_question(ask: Option<AskUserFunc>) -> Tool {
+#[must_use]
+pub fn ask_user_question_tool(ask: Option<AskUserFunc>) -> Tool {
     let opt_items = Value::Object(map([
         ("type", s("object")),
         (
@@ -85,7 +88,7 @@ pub fn new_ask_user_question(ask: Option<AskUserFunc>) -> Tool {
         ])),
         read_only: None,
         concurrent: None,
-        permissions: Some(Arc::new(|_, _, _| permission::allowed())),
+        permissions: Some(Arc::new(|_, _, _| Decision::allow())),
         run: run_fn(move |ctx, input, _| {
             let ask = ask.clone();
             Box::pin(async move { run_ask(ask, ctx, input).await })
@@ -121,7 +124,7 @@ async fn run_ask(
     ask: Option<AskUserFunc>,
     ctx: &Ctx,
     input: &RawValue,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: AskIn = decode(input)?;
     let questions: Vec<Question> = r#in
         .questions
@@ -141,10 +144,10 @@ async fn run_ask(
         })
         .collect();
     if questions.is_empty() {
-        return Ok(errorf("Error: no questions provided"));
+        return Ok(error_result("Error: no questions provided"));
     }
     let Some(ask) = ask else {
-        return Ok(errorf(
+        return Ok(error_result(
             "Error: no question handler is configured; ask the user in plain text instead",
         ));
     };
@@ -152,10 +155,7 @@ async fn run_ask(
     for q in questions {
         let question = q.question.clone();
         let ans = ask(ctx, q).await;
-        b.push_str(&format!(
-            "Q: {question}\nA: {}\n\n",
-            ans.selected.join(", ")
-        ));
+        let _ = writeln!(b, "Q: {question}\nA: {}\n", ans.selected.join(", "));
     }
     Ok(text(b.trim()))
 }
@@ -188,8 +188,8 @@ mod tests {
         })
     }
 
-    async fn call(ask: Option<AskUserFunc>, input: &str) -> Result<ToolResult, Error> {
-        new_ask_user_question(ask)
+    async fn call(ask: Option<AskUserFunc>, input: &str) -> Result<ToolResult> {
+        ask_user_question_tool(ask)
             .call(&Ctx::background(), &raw(input), None)
             .await
     }
@@ -273,7 +273,7 @@ mod tests {
 
     #[test]
     fn schema_requires_options() {
-        let tool = new_ask_user_question(None);
+        let tool = ask_user_question_tool(None);
         assert_eq!(
             validate_input(tool.input_schema(), r#"{"questions":[{"question":"q"}]}"#),
             Err("questions[0]: missing required property \"options\"".into())

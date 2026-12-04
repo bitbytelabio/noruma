@@ -8,8 +8,9 @@ use futures::future::join_all;
 
 use crate::Pool;
 use crate::blocks::{self, SCOPE_AUTH};
+use crate::error::{AuthError, Result};
 use crate::rank::{self, Candidate};
-use crate::store::{Account, PROVIDER_ANTHROPIC, StoredCredential, now_ms};
+use crate::store::{Account, AuthProvider, StoredCredential, now_ms};
 use crate::usage::{UsageReport, cache};
 
 /// How long an all-blocked pool waits for the earliest deadline.
@@ -35,7 +36,7 @@ impl Pool {
     /// Resolves a credential for `provider`, pinning the session to it.
     pub async fn resolve(
         &self,
-        provider: &str,
+        provider: AuthProvider,
         model: &str,
         session_id: &str,
         force_refresh: bool,
@@ -53,7 +54,7 @@ impl Pool {
 
     pub(crate) async fn resolve_inner(
         &self,
-        provider: &str,
+        provider: AuthProvider,
         model: &str,
         session_id: &str,
         force_refresh: bool,
@@ -100,7 +101,7 @@ impl Pool {
             let spent = cached
                 .as_ref()
                 .is_some_and(|u| rank::is_allowance_spent(provider, model, u, now));
-            let warm = provider != PROVIDER_ANTHROPIC
+            let warm = provider != AuthProvider::Anthropic
                 || (pin.last_used_ms > 0 && now - pin.last_used_ms <= ANTHROPIC_WARM_PIN_MS);
             if !blocked
                 && !spent
@@ -166,7 +167,7 @@ impl Pool {
                             .unwrap_or(now + EXHAUSTED_FALLBACK_BLOCK_MS);
                         inner
                             .blocks
-                            .mark(store, candidate.account.id, provider, &write_scope, until)
+                            .mark(store, candidate.account.id, provider, write_scope, until)
                             .await;
                     }
                 }
@@ -239,7 +240,7 @@ impl Pool {
     /// Fetches missing/expired usage reports across all candidates in parallel (15s budget).
     async fn refresh_candidates_parallel(
         &self,
-        provider: &str,
+        provider: AuthProvider,
         candidates: &mut [Candidate],
         now: i64,
     ) {
@@ -277,7 +278,7 @@ impl Pool {
     /// Fetches and caches a live usage report for one credential, refreshing expired tokens first.
     pub(crate) async fn fetch_usage(
         &self,
-        provider: &str,
+        provider: AuthProvider,
         credential_id: i64,
     ) -> Option<UsageReport> {
         self.fetch_usage_detailed(provider, credential_id)
@@ -290,17 +291,15 @@ impl Pool {
     /// `Ok(None)` on transient/soft failures.
     pub(crate) async fn fetch_usage_detailed(
         &self,
-        provider: &str,
+        provider: AuthProvider,
         credential_id: i64,
-    ) -> Result<Option<UsageReport>, String> {
+    ) -> Result<Option<UsageReport>> {
         let inner = &self.0;
-        let row = inner
-            .store
-            .get(credential_id)
-            .await?
-            .ok_or_else(|| format!("credential {credential_id} missing"))?;
-        if row.disabled_cause.is_some() {
-            return Err(row.disabled_cause.unwrap_or_else(|| "disabled".to_owned()));
+        let row = inner.store.get(credential_id).await?.ok_or_else(|| {
+            AuthError::credential_not_found(format!("credential {credential_id} missing"))
+        })?;
+        if let Some(cause) = row.disabled_cause {
+            return Err(AuthError::oauth(cause));
         }
 
         // Refresh expired tokens before probing `/usage` so healthy expired accounts don't 401.
@@ -322,20 +321,23 @@ impl Pool {
 
         let now = now_ms();
         let fetched = tokio::time::timeout(USAGE_TIMEOUT, async {
-            if provider == PROVIDER_ANTHROPIC {
-                crate::usage::claude::fetch(
-                    &inner.http,
-                    &inner.opts.anthropic_api_base,
-                    &fresh_row.cred,
-                )
-                .await
-            } else {
-                crate::usage::codex::fetch(
-                    &inner.http,
-                    &inner.opts.codex_backend_base,
-                    &fresh_row.cred,
-                )
-                .await
+            match provider {
+                AuthProvider::Anthropic => {
+                    crate::usage::claude::fetch(
+                        &inner.http,
+                        &inner.opts.anthropic_api_base,
+                        &fresh_row.cred,
+                    )
+                    .await
+                }
+                AuthProvider::OpenAiCodex => {
+                    crate::usage::codex::fetch(
+                        &inner.http,
+                        &inner.opts.codex_backend_base,
+                        &fresh_row.cred,
+                    )
+                    .await
+                }
             }
         })
         .await;
@@ -357,7 +359,7 @@ impl Pool {
                 Ok(None)
             }
             Ok(Err(err)) => {
-                tracing::debug!(provider, credential_id, %err, "usage fetch rejected");
+                tracing::debug!(%provider, credential_id, %err, "usage fetch rejected");
                 cache::purge(&inner.store, provider, credential_id).await;
                 inner
                     .blocks
@@ -381,7 +383,7 @@ impl Pool {
     /// Ensures a credential is fresh and turns it into a resolved key.
     async fn try_account(
         &self,
-        provider: &str,
+        provider: AuthProvider,
         row: &StoredCredential,
         force_refresh: bool,
     ) -> Option<noruma_llm::ResolvedKey> {
@@ -402,7 +404,7 @@ impl Pool {
         {
             Ok(fresh) => fresh,
             Err(err) => {
-                tracing::debug!(provider, id = row.id, %err, "refresh failed");
+                tracing::debug!(%provider, id = row.id, %err, "refresh failed");
                 return None;
             }
         };

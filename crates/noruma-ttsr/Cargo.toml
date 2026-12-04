@@ -14,9 +14,11 @@ noruma-llm.workspace = true
 noruma-permission.workspace = true
 noruma-tool.workspace = true
 regex.workspace = true
+rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

@@ -1,6 +1,8 @@
 //! Shared [`MemoryBackend`] contract bridging `noruma-memory` (local file store),
 //! `noruma-nemo` (SQLite/PostgreSQL memory engine), `noruma-autolearn`, and `noruma-agentcore`.
 
+use std::fmt;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -8,13 +10,16 @@ use chrono::Utc;
 use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::types::Message;
 use noruma_tool::tool::Tool;
+use serde::{Deserialize, Serialize};
 
+use crate::error::{MemoryError, Result};
 use crate::memory::Store;
 use crate::relevant::render_for_injection;
 use crate::tools::tools as local_memory_tools;
 
 /// Memory write scope (`project` or cross-project `global`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MemoryScope {
     #[default]
     Project,
@@ -22,20 +27,35 @@ pub enum MemoryScope {
 }
 
 impl MemoryScope {
-    pub fn as_str(self) -> &'static str {
+    /// Canonical lowercase identifier (`"project"` or `"global"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
-            MemoryScope::Project => "project",
-            MemoryScope::Global => "global",
+            Self::Project => "project",
+            Self::Global => "global",
         }
     }
 
-    pub fn parse(s: &str) -> Result<Self, String> {
+    /// Parses a scope string (case-insensitive; empty string defaults to [`MemoryScope::Project`]).
+    pub fn parse(s: &str) -> Result<Self> {
+        s.parse()
+    }
+}
+
+impl fmt::Display for MemoryScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MemoryScope {
+    type Err = MemoryError;
+
+    fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "" | "project" => Ok(MemoryScope::Project),
-            "global" => Ok(MemoryScope::Global),
-            other => Err(format!(
-                "invalid memory scope {other:?} (expected \"project\" or \"global\")"
-            )),
+            "" | "project" => Ok(Self::Project),
+            "global" => Ok(Self::Global),
+            other => Err(MemoryError::InvalidScope(other.to_owned())),
         }
     }
 }
@@ -96,14 +116,14 @@ pub trait MemoryBackend: Send + Sync {
         history: &'a [Message],
         user_input: &'a str,
         is_first_turn: bool,
-    ) -> BoxFuture<'a, Result<Option<String>, String>>;
+    ) -> BoxFuture<'a, Result<Option<String>>>;
 
     /// Hook called after a top-level prompt finishes with the newly produced messages.
     fn on_turn_complete<'a>(
         &'a self,
         _ctx: &'a Ctx,
         _new_messages: Vec<Message>,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -112,7 +132,7 @@ pub trait MemoryBackend: Send + Sync {
         &'a self,
         _ctx: &'a Ctx,
         _messages: &'a [Message],
-    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+    ) -> BoxFuture<'a, Result<Option<String>>> {
         Box::pin(async { Ok(None) })
     }
 
@@ -121,10 +141,10 @@ pub trait MemoryBackend: Send + Sync {
         &'a self,
         ctx: &'a Ctx,
         req: LearnedLessonRequest,
-    ) -> BoxFuture<'a, Result<LearnedLessonOutcome, String>>;
+    ) -> BoxFuture<'a, Result<LearnedLessonOutcome>>;
 
     /// Drains any pending background retention, extraction, or embedding tasks.
-    fn flush<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+    fn flush<'a>(&'a self) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
     }
 
@@ -160,6 +180,7 @@ pub struct LocalBackend {
 }
 
 impl LocalBackend {
+    #[must_use]
     pub fn new(store: Arc<Store>, opts: LocalBackendOptions) -> Self {
         Self {
             store,
@@ -168,6 +189,7 @@ impl LocalBackend {
         }
     }
 
+    #[must_use]
     pub fn store(&self) -> &Arc<Store> {
         &self.store
     }
@@ -194,7 +216,7 @@ impl MemoryBackend for LocalBackend {
         _history: &'a [Message],
         user_input: &'a str,
         is_first_turn: bool,
-    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+    ) -> BoxFuture<'a, Result<Option<String>>> {
         let store = Arc::clone(&self.store);
         let auto_inject = self.opts.auto_inject;
         let max_inject = if self.opts.max_inject == 0 {
@@ -231,14 +253,11 @@ impl MemoryBackend for LocalBackend {
         &'a self,
         _ctx: &'a Ctx,
         req: LearnedLessonRequest,
-    ) -> BoxFuture<'a, Result<LearnedLessonOutcome, String>> {
+    ) -> BoxFuture<'a, Result<LearnedLessonOutcome>> {
         let store = Arc::clone(&self.store);
         Box::pin(async move {
             if req.scope == MemoryScope::Global {
-                return Err(
-                    "Global memory scope is not available with the local memory backend."
-                        .to_owned(),
-                );
+                return Err(MemoryError::UnsupportedScope { backend: "local" });
             }
             let res = store.save_learned_lesson(&req.memory, req.context.as_deref())?;
             if res.stored == 0 {
@@ -284,6 +303,20 @@ mod tests {
     }
 
     #[test]
+    fn scope_parse_display_and_errors() {
+        assert_eq!(MemoryScope::parse("").unwrap(), MemoryScope::Project);
+        assert_eq!(MemoryScope::parse("project").unwrap(), MemoryScope::Project);
+        assert_eq!(MemoryScope::parse("GLOBAL").unwrap(), MemoryScope::Global);
+        assert_eq!(MemoryScope::Global.to_string(), "global");
+        let err = MemoryScope::parse("bogus").unwrap_err();
+        assert!(matches!(err, MemoryError::InvalidScope(_)));
+        assert_eq!(
+            err.to_string(),
+            r#"invalid memory scope "bogus" (expected "project" or "global")"#
+        );
+    }
+
+    #[test]
     fn local_backend_rejects_global_and_injects_learned_on_first_turn_only() {
         let dir = temp_dir("local");
         let backend = LocalBackend::new(Arc::new(Store::new(&dir)), LocalBackendOptions::default());
@@ -298,7 +331,14 @@ mod tests {
             },
         ))
         .expect_err("local rejects global");
-        assert!(err.contains("Global memory scope is not available"));
+        assert!(matches!(
+            err,
+            MemoryError::UnsupportedScope { backend: "local" }
+        ));
+        assert!(
+            err.to_string()
+                .contains("Global memory scope is not available")
+        );
 
         let ok = block_on(backend.save_learned_lesson(
             &ctx,

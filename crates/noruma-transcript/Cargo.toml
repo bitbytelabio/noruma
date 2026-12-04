@@ -19,6 +19,7 @@ noruma-llm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { workspace = true, optional = true }
+thiserror.workspace = true
 tokio.workspace = true
 
 [lints]

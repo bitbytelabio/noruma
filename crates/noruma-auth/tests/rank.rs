@@ -1,15 +1,16 @@
 //! Comparator ordering across all 12 ranking steps, model scoping, and Codex plan classes.
 
+use noruma_auth::AuthProvider;
 use noruma_auth::rank::{Candidate, CodexPlanClass, metrics, normalize_codex_plan_type, rank};
 use noruma_auth::store::Account;
 use noruma_auth::usage::{
     LimitScope, LimitStatus, LimitUnit, UsageLimit, UsageReport, status_from_fraction,
 };
 
-fn account(id: i64, provider: &str) -> Account {
+fn account(id: i64, provider: AuthProvider) -> Account {
     Account {
         id,
-        provider: provider.to_owned(),
+        provider,
         identity_key: format!("account:{id}"),
         email: None,
         account_id: None,
@@ -70,9 +71,9 @@ fn codex_candidate(
         ));
     }
     Candidate {
-        account: account(id, "openai-codex"),
+        account: account(id, AuthProvider::OpenAiCodex),
         usage: Some(UsageReport {
-            provider: "openai-codex".to_owned(),
+            provider: AuthProvider::OpenAiCodex.as_str().to_owned(),
             fetched_at_ms: 1_000,
             limits,
             metadata: Default::default(),
@@ -90,7 +91,7 @@ fn ids(candidates: Vec<Candidate>) -> Vec<i64> {
 #[test]
 fn blocked_accounts_rank_last_ordered_by_earliest_deadline() {
     let ranked = rank(
-        "openai-codex",
+        AuthProvider::OpenAiCodex,
         "gpt-5.3-codex",
         vec![
             codex_candidate(1, 0, Some(0.0), None, Some(5_000_000)),
@@ -109,7 +110,7 @@ fn credit_overage_allowance_spent_ranks_behind_renewable_allowance() {
     overage.usage.as_mut().unwrap().limits[0].status = LimitStatus::Warning;
     let renewable = codex_candidate(2, 1, Some(0.6), Some(0.2), None);
     let ranked = rank(
-        "openai-codex",
+        AuthProvider::OpenAiCodex,
         "gpt-5.3-codex",
         vec![overage, renewable],
         1_000_000,
@@ -122,7 +123,7 @@ fn reserve_checks_both_primary_and_secondary() {
     let reserve_secondary = codex_candidate(1, 0, Some(0.2), Some(0.92), None);
     let healthy = codex_candidate(2, 1, Some(0.5), Some(0.5), None);
     let ranked = rank(
-        "openai-codex",
+        AuthProvider::OpenAiCodex,
         "gpt-5.3-codex",
         vec![reserve_secondary, healthy],
         1_000_000,
@@ -139,11 +140,27 @@ fn priority_boost_requires_five_hour_primary_window() {
     one_hour_zero.usage.as_mut().unwrap().limits[0].window_ms = Some(3_600_000);
     let five_hour_zero = codex_candidate(2, 1, Some(0.0), Some(0.3), None);
 
-    assert!(!metrics("openai-codex", "gpt-5.3-codex", &one_hour_zero, 1_000_000).priority_boost);
-    assert!(metrics("openai-codex", "gpt-5.3-codex", &five_hour_zero, 1_000_000).priority_boost);
+    assert!(
+        !metrics(
+            AuthProvider::OpenAiCodex,
+            "gpt-5.3-codex",
+            &one_hour_zero,
+            1_000_000
+        )
+        .priority_boost
+    );
+    assert!(
+        metrics(
+            AuthProvider::OpenAiCodex,
+            "gpt-5.3-codex",
+            &five_hour_zero,
+            1_000_000
+        )
+        .priority_boost
+    );
 
     let ranked = rank(
-        "openai-codex",
+        AuthProvider::OpenAiCodex,
         "gpt-5.3-codex",
         vec![one_hour_zero, five_hour_zero],
         1_000_000,
@@ -155,14 +172,19 @@ fn priority_boost_requires_five_hour_primary_window() {
 fn hot_primary_ge_85_demotes_behind_cooler_sibling() {
     let hot = codex_candidate(1, 0, Some(0.86), Some(0.1), None);
     let cool = codex_candidate(2, 1, Some(0.40), Some(0.5), None);
-    let ranked = rank("openai-codex", "gpt-5.3-codex", vec![hot, cool], 1_000_000);
+    let ranked = rank(
+        AuthProvider::OpenAiCodex,
+        "gpt-5.3-codex",
+        vec![hot, cool],
+        1_000_000,
+    );
     assert_eq!(ids(ranked), vec![2, 1]);
 }
 
 #[test]
 fn measured_outranks_unmeasured_and_higher_drain_wins() {
     let unmeasured = Candidate {
-        account: account(1, "openai-codex"),
+        account: account(1, AuthProvider::OpenAiCodex),
         usage: None,
         order_pos: 0,
         blocked_until: None,
@@ -174,7 +196,7 @@ fn measured_outranks_unmeasured_and_higher_drain_wins() {
     later.usage.as_mut().unwrap().limits[1].resets_at_ms = Some(1_000_000 + 72 * 3_600_000);
 
     let ranked = rank(
-        "openai-codex",
+        AuthProvider::OpenAiCodex,
         "gpt-5.3-codex",
         vec![unmeasured, later, soon],
         1_000_000,
@@ -185,7 +207,7 @@ fn measured_outranks_unmeasured_and_higher_drain_wins() {
 #[test]
 fn claude_fable_exhaustion_does_not_penalize_sonnet() {
     let mut fable_spent = Candidate {
-        account: account(1, "anthropic"),
+        account: account(1, AuthProvider::Anthropic),
         usage: Some(UsageReport {
             provider: "anthropic".into(),
             fetched_at_ms: 1_000,
@@ -240,7 +262,7 @@ fn claude_fable_exhaustion_does_not_penalize_sonnet() {
         blocked_scope: None,
     };
     let clean = Candidate {
-        account: account(2, "anthropic"),
+        account: account(2, AuthProvider::Anthropic),
         usage: Some(UsageReport {
             provider: "anthropic".into(),
             fetched_at_ms: 1_000,
@@ -283,14 +305,14 @@ fn claude_fable_exhaustion_does_not_penalize_sonnet() {
 
     // For Fable/Mythos, account 1 has allowance_spent -> account 2 wins.
     let for_fable = rank(
-        "anthropic",
+        AuthProvider::Anthropic,
         "claude-fable-5",
         vec![fable_spent.clone(), clean.clone()],
         1_000_000,
     );
     assert_eq!(ids(for_fable), vec![2, 1]);
     let for_mythos = rank(
-        "anthropic",
+        AuthProvider::Anthropic,
         "claude-mythos-5",
         vec![fable_spent.clone(), clean.clone()],
         1_000_000,
@@ -300,7 +322,7 @@ fn claude_fable_exhaustion_does_not_penalize_sonnet() {
     // For Sonnet, Fable tier is irrelevant -> account 1 (less used) wins!
     fable_spent.order_pos = 0;
     let for_sonnet = rank(
-        "anthropic",
+        AuthProvider::Anthropic,
         "claude-sonnet-4-6",
         vec![fable_spent, clean],
         1_000_000,

@@ -113,7 +113,7 @@ pub fn resolve_block(req: &BlockResolverRequest<'_>) -> Option<BlockSpan> {
 fn is_markdown(path: &str) -> bool {
     Path::new(path)
         .extension()
-        .and_then(|e| e.to_str())
+        .and_then(std::ffi::OsStr::to_str)
         .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
 

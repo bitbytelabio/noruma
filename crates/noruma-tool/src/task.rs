@@ -19,10 +19,11 @@ use std::time::{Duration, SystemTime};
 use noruma_llm::context::{CancelFn, Ctx};
 use tokio::sync::{Notify, watch};
 
-use super::helpers::{DEFAULT_MAX_OUTPUT, cut_head};
-use super::process::{self, ProcessCommand, split_kv};
-use super::shell_session::Sessions;
-use super::sys::{self, OsSys, Sys};
+use crate::error::{Result, ToolError};
+use crate::helpers::{DEFAULT_MAX_OUTPUT, cut_head};
+use crate::process::{self, ProcessCommand, split_kv};
+use crate::shell_session::Sessions;
+use crate::sys::{self, OsSys, Sys};
 
 pub const TASK_RUNNING: &str = "running";
 pub const TASK_COMPLETED: &str = "completed";
@@ -101,7 +102,7 @@ pub struct SpawnSpec {
     pub command: String,
     pub description: String,
     pub kind: String,
-    pub working_dir: String,
+    pub working_dir: Option<PathBuf>,
     pub env: Vec<String>,
 }
 
@@ -319,12 +320,12 @@ fn base_task_dir(sys: &dyn Sys) -> PathBuf {
 
 impl Manager {
     /// Creates `$TMPDIR/norma/<session>/tasks` and cleans up stale session directories.
-    pub fn new(session_id: &str) -> Result<Manager, String> {
+    pub fn new(session_id: &str) -> Result<Manager> {
         Manager::new_with(Arc::new(OsSys), session_id)
     }
 
     /// [`Manager::new`] using `sys` for environment reads.
-    pub fn new_with(sys: Arc<dyn Sys>, session_id: &str) -> Result<Manager, String> {
+    pub fn new_with(sys: Arc<dyn Sys>, session_id: &str) -> Result<Manager> {
         let session_id = if session_id.is_empty() {
             "default"
         } else {
@@ -332,7 +333,8 @@ impl Manager {
         };
         let base = base_task_dir(sys.as_ref());
         let dir = sys::join(&[&base, Path::new(session_id), Path::new("tasks")]);
-        sys::mkdir_all(&dir, 0o755).map_err(|e| sys::path_error("mkdir", &dir, &e))?;
+        sys::mkdir_all(&dir, 0o755)
+            .map_err(|e| ToolError::Task(sys::path_error("mkdir", &dir, &e)))?;
         clean_stale_sessions(&base, session_id);
         let (root, root_cancel) = Ctx::background().with_cancel();
         Ok(Manager {
@@ -349,7 +351,7 @@ impl Manager {
     }
 
     /// Spawns a detached background process streaming stdout+stderr to a file.
-    pub fn spawn(&self, spec: &SpawnSpec) -> Result<Task, String> {
+    pub fn spawn(&self, spec: &SpawnSpec) -> Result<Task> {
         let id = {
             let mut st = lock(&self.inner.mu);
             // External tasks pick their own ids; never reuse one of them.
@@ -368,22 +370,30 @@ impl Manager {
             .truncate(true)
             .mode(0o600)
             .open(&out_path)
-            .map_err(|e| sys::path_error("open", &out_path, &e))?;
+            .map_err(|e| ToolError::Task(sys::path_error("open", &out_path, &e)))?;
         let kind = if spec.kind.is_empty() {
             KIND_BASH.to_owned()
         } else {
             spec.kind.clone()
         };
         let sys = self.inner.sys.as_ref();
-        let cmd = shell_command(sys, &spec.command, &spec.working_dir, &spec.env, true);
-        let started = (|| {
+        let cmd = shell_command(
+            sys,
+            &spec.command,
+            spec.working_dir.as_deref(),
+            &spec.env,
+            true,
+        );
+        let started = (|| -> Result<Child> {
             if let Some(e) = self.inner.root.err() {
-                return Err(e.to_string());
+                return Err(ToolError::Ctx(e));
             }
-            let mut c = cmd.prepare(sys)?;
-            let out = f.try_clone().map_err(|e| cmd.spawn_error(&e))?;
+            let mut c = cmd.prepare(sys).map_err(ToolError::Task)?;
+            let out = f
+                .try_clone()
+                .map_err(|e| ToolError::Task(cmd.spawn_error(&e)))?;
             c.stdin(Stdio::null()).stdout(out).stderr(Stdio::from(f));
-            c.spawn().map_err(|e| cmd.spawn_error(&e))
+            c.spawn().map_err(|e| ToolError::Task(cmd.spawn_error(&e)))
         })();
         let child = match started {
             Ok(c) => c,
@@ -450,9 +460,9 @@ impl Manager {
     /// Registers a task whose work runs outside this manager (e.g. a subagent). The task starts
     /// running and backgrounded; [`ExternalTask::finish`] records its outcome. Re-registering a
     /// terminal id replaces its record in place.
-    pub fn register_external(&self, spec: ExternalSpec) -> Result<ExternalTask, String> {
+    pub fn register_external(&self, spec: ExternalSpec) -> Result<ExternalTask> {
         if self.inner.root.err().is_some() {
-            return Err("task manager is closed".into());
+            return Err(ToolError::Task("task manager is closed".into()));
         }
         let kind = if spec.kind.is_empty() {
             KIND_AGENT.to_owned()
@@ -481,7 +491,7 @@ impl Manager {
             let mut st = lock(&self.inner.mu);
             match st.tasks.get(&spec.id) {
                 Some((t, _)) if lock(t).status == TASK_RUNNING => {
-                    return Err(format!("task {:?} is still running", spec.id));
+                    return Err(ToolError::Task(format!("task {:?} is still running", spec.id)));
                 }
                 Some(_) => {}
                 None => st.order.push(spec.id.clone()),
@@ -585,7 +595,7 @@ impl Manager {
         ctx: &Ctx,
         spec: &SpawnSpec,
         timeout: Duration,
-    ) -> (Option<Task>, bool, String, Option<String>) {
+    ) -> (Option<Task>, bool, String, Option<ToolError>) {
         let t = match self.spawn(spec) {
             Ok(t) => t,
             Err(e) => return (None, false, String::new(), Some(e)),
@@ -597,14 +607,14 @@ impl Manager {
         };
         tokio::select! {
             () = t.done() => {
-                let out = self.output(&t.id, 0).unwrap_or_default();
+                let out = self.output(&t.id, None).unwrap_or_default();
                 (Some(t), true, out, None)
             }
             () = tokio::time::sleep(timeout) => (Some(t), false, String::new(), None),
             () = ctx.done() => {
                 self.kill(&t.id);
                 t.done().await;
-                let err = ctx.err().map(|e| e.to_string());
+                let err = ctx.err().map(ToolError::Ctx);
                 (Some(t), false, String::new(), err)
             }
         }
@@ -626,7 +636,7 @@ impl Manager {
     }
 
     /// Kills all running tasks; returns the count stopped.
-    pub fn kill_all(&self) -> i64 {
+    pub fn kill_all(&self) -> usize {
         let ts: Vec<TaskRef> = lock(&self.inner.mu)
             .tasks
             .values()
@@ -675,13 +685,13 @@ impl Manager {
         (self.get(id), ok)
     }
 
-    /// Reads the tail of a task's output file up to `max_bytes` (0 or less: 30,000).
-    pub fn output(&self, id: &str, max_bytes: i64) -> Result<String, String> {
+    /// Reads the tail of a task's output file up to `max_bytes` (`None` or 0 uses 30,000).
+    pub fn output(&self, id: &str, max_bytes: Option<usize>) -> Result<String> {
         let path = {
             let st = lock(&self.inner.mu);
             match st.tasks.get(id) {
                 Some((t, _)) => lock(t).output_path.clone(),
-                None => return Err(format!("unknown task {id:?}")),
+                None => return Err(ToolError::Task(format!("unknown task {id:?}"))),
             }
         };
         tail_file(Path::new(&path), max_bytes)
@@ -817,10 +827,9 @@ fn notif_for(t: &TaskData) -> Notification {
 }
 
 fn clean_stale_sessions(base: &Path, current: &str) {
-    let (entries, err) = sys::read_dir(base);
-    if err.is_some() {
+    let Ok(entries) = sys::read_dir(base) else {
         return;
-    }
+    };
     let cutoff = SystemTime::now()
         .checked_sub(STALE_SESSION_TTL)
         .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -845,10 +854,9 @@ fn newest_mtime(dir: &Path) -> Option<SystemTime> {
     if let Ok(fi) = sys::stat(dir) {
         bump(fi.mod_time);
     }
-    let (subs, err) = sys::read_dir(dir);
-    if err.is_some() {
+    let Ok(subs) = sys::read_dir(dir) else {
         return newest;
-    }
+    };
     for s in subs {
         if let Ok(info) = s.info() {
             bump(info.mod_time);
@@ -856,10 +864,9 @@ fn newest_mtime(dir: &Path) -> Option<SystemTime> {
         if !s.is_dir {
             continue;
         }
-        let (files, err) = sys::read_dir(&dir.join(&s.name));
-        if err.is_some() {
+        let Ok(files) = sys::read_dir(&dir.join(&s.name)) else {
             continue;
-        }
+        };
         for f in files {
             if let Ok(info) = f.info() {
                 bump(info.mod_time);
@@ -904,29 +911,26 @@ pub fn with_env(sys: &dyn Sys, extra: &[String]) -> Vec<(String, String)> {
     out
 }
 
-pub(crate) fn tail_file(path: &Path, max_bytes: i64) -> Result<String, String> {
-    let max_bytes = if max_bytes <= 0 {
-        DEFAULT_MAX_OUTPUT
-    } else {
-        max_bytes
-    };
-    let mut f = fs::File::open(path).map_err(|e| sys::path_error("open", path, &e))?;
+pub(crate) fn tail_file(path: &Path, max_bytes: Option<usize>) -> Result<String> {
+    let max_bytes = max_bytes
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_OUTPUT) as u64;
+    let mut f = fs::File::open(path).map_err(|e| ToolError::Task(sys::path_error("open", path, &e)))?;
     let size = f
         .metadata()
-        .map_err(|e| sys::path_error("stat", path, &e))?
+        .map_err(|e| ToolError::Task(sys::path_error("stat", path, &e)))?
         .len();
-    let size = i64::try_from(size).unwrap_or(i64::MAX);
     let mut b = Vec::new();
     if size <= max_bytes {
         f.read_to_end(&mut b)
-            .map_err(|e| sys::path_error("read", path, &e))?;
+            .map_err(|e| ToolError::Task(sys::path_error("read", path, &e)))?;
         return Ok(String::from_utf8_lossy(&b).into_owned());
     }
     let off = size - max_bytes;
-    f.seek(SeekFrom::Start(u64::try_from(off).unwrap_or(0)))
-        .map_err(|e| sys::path_error("seek", path, &e))?;
+    f.seek(SeekFrom::Start(off))
+        .map_err(|e| ToolError::Task(sys::path_error("seek", path, &e)))?;
     f.read_to_end(&mut b)
-        .map_err(|e| sys::path_error("read", path, &e))?;
+        .map_err(|e| ToolError::Task(sys::path_error("read", path, &e)))?;
     // Skip any leading UTF-8 continuation bytes.
     let start = b
         .iter()
@@ -942,13 +946,13 @@ pub(crate) fn tail_file(path: &Path, max_bytes: i64) -> Result<String, String> {
 pub(crate) fn shell_command(
     sys: &dyn Sys,
     command: &str,
-    dir: &str,
+    dir: Option<&Path>,
     env: &[String],
     detached: bool,
 ) -> ProcessCommand {
     let mut cmd = process::command(sys, "bash", &["-c", command]);
-    if !dir.is_empty() {
-        cmd.dir = Some(PathBuf::from(dir));
+    if let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
+        cmd.dir = Some(d.to_path_buf());
     }
     cmd.env = Some(with_env(sys, env));
     cmd.setpgid = detached;
@@ -1133,6 +1137,7 @@ mod tests {
         assert!(
             m.register_external(ext("a-1", None, false))
                 .unwrap_err()
+                .to_string()
                 .contains("still running")
         );
         t.finish(true, "S");
@@ -1141,7 +1146,9 @@ mod tests {
         assert_eq!(m.get("a-1").unwrap().status, TASK_RUNNING);
         m.cleanup();
         assert_eq!(
-            m.register_external(ext("a-2", None, false)).unwrap_err(),
+            m.register_external(ext("a-2", None, false))
+                .unwrap_err()
+                .to_string(),
             "task manager is closed"
         );
     }

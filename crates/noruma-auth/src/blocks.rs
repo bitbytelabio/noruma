@@ -2,8 +2,9 @@
 
 use serde_json::Value;
 
+use crate::contains_ascii_ignore_case;
 use crate::rank::{is_codex_spark, scoped_limits};
-use crate::store::{PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX, Store};
+use crate::store::{AuthProvider, Store};
 use crate::usage::{LimitStatus, UsageReport, claude, codex};
 
 /// Scope for authentication failures (never healed by usage reports).
@@ -35,11 +36,11 @@ impl BlockStore {
     pub async fn blocked_until(
         &self,
         store: &Store,
-        provider: &str,
+        provider: AuthProvider,
         credential_id: i64,
         scopes: &[String],
     ) -> Option<i64> {
-        let rows = store.blocks_load(&provider_key(provider)).await.ok()?;
+        let rows = store.blocks_load(provider_key(provider)).await.ok()?;
         let mut best: Option<i64> = None;
         for row in rows.iter().filter(|r| r.credential_id == credential_id) {
             let relevant = row.block_scope.is_empty()
@@ -58,12 +59,12 @@ impl BlockStore {
     pub async fn has_hard_block(
         &self,
         store: &Store,
-        provider: &str,
+        provider: AuthProvider,
         credential_id: i64,
         model: &str,
         now_ms: i64,
     ) -> bool {
-        let Ok(rows) = store.blocks_load(&provider_key(provider)).await else {
+        let Ok(rows) = store.blocks_load(provider_key(provider)).await else {
             return false;
         };
         let model_scope = if model.is_empty() {
@@ -85,26 +86,26 @@ impl BlockStore {
         &self,
         store: &Store,
         credential_id: i64,
-        provider: &str,
+        provider: AuthProvider,
         scope: &str,
         until_ms: i64,
     ) {
         let _ = store
-            .blocks_upsert(credential_id, &provider_key(provider), scope, until_ms)
+            .blocks_upsert(credential_id, provider_key(provider), scope, until_ms)
             .await;
     }
 
     /// Clears the `"auth"` block for `credential_id` (e.g. after a successful refresh).
-    pub async fn clear_auth(&self, store: &Store, credential_id: i64, provider: &str) {
+    pub async fn clear_auth(&self, store: &Store, credential_id: i64, provider: AuthProvider) {
         let _ = store
-            .blocks_delete_scope(credential_id, &provider_key(provider), SCOPE_AUTH)
+            .blocks_delete_scope(credential_id, provider_key(provider), SCOPE_AUTH)
             .await;
     }
 
     /// Clears all blocks for `credential_id` (e.g. after a fresh interactive re-login).
-    pub async fn clear_all(&self, store: &Store, credential_id: i64, provider: &str) {
+    pub async fn clear_all(&self, store: &Store, credential_id: i64, provider: AuthProvider) {
         let _ = store
-            .blocks_delete_for_credential(credential_id, &provider_key(provider))
+            .blocks_delete_for_credential(credential_id, provider_key(provider))
             .await;
     }
 
@@ -113,7 +114,7 @@ impl BlockStore {
     pub async fn heal(
         &self,
         store: &Store,
-        provider: &str,
+        provider: AuthProvider,
         credential_id: i64,
         report: &UsageReport,
         now: i64,
@@ -121,7 +122,7 @@ impl BlockStore {
         if now - report.fetched_at_ms > HEAL_WINDOW_MS {
             return;
         }
-        let Ok(rows) = store.blocks_load(&provider_key(provider)).await else {
+        let Ok(rows) = store.blocks_load(provider_key(provider)).await else {
             return;
         };
         let eval_time = now.min(report.fetched_at_ms);
@@ -136,7 +137,7 @@ impl BlockStore {
             }
             if scope_proven_healthy(provider, report, scope, now) {
                 let _ = store
-                    .blocks_delete_scope(credential_id, &provider_key(provider), scope)
+                    .blocks_delete_scope(credential_id, provider_key(provider), scope)
                     .await;
             }
         }
@@ -144,53 +145,61 @@ impl BlockStore {
 }
 
 /// Provider key used for the block table (`<provider>:oauth`).
-pub fn provider_key(provider: &str) -> String {
-    format!("{provider}:oauth")
+#[must_use]
+pub const fn provider_key(provider: AuthProvider) -> &'static str {
+    match provider {
+        AuthProvider::Anthropic => "anthropic:oauth",
+        AuthProvider::OpenAiCodex => "openai-codex:oauth",
+    }
 }
 
 /// Single scope written when a request for `(provider, model)` hits a rate/usage limit.
 ///
 /// Never writes `"shared"` or `"model-policy:*"` so Spark/Chat and Fable/Opus stay isolated
 /// and self-healing works.
-pub fn rate_limit_write_scope(provider: &str, model: &str) -> String {
-    let lower = model.to_ascii_lowercase();
-    if provider == PROVIDER_ANTHROPIC {
-        if lower.contains("fable") {
-            "tier:fable".to_owned()
-        } else if lower.contains("mythos") {
-            "tier:mythos".to_owned()
-        } else {
-            String::new()
+#[must_use]
+pub fn rate_limit_write_scope(provider: AuthProvider, model: &str) -> &'static str {
+    match provider {
+        AuthProvider::Anthropic => {
+            if contains_ascii_ignore_case(model, "fable") {
+                "tier:fable"
+            } else if contains_ascii_ignore_case(model, "mythos") {
+                "tier:mythos"
+            } else {
+                ""
+            }
         }
-    } else if provider == PROVIDER_OPENAI_CODEX {
-        if is_codex_spark(model) {
-            SCOPE_SPARK.to_owned()
-        } else {
-            SCOPE_CHAT.to_owned()
+        AuthProvider::OpenAiCodex => {
+            if is_codex_spark(model) {
+                SCOPE_SPARK
+            } else {
+                SCOPE_CHAT
+            }
         }
-    } else {
-        String::new()
     }
 }
 
 /// All scopes checked (in addition to `""` and `"auth"`) when testing whether a candidate is
 /// blocked for `(provider, model)`.
-pub fn request_scopes(provider: &str, model: &str) -> Vec<String> {
-    let lower = model.to_ascii_lowercase();
+#[must_use]
+pub fn request_scopes(provider: AuthProvider, model: &str) -> Vec<String> {
     let mut scopes = Vec::new();
-    if provider == PROVIDER_ANTHROPIC {
-        if lower.contains("fable") {
-            scopes.push("tier:fable".to_owned());
-        } else if lower.contains("mythos") {
-            scopes.push("tier:mythos".to_owned());
+    match provider {
+        AuthProvider::Anthropic => {
+            if contains_ascii_ignore_case(model, "fable") {
+                scopes.push("tier:fable".to_owned());
+            } else if contains_ascii_ignore_case(model, "mythos") {
+                scopes.push("tier:mythos".to_owned());
+            }
         }
-    } else if provider == PROVIDER_OPENAI_CODEX {
-        scopes.push(if is_codex_spark(model) {
-            SCOPE_SPARK.to_owned()
-        } else {
-            SCOPE_CHAT.to_owned()
-        });
-        scopes.push(SCOPE_SHARED.to_owned());
+        AuthProvider::OpenAiCodex => {
+            scopes.push(if is_codex_spark(model) {
+                SCOPE_SPARK.to_owned()
+            } else {
+                SCOPE_CHAT.to_owned()
+            });
+            scopes.push(SCOPE_SHARED.to_owned());
+        }
     }
     if !model.is_empty() {
         scopes.push(format!("model-policy:{model}"));
@@ -203,7 +212,13 @@ fn is_header_only_report(report: &UsageReport) -> bool {
 }
 
 /// Returns `true` only when `report` affirmatively proves `scope` has headroom (not exhausted).
-pub fn scope_proven_healthy(provider: &str, report: &UsageReport, scope: &str, now: i64) -> bool {
+#[must_use]
+pub fn scope_proven_healthy(
+    provider: AuthProvider,
+    report: &UsageReport,
+    scope: &str,
+    now: i64,
+) -> bool {
     if scope == SCOPE_AUTH || scope.starts_with("model-policy:") {
         return false;
     }
@@ -214,69 +229,71 @@ pub fn scope_proven_healthy(provider: &str, report: &UsageReport, scope: &str, n
         })
     };
 
-    if provider == PROVIDER_ANTHROPIC {
-        if is_header_only_report(report) || !claude::covers_shared_gates(report) {
-            return false;
+    match provider {
+        AuthProvider::Anthropic => {
+            if is_header_only_report(report) || !claude::covers_shared_gates(report) {
+                return false;
+            }
+            match scope {
+                "" => {
+                    let gates: Vec<_> = report
+                        .limits
+                        .iter()
+                        .filter(|l| l.scope.shared || l.scope.tier.is_some())
+                        .collect();
+                    !has_exhausted(&gates)
+                }
+                "tier:fable" | "tier:mythos" => {
+                    let model = if scope == "tier:fable" {
+                        "claude-fable"
+                    } else {
+                        "claude-mythos"
+                    };
+                    let gates = scoped_limits(AuthProvider::Anthropic, model, report);
+                    let has_tier_row = gates.iter().any(|l| !l.scope.shared);
+                    has_tier_row && !has_exhausted(&gates)
+                }
+                _ => false,
+            }
         }
-        match scope {
-            "" => {
-                let gates: Vec<_> = report
-                    .limits
-                    .iter()
-                    .filter(|l| l.scope.shared || l.scope.tier.is_some())
-                    .collect();
-                !has_exhausted(&gates)
-            }
-            "tier:fable" | "tier:mythos" => {
-                let model = if scope == "tier:fable" {
-                    "claude-fable"
-                } else {
-                    "claude-mythos"
-                };
-                let gates = scoped_limits(PROVIDER_ANTHROPIC, model, report);
-                let has_tier_row = gates.iter().any(|l| !l.scope.shared);
-                has_tier_row && !has_exhausted(&gates)
-            }
-            _ => false,
-        }
-    } else if provider == PROVIDER_OPENAI_CODEX {
-        let meta = &report.metadata;
-        let chat_allowed = meta.get("allowed").and_then(Value::as_bool) == Some(true)
-            && meta.get("limitReached").and_then(Value::as_bool) == Some(false);
-        match scope {
-            SCOPE_CHAT => {
-                let limits = scoped_limits(PROVIDER_OPENAI_CODEX, "gpt-5.3-codex", report);
-                chat_allowed && !has_exhausted(&limits)
-            }
-            SCOPE_SPARK => {
-                let spark_state = meta
-                    .get("meterStates")
-                    .and_then(|m| m.get("spark"))
-                    .and_then(Value::as_object);
-                let spark_allowed = spark_state
-                    .and_then(|s| s.get("allowed"))
-                    .and_then(Value::as_bool)
-                    == Some(true)
-                    && spark_state
-                        .and_then(|s| s.get("limitReached"))
+        AuthProvider::OpenAiCodex => {
+            let meta = &report.metadata;
+            let chat_allowed = meta.get("allowed").and_then(Value::as_bool) == Some(true)
+                && meta.get("limitReached").and_then(Value::as_bool) == Some(false);
+            match scope {
+                SCOPE_CHAT => {
+                    let limits = scoped_limits(AuthProvider::OpenAiCodex, "gpt-5.3-codex", report);
+                    chat_allowed && !has_exhausted(&limits)
+                }
+                SCOPE_SPARK => {
+                    let spark_state = meta
+                        .get("meterStates")
+                        .and_then(|m| m.get("spark"))
+                        .and_then(Value::as_object);
+                    let spark_allowed = spark_state
+                        .and_then(|s| s.get("allowed"))
                         .and_then(Value::as_bool)
-                        == Some(false);
-                let limits = scoped_limits(PROVIDER_OPENAI_CODEX, "gpt-5.3-codex-spark", report);
-                spark_allowed && !limits.is_empty() && !has_exhausted(&limits)
+                        == Some(true)
+                        && spark_state
+                            .and_then(|s| s.get("limitReached"))
+                            .and_then(Value::as_bool)
+                            == Some(false);
+                    let limits =
+                        scoped_limits(AuthProvider::OpenAiCodex, "gpt-5.3-codex-spark", report);
+                    spark_allowed && !limits.is_empty() && !has_exhausted(&limits)
+                }
+                "" | SCOPE_SHARED => {
+                    let has_plan = codex::has_plan_windows(report);
+                    let gating: Vec<_> = report
+                        .limits
+                        .iter()
+                        .filter(|l| !has_plan || l.id != codex::ID_SPEND_CAP)
+                        .collect();
+                    chat_allowed && !has_exhausted(&gating)
+                }
+                _ => false,
             }
-            "" | SCOPE_SHARED => {
-                let has_plan = codex::has_plan_windows(report);
-                let gating: Vec<_> = report
-                    .limits
-                    .iter()
-                    .filter(|l| !has_plan || l.id != codex::ID_SPEND_CAP)
-                    .collect();
-                chat_allowed && !has_exhausted(&gating)
-            }
-            _ => false,
         }
-    } else {
-        false
     }
 }
 
@@ -302,13 +319,13 @@ mod tests {
         }
     }
 
-    fn meta(v: Value) -> serde_json::Map<String, Value> {
+    fn meta(v: &Value) -> serde_json::Map<String, Value> {
         v.as_object().unwrap().clone()
     }
 
-    fn report(provider: &str, limits: Vec<UsageLimit>, metadata: Value) -> UsageReport {
+    fn report(provider: AuthProvider, limits: Vec<UsageLimit>, metadata: &Value) -> UsageReport {
         UsageReport {
-            provider: provider.to_owned(),
+            provider: provider.as_str().to_owned(),
             fetched_at_ms: NOW,
             limits,
             metadata: meta(metadata),
@@ -324,8 +341,8 @@ mod tests {
 
     #[test]
     fn write_scope_matrix() {
-        let a = PROVIDER_ANTHROPIC;
-        let c = PROVIDER_OPENAI_CODEX;
+        let a = AuthProvider::Anthropic;
+        let c = AuthProvider::OpenAiCodex;
         assert_eq!(rate_limit_write_scope(a, "claude-fable-1"), "tier:fable");
         assert_eq!(rate_limit_write_scope(a, "claude-mythos-1"), "tier:mythos");
         assert_eq!(rate_limit_write_scope(a, "claude-opus-4"), "");
@@ -333,63 +350,66 @@ mod tests {
         assert_eq!(rate_limit_write_scope(a, "Claude-FABLE"), "tier:fable");
         assert_eq!(rate_limit_write_scope(c, "gpt-5.3-codex-spark"), "spark");
         assert_eq!(rate_limit_write_scope(c, "gpt-5.3-codex"), "chat");
-        assert_eq!(rate_limit_write_scope("other", "gpt-5.3-codex"), "");
     }
 
     #[test]
     fn request_scopes_matrix() {
         assert_eq!(
-            request_scopes(PROVIDER_OPENAI_CODEX, "gpt-5"),
+            request_scopes(AuthProvider::OpenAiCodex, "gpt-5"),
             ["chat", "shared", "model-policy:gpt-5"]
         );
         assert_eq!(
-            request_scopes(PROVIDER_OPENAI_CODEX, "gpt-spark"),
+            request_scopes(AuthProvider::OpenAiCodex, "gpt-spark"),
             ["spark", "shared", "model-policy:gpt-spark"]
         );
         assert_eq!(
-            request_scopes(PROVIDER_ANTHROPIC, "claude-fable"),
+            request_scopes(AuthProvider::Anthropic, "claude-fable"),
             ["tier:fable", "model-policy:claude-fable"]
         );
         assert_eq!(
-            request_scopes(PROVIDER_ANTHROPIC, "claude-sonnet"),
+            request_scopes(AuthProvider::Anthropic, "claude-sonnet"),
             ["model-policy:claude-sonnet"]
         );
         assert_eq!(
-            request_scopes(PROVIDER_OPENAI_CODEX, ""),
+            request_scopes(AuthProvider::OpenAiCodex, ""),
             ["chat", "shared"]
         );
-        assert!(request_scopes(PROVIDER_ANTHROPIC, "").is_empty());
+        assert!(request_scopes(AuthProvider::Anthropic, "").is_empty());
     }
 
     #[test]
     fn healthy_never_for_auth_or_model_policy() {
-        let r = report(PROVIDER_ANTHROPIC, claude_gates(), serde_json::json!({}));
-        assert!(scope_proven_healthy(PROVIDER_ANTHROPIC, &r, "", NOW));
+        let r = report(
+            AuthProvider::Anthropic,
+            claude_gates(),
+            &serde_json::json!({}),
+        );
+        assert!(scope_proven_healthy(AuthProvider::Anthropic, &r, "", NOW));
         assert!(!scope_proven_healthy(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             &r,
             SCOPE_AUTH,
             NOW
         ));
         assert!(!scope_proven_healthy(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             &r,
             "model-policy:x",
             NOW
         ));
         let r = report(
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             vec![],
-            serde_json::json!({"allowed": true, "limitReached": false}),
+            &serde_json::json!({"allowed": true, "limitReached": false}),
         );
         assert!(!scope_proven_healthy(
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             &r,
             SCOPE_AUTH,
             NOW
         ));
         assert!(!scope_proven_healthy(
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             &r,
             "model-policy:x",
             NOW
@@ -399,28 +419,37 @@ mod tests {
     #[test]
     fn anthropic_healthy_requires_gate_coverage_and_non_header_report() {
         let only_5h = report(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             vec![lim(claude::ID_FIVE_HOUR, true, "5h", None, 0.2)],
-            serde_json::json!({}),
-        );
-        assert!(!scope_proven_healthy(PROVIDER_ANTHROPIC, &only_5h, "", NOW));
-
-        let header_only = report(
-            PROVIDER_ANTHROPIC,
-            claude_gates(),
-            serde_json::json!({"source": "ratelimit-headers"}),
+            &serde_json::json!({}),
         );
         assert!(!scope_proven_healthy(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
+            &only_5h,
+            "",
+            NOW
+        ));
+
+        let header_only = report(
+            AuthProvider::Anthropic,
+            claude_gates(),
+            &serde_json::json!({"source": "ratelimit-headers"}),
+        );
+        assert!(!scope_proven_healthy(
+            AuthProvider::Anthropic,
             &header_only,
             "",
             NOW
         ));
 
-        let full = report(PROVIDER_ANTHROPIC, claude_gates(), serde_json::json!({}));
-        assert!(scope_proven_healthy(PROVIDER_ANTHROPIC, &full, "", NOW));
+        let full = report(
+            AuthProvider::Anthropic,
+            claude_gates(),
+            &serde_json::json!({}),
+        );
+        assert!(scope_proven_healthy(AuthProvider::Anthropic, &full, "", NOW));
         assert!(!scope_proven_healthy(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             &full,
             "tier:unknown",
             NOW
@@ -428,9 +457,9 @@ mod tests {
 
         let mut limits = claude_gates();
         limits.push(lim("anthropic:7d:opus", false, "7d", Some("opus"), 1.0));
-        let tier_exhausted = report(PROVIDER_ANTHROPIC, limits, serde_json::json!({}));
+        let tier_exhausted = report(AuthProvider::Anthropic, limits, &serde_json::json!({}));
         assert!(!scope_proven_healthy(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             &tier_exhausted,
             "",
             NOW
@@ -440,19 +469,23 @@ mod tests {
     #[test]
     fn header_only_report_not_trusted_for_healing() {
         let r = UsageReport {
-            provider: PROVIDER_ANTHROPIC.to_owned(),
+            provider: AuthProvider::Anthropic.as_str().to_owned(),
             fetched_at_ms: NOW,
             limits: claude_gates(),
             metadata: codex::header_report_metadata(),
         };
-        assert!(!scope_proven_healthy(PROVIDER_ANTHROPIC, &r, "", NOW));
+        assert!(!scope_proven_healthy(AuthProvider::Anthropic, &r, "", NOW));
     }
 
     #[test]
     fn anthropic_tier_scope_needs_tier_row() {
-        let r = report(PROVIDER_ANTHROPIC, claude_gates(), serde_json::json!({}));
+        let r = report(
+            AuthProvider::Anthropic,
+            claude_gates(),
+            &serde_json::json!({}),
+        );
         assert!(!scope_proven_healthy(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             &r,
             "tier:fable",
             NOW
@@ -466,9 +499,13 @@ mod tests {
             Some("fable"),
             0.3,
         ));
-        let r = report(PROVIDER_ANTHROPIC, limits.clone(), serde_json::json!({}));
+        let r = report(
+            AuthProvider::Anthropic,
+            limits.clone(),
+            &serde_json::json!({}),
+        );
         assert!(scope_proven_healthy(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             &r,
             "tier:fable",
             NOW
@@ -476,9 +513,13 @@ mod tests {
 
         let last = limits.len() - 1;
         limits[last] = lim(claude::ID_SEVEN_DAY_OI, false, "7d", Some("fable"), 1.0);
-        let r = report(PROVIDER_ANTHROPIC, limits.clone(), serde_json::json!({}));
+        let r = report(
+            AuthProvider::Anthropic,
+            limits.clone(),
+            &serde_json::json!({}),
+        );
         assert!(!scope_proven_healthy(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             &r,
             "tier:fable",
             NOW
@@ -486,9 +527,9 @@ mod tests {
 
         // An Exhausted row whose reset has passed counts as healthy.
         limits[last].resets_at_ms = Some(NOW);
-        let r = report(PROVIDER_ANTHROPIC, limits, serde_json::json!({}));
+        let r = report(AuthProvider::Anthropic, limits, &serde_json::json!({}));
         assert!(scope_proven_healthy(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             &r,
             "tier:fable",
             NOW
@@ -497,20 +538,20 @@ mod tests {
 
     #[test]
     fn codex_chat_vs_spark_health() {
-        let p = PROVIDER_OPENAI_CODEX;
+        let p = AuthProvider::OpenAiCodex;
         let plan = vec![
             lim(codex::ID_PRIMARY, true, "5h", None, 0.2),
             lim(codex::ID_SECONDARY, true, "7d", None, 0.2),
         ];
         let allowed = serde_json::json!({"allowed": true, "limitReached": false});
 
-        let r = report(p, plan.clone(), allowed.clone());
+        let r = report(p, plan.clone(), &allowed);
         assert!(scope_proven_healthy(p, &r, SCOPE_CHAT, NOW));
-        let r = report(p, plan.clone(), serde_json::json!({"allowed": true}));
+        let r = report(p, plan.clone(), &serde_json::json!({"allowed": true}));
         assert!(!scope_proven_healthy(p, &r, SCOPE_CHAT, NOW));
         let mut exhausted = plan.clone();
         exhausted[1] = lim(codex::ID_SECONDARY, true, "7d", None, 1.0);
-        let r = report(p, exhausted, allowed.clone());
+        let r = report(p, exhausted, &allowed);
         assert!(!scope_proven_healthy(p, &r, SCOPE_CHAT, NOW));
 
         // Spark needs its meter state plus at least one spark limit.
@@ -519,7 +560,7 @@ mod tests {
             "limitReached": false,
             "meterStates": {"spark": {"allowed": true, "limitReached": false}},
         });
-        let r = report(p, plan.clone(), spark_meta.clone());
+        let r = report(p, plan.clone(), &spark_meta);
         assert!(!scope_proven_healthy(p, &r, SCOPE_SPARK, NOW));
         let mut with_spark = plan.clone();
         with_spark.push(lim(
@@ -529,9 +570,9 @@ mod tests {
             Some("spark"),
             0.2,
         ));
-        let r = report(p, with_spark.clone(), allowed.clone());
+        let r = report(p, with_spark.clone(), &allowed);
         assert!(!scope_proven_healthy(p, &r, SCOPE_SPARK, NOW));
-        let r = report(p, with_spark, spark_meta.clone());
+        let r = report(p, with_spark, &spark_meta);
         assert!(scope_proven_healthy(p, &r, SCOPE_SPARK, NOW));
 
         // Exhausted spark leaves chat healthy.
@@ -543,7 +584,7 @@ mod tests {
             Some("spark"),
             1.0,
         ));
-        let r = report(p, spark_out, spark_meta);
+        let r = report(p, spark_out, &spark_meta);
         assert!(!scope_proven_healthy(p, &r, SCOPE_SPARK, NOW));
         assert!(scope_proven_healthy(p, &r, SCOPE_CHAT, NOW));
 
@@ -556,7 +597,7 @@ mod tests {
             Some("credits"),
             1.0,
         ));
-        let r = report(p, capped, allowed.clone());
+        let r = report(p, capped, &allowed);
         assert!(scope_proven_healthy(p, &r, "", NOW));
         assert!(scope_proven_healthy(p, &r, SCOPE_SHARED, NOW));
         let cap_only = vec![lim(
@@ -566,17 +607,7 @@ mod tests {
             Some("credits"),
             1.0,
         )];
-        let r = report(p, cap_only, allowed);
+        let r = report(p, cap_only, &allowed);
         assert!(!scope_proven_healthy(p, &r, "", NOW));
-    }
-
-    #[test]
-    fn unknown_provider_never_healthy() {
-        let r = report(
-            "other",
-            claude_gates(),
-            serde_json::json!({"allowed": true}),
-        );
-        assert!(!scope_proven_healthy("other", &r, "", NOW));
     }
 }

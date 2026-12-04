@@ -7,7 +7,6 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::time::Duration;
 
-use noruma_llm::context::{self, Error};
 use sqlx::AssertSqlSafe;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
@@ -15,6 +14,7 @@ use sqlx::sqlite::{
 use tokio::runtime::Handle;
 
 use super::{Head, HeadTuple, Row, advance, chunks, db_err, record_placeholders};
+use crate::error::{Result, TranscriptError};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS transcript_schema_version (
@@ -82,7 +82,7 @@ pub(crate) struct SqliteStore {
 }
 
 impl SqliteStore {
-    pub(crate) async fn open(path: &Path) -> Result<SqliteStore, Error> {
+    pub(crate) async fn open(path: &Path) -> Result<Self> {
         prepare_sqlite_file(path)?;
         let opts = SqliteConnectOptions::new()
             .filename(path)
@@ -95,10 +95,10 @@ impl SqliteStore {
             .connect_with(opts)
             .await
             .map_err(|e| db_err("open sqlite", e))?;
-        SqliteStore::from_pool(pool).await
+        Self::from_pool(pool).await
     }
 
-    pub(crate) async fn from_pool(pool: SqlitePool) -> Result<SqliteStore, Error> {
+    pub(crate) async fn from_pool(pool: SqlitePool) -> Result<Self> {
         sqlx::raw_sql(SCHEMA)
             .execute(&pool)
             .await
@@ -106,7 +106,7 @@ impl SqliteStore {
         migrate_v2(&pool)
             .await
             .map_err(|e| db_err("migrate sqlite schema", e))?;
-        Ok(SqliteStore {
+        Ok(Self {
             pool,
             rt: Handle::current(),
         })
@@ -116,7 +116,7 @@ impl SqliteStore {
         &self,
         session_id: &str,
         agent_id: &str,
-    ) -> Result<Option<HeadTuple>, sqlx::Error> {
+    ) -> std::result::Result<Option<HeadTuple>, sqlx::Error> {
         sqlx::query_as(SELECT_HEAD)
             .bind(session_id)
             .bind(agent_id)
@@ -130,7 +130,7 @@ impl SqliteStore {
         agent_id: &str,
         rows: &[Row],
         only_if_empty: bool,
-    ) -> Result<bool, Error> {
+    ) -> Result<bool> {
         let err = |e| db_err("append", e);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
         let fetched = sqlx::query_as::<_, HeadTuple>(SELECT_HEAD)
@@ -187,7 +187,7 @@ impl SqliteStore {
         session_id: &str,
         agent_id: &str,
         after_seq: i64,
-    ) -> Result<Vec<String>, sqlx::Error> {
+    ) -> std::result::Result<Vec<String>, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT payload FROM transcript_records \
              WHERE session_id = ?1 AND agent_id = ?2 AND seq > ?3 ORDER BY seq",
@@ -199,7 +199,10 @@ impl SqliteStore {
         .await
     }
 
-    pub(crate) async fn agent_ids(&self, session_id: &str) -> Result<Vec<String>, sqlx::Error> {
+    pub(crate) async fn agent_ids(
+        &self,
+        session_id: &str,
+    ) -> std::result::Result<Vec<String>, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT agent_id FROM transcript_chains \
              WHERE session_id = ?1 AND agent_id <> '' ORDER BY agent_id",
@@ -209,7 +212,10 @@ impl SqliteStore {
         .await
     }
 
-    pub(crate) async fn list(&self, limit: i64) -> Result<Vec<(String, HeadTuple)>, sqlx::Error> {
+    pub(crate) async fn list(
+        &self,
+        limit: i64,
+    ) -> std::result::Result<Vec<(String, HeadTuple)>, sqlx::Error> {
         let rows: Vec<ListTuple> = sqlx::query_as(
             "SELECT session_id, created_at_ms, updated_at_ms, records, boundary_seq, last_uuid, \
              usage, injected_rules, preview, parent_session, model FROM transcript_chains \
@@ -227,7 +233,7 @@ impl SqliteStore {
 
 /// Adds `transcript_chains.model` to a v1 database. `BEGIN IMMEDIATE` serializes concurrent
 /// openers, so the column is added exactly once (SQLite has no `ADD COLUMN IF NOT EXISTS`).
-async fn migrate_v2(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+async fn migrate_v2(pool: &SqlitePool) -> std::result::Result<(), sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let has_model: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM pragma_table_info('transcript_chains') WHERE name = 'model'",
@@ -246,12 +252,9 @@ async fn migrate_v2(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 }
 
 /// Creates the parent directory (`0700`) and the database file (`0600`) before SQLite does.
-fn prepare_sqlite_file(path: &Path) -> Result<(), Error> {
+fn prepare_sqlite_file(path: &Path) -> Result<()> {
     let io_err = |what: &str, p: &Path, e: std::io::Error| {
-        context::wrap(
-            format!("transcript: {what} {}: {e}", p.display()),
-            Box::new(e),
-        )
+        TranscriptError::Io(e).with_context(format!("transcript: {what} {}", p.display()))
     };
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()

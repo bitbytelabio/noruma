@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use futures::executor::block_on;
 use noruma_llm::context::Ctx;
-use noruma_memory::memory::{Memory, Store, TYPE_FEEDBACK, TYPE_USER};
+use noruma_memory::memory::{Memory, MemoryKind, Store};
 use noruma_memory::tools::{recall_tool, record_tool};
 use noruma_tool::tool::ToolContext;
 use serde_json::value::RawValue;
@@ -20,30 +20,30 @@ fn temp_dir(tag: &str) -> std::path::PathBuf {
 fn save_scan_read_relevant() {
     let dir = temp_dir("ssrr");
     let s = Store::new(&dir);
-    let mk = |n: &str, d: &str, t: &str, c: &str| Memory {
+    let mk = |n: &str, d: &str, k: MemoryKind, c: &str| Memory {
         name: n.into(),
         description: d.into(),
-        typ: t.into(),
+        kind: Some(k),
         content: c.into(),
         ..Memory::default()
     };
     s.save(&mk(
         "User Role",
         "the user's job",
-        TYPE_USER,
+        MemoryKind::User,
         "The user is a Rust backend engineer.",
     ))
     .expect("save");
     s.save(&mk(
         "Test Policy",
         "how to test",
-        TYPE_FEEDBACK,
+        MemoryKind::Feedback,
         "Always run cargo test before claiming done.",
     ))
     .expect("save");
     assert_eq!(s.scan().expect("scan").len(), 2);
     let m = s.read("User Role").expect("read");
-    assert_eq!(m.typ, TYPE_USER);
+    assert_eq!(m.kind, Some(MemoryKind::User));
     assert!(m.content.contains("backend engineer"));
     let idx = s.index();
     assert!(idx.contains("[User Role](user-role.md)") && idx.contains("Test Policy"));

@@ -1,8 +1,8 @@
 //! Port of the hunk parser in omp `edit/diff.ts`: `DiffHunk`, `ParseError`,
 //! `ApplyPatchError`, `normalizeDiff`, `normalizeCreateContent`, and `parseDiffHunks`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
-use std::fmt;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -24,7 +24,8 @@ pub struct DiffHunk {
 }
 
 /// A malformed patch; displays as `Line {n}: {message}` when the line is known.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.format_message())]
 pub struct ParseError {
     pub message: String,
     pub line_number: Option<usize>,
@@ -37,50 +38,32 @@ impl ParseError {
             line_number,
         }
     }
-}
 
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn format_message(&self) -> Cow<'_, str> {
         match self.line_number {
-            Some(n) => write!(f, "Line {n}: {}", self.message),
-            None => f.write_str(&self.message),
+            Some(n) => Cow::Owned(format!("Line {n}: {}", self.message)),
+            None => Cow::Borrowed(&self.message),
         }
     }
 }
 
-impl std::error::Error for ParseError {}
-
 /// Every failure of the patch engine; `Display` is the omp message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PatchError {
     /// omp `ParseError`.
-    Parse(ParseError),
+    #[error(transparent)]
+    Parse(#[from] ParseError),
     /// omp `ApplyPatchError`.
+    #[error("{0}")]
     Apply(String),
     /// A filesystem error other than a missing file.
+    #[error("{0}")]
     Io(String),
 }
 
 impl PatchError {
     pub(crate) fn apply(message: impl Into<String>) -> Self {
         PatchError::Apply(message.into())
-    }
-}
-
-impl fmt::Display for PatchError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PatchError::Parse(e) => e.fmt(f),
-            PatchError::Apply(m) | PatchError::Io(m) => f.write_str(m),
-        }
-    }
-}
-
-impl std::error::Error for PatchError {}
-
-impl From<ParseError> for PatchError {
-    fn from(e: ParseError) -> Self {
-        PatchError::Parse(e)
     }
 }
 

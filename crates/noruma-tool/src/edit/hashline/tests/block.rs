@@ -21,6 +21,7 @@ use crate::edit::hashline::types::{
 const PATH: &str = "x.ts";
 
 /// Deterministic stub: the block beginning on line N spans [N, N+1].
+#[allow(clippy::unnecessary_wraps)]
 fn stub_resolver(r: &BlockResolverRequest<'_>) -> Option<BlockSpan> {
     Some(BlockSpan {
         start: r.line,
@@ -33,6 +34,7 @@ fn null_resolver(_: &BlockResolverRequest<'_>) -> Option<BlockSpan> {
 }
 
 /// A single-line resolution: the anchor was a bare statement, not a multi-line opener.
+#[allow(clippy::unnecessary_wraps)]
 fn single_line_resolver(r: &BlockResolverRequest<'_>) -> Option<BlockSpan> {
     Some(BlockSpan {
         start: r.line,

@@ -8,8 +8,9 @@ use regex::Regex;
 
 use crate::Pool;
 use crate::blocks::{self, SCOPE_AUTH, SCOPE_OAUTH_ORG_POLICY};
+use crate::contains_ascii_ignore_case;
 use crate::rank;
-use crate::store::now_ms;
+use crate::store::{AuthProvider, now_ms};
 
 /// Default request-scope block after a 429 or body usage-limit error.
 const DEFAULT_RATE_LIMIT_MS: i64 = 60_000;
@@ -33,7 +34,7 @@ impl Pool {
     #[allow(clippy::too_many_arguments)]
     pub async fn rotate(
         &self,
-        provider: &str,
+        provider: AuthProvider,
         session_id: &str,
         model: &str,
         failed_token: &str,
@@ -78,7 +79,7 @@ impl Pool {
                 let wait = retry_after_ms(headers, now).unwrap_or(DEFAULT_RATE_LIMIT_MS);
                 inner
                     .blocks
-                    .mark(store, row.id, provider, &write_scope, now + wait)
+                    .mark(store, row.id, provider, write_scope, now + wait)
                     .await;
 
                 // Fetch live usage and extend the block to the latest exhausted reset.
@@ -89,7 +90,7 @@ impl Pool {
                 {
                     inner
                         .blocks
-                        .mark(store, row.id, provider, &write_scope, latest_reset)
+                        .mark(store, row.id, provider, write_scope, latest_reset)
                         .await;
                 }
             } else if status == Some(401) {
@@ -98,10 +99,10 @@ impl Pool {
                     .mark(store, row.id, provider, SCOPE_AUTH, now + AUTH_BLOCK_MS)
                     .await;
             } else if status == Some(403) {
-                let lower = body.to_ascii_lowercase();
-                if lower.contains("oauth_not_allowed_for_organization")
-                    || (lower.contains("organization")
-                        && (lower.contains("oauth") || lower.contains("not allowed")))
+                if contains_ascii_ignore_case(body, "oauth_not_allowed_for_organization")
+                    || (contains_ascii_ignore_case(body, "organization")
+                        && (contains_ascii_ignore_case(body, "oauth")
+                            || contains_ascii_ignore_case(body, "not allowed")))
                 {
                     inner
                         .blocks
@@ -113,7 +114,7 @@ impl Pool {
                             now + OAUTH_ORG_POLICY_BLOCK_MS,
                         )
                         .await;
-                } else if lower.contains("model") && !model.is_empty() {
+                } else if contains_ascii_ignore_case(body, "model") && !model.is_empty() {
                     inner
                         .blocks
                         .mark(

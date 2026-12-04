@@ -108,17 +108,18 @@ pub fn default_tools() -> Vec<Tool> {
 
 /// Default toolset with Bash reading process state from `sys` and the edit tools (plus the
 /// Read/Grep/Write hashline integration) driven by `env`.
+#[must_use]
 pub fn default_tools_with(sys: Arc<dyn Sys>, env: Arc<EditEnv>) -> Vec<Tool> {
     use super::{ast, bash, files, search, sleep};
-    let mut tools = vec![files::new_read(&env), files::new_write(&env)];
+    let mut tools = vec![files::read_tool(&env), files::write_tool(&env)];
     tools.extend(edit_tools(&env));
     tools.extend([
-        search::new_glob(),
-        search::new_grep(&env),
-        ast::new_ast_grep(),
-        ast::new_ast_edit(&env),
-        bash::new_bash_with(sys, env),
-        sleep::new_sleep(),
+        search::glob_tool(),
+        search::grep_tool(&env),
+        ast::ast_grep_tool(),
+        ast::ast_edit_tool(&env),
+        bash::bash_tool_with(sys, env),
+        sleep::sleep_tool(),
     ]);
     tools
 }

@@ -391,7 +391,7 @@ fn strips_unified_diff_metadata_lines() {
 #[test]
 fn create_file_strips_plus_prefix_when_all_lines_have_it() {
     let s = Sandbox::new("plan-create");
-    s.apply(create("newfile.txt", "+line one\n+line two\n+line three"))
+    s.apply(&create("newfile.txt", "+line one\n+line two\n+line three"))
         .expect("applies");
     assert_eq!(s.read("newfile.txt"), "line one\nline two\nline three\n");
 }
@@ -399,7 +399,7 @@ fn create_file_strips_plus_prefix_when_all_lines_have_it() {
 #[test]
 fn create_file_strips_plus_space_prefix() {
     let s = Sandbox::new("plan-create");
-    s.apply(create("spaced.txt", "+ first line\n+ second line"))
+    s.apply(&create("spaced.txt", "+ first line\n+ second line"))
         .expect("applies");
     assert_eq!(s.read("spaced.txt"), "first line\nsecond line\n");
 }
@@ -407,7 +407,7 @@ fn create_file_strips_plus_space_prefix() {
 #[test]
 fn create_file_preserves_content_when_not_all_lines_have_plus_prefix() {
     let s = Sandbox::new("plan-create");
-    s.apply(create("mixed.txt", "+line one\nregular line\n+line three"))
+    s.apply(&create("mixed.txt", "+line one\nregular line\n+line three"))
         .expect("applies");
     assert_eq!(
         s.read("mixed.txt"),

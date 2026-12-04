@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{PipeReader, PipeWriter, Read as _, Write as _};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,14 +15,15 @@ use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
 use tokio::sync::{Notify, watch};
 
-use super::process;
-use super::pty::{pty_supported, start_pty};
-use super::sys::{OsSys, Sys};
-use super::task::{
+use crate::error::{Result, ToolError};
+use crate::process;
+use crate::pty::{pty_supported, start_pty};
+use crate::sys::{OsSys, Sys};
+use crate::task::{
     KIND_BASH, KIND_MONITOR, Manager, Notification, TASK_COMPLETED, TASK_RUNNING, lock,
     shell_command, short, switch_on,
 };
-use super::vt10x::Terminal;
+use crate::vt10x::Terminal;
 
 const SESS_RING_CAP: usize = 256 << 10;
 pub(crate) const SESS_DEF_QUIET_MS: i64 = 8000;
@@ -282,10 +284,10 @@ impl PtySession {
         i64::try_from(lock(&self.mu).last_out.elapsed().as_millis()).unwrap_or(i64::MAX)
     }
 
-    pub(crate) fn write_input(&self, payload: &[u8]) -> Result<(), String> {
+    pub(crate) fn write_input(&self, payload: &[u8]) -> Result<()> {
         (&*self.ptmx)
             .write_all(payload)
-            .map_err(|e| format!("write /dev/ptmx: {e}"))
+            .map_err(|e| ToolError::Shell(format!("write /dev/ptmx: {e}")))
     }
 
     #[expect(clippy::too_many_arguments, reason = "session completion wait options")]
@@ -446,15 +448,17 @@ impl Manager {
     pub(crate) fn open_session(
         &self,
         command: &str,
-        work_dir: &str,
+        work_dir: Option<&Path>,
         env: &[String],
         rows: i64,
         cols: i64,
         mode: &str,
         prompt: Option<Regex>,
-    ) -> Result<Arc<PtySession>, String> {
+    ) -> Result<Arc<PtySession>> {
         if !pty_supported() {
-            return Err("interactive shell (PTY) is not supported on this platform".to_owned());
+            return Err(ToolError::Shell(
+                "interactive shell (PTY) is not supported on this platform".to_owned(),
+            ));
         }
         self.reap_sessions();
         let rows = if rows <= 0 {
@@ -471,10 +475,11 @@ impl Manager {
         let mut cmd = shell_command(sys, command, work_dir, env, false);
         cmd.sys_attr = true;
         if let Some(e) = self.inner.root.err() {
-            return Err(e.to_string());
+            return Err(ToolError::Ctx(e));
         }
-        let (wake_rx, wake_tx) = std::io::pipe().map_err(|e| format!("create wake pipe: {e}"))?;
-        let (ptmx, child) = start_pty(sys, &cmd, rows, cols)?;
+        let (wake_rx, wake_tx) =
+            std::io::pipe().map_err(|e| ToolError::Shell(format!("create wake pipe: {e}")))?;
+        let (ptmx, child) = start_pty(sys, &cmd, rows, cols).map_err(ToolError::Shell)?;
         let id = {
             let mut t = lock(&self.inner.sessions.mu);
             t.seq += 1;
@@ -508,7 +513,7 @@ impl Manager {
             .sessions
             .insert(id, Arc::clone(&s));
         let reader = Arc::clone(&s);
-        thread::spawn(move || read_loop(&reader, wake_rx, child, &done_tx));
+        thread::spawn(move || read_loop(&reader, &wake_rx, child, &done_tx));
         Ok(s)
     }
 
@@ -593,7 +598,7 @@ impl Manager {
 
 fn read_loop(
     s: &Arc<PtySession>,
-    wake_rx: PipeReader,
+    wake_rx: &PipeReader,
     mut child: std::process::Child,
     done: &watch::Sender<bool>,
 ) {
@@ -601,7 +606,7 @@ fn read_loop(
     loop {
         let mut fds = [
             PollFd::new(&*s.ptmx, PollFlags::IN),
-            PollFd::new(&wake_rx, PollFlags::IN),
+            PollFd::new(wake_rx, PollFlags::IN),
         ];
         match poll(&mut fds, None) {
             Err(Errno::INTR) => continue,

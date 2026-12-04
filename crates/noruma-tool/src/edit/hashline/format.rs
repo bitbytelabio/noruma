@@ -57,7 +57,7 @@ pub fn format_cut_header(start: usize, end: usize) -> String {
 }
 
 /// Gap locator for a cursor: `<5`, `>5`, `<1`, `>$`.
-pub fn format_gap_locator(cursor: &Cursor) -> String {
+pub fn format_gap_locator(cursor: Cursor) -> String {
     match cursor {
         Cursor::BeforeAnchor(a) => format!("{HL_GAP_BEFORE}{}", a.line),
         Cursor::AfterAnchor(a) => format!("{HL_GAP_AFTER}{}", a.line),
@@ -67,7 +67,7 @@ pub fn format_gap_locator(cursor: &Cursor) -> String {
 }
 
 /// `PUT <5:` / `PUT >$:`
-pub fn format_insert_header(cursor: &Cursor) -> String {
+pub fn format_insert_header(cursor: Cursor) -> String {
     format!(
         "{HL_PUT_KEYWORD} {}{HL_HEADER_COLON}",
         format_gap_locator(cursor)

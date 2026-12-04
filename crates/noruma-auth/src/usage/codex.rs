@@ -9,7 +9,9 @@ use super::{
     LimitScope, LimitStatus, LimitUnit, UsageLimit, UsageReport, label_from_window, slugify,
     status_from_fraction,
 };
-use crate::store::{OAuthCredential, PROVIDER_OPENAI_CODEX, now_ms};
+use crate::contains_ascii_ignore_case;
+use crate::error::{AuthError, Result};
+use crate::store::{AuthProvider, OAuthCredential, now_ms};
 
 /// ChatGPT backend base.
 pub const DEFAULT_BACKEND_BASE: &str = CODEX_BASE_URL;
@@ -33,7 +35,7 @@ pub async fn fetch(
     http: &reqwest::Client,
     backend_base: &str,
     cred: &OAuthCredential,
-) -> Result<Option<UsageReport>, String> {
+) -> Result<Option<UsageReport>> {
     let now = now_ms();
     if cred.access.is_empty() {
         return Ok(None);
@@ -70,7 +72,9 @@ pub async fn fetch(
     let status = resp.status();
     let code = status.as_u16();
     if matches!(code, 401 | 403) {
-        return Err(format!("codex usage rejected: http {code}"));
+        return Err(AuthError::oauth(format!(
+            "codex usage rejected: http {code}"
+        )));
     }
     if !status.is_success() {
         return Ok(None);
@@ -341,7 +345,7 @@ pub fn parse_body(body: &Value, now: i64) -> Option<UsageReport> {
     metadata.insert("meterStates".to_owned(), Value::Object(meter_states));
 
     Some(UsageReport {
-        provider: PROVIDER_OPENAI_CODEX.to_owned(),
+        provider: AuthProvider::OpenAiCodex.as_str().to_owned(),
         fetched_at_ms: now,
         limits,
         metadata,
@@ -360,13 +364,10 @@ fn meter_state_json(allowed: Option<bool>, limit_reached: Option<bool>) -> Value
 }
 
 fn additional_slug(limit_name: Option<&str>, metered_feature: Option<&str>) -> String {
-    let probe = format!(
-        "{} {}",
-        limit_name.unwrap_or_default(),
-        metered_feature.unwrap_or_default()
-    )
-    .to_ascii_lowercase();
-    if probe.contains("spark") || probe.contains("bengalfox") {
+    let matches_spark = |s: &str| {
+        contains_ascii_ignore_case(s, "spark") || contains_ascii_ignore_case(s, "bengalfox")
+    };
+    if limit_name.is_some_and(matches_spark) || metered_feature.is_some_and(matches_spark) {
         return "spark".to_owned();
     }
     let source = metered_feature
@@ -491,7 +492,9 @@ pub fn ingest_headers(
     push_header(
         headers,
         &mut out,
-        "x-codex-primary",
+        "x-codex-primary-used-percent",
+        "x-codex-primary-window-minutes",
+        "x-codex-primary-reset-at",
         ID_PRIMARY,
         "primary",
         explicitly_allowed,
@@ -499,7 +502,9 @@ pub fn ingest_headers(
     push_header(
         headers,
         &mut out,
-        "x-codex-secondary",
+        "x-codex-secondary-used-percent",
+        "x-codex-secondary-window-minutes",
+        "x-codex-secondary-reset-at",
         ID_SECONDARY,
         "secondary",
         explicitly_allowed,
@@ -507,28 +512,31 @@ pub fn ingest_headers(
     (!out.is_empty()).then_some(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_header(
     headers: &http::HeaderMap,
     out: &mut Vec<UsageLimit>,
-    prefix: &str,
+    used_header: &str,
+    window_header: &str,
+    reset_header: &str,
     id: &str,
     fallback_window_id: &str,
     explicitly_allowed: bool,
 ) {
     let used = headers
-        .get(format!("{prefix}-used-percent"))
+        .get(used_header)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite());
     let Some(used) = used else { return };
     let used_fraction = (used / 100.0).clamp(0.0, 1.0);
     let seconds = headers
-        .get(format!("{prefix}-window-minutes"))
+        .get(window_header)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<i64>().ok())
         .map(|m| m * 60);
     let resets_at_ms = headers
-        .get(format!("{prefix}-reset-at"))
+        .get(reset_header)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<i64>().ok())
         .filter(|&s| s > 0)
@@ -579,12 +587,12 @@ mod tests {
         h
     }
 
-    fn cap(spend: Value) -> Option<ParsedSpendCap> {
+    fn cap(spend: &Value) -> Option<ParsedSpendCap> {
         parse_spend_cap(&json!({"spend_control": spend}), NOW)
     }
 
-    fn cap_fraction(ind: Value) -> Option<f64> {
-        cap(json!({"individual_limit": ind})).and_then(|c| c.used_fraction)
+    fn cap_fraction(ind: &Value) -> Option<f64> {
+        cap(&json!({"individual_limit": ind})).and_then(|c| c.used_fraction)
     }
 
     #[test]
@@ -640,20 +648,23 @@ mod tests {
     #[test]
     fn spend_cap_fraction_precedence() {
         assert_eq!(
-            cap_fraction(json!({"used": 5, "limit": 10, "used_percent": 90})),
+            cap_fraction(&json!({"used": 5, "limit": 10, "used_percent": 90})),
             Some(0.5)
         );
         assert_eq!(
-            cap_fraction(json!({"used": 5, "limit": 0, "used_percent": 90})),
+            cap_fraction(&json!({"used": 5, "limit": 0, "used_percent": 90})),
             Some(0.9)
         );
-        assert_eq!(cap_fraction(json!({"remaining": 0})), Some(1.0));
-        assert_eq!(cap_fraction(json!({"remaining": 5})), None);
-        assert!(cap(json!({"individual_limit": {"remaining": 5}})).is_some());
-        assert_eq!(cap_fraction(json!({"used": "2", "limit": "8"})), Some(0.25));
-        assert_eq!(cap_fraction(json!({"used": 20, "limit": 10})), Some(1.0));
-        assert!(cap(json!({"individual_limit": {}})).is_none());
-        assert!(cap(json!({"reached": true})).is_none());
+        assert_eq!(cap_fraction(&json!({"remaining": 0})), Some(1.0));
+        assert_eq!(cap_fraction(&json!({"remaining": 5})), None);
+        assert!(cap(&json!({"individual_limit": {"remaining": 5}})).is_some());
+        assert_eq!(
+            cap_fraction(&json!({"used": "2", "limit": "8"})),
+            Some(0.25)
+        );
+        assert_eq!(cap_fraction(&json!({"used": 20, "limit": 10})), Some(1.0));
+        assert!(cap(&json!({"individual_limit": {}})).is_none());
+        assert!(cap(&json!({"reached": true})).is_none());
     }
 
     #[test]

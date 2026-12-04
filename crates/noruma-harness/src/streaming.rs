@@ -2,16 +2,18 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use noruma_llm::context::Ctx;
-use noruma_llm::types::{ContentBlock, Message, empty_raw_json, tool_result_text};
+use noruma_llm::types::{ContentBlock, Message, RawJson, empty_raw_json};
 use noruma_tool::tool::{EmitFn, ProgressInfo};
 use tokio::sync::Notify;
 
-use super::event::{Event, KIND_PROGRESS, KIND_TOOL_RESULT};
-use super::query::{Co, Shared, registry};
-use super::tools::exec_one;
+use crate::event::Event;
+use crate::query::{Co, Shared, registry};
+use crate::tools::exec_one;
+
+static EMPTY_RAW: LazyLock<RawJson> = LazyLock::new(empty_raw_json);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -23,9 +25,10 @@ enum Status {
 
 struct Tracked {
     block: ContentBlock,
+    tool_id: String,
     safe: bool,
     status: Status,
-    result: ContentBlock,
+    result: Option<ContentBlock>,
     extra: Vec<Message>,
     prog: Vec<String>,
 }
@@ -47,16 +50,9 @@ fn lock(m: &Mutex<Vec<Tracked>>) -> MutexGuard<'_, Vec<Tracked>> {
         .expect("no code panics while holding the executor lock")
 }
 
-fn result_event(r: &ContentBlock) -> Event {
-    Event {
-        tool_result: Some(r.clone()),
-        ..Event::of(KIND_TOOL_RESULT)
-    }
-}
-
 impl StreamExec {
-    pub(crate) fn new(sh: Arc<Shared>, tool_ctx: Ctx, defer_mutating: bool) -> StreamExec {
-        StreamExec {
+    pub(crate) fn new(sh: Arc<Shared>, tool_ctx: Ctx, defer_mutating: bool) -> Self {
+        Self {
             inner: Arc::new(Inner {
                 sh,
                 tool_ctx,
@@ -68,16 +64,24 @@ impl StreamExec {
     }
 
     pub(crate) fn add(&self, block: ContentBlock) {
-        let empty = empty_raw_json();
-        let raw = block.input.as_deref().unwrap_or(empty.as_ref());
-        let safe = registry(&self.inner.sh)
-            .get(&block.name)
-            .is_some_and(|t| t.is_concurrency_safe(raw));
+        let (tool_id, safe) = match &block {
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => {
+                let raw = input.as_deref().unwrap_or(EMPTY_RAW.as_ref());
+                let safe = registry(&self.inner.sh)
+                    .get(name)
+                    .is_some_and(|t| t.is_concurrency_safe(raw));
+                (id.clone(), safe)
+            }
+            _ => (String::new(), false),
+        };
         lock(&self.inner.tools).push(Tracked {
             block,
+            tool_id,
             safe,
             status: Status::Queued,
-            result: ContentBlock::default(),
+            result: None,
             extra: Vec::new(),
             prog: Vec::new(),
         });
@@ -99,7 +103,7 @@ impl StreamExec {
     pub(crate) fn emitted_tool_ids(&self) -> HashSet<String> {
         lock(&self.inner.tools)
             .iter()
-            .map(|t| t.block.id.clone())
+            .map(|t| t.tool_id.clone())
             .collect()
     }
 
@@ -109,13 +113,15 @@ impl StreamExec {
             let mut evs = Vec::new();
             for t in ts.iter_mut() {
                 for p in t.prog.drain(..) {
-                    evs.push(Event::text(KIND_PROGRESS, p));
+                    evs.push(Event::Progress(p));
                 }
                 match t.status {
                     Status::Yielded => {}
                     Status::Completed => {
                         t.status = Status::Yielded;
-                        evs.push(result_event(&t.result));
+                        if let Some(res) = &t.result {
+                            evs.push(Event::ToolResult(res.clone()));
+                        }
                     }
                     Status::Queued | Status::Executing => {
                         if !t.safe {
@@ -165,11 +171,17 @@ impl StreamExec {
                     Status::Yielded => continue,
                     Status::Completed => {}
                     Status::Queued | Status::Executing => {
-                        t.result = tool_result_text(t.block.id.clone(), msg, true);
+                        t.result = Some(ContentBlock::tool_result_text(
+                            t.tool_id.clone(),
+                            msg,
+                            true,
+                        ));
                     }
                 }
                 t.status = Status::Yielded;
-                evs.push(result_event(&t.result));
+                if let Some(res) = &t.result {
+                    evs.push(Event::ToolResult(res.clone()));
+                }
             }
             evs
         };
@@ -186,9 +198,11 @@ impl StreamExec {
         lock(&self.inner.tools)
             .iter()
             .map(|t| match t.status {
-                Status::Completed | Status::Yielded => t.result.clone(),
+                Status::Completed | Status::Yielded => t.result.clone().unwrap_or_else(|| {
+                    ContentBlock::tool_result_text(t.tool_id.clone(), interrupted_msg, true)
+                }),
                 Status::Queued | Status::Executing => {
-                    tool_result_text(t.block.id.clone(), interrupted_msg, true)
+                    ContentBlock::tool_result_text(t.tool_id.clone(), interrupted_msg, true)
                 }
             })
             .collect()
@@ -260,7 +274,7 @@ impl Inner {
         let (result, extra) = exec_one(&self.sh, &self.tool_ctx, &block, Some(emit)).await;
         {
             let mut ts = lock(&self.tools);
-            ts[i].result = result;
+            ts[i].result = Some(result);
             ts[i].extra = extra;
             ts[i].status = Status::Completed;
         }

@@ -1418,7 +1418,7 @@ pub fn apply_edits(
     let mut leading = clipboard_warnings;
     leading.extend(indentation_warnings);
     leading.extend(landed_warnings);
-    leading.extend(normalized.warnings.iter().cloned());
+    leading.extend(normalized.warnings);
 
     let authored = materialize_edits(&file_lines, &normalized.edits);
     let baseline_parses = parses_cleanly(path, text);

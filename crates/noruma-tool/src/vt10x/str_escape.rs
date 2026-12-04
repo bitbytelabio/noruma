@@ -207,7 +207,7 @@ fn parse_color(p: &str) -> Option<(i64, i64, i64)> {
         let [r, g, b] = rgb;
         Some((r, g, b))
     } else if let Some(low) = low.strip_prefix('#') {
-        let m = low.bytes().filter(is_hex_digit).count();
+        let m = low.bytes().filter(|&b| is_hex_digit(b)).count();
         if !one_of(m, &[3, 6, 9, 12]) {
             return None;
         }
@@ -244,13 +244,13 @@ fn rgb_pattern(low: &str) -> Option<[&str; 3]> {
     let valid = (1..=4).contains(&n)
         && groups
             .iter()
-            .all(|g| g.len() == n && g.bytes().all(|b| is_hex_digit(&b)));
+            .all(|g| g.len() == n && g.bytes().all(is_hex_digit));
     valid.then_some(groups)
 }
 
 /// Go regexp `[\da-f]`.
-fn is_hex_digit(b: &u8) -> bool {
-    b.is_ascii_digit() || (b'a'..=b'f').contains(b)
+fn is_hex_digit(b: u8) -> bool {
+    b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
 }
 
 /// Go `oneOf`.

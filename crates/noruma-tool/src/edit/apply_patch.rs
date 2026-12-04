@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use noruma_llm::context::{Ctx, Error};
+use noruma_llm::context::Ctx;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -19,9 +19,10 @@ use super::patch::{
     apply_patch, format_apply_codex_patch_summary, parse_apply_patch,
 };
 use super::write::{PlannedWrite, commit};
+use crate::error::{Result, ToolError};
 use crate::input::decode;
 use crate::sys;
-use crate::tool::{ToolContext, ToolResult, errorf, text};
+use crate::tool::{ToolContext, ToolResult};
 
 /// One path touched by the patch: its on-disk text and its staged text (`None` = absent).
 struct Staged {
@@ -201,7 +202,7 @@ fn multi_file_failure(hunks: &[PatchInput], failed: usize, err: &PatchError) -> 
     out
 }
 
-fn check_within_workspace(cwd: &Path, raw: &str) -> Result<(), String> {
+fn check_within_workspace(cwd: &Path, raw: &str) -> Result<()> {
     if cwd.as_os_str().is_empty() {
         return Ok(());
     }
@@ -210,20 +211,20 @@ fn check_within_workspace(cwd: &Path, raw: &str) -> Result<(), String> {
     // Reject obvious lexical escapes (`../../outside`, `/etc/...`).
     let clean_cwd = sys::clean(cwd);
     if !resolved.starts_with(&clean_cwd) && !resolved.starts_with(&root) {
-        return Err(format!(
+        return Err(ToolError::InvalidInput(format!(
             "Path '{raw}' escapes the working directory {}",
             cwd.display()
-        ));
+        )));
     }
     // Resolve symlinks on the target (or its nearest existing ancestor) to block symlink escapes.
     let mut probe = resolved.as_path();
     while !probe.as_os_str().is_empty() {
         if let Ok(canon) = std::fs::canonicalize(probe) {
             if !canon.starts_with(&root) {
-                return Err(format!(
+                return Err(ToolError::InvalidInput(format!(
                     "Path '{raw}' resolves outside the working directory {}",
                     cwd.display()
-                ));
+                )));
             }
             break;
         }
@@ -245,22 +246,23 @@ pub async fn run_patch(
 ) -> ToolResult {
     let hunks = match parse_apply_patch(input) {
         Ok(h) => h,
-        Err(e) => return errorf(e.to_string()),
+        Err(e) => return ToolResult::error(e.to_string()),
     };
     if hunks.is_empty() {
-        return errorf("No files were modified.");
+        return ToolResult::error("No files were modified.");
     }
-    let cwd_str = tc.map(|tc| tc.working_dir.as_str()).unwrap_or_default();
-    let cwd_path = Path::new(cwd_str);
-    if !cwd_str.is_empty() {
+    let cwd_path = tc
+        .and_then(|tc| tc.working_dir.as_deref())
+        .unwrap_or_else(|| Path::new(""));
+    if !cwd_path.as_os_str().is_empty() {
         for h in &hunks {
             if let Err(e) = check_within_workspace(cwd_path, &h.path) {
-                return errorf(e);
+                return ToolResult::error(e.to_string());
             }
             if let Some(dest) = &h.rename
                 && let Err(e) = check_within_workspace(cwd_path, dest)
             {
-                return errorf(e);
+                return ToolResult::error(e.to_string());
             }
         }
     }
@@ -268,7 +270,7 @@ pub async fn run_patch(
     let options = ApplyPatchOptions {
         fuzzy_threshold: settings.threshold(),
         allow_fuzzy: settings.fuzzy_match,
-        ..ApplyPatchOptions::new(cwd_str)
+        ..ApplyPatchOptions::new(cwd_path)
     };
     let mut overlay = Overlay::default();
     let mut moves = Vec::new();
@@ -283,13 +285,13 @@ pub async fn run_patch(
                 warnings.extend(result.warnings);
                 affected.record(hunk);
             }
-            Err(e) if hunks.len() == 1 => return errorf(e.to_string()),
-            Err(e) => return errorf(multi_file_failure(&hunks, i, &e)),
+            Err(e) if hunks.len() == 1 => return ToolResult::error(e.to_string()),
+            Err(e) => return ToolResult::error(multi_file_failure(&hunks, i, &e)),
         }
     }
     let written = match commit(env, overlay.into_writes(&moves)) {
         Ok(w) => w,
-        Err(e) => return errorf(e),
+        Err(e) => return ToolResult::error(e.to_string()),
     };
     let notes = autorepair::check(env, ctx, tc, &written).await;
     let mut out = format_apply_codex_patch_summary(&affected);
@@ -297,7 +299,7 @@ pub async fn run_patch(
         out.push('\n');
         out.push_str(w);
     }
-    text(out)
+    ToolResult::text(out)
 }
 
 static BASH_PREFIX: LazyLock<Regex> =
@@ -400,7 +402,7 @@ pub async fn run_tool(
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: PatchIn = decode(input)?;
     Ok(run_patch(env, ctx, tc, &r#in.input).await)
 }

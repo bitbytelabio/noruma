@@ -4,8 +4,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use noruma_llm::context::Ctx;
+use noruma_tool::ToolError;
 use noruma_tool::http::CheckRedirect;
-use noruma_tool::webfetch::{WebFetchConfig, new_web_fetch};
+use noruma_tool::webfetch::{WebFetchConfig, web_fetch_tool};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -71,8 +72,8 @@ fn redirect(to: &str) -> String {
     )
 }
 
-async fn fetch(cfg: WebFetchConfig, url: &str) -> (bool, String) {
-    let tool = new_web_fetch(cfg);
+async fn fetch(cfg: &WebFetchConfig, url: &str) -> (bool, String) {
+    let tool = web_fetch_tool(cfg);
     let input = RawValue::from_string(format!("{{\"url\":\"{url}\"}}")).unwrap();
     let res = tool
         .call(&Ctx::background(), &input, None)
@@ -127,7 +128,7 @@ async fn dead_proxy_falls_back_to_the_direct_client() {
         proxy: DEAD_PROXY.into(),
         ..WebFetchConfig::default()
     };
-    let (is_err, out) = fetch(cfg, &format!("http://{origin}/")).await;
+    let (is_err, out) = fetch(&cfg, &format!("http://{origin}/")).await;
     assert!(!is_err && out.contains("Direct OK"), "{out}");
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
@@ -141,7 +142,7 @@ async fn disable_direct_retry_reports_the_proxy_error() {
         ..WebFetchConfig::default()
     };
     let url = format!("http://{origin}/x");
-    let (is_err, out) = fetch(cfg, &url).await;
+    let (is_err, out) = fetch(&cfg, &url).await;
     assert!(is_err, "{out}");
     assert!(out.starts_with("Error fetching URL:"), "{out}");
     assert!(seen.lock().unwrap().is_empty());
@@ -167,7 +168,7 @@ async fn a_live_proxy_carries_every_hop_and_check_redirect_sees_them() {
         check_redirect: Some(check),
         ..WebFetchConfig::default()
     };
-    let (is_err, out) = fetch(cfg, &format!("http://{a}/a")).await;
+    let (is_err, out) = fetch(&cfg, &format!("http://{a}/a")).await;
     assert!(!is_err && out.contains("final page"), "{out}");
     assert_eq!(
         *hops.lock().unwrap(),
@@ -192,7 +193,7 @@ async fn a_live_proxy_carries_every_hop_and_check_redirect_sees_them() {
         check_redirect: Some(check),
         ..WebFetchConfig::default()
     };
-    let (is_err, out) = fetch(cfg, &format!("http://{a}/a")).await;
+    let (is_err, out) = fetch(&cfg, &format!("http://{a}/a")).await;
     assert!(!is_err && out.contains("final page"), "{out}");
     assert_eq!(
         *hops.lock().unwrap(),
@@ -204,12 +205,13 @@ async fn a_live_proxy_carries_every_hop_and_check_redirect_sees_them() {
 #[tokio::test]
 async fn check_redirect_refusal_ends_the_fetch() {
     let ([a, _, _], _) = cross_chain().await;
-    let refuse: CheckRedirect = Arc::new(|_: &Url, _: &[Url]| Err("redirect blocked".into()));
+    let refuse: CheckRedirect =
+        Arc::new(|_: &Url, _: &[Url]| Err(ToolError::Http("redirect blocked".into())));
     let cfg = WebFetchConfig {
         check_redirect: Some(refuse),
         ..WebFetchConfig::default()
     };
-    let (is_err, out) = fetch(cfg, &format!("http://{a}/a")).await;
+    let (is_err, out) = fetch(&cfg, &format!("http://{a}/a")).await;
     assert!(is_err, "{out}");
     assert!(out.contains("redirect blocked"), "{out}");
 }
@@ -226,7 +228,7 @@ async fn custom_resolver_is_called_for_host() {
         resolver: Some(resolver),
         ..WebFetchConfig::default()
     };
-    let (is_err, out) = fetch(cfg, &format!("http://fetch.test:{}/x", origin.port())).await;
+    let (is_err, out) = fetch(&cfg, &format!("http://fetch.test:{}/x", origin.port())).await;
     assert!(!is_err && out.contains("resolved ok"), "{out}");
     assert_eq!(*seen.lock().unwrap(), vec!["fetch.test".to_owned()]);
 }
@@ -242,7 +244,7 @@ async fn a_failing_resolver_fails_the_fetch() {
         resolver: Some(resolver),
         ..WebFetchConfig::default()
     };
-    let (is_err, out) = fetch(cfg, "http://fetch.test/x").await;
+    let (is_err, out) = fetch(&cfg, "http://fetch.test/x").await;
     assert!(is_err, "{out}");
     assert!(out.contains("resolve blocked by policy"), "{out}");
     assert_eq!(*seen.lock().unwrap(), vec!["fetch.test".to_owned()]);
@@ -307,7 +309,7 @@ async fn ca_cert_trusts_the_proxy_ca_and_insecure_tls_skips_verification() {
         resolver: Some(make_resolver()),
         ..WebFetchConfig::default()
     };
-    let (is_err, out) = fetch(cfg, &url).await;
+    let (is_err, out) = fetch(&cfg, &url).await;
     assert!(is_err, "untrusted CA must fail: {out}");
 
     let cfg = WebFetchConfig {
@@ -315,7 +317,7 @@ async fn ca_cert_trusts_the_proxy_ca_and_insecure_tls_skips_verification() {
         resolver: Some(make_resolver()),
         ..WebFetchConfig::default()
     };
-    let (is_err, out) = fetch(cfg, &url).await;
+    let (is_err, out) = fetch(&cfg, &url).await;
     assert!(!is_err && out.contains("secure page"), "{out}");
 
     for ca in [
@@ -327,7 +329,7 @@ async fn ca_cert_trusts_the_proxy_ca_and_insecure_tls_skips_verification() {
             resolver: Some(make_resolver()),
             ..WebFetchConfig::default()
         };
-        let (is_err, out) = fetch(cfg, &url).await;
+        let (is_err, out) = fetch(&cfg, &url).await;
         assert!(is_err, "bad CA file must fail: {out}");
     }
 
@@ -336,6 +338,6 @@ async fn ca_cert_trusts_the_proxy_ca_and_insecure_tls_skips_verification() {
         resolver: Some(make_resolver()),
         ..WebFetchConfig::default()
     };
-    let (is_err, out) = fetch(cfg, &url).await;
+    let (is_err, out) = fetch(&cfg, &url).await;
     assert!(!is_err && out.contains("secure page"), "{out}");
 }

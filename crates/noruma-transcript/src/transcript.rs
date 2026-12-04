@@ -4,33 +4,61 @@
 //! behind the `sqlite` / `postgres` features, an SQL database. A resume only materializes the
 //! main chain from its last compaction boundary on ([`Resumed`]).
 
-use std::error::Error as StdError;
+use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use noruma_llm::boundary::{BoundaryMeta, is_boundary_marker};
-use noruma_llm::context::{Ctx, Error, errorf};
-use noruma_llm::types::{Message, Usage};
+use noruma_llm::types::{ContentBlock, Message, Usage};
 use serde::{Deserialize, Serialize};
 
+pub use crate::error::{Result, TranscriptError};
 use crate::jsonl::{JsonlStore, write_unit};
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 use crate::sql::{Op, Row, SqlStore};
 
-/// Record type for a conversation message.
-pub const TYPE_MESSAGE: &str = "message";
-/// Record type for a compaction boundary (skipped by [`messages`]); a resume starts after the
-/// last one.
-pub const TYPE_BOUNDARY: &str = "boundary";
-/// Record type for a TTSR rule injection audit record (skipped by [`messages`], restored on resume).
-pub const TYPE_TTSR_INJECTION: &str = "ttsr_injection";
-/// Record type closing the copied history of a forked session ([`Store::fork`]).
-pub const TYPE_FORK: &str = "fork";
-/// Record type for a model switch (skipped by [`messages`]); a resume restores the last one.
-pub const TYPE_MODEL: &str = "model";
+/// Discriminator of a transcript [`Record`].
+///
+/// Serializes as `"message"`, `"boundary"`, `"ttsr_injection"`, `"fork"`, or `"model"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordKind {
+    /// A conversation message.
+    #[default]
+    Message,
+    /// A compaction boundary (skipped by [`messages`]); a resume starts after the last one.
+    Boundary,
+    /// A TTSR rule injection audit record (skipped by [`messages`], restored on resume).
+    TtsrInjection,
+    /// Closing record of a forked session's copied history ([`Store::fork`]).
+    Fork,
+    /// A model switch (skipped by [`messages`]); a resume restores the last one.
+    Model,
+}
 
+impl RecordKind {
+    /// Wire string representation of this record kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::Boundary => "boundary",
+            Self::TtsrInjection => "ttsr_injection",
+            Self::Fork => "fork",
+            Self::Model => "model",
+        }
+    }
+}
+
+impl fmt::Display for RecordKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -54,33 +82,35 @@ pub struct Record {
     pub is_sidechain: bool,
     /// UTC RFC3339 timestamp with fractional seconds trimmed.
     pub timestamp: String,
-    /// [`TYPE_MESSAGE`], [`TYPE_BOUNDARY`], [`TYPE_TTSR_INJECTION`], [`TYPE_FORK`] or
-    /// [`TYPE_MODEL`].
-    pub r#type: String,
+    /// Record kind (`"message"`, `"boundary"`, `"ttsr_injection"`, `"fork"`, or `"model"`).
+    #[serde(rename = "type")]
+    pub kind: RecordKind,
     /// Message payload (omitted when `None`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<Message>,
     /// Token usage (assistant turns).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
-    /// Boundary metadata when `type` is `"boundary"`.
+    /// Boundary metadata when `kind` is [`RecordKind::Boundary`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub boundary: Option<BoundaryMeta>,
-    /// Injected TTSR rule names when `type` is `"ttsr_injection"`.
+    /// Injected TTSR rule names when `kind` is [`RecordKind::TtsrInjection`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub injected_rules: Vec<String>,
-    /// Model key when `type` is `"model"`.
+    /// Model key when `kind` is [`RecordKind::Model`].
     #[serde(skip_serializing_if = "String::is_empty")]
     pub model: String,
-    /// Source session id when `type` is `"fork"`.
+    /// Source session id when `kind` is [`RecordKind::Fork`].
     #[serde(skip_serializing_if = "String::is_empty")]
     pub parent_session: String,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_empty_str(s: &&str) -> bool {
     s.is_empty()
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_empty_slice(s: &&[String]) -> bool {
     s.is_empty()
 }
@@ -98,7 +128,8 @@ struct RecordRef<'a> {
     #[serde(skip_serializing_if = "is_false")]
     is_sidechain: bool,
     timestamp: &'a str,
-    r#type: &'a str,
+    #[serde(rename = "type")]
+    kind: RecordKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<&'a Message>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -127,28 +158,13 @@ pub(crate) fn push_rules(dst: &mut Vec<String>, names: &[String]) {
 
 /// Listing preview of a message: its trimmed text, at most 200 chars.
 pub(crate) fn preview_of(m: &Message) -> String {
+    let mut texts = m.blocks().iter().filter_map(ContentBlock::as_text);
+    if let Some(only) = texts.next()
+        && texts.next().is_none()
+    {
+        return only.trim().chars().take(200).collect();
+    }
     m.text().trim().chars().take(200).collect()
-}
-
-/// Error returned by [`Store::load`].
-#[derive(Debug)]
-pub struct LoadError {
-    /// Records decoded before the failure.
-    pub records: Vec<Record>,
-    /// Underlying error.
-    pub err: Error,
-}
-
-impl std::fmt::Display for LoadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.err.fmt(f)
-    }
-}
-
-impl StdError for LoadError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        self.err.source()
-    }
 }
 
 /// What a resume needs; history before the last compaction boundary is never materialized.
@@ -197,8 +213,8 @@ enum Backend {
     Sql(SqlStore),
 }
 
-impl std::fmt::Debug for Store {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.backend {
             Backend::Jsonl(j) => f.debug_tuple("Store").field(j).finish(),
             #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -207,26 +223,22 @@ impl std::fmt::Debug for Store {
     }
 }
 
-/// Creates an `Arc<Store>` of JSONL files rooted at `dir` (created lazily on first write).
-pub fn new_store(dir: impl Into<PathBuf>) -> Arc<Store> {
-    Arc::new(Store::new(dir))
-}
-
 /// Runs blocking file I/O off the async worker threads.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, Error> {
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
     tokio::task::spawn_blocking(f)
         .await
-        .map_err(|e| errorf(format!("transcript: load task failed: {e}")))
+        .map_err(|e| TranscriptError::Message(format!("transcript: load task failed: {e}")))
 }
 
-fn not_found(session_id: &str) -> Error {
-    errorf(format!("transcript: session {session_id:?} not found"))
+fn not_found(session_id: &str) -> TranscriptError {
+    TranscriptError::NotFound(format!("transcript: session {session_id:?} not found"))
 }
 
 impl Store {
-    /// A JSONL store rooted at `dir` (created lazily on first write).
-    pub fn new(dir: impl Into<PathBuf>) -> Store {
-        Store {
+    /// Opens a JSONL store rooted at `dir` (created lazily on first write).
+    #[must_use]
+    pub fn open(dir: impl Into<PathBuf>) -> Self {
+        Self {
             backend: Backend::Jsonl(Arc::new(JsonlStore::new(dir))),
         }
     }
@@ -234,18 +246,18 @@ impl Store {
     /// Opens (creating if missing) an SQLite database at `path`: parent directory `0700`, file
     /// `0600`, WAL journal.
     #[cfg(feature = "sqlite")]
-    pub async fn open_sqlite(path: impl AsRef<std::path::Path>) -> Result<Store, Error> {
+    pub async fn open_sqlite(path: impl AsRef<Path>) -> Result<Self> {
         let s = crate::sql::sqlite::SqliteStore::open(path.as_ref()).await?;
-        Ok(Store {
+        Ok(Self {
             backend: Backend::Sql(SqlStore::Sqlite(s)),
         })
     }
 
     /// Uses an existing SQLite pool, creating the transcript tables if missing.
     #[cfg(feature = "sqlite")]
-    pub async fn from_sqlite_pool(pool: sqlx::SqlitePool) -> Result<Store, Error> {
+    pub async fn from_sqlite_pool(pool: sqlx::SqlitePool) -> Result<Self> {
         let s = crate::sql::sqlite::SqliteStore::from_pool(pool).await?;
-        Ok(Store {
+        Ok(Self {
             backend: Backend::Sql(SqlStore::Sqlite(s)),
         })
     }
@@ -254,18 +266,18 @@ impl Store {
     /// `public`; otherwise `[A-Za-z_][A-Za-z0-9_]*`, at most 63 chars), creating them if
     /// missing. Errors never echo the DSN.
     #[cfg(feature = "postgres")]
-    pub async fn open_postgres(dsn: &str, schema: &str) -> Result<Store, Error> {
+    pub async fn open_postgres(dsn: &str, schema: &str) -> Result<Self> {
         let s = crate::sql::postgres::PgStore::open(dsn, schema).await?;
-        Ok(Store {
+        Ok(Self {
             backend: Backend::Sql(SqlStore::Postgres(s)),
         })
     }
 
     /// Uses an existing PostgreSQL pool; `schema` as for [`Store::open_postgres`].
     #[cfg(feature = "postgres")]
-    pub async fn from_pg_pool(pool: sqlx::PgPool, schema: &str) -> Result<Store, Error> {
+    pub async fn from_pg_pool(pool: sqlx::PgPool, schema: &str) -> Result<Self> {
         let s = crate::sql::postgres::PgStore::from_pool(pool, schema).await?;
-        Ok(Store {
+        Ok(Self {
             backend: Backend::Sql(SqlStore::Postgres(s)),
         })
     }
@@ -273,7 +285,8 @@ impl Store {
     /// Creates a writer for a fresh chain: the main chain for `agent_id == ""`, a subagent
     /// sidechain otherwise. On an SQL backend the writes go through an ordered background
     /// queue on the runtime that opened the store; [`Writer::flush`] waits for it.
-    pub fn new_writer(self: &Arc<Self>, session_id: &str, agent_id: &str) -> Writer {
+    #[must_use]
+    pub fn new_writer(&self, session_id: &str, agent_id: &str) -> Writer {
         let err = Arc::new(Mutex::new(None));
         let sink = match &self.backend {
             Backend::Jsonl(j) => Sink::Jsonl {
@@ -298,7 +311,8 @@ impl Store {
     }
 
     /// Creates a writer continuing the main chain after `last_uuid`.
-    pub fn resume_writer(self: &Arc<Self>, session_id: &str, last_uuid: &str) -> Writer {
+    #[must_use]
+    pub fn resume_writer(&self, session_id: &str, last_uuid: &str) -> Writer {
         let w = self.new_writer(session_id, "");
         {
             let mut st = lock(&w.state);
@@ -311,12 +325,7 @@ impl Store {
     }
 
     /// Appends `recs` unchanged to a chain (`agent_id == ""` for the main chain) as one write.
-    pub async fn append(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        recs: &[Record],
-    ) -> Result<(), Error> {
+    pub async fn append(&self, session_id: &str, agent_id: &str, recs: &[Record]) -> Result<()> {
         match &self.backend {
             Backend::Jsonl(j) => {
                 let j = Arc::clone(j);
@@ -334,7 +343,7 @@ impl Store {
         session_id: &str,
         agent_id: &str,
         recs: &[Record],
-    ) -> Result<bool, Error> {
+    ) -> Result<bool> {
         match &self.backend {
             Backend::Jsonl(j) => {
                 let j = Arc::clone(j);
@@ -348,18 +357,16 @@ impl Store {
     }
 
     /// Loads every record of a chain (`agent_id == ""` for the main chain). A missing chain is
-    /// empty.
-    pub async fn load(&self, session_id: &str, agent_id: &str) -> Result<Vec<Record>, LoadError> {
+    /// empty. On failure returns [`TranscriptError::Load`] carrying any records decoded prior to
+    /// the error.
+    pub async fn load(&self, session_id: &str, agent_id: &str) -> Result<Vec<Record>> {
         match &self.backend {
             Backend::Jsonl(j) => {
                 let j = Arc::clone(j);
                 let path = j.chain_path(session_id, agent_id);
                 blocking(move || j.load(&path))
                     .await
-                    .map_err(|err| LoadError {
-                        records: Vec::new(),
-                        err,
-                    })?
+                    .map_err(|err| err.into_load(Vec::new()))?
             }
             #[cfg(any(feature = "sqlite", feature = "postgres"))]
             Backend::Sql(s) => s.load(session_id, agent_id).await,
@@ -367,7 +374,7 @@ impl Store {
     }
 
     /// The main chain from its last compaction boundary on, plus whole-chain totals.
-    pub async fn resume(&self, session_id: &str) -> Result<Resumed, Error> {
+    pub async fn resume(&self, session_id: &str) -> Result<Resumed> {
         match &self.backend {
             Backend::Jsonl(j) => {
                 let (j, sid) = (Arc::clone(j), session_id.to_owned());
@@ -379,7 +386,7 @@ impl Store {
     }
 
     /// Subagent ids with a sidechain under `session_id`, sorted.
-    pub async fn agent_ids(&self, session_id: &str) -> Result<Vec<String>, Error> {
+    pub async fn agent_ids(&self, session_id: &str) -> Result<Vec<String>> {
         match &self.backend {
             Backend::Jsonl(j) => {
                 let (j, sid) = (Arc::clone(j), session_id.to_owned());
@@ -390,8 +397,8 @@ impl Store {
         }
     }
 
-    /// Main chains, newest first; `limit == 0` means all.
-    pub async fn list_sessions(&self, limit: usize) -> Result<Vec<SessionInfo>, Error> {
+    /// Main chains, newest first; `None` returns all sessions.
+    pub async fn list_sessions(&self, limit: Option<usize>) -> Result<Vec<SessionInfo>> {
         match &self.backend {
             Backend::Jsonl(j) => {
                 let j = Arc::clone(j);
@@ -403,28 +410,31 @@ impl Store {
     }
 
     /// Copies the main chain up to and including the message record `at_uuid` (all of it for
-    /// `None`) into the empty session `new_session_id`, closed by a [`TYPE_FORK`] record.
+    /// `None`) into the empty session `new_session_id`, closed by a [`RecordKind::Fork`] record.
     /// Sidechains are not copied. Returns the number of records copied.
     pub async fn fork(
         &self,
         session_id: &str,
         at_uuid: Option<&str>,
         new_session_id: &str,
-    ) -> Result<usize, Error> {
-        let mut recs = self.load(session_id, "").await.map_err(|e| e.err)?;
+    ) -> Result<usize> {
+        let mut recs = self
+            .load(session_id, "")
+            .await
+            .map_err(TranscriptError::into_inner)?;
         if recs.is_empty() {
             return Err(not_found(session_id));
         }
         if let Some(u) = at_uuid {
             let Some(i) = recs.iter().position(|r| r.uuid == u) else {
-                return Err(errorf(format!(
+                return Err(TranscriptError::NotFound(format!(
                     "transcript: record {u:?} not found in session {session_id:?}"
                 )));
             };
             let r = &recs[i];
-            if r.r#type != TYPE_MESSAGE || r.message.as_ref().is_none_or(is_boundary_marker) {
-                return Err(errorf(
-                    "transcript: cannot fork at a non-message or compaction-boundary record",
+            if r.kind != RecordKind::Message || r.message.as_ref().is_none_or(is_boundary_marker) {
+                return Err(TranscriptError::InvalidInput(
+                    "transcript: cannot fork at a non-message or compaction-boundary record".into(),
                 ));
             }
             recs.truncate(i + 1);
@@ -433,18 +443,18 @@ impl Store {
         for r in &mut recs {
             new_session_id.clone_into(&mut r.session_id);
         }
-        let parent_uuid = recs.last().map(|r| r.uuid.clone()).unwrap_or_default();
+        let parent_uuid = recs.last().map_or_default(|r| r.uuid.clone());
         recs.push(Record {
             uuid: new_id(),
             parent_uuid,
             session_id: new_session_id.to_owned(),
             timestamp: format_ts(Utc::now()),
-            r#type: TYPE_FORK.into(),
+            kind: RecordKind::Fork,
             parent_session: session_id.to_owned(),
             ..Record::default()
         });
         if !self.append_if_empty(new_session_id, "", &recs).await? {
-            return Err(errorf(format!(
+            return Err(TranscriptError::InvalidInput(format!(
                 "transcript: session {new_session_id:?} already exists"
             )));
         }
@@ -454,14 +464,20 @@ impl Store {
     /// Copies the main chain and sidechains of `session_id` from `src`, skipping chains already
     /// present here. Each chain lands in one write, so a failed import is safe to rerun.
     /// Returns the number of records copied.
-    pub async fn import_session(&self, src: &Store, session_id: &str) -> Result<usize, Error> {
-        let main = src.load(session_id, "").await.map_err(|e| e.err)?;
+    pub async fn import_session(&self, src: &Store, session_id: &str) -> Result<usize> {
+        let main = src
+            .load(session_id, "")
+            .await
+            .map_err(TranscriptError::into_inner)?;
         if main.is_empty() {
             return Err(not_found(session_id));
         }
         let mut copied = self.import_chain(session_id, "", &main).await?;
         for agent_id in src.agent_ids(session_id).await? {
-            let recs = src.load(session_id, &agent_id).await.map_err(|e| e.err)?;
+            let recs = src
+                .load(session_id, &agent_id)
+                .await
+                .map_err(TranscriptError::into_inner)?;
             copied += self.import_chain(session_id, &agent_id, &recs).await?;
         }
         Ok(copied)
@@ -472,7 +488,7 @@ impl Store {
         session_id: &str,
         agent_id: &str,
         recs: &[Record],
-    ) -> Result<usize, Error> {
+    ) -> Result<usize> {
         if recs.is_empty() {
             return Ok(0);
         }
@@ -484,46 +500,46 @@ impl Store {
 }
 
 /// Reconstructs conversation messages and summed usage, skipping boundaries and empty records.
+#[must_use]
 pub fn messages(recs: &[Record]) -> (Vec<Message>, Usage) {
-    let mut msgs = Vec::new();
+    let mut msgs = Vec::with_capacity(recs.len());
     let mut total = Usage::default();
     for r in recs {
-        let Some(m) = &r.message else { continue };
-        if r.r#type == TYPE_BOUNDARY {
+        if r.kind == RecordKind::Boundary {
             continue;
         }
+        let Some(m) = &r.message else { continue };
         msgs.push(m.clone());
         if let Some(u) = r.usage {
-            total.add(u);
+            total += u;
         }
     }
     (msgs, total)
 }
 
-/// Returns the UUID of the last record, or `""` when empty.
-pub fn last_uuid(recs: &[Record]) -> String {
-    recs.last().map(|r| r.uuid.clone()).unwrap_or_default()
+/// Returns the UUID of the last record, or `None` when empty.
+#[must_use]
+pub fn last_uuid(recs: &[Record]) -> Option<&str> {
+    recs.last().map(|r| r.uuid.as_str())
 }
 
 /// Returns all unique TTSR rule names recorded across `recs` (in first-seen order), scanning the
 /// entire transcript across compaction boundaries.
+#[must_use]
 pub fn injected_ttsr_rules(recs: &[Record]) -> Vec<String> {
     let mut out = Vec::new();
     for r in recs {
-        if r.r#type == TYPE_TTSR_INJECTION {
+        if r.kind == RecordKind::TtsrInjection {
             push_rules(&mut out, &r.injected_rules);
         }
     }
     out
 }
 
-/// First append error observed by a [`Writer`].
-pub type SharedError = Arc<dyn StdError + Send + Sync + 'static>;
-
-pub(crate) fn latch(slot: &Mutex<Option<SharedError>>, e: Error) {
+pub(crate) fn latch(slot: &Mutex<Option<Arc<TranscriptError>>>, e: TranscriptError) {
     let mut g = lock(slot);
     if g.is_none() {
-        *g = Some(Arc::from(e));
+        *g = Some(Arc::new(e));
     }
 }
 
@@ -560,12 +576,12 @@ pub struct Writer {
     agent_id: String,
     is_sidechain: bool,
     state: Mutex<WriterState>,
-    err: Arc<Mutex<Option<SharedError>>>,
+    err: Arc<Mutex<Option<Arc<TranscriptError>>>>,
     pub(crate) now: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 }
 
-impl std::fmt::Debug for Writer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Writer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Writer")
             .field("session_id", &self.session_id)
             .field("agent_id", &self.agent_id)
@@ -581,6 +597,7 @@ const WRITE_BUF_KEEP: usize = 64 * 1024;
 
 impl Writer {
     /// Returns the JSONL file this writer appends to, or `None` for SQL backends.
+    #[must_use]
     pub fn path(&self) -> Option<&Path> {
         match &self.sink {
             Sink::Jsonl { path, .. } => Some(path),
@@ -590,20 +607,24 @@ impl Writer {
     }
 
     /// Returns the first append error, if any.
-    pub fn err(&self) -> Option<SharedError> {
+    #[must_use]
+    pub fn err(&self) -> Option<Arc<TranscriptError>> {
         lock(&self.err).clone()
     }
 
     /// Waits until every record handed to this writer is stored, then returns the first append
     /// error, if any.
-    pub async fn flush(&self) -> Result<(), SharedError> {
+    pub async fn flush(&self) -> std::result::Result<(), Arc<TranscriptError>> {
         match &self.sink {
             Sink::Jsonl { .. } => {}
             #[cfg(any(feature = "sqlite", feature = "postgres"))]
             Sink::Sql(tx) => {
                 let (done, wait) = tokio::sync::oneshot::channel();
                 if tx.send(Op::Flush(done)).is_err() || wait.await.is_err() {
-                    latch(&self.err, errorf("transcript: writer task stopped"));
+                    latch(
+                        &self.err,
+                        TranscriptError::Message("transcript: writer task stopped".into()),
+                    );
                 }
             }
         }
@@ -633,7 +654,7 @@ impl Writer {
                 agent_id: &self.agent_id,
                 is_sidechain: self.is_sidechain,
                 timestamp: &ts,
-                r#type: TYPE_MESSAGE,
+                kind: RecordKind::Message,
                 message: None,
                 usage: None,
                 boundary: None,
@@ -646,15 +667,15 @@ impl Writer {
                     rec.usage = (u != Usage::default()).then_some(u);
                 }
                 Item::Boundary(meta) => {
-                    rec.r#type = TYPE_BOUNDARY;
+                    rec.kind = RecordKind::Boundary;
                     rec.boundary = Some(meta);
                 }
                 Item::Ttsr(names) => {
-                    rec.r#type = TYPE_TTSR_INJECTION;
+                    rec.kind = RecordKind::TtsrInjection;
                     rec.injected_rules = names;
                 }
                 Item::Model(key) => {
-                    rec.r#type = TYPE_MODEL;
+                    rec.kind = RecordKind::Model;
                     rec.model = key;
                 }
             }
@@ -669,13 +690,13 @@ impl Writer {
                         let mut preview = String::new();
                         if !st.preview_sent
                             && let Some(m) = rec.message
-                            && m.role == noruma_llm::types::ROLE_USER
+                            && m.role.is_user()
                         {
                             preview = preview_of(m);
                             st.preview_sent = !preview.is_empty();
                         }
                         rows.push(Row {
-                            boundary: rec.r#type == TYPE_BOUNDARY,
+                            boundary: rec.kind == RecordKind::Boundary,
                             uuid: uuid.clone(),
                             payload,
                             ts_ms: now.timestamp_millis(),
@@ -683,7 +704,7 @@ impl Writer {
                             rules: rec.injected_rules.to_vec(),
                             preview,
                             parent_session: String::new(),
-                            model: (rec.r#type == TYPE_MODEL).then(|| rec.model.to_owned()),
+                            model: (rec.kind == RecordKind::Model).then(|| rec.model.to_owned()),
                         });
                     }
                     Err(e) => encoded = Err(e),
@@ -695,7 +716,7 @@ impl Writer {
             last = uuid;
         }
         let res = match encoded {
-            Err(e) => Err(Box::new(e) as Error),
+            Err(e) => Err(TranscriptError::Json(e)),
             Ok(()) => match &self.sink {
                 Sink::Jsonl { store, path } => {
                     let _g = lock(&store.mu);
@@ -713,7 +734,7 @@ impl Writer {
                 #[cfg(any(feature = "sqlite", feature = "postgres"))]
                 Sink::Sql(tx) => tx
                     .send(Op::Rows(rows))
-                    .map_err(|_| errorf("transcript: writer task stopped")),
+                    .map_err(|_| TranscriptError::Message("transcript: writer task stopped".into())),
             },
         };
         st.buf.clear();
@@ -769,54 +790,27 @@ pub(crate) fn new_id() -> String {
     }
 }
 
-/// Generates a fresh session id (32 hex chars).
-pub fn new_session_id() -> String {
+/// Generates a fresh session id (32 lowercase hex chars).
+#[must_use]
+pub fn generate_session_id() -> String {
     new_id()
 }
 
-/// Generates a fresh subagent id (32 hex chars).
-pub fn new_agent_id() -> String {
+/// Generates a fresh subagent id (32 lowercase hex chars).
+#[must_use]
+pub fn generate_agent_id() -> String {
     new_id()
-}
-
-#[derive(Clone, Debug)]
-struct SessionIdKey(String);
-
-/// Attaches the active session id to `ctx`.
-pub fn with_session_id(ctx: &Ctx, session_id: impl Into<String>) -> Ctx {
-    ctx.with_value(SessionIdKey(session_id.into()))
-}
-
-/// Reads the session id from `ctx`, or `""` if absent.
-pub fn session_id_from(ctx: &Ctx) -> String {
-    ctx.value::<SessionIdKey>()
-        .map(|k| k.0.clone())
-        .unwrap_or_default()
-}
-
-#[derive(Clone, Debug)]
-struct TranscriptPathKey(PathBuf);
-
-/// Attaches the active transcript file path to `ctx`.
-pub fn with_transcript_path(ctx: &Ctx, path: impl Into<PathBuf>) -> Ctx {
-    ctx.with_value(TranscriptPathKey(path.into()))
-}
-
-/// Reads the transcript file path from `ctx`, if one is attached.
-pub fn transcript_path_from(ctx: &Ctx) -> Option<PathBuf> {
-    ctx.value::<TranscriptPathKey>().map(|k| k.0.clone())
 }
 
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone as _;
-    use noruma_llm::types::{ROLE_ASSISTANT, text_block, user_text};
 
     use super::*;
 
-    fn temp_store(tag: &str) -> (Arc<Store>, PathBuf) {
+    fn temp_store(tag: &str) -> (Store, PathBuf) {
         let dir = std::env::temp_dir().join(format!("ftr-unit-{tag}-{}", new_id()));
-        (new_store(&dir), dir)
+        (Store::open(&dir), dir)
     }
 
     #[tokio::test]
@@ -825,7 +819,7 @@ mod tests {
         let t = Utc.timestamp_opt(1_700_000_000, 120_000_000).unwrap();
         let mut w = s.new_writer("sess", "");
         w.now = Box::new(move || t);
-        w.record_message(&user_text("x"), Usage::default());
+        w.record_message(&Message::user_text("x"), Usage::default());
         assert!(w.err().is_none());
         let recs = s.load("sess", "").await.expect("load");
         assert_eq!(recs[0].timestamp, "2023-11-14T22:13:20.120Z");
@@ -833,8 +827,23 @@ mod tests {
     }
 
     #[test]
+    fn record_kind_wire_compat() {
+        for (kind, wire) in [
+            (RecordKind::Message, "\"message\""),
+            (RecordKind::Boundary, "\"boundary\""),
+            (RecordKind::TtsrInjection, "\"ttsr_injection\""),
+            (RecordKind::Fork, "\"fork\""),
+            (RecordKind::Model, "\"model\""),
+        ] {
+            assert_eq!(serde_json::to_string(&kind).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<RecordKind>(wire).unwrap(), kind);
+            assert_eq!(kind.to_string(), wire.trim_matches('"'));
+        }
+    }
+
+    #[test]
     fn record_ref_serializes_like_record() {
-        let msg = Message::new(ROLE_ASSISTANT, vec![text_block("yo")]);
+        let msg = Message::assistant_text("yo");
         let meta = BoundaryMeta {
             trigger: "auto".into(),
             pre_tokens: 7,
@@ -854,7 +863,7 @@ mod tests {
             agent_id: "a".into(),
             is_sidechain: true,
             timestamp: "t".into(),
-            r#type: "x".into(),
+            kind: RecordKind::TtsrInjection,
             message: Some(msg.clone()),
             usage: Some(usage),
             boundary: Some(meta.clone()),
@@ -869,17 +878,18 @@ mod tests {
             agent_id: "a",
             is_sidechain: true,
             timestamp: "t",
-            r#type: "x",
+            kind: RecordKind::TtsrInjection,
             message: Some(&msg),
             usage: Some(usage),
             boundary: Some(&meta),
             injected_rules: &rules,
             model: "m",
         };
-        assert_eq!(
-            serde_json::to_string(&r).unwrap(),
-            serde_json::to_string(&full).unwrap()
-        );
+        let encoded_ref = serde_json::to_string(&r).unwrap();
+        let encoded_full = serde_json::to_string(&full).unwrap();
+        assert_eq!(encoded_ref, encoded_full);
+        assert!(encoded_full.contains(r#""type":"ttsr_injection""#));
+
         let empty = RecordRef {
             uuid: "u",
             parent_uuid: "",
@@ -887,7 +897,7 @@ mod tests {
             agent_id: "",
             is_sidechain: false,
             timestamp: "t",
-            r#type: "x",
+            kind: RecordKind::Message,
             message: None,
             usage: None,
             boundary: None,
@@ -898,7 +908,7 @@ mod tests {
             uuid: "u".into(),
             session_id: "s".into(),
             timestamp: "t".into(),
-            r#type: "x".into(),
+            kind: RecordKind::Message,
             ..Record::default()
         };
         assert_eq!(

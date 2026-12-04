@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use noruma_llm::context::Ctx;
 use noruma_llm::provider::Provider;
-use noruma_llm::types::{CompletionRequest, user_text};
+use noruma_llm::types::{CompletionRequest, Message};
 use noruma_syntax::parses_cleanly;
 use regex::Regex;
 use similar::TextDiff;
@@ -26,7 +26,7 @@ const MAX_REGION: usize = 150;
 /// Hunk count up to which pairs are tried.
 const PAIR_LIMIT: usize = 24;
 const ATTEMPTS: usize = 2;
-const MAX_TOKENS: i64 = 8192;
+const MAX_TOKENS: u32 = 8192;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 fn parses(path: &Path, text: &str) -> bool {
@@ -175,8 +175,8 @@ pub fn compute_repair_region(path: &Path, prev: &str, next: &str) -> Option<Repa
 /// modulo whitespace take the source line verbatim.
 fn realign_to_source(src: &[&str], candidate: &str) -> String {
     let out: Vec<&str> = candidate.split('\n').collect();
-    let st: Vec<&str> = src.iter().map(|l| l.trim()).collect();
-    let ot: Vec<&str> = out.iter().map(|l| l.trim()).collect();
+    let st: Vec<&str> = src.iter().copied().map(str::trim).collect();
+    let ot: Vec<&str> = out.iter().copied().map(str::trim).collect();
     let mut merged: Vec<&str> = Vec::new();
     let (mut si, mut oi) = (0, 0);
     for run in diff_line_runs(&st.join("\n"), &ot.join("\n")) {
@@ -292,8 +292,8 @@ where
 async fn ask(provider: &dyn Provider, ctx: &Ctx, body: String) -> Option<String> {
     let (child, cancel) = ctx.with_timeout(TIMEOUT);
     let req = CompletionRequest {
-        messages: vec![user_text(body)],
-        max_tokens: MAX_TOKENS,
+        messages: vec![Message::user_text(body)],
+        max_tokens: Some(MAX_TOKENS),
         ..CompletionRequest::default()
     };
     let res = tokio::select! {

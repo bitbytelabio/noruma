@@ -9,6 +9,7 @@ use url::Url;
 
 use super::callback::CallbackServer;
 use super::pkce::Pkce;
+use crate::error::{AuthError, Result};
 use crate::store::{OAuthCredential, now_ms};
 
 pub const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
@@ -68,13 +69,13 @@ pub async fn login(
     http: &reqwest::Client,
     api_base: &str,
     oauth_base: &str,
-) -> Result<OAuthCredential, String> {
+) -> Result<OAuthCredential> {
     let pkce = Pkce::generate()?;
     let server =
         CallbackServer::bind(CALLBACK_PORT, CALLBACK_PATH, true, "callback port busy").await?;
     let redirect_uri = format!("http://localhost:{}{CALLBACK_PATH}", server.port);
 
-    let mut auth_url = Url::parse(AUTHORIZE_URL).map_err(|e| e.to_string())?;
+    let mut auth_url = Url::parse(AUTHORIZE_URL)?;
     auth_url
         .query_pairs_mut()
         .append_pair("client_id", CLIENT_ID)
@@ -94,7 +95,7 @@ pub async fn login(
     if let Some(ref st) = cb.state
         && st != &pkce.state
     {
-        return Err("OAuth state mismatch".to_owned());
+        return Err(AuthError::oauth("OAuth state mismatch"));
     }
     let state = cb.state.unwrap_or_else(|| pkce.state.clone());
 
@@ -114,22 +115,24 @@ pub async fn login(
             "state": state,
         }))
         .send()
-        .await
-        .map_err(|e| format!("anthropic token exchange: {e}"))?;
+        .await?;
 
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("anthropic token exchange HTTP {status}: {body}"));
+        return Err(AuthError::oauth(format!(
+            "anthropic token exchange HTTP {status}: {body}"
+        )));
     }
 
-    let tr: TokenResponse =
-        serde_json::from_str(&body).map_err(|e| format!("parse anthropic token: {e}"))?;
+    let tr: TokenResponse = serde_json::from_str(&body)?;
     if tr.access_token.is_empty() {
-        return Err("anthropic token exchange returned empty access_token".to_owned());
+        return Err(AuthError::oauth(
+            "anthropic token exchange returned empty access_token",
+        ));
     }
     let refresh = non_empty(tr.refresh_token)
-        .ok_or_else(|| "anthropic token exchange returned empty refresh_token".to_owned())?;
+        .ok_or_else(|| AuthError::oauth("anthropic token exchange returned empty refresh_token"))?;
 
     let expires = now_ms() + tr.expires_in.unwrap_or(3600) * 1000 - 300_000;
     let mut cred = OAuthCredential {
@@ -202,9 +205,9 @@ pub async fn refresh(
     api_base: &str,
     oauth_base: &str,
     existing: &OAuthCredential,
-) -> Result<OAuthCredential, String> {
+) -> Result<OAuthCredential> {
     if existing.refresh.is_empty() {
-        return Err("invalid_grant: no refresh token stored".to_owned());
+        return Err(AuthError::oauth("invalid_grant: no refresh token stored"));
     }
     let url = format!("{}/v1/oauth/token", oauth_base.trim_end_matches('/'));
     let ua = format!("anthropic-sdk-typescript/{CLAUDE_CODE_SDK_VERSION} userOAuthProvider");
@@ -220,19 +223,23 @@ pub async fn refresh(
             "refresh_token": existing.refresh,
         }))
         .send()
-        .await
-        .map_err(|e| format!("anthropic refresh network error: {e}"))?;
+        .await?;
 
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("HTTP {}: {}", status.as_u16(), body.trim()));
+        return Err(AuthError::oauth(format!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            body.trim()
+        )));
     }
 
-    let tr: TokenResponse =
-        serde_json::from_str(&body).map_err(|e| format!("parse anthropic refresh: {e}"))?;
+    let tr: TokenResponse = serde_json::from_str(&body)?;
     if tr.access_token.is_empty() {
-        return Err("anthropic refresh returned empty access_token".to_owned());
+        return Err(AuthError::oauth(
+            "anthropic refresh returned empty access_token",
+        ));
     }
 
     let expires = now_ms() + tr.expires_in.unwrap_or(3600) * 1000 - 300_000;

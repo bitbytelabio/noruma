@@ -8,6 +8,7 @@
 pub mod affinity;
 pub mod blocks;
 pub mod config;
+pub mod error;
 pub mod oauth;
 pub mod rank;
 pub mod refresh;
@@ -22,28 +23,54 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
+use futures::StreamExt as _;
 use futures::future::join_all;
-use noruma_llm::context::{Ctx, Error, errorf};
-use noruma_llm::types::{ContentBlock, Message};
 use noruma_llm::{
-    CompletionRequest, Config, CredentialResolver, FORMAT_ANTHROPIC, FORMAT_OPENAI_CODEX, Provider,
+    CompletionRequest, CredentialResolver, Ctx, Message, Provider, ProviderConfig, ProviderFormat,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::affinity::{Affinity, Lease};
 use crate::blocks::BlockStore;
-use crate::oauth::LoginMode;
 use crate::refresh::Refresher;
-use crate::store::{Account, PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX, now_ms};
+use crate::store::now_ms;
 use crate::usage::{UsageReport, cache};
 
 pub use crate::config::{DatabaseConfig, DbBackend};
-pub use crate::store::{OAuthCredential, Store};
+pub use crate::error::{AuthError, Result};
+pub use crate::oauth::LoginMode;
+pub use crate::store::{Account, AuthProvider, OAuthCredential, Store};
 
 /// Default model used by `Pool::check(strict=true)` for Anthropic credentials.
 pub const CHECK_MODEL_ANTHROPIC: &str = "claude-haiku-4-5";
 /// Default model used by `Pool::check(strict=true)` for OpenAI Codex credentials.
 pub const CHECK_MODEL_CODEX: &str = "gpt-6-luna";
+
+/// Maximum concurrent account checks in [`Pool::check`].
+const CHECK_CONCURRENCY: usize = 4;
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle` must be ASCII).
+#[must_use]
+pub(crate) fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Zero-allocation ASCII case-insensitive prefix check (`prefix` must be ASCII).
+#[must_use]
+pub(crate) fn starts_with_ascii_ignore_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(prefix.as_bytes()))
+}
 
 /// Endpoints the pool talks to; overridable for tests and self-hosted gateways.
 #[derive(Clone, Debug)]
@@ -91,7 +118,7 @@ pub struct CheckRow {
     /// Credential row id.
     pub id: i64,
     /// Provider name.
-    pub provider: String,
+    pub provider: AuthProvider,
     /// Org-scoped identity key.
     pub identity_key: String,
     /// Account email, if known.
@@ -108,12 +135,12 @@ pub struct CheckRow {
 
 impl Pool {
     /// Opens (or creates) the default SQLite pool under `home` with default endpoints.
-    pub async fn open(home: &Path) -> Result<Pool, String> {
+    pub async fn open(home: &Path) -> Result<Pool> {
         Pool::open_with(home, PoolOptions::default()).await
     }
 
     /// Opens (or creates) the default SQLite pool under `home` with explicit endpoints.
-    pub async fn open_with(home: &Path, opts: PoolOptions) -> Result<Pool, String> {
+    pub async fn open_with(home: &Path, opts: PoolOptions) -> Result<Pool> {
         Pool::open_with_config(home, &DatabaseConfig::sqlite_in_home(home), opts).await
     }
 
@@ -122,18 +149,17 @@ impl Pool {
         home: &Path,
         db: &DatabaseConfig,
         opts: PoolOptions,
-    ) -> Result<Pool, String> {
+    ) -> Result<Pool> {
         let store = Store::connect(db, home).await?;
         Pool::from_store(home.to_path_buf(), store, opts)
     }
 
     /// Wraps an already-connected [`Store`] (e.g. built from Fujin's shared `PgPool`).
-    pub fn from_store(home: PathBuf, store: Store, opts: PoolOptions) -> Result<Pool, String> {
+    pub fn from_store(home: PathBuf, store: Store, opts: PoolOptions) -> Result<Pool> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))
             .user_agent(format!("noruma/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| format!("build http client: {e}"))?;
+            .build()?;
         Ok(Pool(Arc::new(Inner {
             home,
             store,
@@ -147,23 +173,32 @@ impl Pool {
     }
 
     /// Pool home directory.
+    #[must_use]
     pub fn home(&self) -> &Path {
         &self.0.home
     }
 
     /// Underlying credential store.
+    #[must_use]
     pub fn store(&self) -> &Store {
         &self.0.store
     }
 
     /// Endpoints this pool talks to.
+    #[must_use]
     pub fn options(&self) -> &PoolOptions {
         &self.0.opts
     }
 
     /// Restricts credential resolution for `provider` on sessions starting with `session_id`
     /// to `identity_keys`. Keep the returned [`Lease`] alive while the restriction should hold.
-    pub fn restrict(&self, provider: &str, session_id: &str, identity_keys: Vec<String>) -> Lease {
+    #[must_use]
+    pub fn restrict(
+        &self,
+        provider: AuthProvider,
+        session_id: &str,
+        identity_keys: Vec<String>,
+    ) -> Lease {
         self.0
             .affinity
             .restrict(provider, session_id, identity_keys)
@@ -175,13 +210,13 @@ impl Pool {
     }
 
     /// Runs the interactive login flow and stores the resulting credential.
-    pub async fn login(&self, provider: &str, mode: LoginMode) -> Result<Account, String> {
+    pub async fn login(&self, provider: AuthProvider, mode: LoginMode) -> Result<Account> {
         let inner = &self.0;
-        let cred = match provider {
-            PROVIDER_ANTHROPIC => {
-                if mode == LoginMode::Device {
-                    return Err("device login is only supported for openai-codex".to_owned());
-                }
+        let cred = match (provider, mode) {
+            (AuthProvider::Anthropic, LoginMode::Device) => {
+                return Err(AuthError::UnsupportedLoginMode { provider, mode });
+            }
+            (AuthProvider::Anthropic, LoginMode::Browser) => {
                 oauth::anthropic::login(
                     &inner.http,
                     &inner.opts.anthropic_api_base,
@@ -189,29 +224,24 @@ impl Pool {
                 )
                 .await?
             }
-            PROVIDER_OPENAI_CODEX => match mode {
-                LoginMode::Browser => {
-                    oauth::codex::login_browser(&inner.http, &inner.opts.codex_auth_base).await?
-                }
-                LoginMode::Device => {
-                    oauth::codex::login_device(&inner.http, &inner.opts.codex_auth_base).await?
-                }
-            },
-            other => return Err(format!("unknown provider: {other}")),
+            (AuthProvider::OpenAiCodex, LoginMode::Browser) => {
+                oauth::codex::login_browser(&inner.http, &inner.opts.codex_auth_base).await?
+            }
+            (AuthProvider::OpenAiCodex, LoginMode::Device) => {
+                oauth::codex::login_device(&inner.http, &inner.opts.codex_auth_base).await?
+            }
         };
         let id = inner.store.upsert(provider, &cred).await?;
         inner.blocks.clear_all(&inner.store, id, provider).await;
         cache::invalidate(&inner.store, provider, id).await;
-        let row = inner
-            .store
-            .get(id)
-            .await?
-            .ok_or_else(|| format!("credential {id} vanished after upsert"))?;
+        let row = inner.store.get(id).await?.ok_or_else(|| {
+            AuthError::credential_not_found(format!("credential {id} vanished after upsert"))
+        })?;
         Ok(Account::from(&row))
     }
 
     /// Lists accounts, redacted of tokens.
-    pub async fn accounts(&self, provider: Option<&str>) -> Result<Vec<Account>, String> {
+    pub async fn accounts(&self, provider: Option<AuthProvider>) -> Result<Vec<Account>> {
         let rows = match provider {
             Some(provider) => self.0.store.list(provider).await?,
             None => self.0.store.list_all().await?,
@@ -222,9 +252,9 @@ impl Pool {
     /// Removes an account by identity key or numeric id.
     pub async fn remove(
         &self,
-        provider: Option<&str>,
+        provider: Option<AuthProvider>,
         identity_or_id: &str,
-    ) -> Result<bool, String> {
+    ) -> Result<bool> {
         self.0
             .store
             .remove_by_identity_or_id(provider, identity_or_id)
@@ -234,9 +264,9 @@ impl Pool {
     /// Fetches usage for every enabled account (in parallel), honoring the 5-minute TTL unless `force`.
     pub async fn usage(
         &self,
-        provider: Option<&str>,
+        provider: Option<AuthProvider>,
         force: bool,
-    ) -> Result<Vec<(Account, Option<UsageReport>)>, String> {
+    ) -> Result<Vec<(Account, Option<UsageReport>)>> {
         let rows: Vec<_> = match provider {
             Some(provider) => self.0.store.list(provider).await?,
             None => self.0.store.list_all().await?,
@@ -249,24 +279,20 @@ impl Pool {
             let account = Account::from(&row);
             let now = now_ms();
             let report = if force {
-                match self.fetch_usage(&row.provider, row.id).await {
+                match self.fetch_usage(row.provider, row.id).await {
                     Some(rep) => Some(rep),
-                    None => {
-                        cache::last_good_report(&self.0.store, &row.provider, row.id, now).await
-                    }
+                    None => cache::last_good_report(&self.0.store, row.provider, row.id, now).await,
                 }
             } else if let Some(fresh) =
-                cache::fresh_report(&self.0.store, &row.provider, row.id, now).await
+                cache::fresh_report(&self.0.store, row.provider, row.id, now).await
             {
                 Some(fresh)
-            } else if cache::failed_recently(&self.0.store, &row.provider, row.id, now).await {
-                cache::last_good_report(&self.0.store, &row.provider, row.id, now).await
+            } else if cache::failed_recently(&self.0.store, row.provider, row.id, now).await {
+                cache::last_good_report(&self.0.store, row.provider, row.id, now).await
             } else {
-                match self.fetch_usage(&row.provider, row.id).await {
+                match self.fetch_usage(row.provider, row.id).await {
                     Some(rep) => Some(rep),
-                    None => {
-                        cache::last_good_report(&self.0.store, &row.provider, row.id, now).await
-                    }
+                    None => cache::last_good_report(&self.0.store, row.provider, row.id, now).await,
                 }
             };
             (account, report)
@@ -274,133 +300,159 @@ impl Pool {
         Ok(join_all(futs).await)
     }
 
-    /// Checks every account sequentially: token refresh + usage reachability, plus a 16-token
-    /// completion pinned specifically to that credential when `strict` is true.
-    pub async fn check(&self, strict: bool) -> Result<Vec<CheckRow>, String> {
+    /// Checks every account with bounded concurrency: token refresh + usage reachability, plus a
+    /// 16-token completion pinned specifically to that credential when `strict` is true.
+    pub async fn check(&self, strict: bool) -> Result<Vec<CheckRow>> {
         let rows = self.0.store.list_all().await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let account = Account::from(&row);
-            let mut detail = row.disabled_cause.clone().unwrap_or_default();
-            let mut ok = row.disabled_cause.is_none();
+        let mut indexed: Vec<(usize, CheckRow)> = futures::stream::iter(rows.into_iter().enumerate())
+            .map(|(idx, row)| async move {
+                let account = Account::from(&row);
+                let mut detail = row.disabled_cause.clone().unwrap_or_default();
+                let mut ok = row.disabled_cause.is_none();
 
-            if ok {
-                match self.fetch_usage_detailed(&row.provider, row.id).await {
-                    Ok(Some(_report)) => {}
-                    Ok(None) => {
-                        ok = false;
-                        detail = "usage endpoint unreachable".to_owned();
-                    }
-                    Err(err) => {
-                        ok = false;
-                        detail = err;
+                if ok {
+                    match self.fetch_usage_detailed(row.provider, row.id).await {
+                        Ok(Some(_report)) => {}
+                        Ok(None) => {
+                            ok = false;
+                            detail = "usage endpoint unreachable".to_owned();
+                        }
+                        Err(err) => {
+                            ok = false;
+                            detail = err.to_string();
+                        }
                     }
                 }
-            }
-            if ok && strict {
-                match self
-                    .ping(&row.provider, row.id, &account.identity_key)
-                    .await
+                if ok
+                    && strict
+                    && let Err(err) = self.ping(row.provider, row.id, &account.identity_key).await
                 {
-                    Ok(()) => {}
-                    Err(err) => {
-                        ok = false;
-                        detail = err;
-                    }
+                    ok = false;
+                    detail = err.to_string();
                 }
-            }
-            out.push(CheckRow {
-                id: row.id,
-                provider: row.provider,
-                identity_key: account.identity_key,
-                email: account.email,
-                org_name: account.org_name,
-                ok,
-                detail,
-            });
-        }
-        Ok(out)
+                (
+                    idx,
+                    CheckRow {
+                        id: row.id,
+                        provider: row.provider,
+                        identity_key: account.identity_key,
+                        email: account.email,
+                        org_name: account.org_name,
+                        ok,
+                        detail,
+                    },
+                )
+            })
+            .buffer_unordered(CHECK_CONCURRENCY)
+            .collect()
+            .await;
+
+        indexed.sort_unstable_by_key(|(idx, _)| *idx);
+        Ok(indexed.into_iter().map(|(_, row)| row).collect())
     }
 
     /// Sends a 16-token completion restricted specifically to `identity_key`.
     async fn ping(
         &self,
-        provider: &str,
+        provider: AuthProvider,
         credential_id: i64,
         identity_key: &str,
-    ) -> Result<(), String> {
-        let model = if provider == PROVIDER_ANTHROPIC {
-            CHECK_MODEL_ANTHROPIC
-        } else {
-            CHECK_MODEL_CODEX
-        };
-        let format = if provider == PROVIDER_ANTHROPIC {
-            FORMAT_ANTHROPIC
-        } else {
-            FORMAT_OPENAI_CODEX
+    ) -> Result<()> {
+        let model = match provider {
+            AuthProvider::Anthropic => CHECK_MODEL_ANTHROPIC,
+            AuthProvider::OpenAiCodex => CHECK_MODEL_CODEX,
         };
         let session_id = format!("check-{credential_id}-{}", uuid::Uuid::new_v4());
         let _lease = self.restrict(provider, &session_id, vec![identity_key.to_owned()]);
-        let provider_impl = self.provider(format, model).map_err(|e| e.to_string())?;
+        let provider_impl = self.provider(provider.to_llm_format(), model)?;
         let req = CompletionRequest {
-            max_tokens: 16,
-            messages: vec![Message::new(
-                "user",
-                vec![ContentBlock {
-                    r#type: "text".to_owned(),
-                    text: "Reply with OK.".to_owned(),
-                    ..ContentBlock::default()
-                }],
-            )],
-            session_id,
+            max_tokens: Some(16),
+            messages: vec![Message::user_text("Reply with OK.")],
+            session_id: Some(session_id),
             ..CompletionRequest::default()
         };
         let ctx = Ctx::background();
-        provider_impl
-            .complete(&ctx, req)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        provider_impl.complete(&ctx, req).await?;
+        Ok(())
     }
 
     /// Imports credentials from an omp SQLite database into this pool's backing store.
-    pub async fn import_omp(&self, omp_db_path: &Path) -> Result<usize, String> {
+    pub async fn import_omp(&self, omp_db_path: &Path) -> Result<usize> {
         self.0.store.import_omp(omp_db_path).await
     }
 
     /// Builds a provider that resolves credentials through this pool.
-    pub fn provider(&self, format: &str, model: &str) -> Result<Arc<dyn Provider>, Error> {
+    pub fn provider(&self, format: ProviderFormat, model: &str) -> Result<Arc<dyn Provider>> {
         let base_url = match format {
-            FORMAT_ANTHROPIC => self.0.opts.anthropic_api_base.clone(),
-            FORMAT_OPENAI_CODEX => self.0.opts.codex_backend_base.clone(),
-            other => {
-                return Err(errorf(format!(
-                    "noruma-auth: unsupported provider format {other:?}"
-                )));
-            }
+            ProviderFormat::Anthropic => self.0.opts.anthropic_api_base.clone(),
+            ProviderFormat::OpenAiCodex => self.0.opts.codex_backend_base.clone(),
+            other => return Err(AuthError::UnknownProvider(other.to_string())),
         };
         let credentials: Arc<dyn CredentialResolver> = Arc::new(self.clone());
-        noruma_llm::new_provider(Config {
-            format: format.to_owned(),
-            base_url,
-            model: model.to_owned(),
-            credentials: Some(credentials),
-            ..Config::default()
-        })
+        let mut cfg = ProviderConfig::new(format, model);
+        cfg.base_url = Some(base_url);
+        cfg.credentials = Some(credentials);
+        Ok(cfg.build()?)
     }
 
     /// Active database backend engine (`sqlite` or `postgres`).
+    #[must_use]
     pub fn backend(&self) -> DbBackend {
         self.0.store.backend()
     }
 
     /// Filesystem path of the SQLite database backing this pool, if any.
+    #[must_use]
     pub fn db_path(&self) -> Option<PathBuf> {
         self.0.store.db_path().map(Path::to_path_buf)
     }
 
     /// Log-safe display string for the database target (path or redacted DSN).
+    #[must_use]
     pub fn db_display(&self) -> &str {
         self.0.store.display_target()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ascii_case_insensitive_helpers() {
+        assert!(contains_ascii_ignore_case("Token REVOKED!", "revoked"));
+        assert!(contains_ascii_ignore_case("claude-FABLE-1", "fable"));
+        assert!(contains_ascii_ignore_case("abc", ""));
+        assert!(!contains_ascii_ignore_case("ab", "abc"));
+        assert!(!contains_ascii_ignore_case("café", "x"));
+
+        assert!(starts_with_ascii_ignore_case("POSTGRES://h", "postgres://"));
+        assert!(!starts_with_ascii_ignore_case("pg", "postgres://"));
+    }
+
+    #[test]
+    fn auth_provider_round_trip_and_serde() {
+        for (raw, prov, fmt) in [
+            ("anthropic", AuthProvider::Anthropic, ProviderFormat::Anthropic),
+            (
+                "openai-codex",
+                AuthProvider::OpenAiCodex,
+                ProviderFormat::OpenAiCodex,
+            ),
+        ] {
+            assert_eq!(raw.parse::<AuthProvider>().unwrap(), prov);
+            assert_eq!(prov.as_str(), raw);
+            assert_eq!(prov.to_string(), raw);
+            assert_eq!(prov.to_llm_format(), fmt);
+            assert_eq!(AuthProvider::from_llm_format(fmt), Some(prov));
+            let json = serde_json::to_string(&prov).unwrap();
+            assert_eq!(json, format!("\"{raw}\""));
+            assert_eq!(serde_json::from_str::<AuthProvider>(&json).unwrap(), prov);
+        }
+        assert!(matches!(
+            "openai".parse::<AuthProvider>(),
+            Err(AuthError::UnknownProvider(_))
+        ));
+        assert_eq!(AuthProvider::from_llm_format(ProviderFormat::OpenAi), None);
     }
 }

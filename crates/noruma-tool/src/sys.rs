@@ -9,6 +9,8 @@ use std::os::unix::fs::{
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::error::{BadPatternError, Result, ToolError};
+
 /// Process state read by tools: environment variables and working directory.
 pub trait Sys: Send + Sync {
     /// Reads an environment variable.
@@ -62,7 +64,7 @@ pub fn path_error_text(op: &str, path: &Path, text: &str) -> String {
 pub struct FileInfo {
     pub is_dir: bool,
     pub is_symlink: bool,
-    pub size: i64,
+    pub size: u64,
     pub mod_time: SystemTime,
 }
 
@@ -71,7 +73,7 @@ impl FileInfo {
         FileInfo {
             is_dir: m.is_dir(),
             is_symlink: m.file_type().is_symlink(),
-            size: i64::try_from(m.len()).unwrap_or(i64::MAX),
+            size: m.len(),
             mod_time: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
         }
     }
@@ -175,36 +177,23 @@ impl DirEntry {
 }
 
 /// Reads and sorts directory entries by name.
-pub fn read_dir(path: &Path) -> (Vec<DirEntry>, Option<io::Error>) {
-    let rd = match fs::read_dir(path) {
-        Ok(rd) => rd,
-        Err(e) => return (Vec::new(), Some(e)),
-    };
+pub fn read_dir(path: &Path) -> io::Result<Vec<DirEntry>> {
+    let rd = fs::read_dir(path)?;
     let mut out = Vec::new();
-    let mut err = None;
     for ent in rd {
-        match ent {
-            Ok(ent) => {
-                let ft = ent.file_type();
-                let (is_dir, is_symlink) = match ft {
-                    Ok(ft) => (ft.is_dir(), ft.is_symlink()),
-                    Err(_) => (false, false),
-                };
-                out.push(DirEntry {
-                    name: ent.file_name().to_string_lossy().into_owned(),
-                    is_dir,
-                    is_symlink,
-                    dir: path.to_path_buf(),
-                });
-            }
-            Err(e) => {
-                err = Some(e);
-                break;
-            }
-        }
+        let ent = ent?;
+        let (is_dir, is_symlink) = ent
+            .file_type()
+            .map_or((false, false), |ft| (ft.is_dir(), ft.is_symlink()));
+        out.push(DirEntry {
+            name: ent.file_name().to_string_lossy().into_owned(),
+            is_dir,
+            is_symlink,
+            dir: path.to_path_buf(),
+        });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    (out, err)
+    Ok(out)
 }
 
 /// Lexical path cleaning (collapsing `.`, `..`, and redundant slashes).
@@ -291,7 +280,7 @@ pub fn abs(sys: &dyn Sys, path: &Path) -> io::Result<PathBuf> {
 }
 
 /// Computes a relative path from `basepath` to `targpath`.
-pub fn rel(basepath: &Path, targpath: &Path) -> Result<PathBuf, String> {
+pub fn rel(basepath: &Path, targpath: &Path) -> Result<PathBuf> {
     let base_c = clean(basepath).to_string_lossy().into_owned();
     let targ = clean(targpath).to_string_lossy().into_owned();
     if targ == base_c {
@@ -299,11 +288,11 @@ pub fn rel(basepath: &Path, targpath: &Path) -> Result<PathBuf, String> {
     }
     let base_s = if base_c == "." { "" } else { base_c.as_str() };
     let fail = || {
-        format!(
+        ToolError::Message(format!(
             "Rel: can't make {} relative to {}",
             targpath.display(),
             basepath.display()
-        )
+        ))
     };
     if base_s.starts_with('/') != targ.starts_with('/') {
         return Err(fail());
@@ -348,11 +337,8 @@ pub fn rel(basepath: &Path, targpath: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(&targ[t0..]))
 }
 
-/// Error string for invalid glob patterns.
-pub const ERR_BAD_PATTERN: &str = "syntax error in pattern";
-
 /// Matches `name` against a shell glob pattern (`*`, `?`, `[...]`).
-pub fn match_pattern(pattern: &str, name: &str) -> Result<bool, &'static str> {
+pub fn match_pattern(pattern: &str, name: &str) -> std::result::Result<bool, BadPatternError> {
     let mut pattern = pattern;
     let mut name = name;
     'pattern: while !pattern.is_empty() {
@@ -427,7 +413,7 @@ fn scan_chunk(mut pattern: &str) -> (bool, &str, &str) {
     (star, &pattern[..i], &pattern[i..])
 }
 
-fn match_chunk<'s>(mut chunk: &str, mut s: &'s str) -> (&'s str, bool, Option<&'static str>) {
+fn match_chunk<'s>(mut chunk: &str, mut s: &'s str) -> (&'s str, bool, Option<BadPatternError>) {
     let mut failed = false;
     while !chunk.is_empty() {
         if !failed && s.is_empty() {
@@ -490,7 +476,7 @@ fn match_chunk<'s>(mut chunk: &str, mut s: &'s str) -> (&'s str, bool, Option<&'
             chunk = rest;
         } else if let Some(rest) = chunk.strip_prefix('\\') {
             if rest.is_empty() {
-                return ("", false, Some(ERR_BAD_PATTERN));
+                return ("", false, Some(BadPatternError));
             }
             let c = rest.chars().next().unwrap_or('\0');
             chunk = &rest[c.len_utf8()..];
@@ -519,27 +505,27 @@ fn match_chunk<'s>(mut chunk: &str, mut s: &'s str) -> (&'s str, bool, Option<&'
     (s, true, None)
 }
 
-fn get_esc(mut chunk: &str) -> Result<(char, &str), &'static str> {
+fn get_esc(mut chunk: &str) -> std::result::Result<(char, &str), BadPatternError> {
     if chunk.is_empty() || chunk.starts_with('-') || chunk.starts_with(']') {
-        return Err(ERR_BAD_PATTERN);
+        return Err(BadPatternError);
     }
     if let Some(rest) = chunk.strip_prefix('\\') {
         if rest.is_empty() {
-            return Err(ERR_BAD_PATTERN);
+            return Err(BadPatternError);
         }
         chunk = rest;
     }
-    let r = chunk.chars().next().ok_or(ERR_BAD_PATTERN)?;
+    let r = chunk.chars().next().ok_or(BadPatternError)?;
     let rest = &chunk[r.len_utf8()..];
     if rest.is_empty() {
-        return Err(ERR_BAD_PATTERN);
+        return Err(BadPatternError);
     }
     Ok((r, rest))
 }
 
 /// Resolves an executable in `$PATH` via `sys`.
-pub fn look_path(sys: &dyn Sys, file: &str) -> Result<PathBuf, String> {
-    let not_found = |e: &str| format!("exec: {file:?}: {e}");
+pub fn look_path(sys: &dyn Sys, file: &str) -> Result<PathBuf> {
+    let not_found = |e: &str| ToolError::Message(format!("exec: {file:?}: {e}"));
     if file.contains('/') {
         let p = PathBuf::from(file);
         return match find_executable(&p) {
@@ -565,7 +551,7 @@ pub fn look_path(sys: &dyn Sys, file: &str) -> Result<PathBuf, String> {
     Err(not_found("executable file not found in $PATH"))
 }
 
-fn find_executable(file: &Path) -> Result<(), String> {
+fn find_executable(file: &Path) -> std::result::Result<(), String> {
     use rustix::fs::{Access, AtFlags, CWD, accessat};
     let m = fs::metadata(file).map_err(|e| e.to_string())?;
     if m.is_dir() {
@@ -587,7 +573,7 @@ mod tests {
 
     #[test]
     fn match_patterns() {
-        let cases: &[(&str, &str, Result<bool, &str>)] = &[
+        let cases: &[(&str, &str, std::result::Result<bool, BadPatternError>)] = &[
             ("abc", "abc", Ok(true)),
             ("*", "abc", Ok(true)),
             ("*c", "abc", Ok(true)),
@@ -599,9 +585,9 @@ mod tests {
             ("a\\*b", "a*b", Ok(true)),
             ("a?b", "a☺b", Ok(true)),
             ("[a-ζ]*", "α", Ok(true)),
-            ("[]a]", "]", Err(ERR_BAD_PATTERN)),
-            ("\\", "a", Err(ERR_BAD_PATTERN)),
-            ("[", "a", Err(ERR_BAD_PATTERN)),
+            ("[]a]", "]", Err(BadPatternError)),
+            ("\\", "a", Err(BadPatternError)),
+            ("[", "a", Err(BadPatternError)),
         ];
         for (p, s, want) in cases {
             assert_eq!(match_pattern(p, s), *want, "match({p:?}, {s:?})");
@@ -611,12 +597,12 @@ mod tests {
     #[test]
     fn rel_and_join() {
         assert_eq!(
-            rel(Path::new("/a/b"), Path::new("/a/b/c")).as_deref(),
-            Ok(Path::new("c"))
+            rel(Path::new("/a/b"), Path::new("/a/b/c")).unwrap(),
+            PathBuf::from("c")
         );
         assert_eq!(
-            rel(Path::new("/a/b"), Path::new("/a/x")).as_deref(),
-            Ok(Path::new("../x"))
+            rel(Path::new("/a/b"), Path::new("/a/x")).unwrap(),
+            PathBuf::from("../x")
         );
         assert!(rel(Path::new("a"), Path::new("/a")).is_err());
         assert_eq!(

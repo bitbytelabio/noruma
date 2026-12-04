@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use chrono::{DateTime, Utc};
 use noruma_tool::sys;
 
+use crate::error::{MemoryError, Result};
 use crate::memory::Store;
 use crate::redact::redact_memory_secrets;
 
@@ -182,7 +183,7 @@ impl Store {
         &self,
         memory: &str,
         context: Option<&str>,
-    ) -> Result<SaveLearnedResult, String> {
+    ) -> Result<SaveLearnedResult> {
         self.save_learned_lesson_at(memory, context, Utc::now())
     }
 
@@ -192,10 +193,10 @@ impl Store {
         memory: &str,
         context: Option<&str>,
         now: DateTime<Utc>,
-    ) -> Result<SaveLearnedResult, String> {
+    ) -> Result<SaveLearnedResult> {
         let content = sanitize_text(memory, MAX_LEARNED_CONTENT_CHARS);
         if content.is_empty() {
-            return Err("Lesson was empty after sanitization; nothing stored.".to_owned());
+            return Err(MemoryError::EmptyLesson);
         }
         let ctx = context
             .map(|c| sanitize_text(c, MAX_LEARNED_CONTEXT_CHARS))
@@ -229,11 +230,12 @@ impl Store {
         }
         merged.truncate(MAX_LEARNED_ENTRIES);
 
-        sys::mkdir_all(&self.dir, 0o755).map_err(|e| sys::path_error("mkdir", &self.dir, &e))?;
+        sys::mkdir_all(&self.dir, 0o755)
+            .map_err(|e| MemoryError::path_io("mkdir", &self.dir, e))?;
         let path = self.dir.join(LEARNED_FILE);
         let rendered = render_learned_markdown(&merged);
         sys::write_file(&path, rendered.as_bytes(), 0o644)
-            .map_err(|e| sys::path_error("write", &path, &e))?;
+            .map_err(|e| MemoryError::path_io("write", &path, e))?;
 
         Ok(SaveLearnedResult {
             stored: usize::from(!already_present),
@@ -291,7 +293,8 @@ mod tests {
         let err = store
             .save_learned_lesson("   \x00\x07  ", None)
             .expect_err("empty after sanitize");
-        assert!(err.contains("empty after sanitization"));
+        assert!(matches!(err, MemoryError::EmptyLesson));
+        assert!(err.to_string().contains("empty after sanitization"));
 
         let res = store
             .save_learned_lesson(

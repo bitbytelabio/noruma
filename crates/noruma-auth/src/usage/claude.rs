@@ -10,7 +10,8 @@ use serde_json::{Map, Value};
 use super::{
     LimitScope, LimitStatus, LimitUnit, UsageLimit, UsageReport, slugify, status_from_fraction,
 };
-use crate::store::{OAuthCredential, PROVIDER_ANTHROPIC, now_ms};
+use crate::error::{AuthError, Result};
+use crate::store::{AuthProvider, OAuthCredential, now_ms};
 
 /// Public Anthropic API base.
 pub const DEFAULT_API_BASE: &str = "https://api.anthropic.com";
@@ -46,7 +47,7 @@ pub async fn fetch(
     http: &reqwest::Client,
     api_base: &str,
     cred: &OAuthCredential,
-) -> Result<Option<UsageReport>, String> {
+) -> Result<Option<UsageReport>> {
     let base = api_base.trim_end_matches('/');
     let url = format!("{base}{USAGE_PATH}");
     let mut last_status = None;
@@ -79,7 +80,9 @@ pub async fn fetch(
         last_status = Some(code);
 
         if matches!(code, 401 | 403) {
-            return Err(format!("claude usage rejected: http {code}"));
+            return Err(AuthError::oauth(format!(
+                "claude usage rejected: http {code}"
+            )));
         }
         // 429 is NOT retried: the usage endpoint is IP-rate-limited, so retrying deepens throttling.
         if code == 429 || matches!(code, 404 | 405 | 410 | 501) {
@@ -333,7 +336,7 @@ pub fn parse_body(body: &Value, now: i64) -> Option<UsageReport> {
     }
 
     Some(UsageReport {
-        provider: PROVIDER_ANTHROPIC.to_owned(),
+        provider: AuthProvider::Anthropic.as_str().to_owned(),
         fetched_at_ms: now,
         limits,
         metadata,
@@ -565,7 +568,8 @@ pub fn ingest_headers(headers: &http::HeaderMap) -> Option<Vec<UsageLimit>> {
     push_header(
         headers,
         &mut out,
-        "anthropic-ratelimit-unified-5h",
+        "anthropic-ratelimit-unified-5h-utilization",
+        "anthropic-ratelimit-unified-5h-reset",
         ID_FIVE_HOUR,
         "5h",
         LimitScope {
@@ -578,7 +582,8 @@ pub fn ingest_headers(headers: &http::HeaderMap) -> Option<Vec<UsageLimit>> {
     push_header(
         headers,
         &mut out,
-        "anthropic-ratelimit-unified-7d",
+        "anthropic-ratelimit-unified-7d-utilization",
+        "anthropic-ratelimit-unified-7d-reset",
         ID_SEVEN_DAY,
         "7d",
         LimitScope {
@@ -591,7 +596,8 @@ pub fn ingest_headers(headers: &http::HeaderMap) -> Option<Vec<UsageLimit>> {
     push_header(
         headers,
         &mut out,
-        "anthropic-ratelimit-unified-7d_oi",
+        "anthropic-ratelimit-unified-7d_oi-utilization",
+        "anthropic-ratelimit-unified-7d_oi-reset",
         ID_SEVEN_DAY_OI,
         "Claude 7 Day (Fable)",
         LimitScope {
@@ -608,21 +614,22 @@ pub fn ingest_headers(headers: &http::HeaderMap) -> Option<Vec<UsageLimit>> {
 fn push_header(
     headers: &http::HeaderMap,
     out: &mut Vec<UsageLimit>,
-    prefix: &str,
+    util_header: &str,
+    reset_header: &str,
     id: &str,
     label: &str,
     scope: LimitScope,
     window_ms: i64,
 ) {
     let util = headers
-        .get(format!("{prefix}-utilization"))
+        .get(util_header)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite());
     let Some(util) = util else { return };
     let used_fraction = util.clamp(0.0, 1.0);
     let resets_at_ms = headers
-        .get(format!("{prefix}-reset"))
+        .get(reset_header)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_reset);
     out.push(UsageLimit {
@@ -668,20 +675,20 @@ mod tests {
         json!({"utilization": 10.0})
     }
 
-    fn extra(body: Value) -> Option<UsageLimit> {
-        parse_body(&body, NOW).and_then(|r| r.limit(ID_EXTRA).cloned())
+    fn extra(body: &Value) -> Option<UsageLimit> {
+        parse_body(body, NOW).and_then(|r| r.limit(ID_EXTRA).cloned())
     }
 
     fn usd(minor: i64) -> Value {
         json!({"amount_minor": minor, "exponent": 2, "currency": "USD"})
     }
 
-    fn spend(spend: Value) -> Option<UsageLimit> {
-        extra(json!({"five_hour": gate(), "spend": spend}))
+    fn spend(spend: &Value) -> Option<UsageLimit> {
+        extra(&json!({"five_hour": gate(), "spend": spend}))
     }
 
-    fn legacy(extra_usage: Value) -> Option<UsageLimit> {
-        extra(json!({"five_hour": gate(), "extra_usage": extra_usage}))
+    fn legacy(extra_usage: &Value) -> Option<UsageLimit> {
+        extra(&json!({"five_hour": gate(), "extra_usage": extra_usage}))
     }
 
     #[test]
@@ -795,7 +802,7 @@ mod tests {
 
     #[test]
     fn spend_rejections() {
-        let ok = spend(json!({"enabled": true, "used": usd(2500), "limit": usd(5000)})).unwrap();
+        let ok = spend(&json!({"enabled": true, "used": usd(2500), "limit": usd(5000)})).unwrap();
         assert_eq!(ok.used_fraction, Some(0.5));
         assert_eq!(ok.status, LimitStatus::Ok);
         assert_eq!(ok.unit, LimitUnit::Usd);
@@ -811,43 +818,44 @@ mod tests {
             json!({"enabled": true, "used": usd(2500)}),
         ];
         for s in rejected {
-            assert!(spend(s.clone()).is_none(), "{s}");
+            assert!(spend(&s).is_none(), "{s}");
         }
 
-        let unlimited = spend(json!({"enabled": true, "used": usd(2500), "limit": null})).unwrap();
+        let unlimited =
+            spend(&json!({"enabled": true, "used": usd(2500), "limit": null})).unwrap();
         assert_eq!(unlimited.used_fraction, None);
         assert_eq!(unlimited.status, LimitStatus::Ok);
 
-        let warn = spend(json!({"enabled": true, "used": usd(4500), "limit": usd(5000)})).unwrap();
+        let warn = spend(&json!({"enabled": true, "used": usd(4500), "limit": usd(5000)})).unwrap();
         assert!((warn.used_fraction.unwrap() - 0.9).abs() < 1e-9);
         assert_eq!(warn.status, LimitStatus::Warning);
     }
 
     #[test]
     fn legacy_extra_edges() {
-        let l = legacy(json!({"is_enabled": true, "used_credits": 250, "monthly_limit": 1000}))
+        let l = legacy(&json!({"is_enabled": true, "used_credits": 250, "monthly_limit": 1000}))
             .unwrap();
         assert!((l.used_fraction.unwrap() - 0.25).abs() < 1e-9);
 
         let usd_ok = legacy(
-            json!({"is_enabled": true, "used_credits": 250, "monthly_limit": 1000, "currency": "usd"}),
+            &json!({"is_enabled": true, "used_credits": 250, "monthly_limit": 1000, "currency": "usd"}),
         );
         assert!(usd_ok.is_some());
         let eur = legacy(
-            json!({"is_enabled": true, "used_credits": 250, "monthly_limit": 1000, "currency": "EUR"}),
+            &json!({"is_enabled": true, "used_credits": 250, "monthly_limit": 1000, "currency": "EUR"}),
         );
         assert!(eur.is_none());
 
         let null_limit =
-            legacy(json!({"is_enabled": true, "used_credits": 250, "monthly_limit": null}))
+            legacy(&json!({"is_enabled": true, "used_credits": 250, "monthly_limit": null}))
                 .unwrap();
         assert_eq!(null_limit.used_fraction, None);
 
         assert!(
-            legacy(json!({"is_enabled": true, "used_credits": 250, "monthly_limit": 0})).is_none()
+            legacy(&json!({"is_enabled": true, "used_credits": 250, "monthly_limit": 0})).is_none()
         );
         assert!(
-            legacy(json!({"is_enabled": true, "used_credits": 2.5, "monthly_limit": 1000}))
+            legacy(&json!({"is_enabled": true, "used_credits": 2.5, "monthly_limit": 1000}))
                 .is_none()
         );
     }

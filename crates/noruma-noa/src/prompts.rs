@@ -311,15 +311,15 @@ pub const SYSTEM_PROMPT_HEADER: &str = "noa context management";
 /// Mirrors `SectionOverride`: `None` keeps the default, `Some("")` removes the section.
 pub type SectionOverride = Option<String>;
 
-/// Mirrors `Sections`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// Optional overrides for the NOA system prompt sections (`None` = default, `Some("")` = omit).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Sections {
-    #[serde(rename = "NoaTags")]
+    #[serde(alias = "NoaTags")]
     pub noa_tags: SectionOverride,
-    #[serde(rename = "SummariesInContext")]
+    #[serde(alias = "SummariesInContext")]
     pub summaries_in_context: SectionOverride,
-    #[serde(rename = "Archive")]
+    #[serde(alias = "Archive")]
     pub archive: SectionOverride,
 }
 
@@ -484,5 +484,20 @@ mod tests {
             serde_json::json!(["startId", "endId", "summary"])
         );
         assert_eq!(s["properties"]["summaryMaxChars"]["type"], "number");
+    }
+
+    #[test]
+    fn sections_serde_snake_and_legacy() {
+        let s = Sections {
+            noa_tags: Some("tags".into()),
+            summaries_in_context: Some(String::new()),
+            archive: None,
+        };
+        let snake = serde_json::to_string(&s).unwrap();
+        assert!(snake.contains("\"noa_tags\":\"tags\""), "{snake}");
+        assert_eq!(serde_json::from_str::<Sections>(&snake).unwrap(), s);
+
+        let legacy = r#"{"NoaTags":"tags","SummariesInContext":"","Archive":null}"#;
+        assert_eq!(serde_json::from_str::<Sections>(legacy).unwrap(), s);
     }
 }

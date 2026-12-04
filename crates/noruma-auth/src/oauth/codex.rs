@@ -10,6 +10,7 @@ use url::Url;
 
 use super::callback::CallbackServer;
 use super::pkce::Pkce;
+use crate::error::{AuthError, Result};
 use crate::store::{OAuthCredential, now_ms};
 
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -145,7 +146,7 @@ async fn exchange_code(
     code: &str,
     verifier: &str,
     redirect_uri: &str,
-) -> Result<OAuthCredential, String> {
+) -> Result<OAuthCredential> {
     let url = format!("{}/oauth/token", auth_base.trim_end_matches('/'));
     let resp = http
         .post(&url)
@@ -158,31 +159,35 @@ async fn exchange_code(
             ("redirect_uri", redirect_uri),
         ])
         .send()
-        .await
-        .map_err(|e| format!("codex token exchange: {e}"))?;
+        .await?;
 
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("codex token exchange HTTP {status}: {body}"));
+        return Err(AuthError::oauth(format!(
+            "codex token exchange HTTP {status}: {body}"
+        )));
     }
-    let tr: TokenResponse =
-        serde_json::from_str(&body).map_err(|e| format!("parse codex token: {e}"))?;
+    let tr: TokenResponse = serde_json::from_str(&body)?;
     if tr.access_token.is_empty() {
-        return Err("codex token exchange returned empty access_token".to_owned());
+        return Err(AuthError::oauth(
+            "codex token exchange returned empty access_token",
+        ));
     }
     let refresh = tr
         .refresh_token
         .filter(|r| !r.trim().is_empty())
-        .ok_or_else(|| "codex token exchange returned empty refresh_token".to_owned())?;
+        .ok_or_else(|| AuthError::oauth("codex token exchange returned empty refresh_token"))?;
     let expires_in = tr
         .expires_in
         .filter(|&v| v > 0)
-        .ok_or_else(|| "codex token exchange missing positive expires_in".to_owned())?;
+        .ok_or_else(|| AuthError::oauth("codex token exchange missing positive expires_in"))?;
 
     let id = merge_identity(&tr.access_token, tr.id_token.as_deref());
     if id.account_id.is_none() && id.email.is_none() {
-        return Err("codex token JWT missing both chatgpt_account_id and email".to_owned());
+        return Err(AuthError::oauth(
+            "codex token JWT missing both chatgpt_account_id and email",
+        ));
     }
     let expires = now_ms() + expires_in * 1000;
     Ok(OAuthCredential {
@@ -200,7 +205,7 @@ async fn exchange_code(
 pub async fn login_browser(
     http: &reqwest::Client,
     auth_base: &str,
-) -> Result<OAuthCredential, String> {
+) -> Result<OAuthCredential> {
     let pkce = Pkce::generate()?;
     let server = CallbackServer::bind(
         CALLBACK_PORT,
@@ -213,8 +218,7 @@ pub async fn login_browser(
     let mut auth_url = Url::parse(&format!(
         "{}/oauth/authorize",
         auth_base.trim_end_matches('/')
-    ))
-    .map_err(|e| e.to_string())?;
+    ))?;
     auth_url
         .query_pairs_mut()
         .append_pair("client_id", CLIENT_ID)
@@ -236,7 +240,7 @@ pub async fn login_browser(
     if let Some(st) = cb.state
         && st != pkce.state
     {
-        return Err("OAuth state mismatch".to_owned());
+        return Err(AuthError::oauth("OAuth state mismatch"));
     }
     exchange_code(http, auth_base, &cb.code, &pkce.verifier, REDIRECT_URI).await
 }
@@ -245,26 +249,26 @@ pub async fn login_browser(
 pub async fn login_device(
     http: &reqwest::Client,
     auth_base: &str,
-) -> Result<OAuthCredential, String> {
+) -> Result<OAuthCredential> {
     let base = auth_base.trim_end_matches('/');
     let resp = http
         .post(format!("{base}/api/accounts/deviceauth/usercode"))
         .timeout(Duration::from_secs(15))
         .json(&json!({ "client_id": CLIENT_ID }))
         .send()
-        .await
-        .map_err(|e| format!("codex device usercode: {e}"))?;
+        .await?;
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("codex device usercode HTTP {status}: {body}"));
+        return Err(AuthError::oauth(format!(
+            "codex device usercode HTTP {status}: {body}"
+        )));
     }
-    let dc: DeviceCodeResponse =
-        serde_json::from_str(&body).map_err(|e| format!("parse device usercode: {e}"))?;
+    let dc: DeviceCodeResponse = serde_json::from_str(&body)?;
     if dc.device_auth_id.trim().is_empty() || dc.user_code.trim().is_empty() {
-        return Err(
-            "codex device usercode response missing device_auth_id or user_code".to_owned(),
-        );
+        return Err(AuthError::oauth(
+            "codex device usercode response missing device_auth_id or user_code",
+        ));
     }
 
     eprintln!("Open {base}/codex/device and enter code:\n");
@@ -287,22 +291,22 @@ pub async fn login_device(
                 "user_code": dc.user_code,
             }))
             .send()
-            .await
-            .map_err(|e| format!("codex device poll: {e}"))?;
+            .await?;
         let status = resp.status().as_u16();
         if status == 403 || status == 404 {
             continue;
         }
         let body = resp.text().await.unwrap_or_default();
         if !(200..300).contains(&status) {
-            return Err(format!("codex device poll HTTP {status}: {body}"));
+            return Err(AuthError::oauth(format!(
+                "codex device poll HTTP {status}: {body}"
+            )));
         }
-        let polled: DevicePollResponse =
-            serde_json::from_str(&body).map_err(|e| format!("parse device poll: {e}"))?;
+        let polled: DevicePollResponse = serde_json::from_str(&body)?;
         if polled.authorization_code.trim().is_empty() || polled.code_verifier.trim().is_empty() {
-            return Err(
-                "codex device poll response missing authorization_code or code_verifier".to_owned(),
-            );
+            return Err(AuthError::oauth(
+                "codex device poll response missing authorization_code or code_verifier",
+            ));
         }
         return exchange_code(
             http,
@@ -313,7 +317,9 @@ pub async fn login_device(
         )
         .await;
     }
-    Err("codex device flow timed out after 120 polls".to_owned())
+    Err(AuthError::oauth(
+        "codex device flow timed out after 120 polls",
+    ))
 }
 
 /// Refreshes an OpenAI Codex OAuth credential.
@@ -321,9 +327,9 @@ pub async fn refresh(
     http: &reqwest::Client,
     auth_base: &str,
     existing: &OAuthCredential,
-) -> Result<OAuthCredential, String> {
+) -> Result<OAuthCredential> {
     if existing.refresh.is_empty() {
-        return Err("invalid_grant: no refresh token stored".to_owned());
+        return Err(AuthError::oauth("invalid_grant: no refresh token stored"));
     }
     let url = format!("{}/oauth/token", auth_base.trim_end_matches('/'));
     let resp = http
@@ -335,19 +341,23 @@ pub async fn refresh(
             ("client_id", CLIENT_ID),
         ])
         .send()
-        .await
-        .map_err(|e| format!("codex refresh network error: {e}"))?;
+        .await?;
 
     let status = resp.status();
     let body = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(format!("HTTP {}: {}", status.as_u16(), body.trim()));
+        return Err(AuthError::oauth(format!(
+            "HTTP {}: {}",
+            status.as_u16(),
+            body.trim()
+        )));
     }
 
-    let tr: TokenResponse =
-        serde_json::from_str(&body).map_err(|e| format!("parse codex refresh: {e}"))?;
+    let tr: TokenResponse = serde_json::from_str(&body)?;
     if tr.access_token.is_empty() {
-        return Err("codex refresh returned empty access_token".to_owned());
+        return Err(AuthError::oauth(
+            "codex refresh returned empty access_token",
+        ));
     }
 
     let id = merge_identity(&tr.access_token, tr.id_token.as_deref());

@@ -6,17 +6,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use noruma_llm::context::{Ctx, errorf};
 use noruma_llm::skillmsg::skill_invocation_message;
-use noruma_llm::types::{Message, text_block};
-use noruma_permission::pipeline::{self as permission, Context as PermissionContext};
+use noruma_llm::types::{ContentBlock, Message};
+use noruma_tool::error::{Result as ToolCallResult, ToolError};
 use noruma_tool::schema::{Value, any_strings, map, prop, s};
 use noruma_tool::sys;
-use noruma_tool::tool::{Spec, Tool, ToolResult, build, errorf as tool_errorf, run_fn};
+use noruma_tool::tool::{
+    Spec, Tool, ToolResult, allow_read_only, always, build, constant, error_result, run_fn,
+};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::discovery::{SkillProviderKind, SkillSourceMeta};
+use crate::error::{Result, SkillError};
 
 /// Minimum interval between automatic live skill rediscoveries on unknown skill lookup.
 const REDISCOVER_THROTTLE: Duration = Duration::from_secs(2);
@@ -45,8 +47,9 @@ pub struct Skill {
 
 impl Skill {
     /// Returns `true` when this skill originated from the isolated `managed-skills` directory.
-    pub fn is_managed(&self) -> bool {
-        self.source.provider == SkillProviderKind::Managed
+    #[must_use]
+    pub const fn is_managed(&self) -> bool {
+        matches!(self.source.provider, SkillProviderKind::Managed)
     }
 }
 
@@ -80,8 +83,10 @@ const MAX_SKILL_LISTING_CHARS: usize = 8000;
 const MAX_SKILL_DESC_CHARS: usize = 500;
 
 impl Registry {
-    pub fn new(skills: impl IntoIterator<Item = Skill>) -> Registry {
-        let r = Registry::default();
+    /// Creates a registry pre-populated with `skills`.
+    #[must_use]
+    pub fn new(skills: impl IntoIterator<Item = Skill>) -> Self {
+        let r = Self::default();
         for s in skills {
             r.add(s);
         }
@@ -102,10 +107,12 @@ impl Registry {
         g.by_name.insert(s.name.clone(), s);
     }
 
+    #[must_use]
     pub fn get(&self, name: &str) -> Option<Skill> {
         self.lock().by_name.get(name).cloned()
     }
 
+    #[must_use]
     pub fn list(&self) -> Vec<Skill> {
         let g = self.lock();
         g.order
@@ -118,6 +125,7 @@ impl Registry {
         self.lock().on_invoke = f;
     }
 
+    #[must_use]
     pub fn on_invoke(&self) -> Option<OnInvoke> {
         self.lock().on_invoke.clone()
     }
@@ -136,6 +144,7 @@ impl Registry {
     }
 
     /// Returns `true` if an active **non-managed** (authored) skill currently owns `name`.
+    #[must_use]
     pub fn has_authored(&self, name: &str) -> bool {
         let target = name.trim().to_ascii_lowercase();
         self.lock()
@@ -187,6 +196,7 @@ impl Registry {
 
     /// Renders the available-skills block (`\n- name: description` per skill), degrading to names
     /// only once the 8000-byte budget is exceeded. Manual-only (`hide`) skills are omitted.
+    #[must_use]
     pub fn listing(&self) -> String {
         let mut b = String::new();
         let mut used = 0;
@@ -199,11 +209,7 @@ impl Registry {
                 s.description.as_str()
             };
             let desc = if desc_src.len() > MAX_SKILL_DESC_CHARS {
-                let cut = desc_src
-                    .char_indices()
-                    .take_while(|(i, c)| *i + c.len_utf8() <= MAX_SKILL_DESC_CHARS)
-                    .last()
-                    .map_or(0, |(i, c)| i + c.len_utf8());
+                let cut = desc_src.floor_char_boundary(MAX_SKILL_DESC_CHARS);
                 format!("{}…", &desc_src[..cut])
             } else {
                 desc_src.to_owned()
@@ -224,6 +230,7 @@ impl Registry {
     }
 
     /// Builds the `Skill` tool bound to this registry.
+    #[must_use]
     pub fn tool(&self) -> Tool {
         let prompt = format!("Available skills:{}", self.listing());
         let r = self.clone();
@@ -242,11 +249,9 @@ impl Registry {
                 ),
                 ("required", any_strings(&["name"])),
             ])),
-            read_only: Some(Arc::new(|_: &RawValue| true)),
-            concurrent: Some(Arc::new(|_: &RawValue| false)),
-            permissions: Some(Arc::new(|_: &Ctx, _: &RawValue, _: &PermissionContext| {
-                permission::allowed()
-            })),
+            read_only: always(),
+            concurrent: constant(false),
+            permissions: allow_read_only(),
             run: run_fn(move |_, input, _| {
                 let out = r.invoke(input);
                 Box::pin(async move { out })
@@ -255,10 +260,10 @@ impl Registry {
         })
     }
 
-    fn invoke(&self, input: &RawValue) -> Result<ToolResult, noruma_llm::context::Error> {
-        let inp: InvokeIn = serde_json::from_str(input.get()).map_err(|e| errorf(e.to_string()))?;
+    fn invoke(&self, input: &RawValue) -> ToolCallResult<ToolResult> {
+        let inp: InvokeIn = serde_json::from_str(input.get()).map_err(ToolError::Json)?;
         let Some(inv) = self.invoke_named(&inp.name, &inp.args) else {
-            return Ok(tool_errorf(format!(
+            return Ok(error_result(format!(
                 "Error: unknown skill {:?}. Available: {}",
                 inp.name,
                 self.names().join(", ")
@@ -273,7 +278,7 @@ impl Registry {
             ack.push_str(&inv.notice);
         }
         Ok(ToolResult {
-            content: vec![text_block(ack)],
+            content: vec![ContentBlock::text(ack)],
             is_error: false,
             extra: vec![inv.message],
         })
@@ -281,10 +286,10 @@ impl Registry {
 
     /// Resolves `name` (optional `skill://` prefix; hidden skills included; throttled live
     /// rediscovery on a miss), expands `${SKILL_DIR}`, appends non-blank `args` under
-    /// "## Additional context from the caller", and fires `on_invoke`.
+    /// `"## Additional context from the caller"`, and fires `on_invoke`.
+    #[must_use]
     pub fn invoke_named(&self, name: &str, args: &str) -> Option<Invocation> {
-        let lookup = name.trim();
-        let lookup = lookup.strip_prefix("skill://").unwrap_or(lookup);
+        let lookup = name.trim().trim_prefix("skill://");
         if lookup.is_empty() {
             return None;
         }
@@ -355,9 +360,7 @@ struct Frontmatter {
 struct StringOrList(Option<Vec<String>>);
 
 fn parse_list(v: &str) -> Option<Vec<String>> {
-    let v = v.trim();
-    let v = v.strip_prefix('[').unwrap_or(v);
-    let v = v.strip_suffix(']').unwrap_or(v);
+    let v = v.trim().trim_prefix('[').trim_suffix(']');
     let out: Vec<String> = v
         .split(',')
         .map(|p| p.trim().trim_matches(['"', '\'', ' ']).trim())
@@ -368,7 +371,9 @@ fn parse_list(v: &str) -> Option<Vec<String>> {
 }
 
 impl<'de> Deserialize<'de> for StringOrList {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
         let val = serde_norway::Value::deserialize(deserializer)?;
         let parsed = match val {
             serde_norway::Value::String(s) => parse_list(&s),
@@ -395,7 +400,7 @@ impl<'de> Deserialize<'de> for StringOrList {
                     None
                 }
             }
-            // Match Go `stringOrList.UnmarshalYAML`: unparseable values leave `mcps` unset
+            // Match legacy YAML tolerance: unparseable values leave `mcps` unset
             // rather than failing deserialization of the entire frontmatter block.
             _ => None,
         };
@@ -410,12 +415,9 @@ impl StringOrList {
 }
 
 /// Loads skills from `dir` (sorted by entry name): subdirectories holding `SKILL.md` or `.md` files.
-pub fn load_dir(dir: &Path) -> Result<Registry, String> {
+pub fn load_dir(dir: &Path) -> Result<Registry> {
     let r = Registry::default();
-    let (entries, err) = sys::read_dir(dir);
-    if let Some(e) = err {
-        return Err(sys::path_error("open", dir, &e));
-    }
+    let entries = sys::read_dir(dir).map_err(|e| SkillError::path_io("open", dir, e))?;
     for e in entries {
         let path = if e.is_dir {
             let p = dir.join(&e.name).join("SKILL.md");
@@ -434,7 +436,7 @@ pub fn load_dir(dir: &Path) -> Result<Registry, String> {
         let text = String::from_utf8_lossy(&data);
         let mut s = parse(&text);
         if s.name.is_empty() {
-            s.name = e.name.strip_suffix(".md").unwrap_or(&e.name).to_owned();
+            s.name = e.name.trim_suffix(".md").to_owned();
         }
         s.dir = if e.is_dir {
             dir.join(&e.name)
@@ -448,6 +450,7 @@ pub fn load_dir(dir: &Path) -> Result<Registry, String> {
 
 /// Parses YAML frontmatter (via `serde_norway`) and trimmed body. Malformed frontmatter drops
 /// every field while still returning the body.
+#[must_use]
 pub fn parse(s: &str) -> Skill {
     let mut sk = Skill::default();
     let mut body = s;
@@ -478,6 +481,8 @@ pub fn parse(s: &str) -> Skill {
 #[cfg(test)]
 mod tests {
     use futures::executor::block_on;
+    use noruma_llm::context::Ctx;
+    use noruma_permission::pipeline::Context as PermissionContext;
 
     use super::*;
 
@@ -488,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_returns_instructions() {
+    fn tool_returns_instructions_and_allows_permissions() {
         let r = Registry::new([Skill {
             name: "release".into(),
             description: "cut a release".into(),
@@ -497,6 +502,13 @@ mod tests {
             ..Skill::default()
         }]);
         let t = r.tool();
+        let empty = RawValue::from_string("{}".to_owned()).unwrap();
+        assert!(t.is_read_only(&empty));
+        assert!(!t.is_concurrency_safe(&empty));
+        assert!(
+            t.check_permissions(&Ctx::background(), &empty, &PermissionContext::default())
+                .is_allow()
+        );
         assert!(
             t.prompt().contains("release: cut a release"),
             "{}",
@@ -515,6 +527,35 @@ mod tests {
             Some("release")
         );
         assert!(call(&t, r#"{"name":"nope"}"#).is_error);
+        let bad = RawValue::from_string("[1]".to_owned()).unwrap();
+        assert!(matches!(
+            block_on(t.call(&Ctx::background(), &bad, None)),
+            Err(ToolError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn load_dir_reads_subdirs_and_markdown_and_reports_missing_dir() {
+        let root = std::env::temp_dir().join(format!("noruma-skill-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let missing = root.join("does-not-exist");
+        assert!(matches!(
+            load_dir(&missing),
+            Err(SkillError::PathIo { op: "open", .. })
+        ));
+
+        let sub = root.join("deploy");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            sub.join("SKILL.md"),
+            "---\nname: deploy\ndescription: ship\n---\nrun deploy\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("quick.md"), "plain body").unwrap();
+        let reg = load_dir(&root).expect("load_dir");
+        assert_eq!(reg.get("deploy").unwrap().instructions, "run deploy");
+        assert_eq!(reg.get("quick").unwrap().instructions, "plain body");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

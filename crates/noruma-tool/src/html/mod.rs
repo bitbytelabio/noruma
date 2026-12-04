@@ -17,7 +17,7 @@ mod entity;
 mod escape;
 mod foreign;
 mod node;
-mod parse;
+pub mod parse;
 mod token;
 
 pub use self::atom::Atom;

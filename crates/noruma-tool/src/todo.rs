@@ -1,16 +1,17 @@
 //! The TodoWrite tool and in-memory todo store.
 
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
-use noruma_llm::context::Error;
-use noruma_permission::pipeline as permission;
+use noruma_permission::Decision;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use super::input::decode;
-use super::schema::{Value, any_strings, map, s};
-use super::task::lock;
-use super::tool::{Spec, Tool, ToolResult, build, constant, run_fn, text};
+use crate::error::{Result, ToolError};
+use crate::input::decode;
+use crate::schema::{Value, any_strings, map, s};
+use crate::task::lock;
+use crate::tool::{Spec, Tool, ToolResult, build, constant, run_fn, text};
 
 pub const TODO_PENDING: &str = "pending";
 pub const TODO_IN_PROGRESS: &str = "in_progress";
@@ -25,10 +26,10 @@ pub struct Todo {
 }
 
 /// Decodes a JSON array of [`Todo`]s (`null` decodes as empty).
-pub fn decode_todos(data: &[u8]) -> Result<Vec<Todo>, String> {
+pub fn decode_todos(data: &[u8]) -> Result<Vec<Todo>> {
     serde_json::from_slice::<Option<Vec<Todo>>>(data)
         .map(Option::unwrap_or_default)
-        .map_err(|e| e.to_string())
+        .map_err(ToolError::Json)
 }
 
 /// Thread-safe todo list shared across tool calls.
@@ -94,7 +95,7 @@ impl TodoStore {
             ])),
             read_only: constant(false),
             concurrent: constant(false),
-            permissions: Some(Arc::new(|_, _, _| permission::allowed())),
+            permissions: Some(Arc::new(|_, _, _| Decision::allow())),
             run: run_fn(move |_, input, _| {
                 let store = Arc::clone(&store);
                 Box::pin(async move { store.run(input) })
@@ -103,7 +104,7 @@ impl TodoStore {
         })
     }
 
-    fn run(&self, input: &RawValue) -> Result<ToolResult, Error> {
+    fn run(&self, input: &RawValue) -> Result<ToolResult> {
         let r#in: TodoIn = decode(input)?;
         self.set(r#in.todos);
         Ok(text(TODO_ACK))
@@ -119,12 +120,16 @@ struct TodoIn {
 const TODO_ACK: &str = "Todos have been modified successfully. Keep the todo list current and continue with the tasks.";
 
 /// Renders numbered `N. [status] content` lines; empty for no todos.
+#[must_use]
 pub fn render_todo_reminder(todos: &[Todo]) -> String {
     let mut b = String::new();
     for (i, t) in todos.iter().enumerate() {
-        b.push_str(&format!("{}. [{}] {}\n", i + 1, t.status, t.content));
+        if i > 0 {
+            b.push('\n');
+        }
+        let _ = write!(b, "{}. [{}] {}", i + 1, t.status, t.content);
     }
-    b.trim_end_matches('\n').to_owned()
+    b
 }
 
 #[cfg(test)]

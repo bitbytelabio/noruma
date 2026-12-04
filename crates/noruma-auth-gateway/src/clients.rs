@@ -6,11 +6,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use noruma_auth::Pool;
 use noruma_auth::affinity::Lease;
+use noruma_auth::{AuthProvider, Pool};
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::error::{GatewayError, Result};
 use crate::token::sha256_hex;
 
 /// Raw client entry deserialized strictly (`deny_unknown_fields`).
@@ -42,7 +43,7 @@ pub struct ClientScope {
     pub token_sha256: String,
     policy: String,
     grants_models: bool,
-    exact_models: HashSet<String>,
+    exact_models: HashMap<String, HashSet<String>>,
     wildcard_providers: HashSet<String>,
     binds_accounts: bool,
     accounts: BTreeMap<String, Vec<String>>,
@@ -72,7 +73,8 @@ impl ClientScope {
         self.wildcard_providers.contains(provider)
             || self
                 .exact_models
-                .contains(&format!("{provider}/{model_id}"))
+                .get(provider)
+                .is_some_and(|ids| ids.contains(model_id))
     }
 
     /// Random session-id prefix bound to this client version's account restrictions.
@@ -85,34 +87,33 @@ impl ClientScope {
 ///
 /// Unknown fields on any client entry reject the entire file so a typo like `model` cannot
 /// accidentally widen access.
-pub fn parse_clients_json(text: &str) -> Result<Vec<ClientConfig>, String> {
+pub fn parse_clients_json(text: &str) -> Result<Vec<ClientConfig>> {
     let raw: BTreeMap<String, RawClientEntry> =
-        serde_json::from_str(text).map_err(|e| format!("invalid clients.json: {e}"))?;
+        serde_json::from_str(text).map_err(|e| GatewayError::invalid_clients(e.to_string()))?;
 
     let mut out = Vec::with_capacity(raw.len());
     let mut seen_digests = HashSet::new();
 
     for (name, entry) in raw {
-        if name.is_empty() || name.chars().any(|c| c.is_control()) {
-            return Err(
-                "invalid clients.json: client name must be non-empty without control chars"
-                    .to_owned(),
-            );
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Err(GatewayError::invalid_clients(
+                "client name must be non-empty without control chars",
+            ));
         }
         let digest = validate_sha256_hex(&name, &entry.token_sha256)?;
         if !seen_digests.insert(digest.clone()) {
-            return Err(format!(
-                "invalid clients.json: {name}: duplicate tokenSha256"
-            ));
+            return Err(GatewayError::invalid_clients(format!(
+                "{name}: duplicate tokenSha256"
+            )));
         }
 
         let mut granted_providers = HashSet::new();
         if let Some(ref models) = entry.models {
             for grant in models {
                 let Some((provider, id)) = grant.split_once('/') else {
-                    return Err(format!(
-                        "invalid clients.json: {name}.models: each grant must be \"provider/id\" or \"provider/*\""
-                    ));
+                    return Err(GatewayError::invalid_clients(format!(
+                        "{name}.models: each grant must be \"provider/id\" or \"provider/*\""
+                    )));
                 };
                 if provider.is_empty()
                     || id.is_empty()
@@ -120,9 +121,9 @@ pub fn parse_clients_json(text: &str) -> Result<Vec<ClientConfig>, String> {
                     || id.trim() != id
                     || (id.contains('*') && id != "*")
                 {
-                    return Err(format!(
-                        "invalid clients.json: {name}.models: each grant must be \"provider/id\" or \"provider/*\""
-                    ));
+                    return Err(GatewayError::invalid_clients(format!(
+                        "{name}.models: each grant must be \"provider/id\" or \"provider/*\""
+                    )));
                 }
                 granted_providers.insert(provider.to_owned());
             }
@@ -131,21 +132,21 @@ pub fn parse_clients_json(text: &str) -> Result<Vec<ClientConfig>, String> {
         if let Some(ref accounts) = entry.accounts {
             for (provider, keys) in accounts {
                 if provider.is_empty() || provider.trim() != provider {
-                    return Err(format!(
-                        "invalid clients.json: {name}.accounts: provider id must be non-empty without whitespace"
-                    ));
+                    return Err(GatewayError::invalid_clients(format!(
+                        "{name}.accounts: provider id must be non-empty without whitespace"
+                    )));
                 }
                 if keys.iter().any(|k| k.is_empty() || k.trim() != k) {
-                    return Err(format!(
-                        "invalid clients.json: {name}.accounts.{provider}: identity keys must be non-empty without whitespace"
-                    ));
+                    return Err(GatewayError::invalid_clients(format!(
+                        "{name}.accounts.{provider}: identity keys must be non-empty without whitespace"
+                    )));
                 }
             }
             for provider in &granted_providers {
                 if !accounts.contains_key(provider) {
-                    return Err(format!(
-                        "invalid clients.json: {name}.models: grants provider \"{provider}\", which \"accounts\" does not list"
-                    ));
+                    return Err(GatewayError::invalid_clients(format!(
+                        "{name}.models: grants provider \"{provider}\", which \"accounts\" does not list"
+                    )));
                 }
             }
         }
@@ -161,17 +162,17 @@ pub fn parse_clients_json(text: &str) -> Result<Vec<ClientConfig>, String> {
     Ok(out)
 }
 
-fn validate_sha256_hex(name: &str, raw: &str) -> Result<String, String> {
+fn validate_sha256_hex(name: &str, raw: &str) -> Result<String> {
     if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!(
-            "invalid clients.json: {name}.tokenSha256: expected 64 hex digits"
-        ));
+        return Err(GatewayError::invalid_clients(format!(
+            "{name}.tokenSha256: expected 64 hex digits"
+        )));
     }
     Ok(raw.to_ascii_lowercase())
 }
 
 fn build_scope(cfg: &ClientConfig, pool: &Pool) -> ClientScope {
-    let mut exact_models = HashSet::new();
+    let mut exact_models: HashMap<String, HashSet<String>> = HashMap::new();
     let mut wildcard_providers = HashSet::new();
     if let Some(ref models) = cfg.models {
         for grant in models {
@@ -179,7 +180,10 @@ fn build_scope(cfg: &ClientConfig, pool: &Pool) -> ClientScope {
                 if id == "*" {
                     wildcard_providers.insert(provider.to_owned());
                 } else {
-                    exact_models.insert(grant.clone());
+                    exact_models
+                        .entry(provider.to_owned())
+                        .or_default()
+                        .insert(id.to_owned());
                 }
             }
         }
@@ -189,7 +193,9 @@ fn build_scope(cfg: &ClientConfig, pool: &Pool) -> ClientScope {
     let accounts = cfg.accounts.clone().unwrap_or_default();
     if cfg.accounts.is_some() {
         for (provider, keys) in &accounts {
-            leases.push(pool.restrict(provider, &session_prefix, keys.clone()));
+            if let Ok(auth_provider) = provider.parse::<AuthProvider>() {
+                leases.push(pool.restrict(auth_provider, &session_prefix, keys.clone()));
+            }
         }
     }
     let policy = canonical_policy(cfg);
@@ -230,13 +236,13 @@ impl ClientTable {
     }
 
     /// Replaces the admitted clients atomically, retaining unchanged scopes and retiring removed ones.
-    pub fn set(&self, configs: &[ClientConfig]) -> Result<(), String> {
+    pub fn set(&self, configs: &[ClientConfig]) -> Result<()> {
         for cfg in configs {
             if self.reserved_digests.contains(&cfg.token_sha256) {
-                return Err(format!(
-                    "invalid clients.json: {}: tokenSha256 matches the gateway token",
+                return Err(GatewayError::invalid_clients(format!(
+                    "{}: tokenSha256 matches the gateway token",
                     cfg.name
-                ));
+                )));
             }
         }
 
@@ -269,7 +275,7 @@ impl ClientTable {
 
     /// Parses and installs `text`. On parse/validation error, installs an empty table so all
     /// client tokens are refused until the file is fixed.
-    pub fn reload_text(&self, text: &str) -> Result<usize, String> {
+    pub fn reload_text(&self, text: &str) -> Result<usize> {
         match parse_clients_json(text).and_then(|cfgs| {
             let count = cfgs.len();
             self.set(&cfgs)?;

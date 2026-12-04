@@ -1,25 +1,27 @@
 //! AstGrep (structural search) and AstEdit (structural rewrite) tools over ast-grep patterns.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
-use noruma_llm::context::{Ctx, Error};
+use noruma_llm::context::Ctx;
 use noruma_syntax::search::{Rewrite, find_all, rewrite};
 use noruma_syntax::{SupportLang, lang_by_name, lang_for_path};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::edit::EditEnv;
-use super::edit::autorepair;
-use super::edit::normalize::Decoded;
-use super::edit::write::{PlannedWrite, commit, display_path};
-use super::helpers::capture;
-use super::input::decode;
-use super::schema::{Value, any_strings, map, prop, s};
-use super::tool::{
-    Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, errorf, run_fn, text,
+use crate::edit::EditEnv;
+use crate::edit::autorepair;
+use crate::edit::normalize::Decoded;
+use crate::edit::write::{PlannedWrite, commit, display_path};
+use crate::error::Result;
+use crate::helpers::capture;
+use crate::input::decode;
+use crate::schema::{Value, any_strings, map, prop, s};
+use crate::tool::{
+    Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, error_result, run_fn, text,
 };
-use super::walk::{WalkOpts, parse_path_entries, parse_paths, walk_files};
+use crate::walk::{WalkOpts, parse_path_entries, parse_paths, walk_files};
 
 const PAGE: usize = 50;
 /// Parse issues listed before the rest are summarized (omp `PARSE_ERRORS_LIMIT`).
@@ -38,14 +40,15 @@ fn format_parse_issues(issues: &[String]) -> String {
     };
     let mut out = header;
     for i in shown {
-        out.push_str(&format!("\n- {i}"));
+        let _ = write!(out, "\n- {i}");
     }
     out
 }
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Structural code search with ast-grep patterns.
-pub fn new_ast_grep() -> Tool {
+#[must_use]
+pub fn ast_grep_tool() -> Tool {
     build(Spec {
         name: "AstGrep".into(),
         description: "Structural code search with ast-grep patterns: matches syntax trees, not text. `$NAME` matches one node, `$$$ARGS` any number. Use Grep for plain text.".into(),
@@ -83,13 +86,13 @@ struct GrepIn {
     skip: i64,
 }
 
-fn lang_override(name: &str) -> Result<Option<SupportLang>, ToolResult> {
+fn lang_override(name: &str) -> std::result::Result<Option<SupportLang>, ToolResult> {
     if name.trim().is_empty() {
         return Ok(None);
     }
     lang_by_name(name)
         .map(Some)
-        .ok_or_else(|| errorf(format!("Error: unknown language {name:?}")))
+        .ok_or_else(|| error_result(format!("Error: unknown language {name:?}")))
 }
 
 fn read_source(path: &Path) -> Option<String> {
@@ -104,10 +107,10 @@ fn read_source(path: &Path) -> Option<String> {
     String::from_utf8(data).ok()
 }
 
-fn run_ast_grep(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, Error> {
+fn run_ast_grep(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
     let r#in: GrepIn = decode(input)?;
     if r#in.pat.trim().is_empty() {
-        return Ok(errorf("Error: pat is required"));
+        return Ok(error_result("Error: pat is required"));
     }
     let forced = match lang_override(&r#in.lang) {
         Ok(l) => l,
@@ -116,7 +119,7 @@ fn run_ast_grep(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult
     let spec = parse_paths(tc, &r#in.path);
     let files = match walk_files(tc, &spec, WalkOpts::default(), &[]) {
         Ok(f) => f,
-        Err(e) => return Ok(errorf(format!("Error: {e}"))),
+        Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
     let mut hits = Vec::new();
     let mut file_count = 0;
@@ -152,7 +155,7 @@ fn run_ast_grep(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult
     let issues = format_parse_issues(&parse_issues);
     if hits.is_empty() {
         if let Some(e) = pattern_error {
-            return Ok(errorf(format!("Error: {e}")));
+            return Ok(error_result(format!("Error: {e}")));
         }
         let mut msg = if issues.is_empty() {
             "No matches found".to_owned()
@@ -178,14 +181,9 @@ fn run_ast_grep(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult
     for (rel, m) in hits.iter().skip(skip).take(PAGE) {
         let first = m.text.lines().next().unwrap_or_default();
         let cut = crate::helpers::char_safe_len(first, 200);
-        out.push_str(&format!(
-            "{rel}:{}:{}: {}\n",
-            m.start_line,
-            m.start_col,
-            &first[..cut]
-        ));
+        let _ = writeln!(out, "{rel}:{}:{}: {}", m.start_line, m.start_col, &first[..cut]);
     }
-    out.push_str(&format!("{total} matches in {file_count} files"));
+    let _ = write!(out, "{total} matches in {file_count} files");
     if !issues.is_empty() {
         out.push('\n');
         out.push_str(&issues);
@@ -195,13 +193,14 @@ fn run_ast_grep(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult
         out.push_str(&note);
     }
     if skip + PAGE < total {
-        out.push_str(&format!(" (use skip={} for more)", skip + PAGE));
+        let _ = write!(out, " (use skip={} for more)", skip + PAGE);
     }
     Ok(text(capture(tc, &out)))
 }
 
 /// Structural rewrite across files with ast-grep patterns.
-pub fn new_ast_edit(env: &Arc<EditEnv>) -> Tool {
+#[must_use]
+pub fn ast_edit_tool(env: &Arc<EditEnv>) -> Tool {
     let env = Arc::clone(env);
     build(Spec {
         name: "AstEdit".into(),
@@ -277,10 +276,10 @@ async fn run_ast_edit(
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: EditIn = decode(input)?;
     if r#in.ops.is_empty() || r#in.paths.is_empty() {
-        return Ok(errorf("Error: ops and paths are required"));
+        return Ok(error_result("Error: ops and paths are required"));
     }
     let ops: Vec<Rewrite> = r#in
         .ops
@@ -293,7 +292,7 @@ async fn run_ast_edit(
     let spec = parse_path_entries(tc, &r#in.paths);
     let files = match walk_files(tc, &spec, WalkOpts::default(), &[]) {
         Ok(f) => f,
-        Err(e) => return Ok(errorf(format!("Error: {e}"))),
+        Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
     let mut writes = Vec::new();
     let mut lines = Vec::new();
@@ -326,21 +325,18 @@ async fn run_ast_edit(
         });
     }
     if total == 0 {
-        return Ok(errorf(match pattern_error {
+        return Ok(error_result(match pattern_error {
             Some(e) => format!("AstEdit: {e}"),
             None => "AstEdit: no matches for any pattern".to_owned(),
         }));
     }
     let written = match commit(env, writes) {
         Ok(w) => w,
-        Err(e) => return Ok(errorf(format!("AstEdit: {e}"))),
+        Err(e) => return Ok(error_result(format!("AstEdit: {e}"))),
     };
     let notes = autorepair::check(env, ctx, tc, &written).await;
     let mut out = lines.join("\n");
-    out.push_str(&format!(
-        "\n{total} replacement(s) in {} file(s)",
-        written.len()
-    ));
+    let _ = write!(out, "\n{total} replacement(s) in {} file(s)", written.len());
     for n in notes {
         out.push('\n');
         out.push_str(&n);
@@ -359,14 +355,14 @@ mod tests {
         let d = TestDir::new("ast");
         d.write("src/a.ts", "console.log(a);\nfoo();\nconsole.log(b + 1);\n");
         d.write("src/b.md", "console.log(x)\n");
-        let grep = new_ast_grep();
+        let grep = ast_grep_tool();
         let out = call(&grep, &d, serde_json::json!({"pat":"console.log($A)"})).await;
         assert_eq!(
             out.flatten(),
             "src/a.ts:1:1: console.log(a)\nsrc/a.ts:3:1: console.log(b + 1)\n2 matches in 1 files"
         );
         let env = EditEnv::new(EditSettings::default(), None);
-        let edit = new_ast_edit(&env);
+        let edit = ast_edit_tool(&env);
         let out = call(
             &edit,
             &d,

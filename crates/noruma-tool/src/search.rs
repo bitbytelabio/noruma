@@ -1,25 +1,26 @@
 //! Glob and Grep tools on an in-process ripgrep engine (`ignore` walker, `grep-searcher`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
-use noruma_llm::context::Error;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::edit::EditEnv;
-use super::edit::hashline::format::{compute_file_hash, format_hashline_header};
-use super::edit::normalize::Decoded;
-use super::edit::write::{display_path, snap_key};
-use super::helpers::capture;
-use super::input::decode;
-use super::schema::{Value, any_strings, map, prop, s};
-use super::tool::{
-    Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, errorf, run_fn, text,
+use crate::edit::EditEnv;
+use crate::edit::hashline::format::{compute_file_hash, format_hashline_header};
+use crate::edit::normalize::Decoded;
+use crate::edit::write::{display_path, snap_key};
+use crate::error::Result;
+use crate::helpers::capture;
+use crate::input::decode;
+use crate::schema::{Value, any_strings, map, prop, s};
+use crate::tool::{
+    Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, error_result, run_fn, text,
 };
-use super::walk::{WalkOpts, glob_set, parse_paths, walk_files};
+use crate::walk::{WalkOpts, glob_set, parse_paths, walk_files};
 
 const DEFAULT_GLOB_LIMIT: usize = 1000;
 
@@ -40,7 +41,8 @@ fn walk_props() -> [(&'static str, Value); 2] {
 }
 
 /// Finds files matching glob patterns, sorted newest first.
-pub fn new_glob() -> Tool {
+#[must_use]
+pub fn glob_tool() -> Tool {
     let mut props = map([
         (
             "pattern",
@@ -101,7 +103,7 @@ impl Default for GlobIn {
     }
 }
 
-fn run_glob(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, Error> {
+fn run_glob(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
     let r#in: GlobIn = decode(input)?;
     let mut includes = Vec::new();
     let mut spec = parse_paths(tc, &r#in.path);
@@ -117,12 +119,12 @@ fn run_glob(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, Er
         }
     }
     if includes.is_empty() {
-        return Ok(errorf("Error: pattern needs at least one include glob"));
+        return Ok(error_result("Error: pattern needs at least one include glob"));
     }
     let set = match glob_set(&includes, false) {
         Ok(Some(set)) => set,
-        Ok(None) => return Ok(errorf("Error: pattern needs at least one include glob")),
-        Err(e) => return Ok(errorf(format!("Error: {e}"))),
+        Ok(None) => return Ok(error_result("Error: pattern needs at least one include glob")),
+        Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
     let opts = WalkOpts {
         gitignore: r#in.gitignore,
@@ -131,7 +133,7 @@ fn run_glob(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, Er
     };
     let files = match walk_files(tc, &spec, opts, std::slice::from_ref(&set)) {
         Ok(f) => f,
-        Err(e) => return Ok(errorf(format!("Error: {e}"))),
+        Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
     let mut matches: Vec<(std::path::PathBuf, std::time::SystemTime)> = files
         .into_iter()
@@ -156,7 +158,7 @@ fn run_glob(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, Er
         b.push('\n');
     }
     if matches.len() > limit {
-        b.push_str(&format!("… {} more (raise limit)\n", matches.len() - limit));
+        let _ = writeln!(b, "… {} more (raise limit)", matches.len() - limit);
     }
     if let Some(note) = spec.missing_note() {
         b.push_str(&note);
@@ -168,7 +170,8 @@ fn run_glob(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, Er
 const GREP_DESCRIPTION: &str = "A powerful search tool built on ripgrep's engine (in-process)\n\nUsage:\n- ALWAYS use Grep for search tasks. NEVER invoke `grep` or `rg` as a Bash command. The Grep tool has been optimized for correct permissions and access.\n- Supports full regex syntax (e.g., \"log.*Error\", \"function\\s+\\w+\")\n- Filter files with glob parameter (e.g., \"*.js\", \"**/*.tsx\") or type parameter (e.g., \"js\", \"py\", \"rust\")\n- Output modes: \"content\" shows matching lines, \"files_with_matches\" shows only file paths (default), \"count\" shows match counts\n- Use Agent tool for open-ended searches requiring multiple rounds\n- Pattern syntax: Rust regex (ripgrep syntax), falling back to PCRE2 for lookaround/backreferences - literal braces need escaping (use `interface\\{\\}` to find `interface{}` in Go code)\n- Prefer `head_limit` to avoid large result sets.\n- Multiline matching: By default patterns match within single lines only. For cross-line patterns like `struct \\{[\\s\\S]*?field`, use `multiline: true`\n- Prefer Grep over terminal rg/grep for codebase search unless you specifically need shell features.";
 
 /// Regex content search over the working tree, in-process.
-pub fn new_grep(env: &Arc<EditEnv>) -> Tool {
+#[must_use]
+pub fn grep_tool(env: &Arc<EditEnv>) -> Tool {
     let env = Arc::clone(env);
     let int = |d: &str| prop("integer", d);
     let boolean = |d: &str| prop("boolean", d);
@@ -310,7 +313,11 @@ enum AnyMatcher {
     Pcre(grep_pcre2::RegexMatcher),
 }
 
-fn build_matcher(pattern: &str, ignore_case: bool, multiline: bool) -> Result<AnyMatcher, String> {
+fn build_matcher(
+    pattern: &str,
+    ignore_case: bool,
+    multiline: bool,
+) -> std::result::Result<AnyMatcher, String> {
     let mut b = grep_regex::RegexMatcherBuilder::new();
     b.case_insensitive(ignore_case);
     if multiline {
@@ -351,7 +358,11 @@ fn line_text(b: &[u8]) -> String {
 impl Sink for Collect<'_> {
     type Error = std::io::Error;
 
-    fn matched(&mut self, _: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
+    fn matched(
+        &mut self,
+        _: &Searcher,
+        mat: &SinkMatch<'_>,
+    ) -> std::result::Result<bool, Self::Error> {
         let first = mat.line_number().unwrap_or(0);
         for (i, l) in mat.lines().enumerate() {
             self.hits.count += 1;
@@ -364,7 +375,11 @@ impl Sink for Collect<'_> {
         Ok(true)
     }
 
-    fn context(&mut self, _: &Searcher, ctx: &SinkContext<'_>) -> Result<bool, Self::Error> {
+    fn context(
+        &mut self,
+        _: &Searcher,
+        ctx: &SinkContext<'_>,
+    ) -> std::result::Result<bool, Self::Error> {
         if let Some(n) = ctx.line_number() {
             self.hits
                 .lines
@@ -393,7 +408,7 @@ fn run_grep(
     env: &EditEnv,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: GrepIn = decode(input)?;
     let (mut before, mut after) = (r#in.before, r#in.after);
     if r#in.context > 0 {
@@ -405,7 +420,7 @@ fn run_grep(
     );
     let matcher = match build_matcher(&r#in.pattern, r#in.ignore_case, r#in.multiline) {
         Ok(m) => m,
-        Err(e) => return Ok(errorf(format!("Error: invalid regex: {e}"))),
+        Err(e) => return Ok(error_result(format!("Error: invalid regex: {e}"))),
     };
     let mode = if r#in.output_mode.is_empty() {
         "files_with_matches"
@@ -427,7 +442,7 @@ fn run_grep(
         match glob_set(&globs, false) {
             Ok(Some(set)) => filters.push(set),
             Ok(None) => {}
-            Err(e) => return Ok(errorf(format!("Error: {e}"))),
+            Err(e) => return Ok(error_result(format!("Error: {e}"))),
         }
     }
     let opts = WalkOpts {
@@ -437,7 +452,7 @@ fn run_grep(
     };
     let files = match walk_files(tc, &spec, opts, &filters) {
         Ok(f) => f,
-        Err(e) => return Ok(errorf(format!("Error: {e}"))),
+        Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
     let mut searcher = SearcherBuilder::new()
         .line_number(true)
@@ -540,9 +555,10 @@ pub(crate) fn page(lines: &[String], head_limit: i64, offset: i64) -> String {
     }
     if more > 0 {
         let next = offset.saturating_add(i64::try_from(kept.len()).unwrap_or(i64::MAX));
-        out.push_str(&format!(
-            "... [{more} more result(s) — page with offset={next}, or head_limit=0 for all] ...\n"
-        ));
+        let _ = writeln!(
+            out,
+            "... [{more} more result(s) — page with offset={next}, or head_limit=0 for all] ..."
+        );
     }
     out
 }
@@ -653,7 +669,7 @@ mod tests {
     #[tokio::test]
     async fn glob_excludes_and_gitignore() {
         let d = tree();
-        let g = new_glob();
+        let g = glob_tool();
         let out = call(&g, &d, serde_json::json!({"pattern":"**/*.rs;!**/gen/**"})).await;
         let body = out.flatten();
         assert!(body.contains("src/a.rs"), "{body}");
@@ -679,7 +695,7 @@ mod tests {
     #[tokio::test]
     async fn grep_modes_pcre_and_excludes() {
         let d = tree();
-        let g = new_grep(&replace_env());
+        let g = grep_tool(&replace_env());
         let out = call(
             &g,
             &d,
@@ -719,7 +735,7 @@ mod tests {
     async fn grep_hashline_groups_and_records() {
         let d = tree();
         let env = EditEnv::new(EditSettings::default(), None);
-        let g = new_grep(&env);
+        let g = grep_tool(&env);
         let out = call(
             &g,
             &d,

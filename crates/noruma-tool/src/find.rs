@@ -2,26 +2,28 @@
 //! file names, keyword sketches, and finally full passages (port of omp `tools/jfind/cascade`).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
-use noruma_llm::context::{Ctx, Error};
+use noruma_llm::context::Ctx;
 use noruma_llm::provider::Provider;
-use noruma_llm::types::{CompletionRequest, user_text};
+use noruma_llm::types::{CompletionRequest, Message};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::edit::write::display_path;
-use super::helpers::{capture, resolve_path};
-use super::input::decode;
-use super::schema::{Value, any_strings, map, prop, s};
-use super::tool::{
-    Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, errorf, run_fn, text,
+use crate::edit::write::display_path;
+use crate::error::Result;
+use crate::helpers::{capture, resolve_path};
+use crate::input::decode;
+use crate::schema::{Value, any_strings, map, prop, s};
+use crate::tool::{
+    Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, error_result, run_fn, text,
 };
-use super::walk::{PathSpec, WalkOpts, default_root, walk_files};
+use crate::walk::{PathSpec, WalkOpts, default_root, walk_files};
 
 /// Find configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -122,7 +124,8 @@ const SKIP_DIRS: [&str; 10] = [
 ];
 
 /// Semantic search judged by `judge`.
-pub fn new_find(judge: Arc<dyn Provider>, opts: FindOptions) -> Tool {
+#[must_use]
+pub fn find_tool(judge: Arc<dyn Provider>, opts: FindOptions) -> Tool {
     build(Spec {
         name: "Find".into(),
         description: "Semantic search: describe behavior, get the files and line ranges that implement it, scored 0-1 by a judge model. Use Grep for known literals.".into(),
@@ -273,7 +276,7 @@ impl Passage {
             let line = format!("{n}: {}\n", l.trim());
             if s.len() + line.len() > SKETCH_BYTES {
                 let room = SKETCH_BYTES.saturating_sub(s.len());
-                s.push_str(&line[..super::helpers::char_safe_len(&line, room as i64)]);
+                s.push_str(&line[..super::helpers::char_safe_len(&line, room)]);
                 break;
             }
             s.push_str(&line);
@@ -333,7 +336,7 @@ struct Stats {
     requests: AtomicUsize,
     failed: AtomicUsize,
     unanswered: AtomicUsize,
-    tokens: AtomicI64,
+    tokens: AtomicU64,
 }
 
 struct Judge<'a> {
@@ -376,12 +379,12 @@ impl Judge<'_> {
     async fn score(&self, kind: &str, items: &[String]) -> Option<Vec<Option<f64>>> {
         let mut body = format!("Query: {}\nKind: {kind}\nItems:\n", self.query);
         for (i, it) in items.iter().enumerate() {
-            body.push_str(&format!("[{i}] {it}\n"));
+            let _ = writeln!(body, "[{i}] {it}");
         }
         let req = CompletionRequest {
             system: vec![JUDGE_SYSTEM.to_owned()],
-            messages: vec![user_text(body)],
-            max_tokens: 2048,
+            messages: vec![Message::user_text(body)],
+            max_tokens: Some(2048),
             temperature: Some(0.0),
             ..CompletionRequest::default()
         };
@@ -395,7 +398,7 @@ impl Judge<'_> {
             return None;
         };
         self.stats.tokens.fetch_add(
-            c.usage.input_tokens + c.usage.output_tokens,
+            c.usage.input_tokens.saturating_add(c.usage.output_tokens),
             Ordering::Relaxed,
         );
         let ps = parse_answers(&c.message.text(), items.len());
@@ -461,11 +464,11 @@ async fn run_find(
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: FindIn = decode(input)?;
     let query = r#in.query.trim();
     if query.is_empty() {
-        return Ok(errorf("Error: `query` must be a non-empty description"));
+        return Ok(error_result("Error: `query` must be a non-empty description"));
     }
     let started = Instant::now();
     let kws = keywords(query, &r#in.grep_keywords);
@@ -487,7 +490,7 @@ async fn run_find(
     };
     let files = match walk_files(tc, &spec, opts_walk, &[]) {
         Ok(f) => f,
-        Err(e) => return Ok(errorf(format!("Error: {e}"))),
+        Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
 
     // Lexical pre-rank.
@@ -826,7 +829,7 @@ async fn run_find(
     ));
     let body = capture(tc, &out.join("\n"));
     Ok(if unavailable {
-        errorf(body)
+        error_result(body)
     } else {
         text(body)
     })
@@ -930,7 +933,7 @@ mod tests {
                 t.contains("auth") || t.contains("refresh")
             }))
         }));
-        let tool = new_find(provider, FindOptions::default());
+        let tool = find_tool(provider, FindOptions::default());
         let out = call(
             &tool,
             &d,
@@ -951,8 +954,10 @@ mod tests {
     #[tokio::test]
     async fn failing_judge_reports_unavailable_with_fallback() {
         let d = tree();
-        let provider = Arc::new(FakeProvider::new(|_| Err("boom".into())));
-        let tool = new_find(provider, FindOptions::default());
+        let provider = Arc::new(FakeProvider::new(|_| {
+            Err(noruma_llm::LlmError::message("boom"))
+        }));
+        let tool = find_tool(provider, FindOptions::default());
         let out = call(
             &tool,
             &d,

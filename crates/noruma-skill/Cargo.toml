@@ -9,13 +9,16 @@ description = "Skill discovery, frontmatter parsing, registry, and Skill tool fo
 
 [dependencies]
 dirs.workspace = true
-futures.workspace = true
 noruma-llm.workspace = true
-noruma-permission.workspace = true
 noruma-tool.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+noruma-permission.workspace = true
 
 [lints]
 workspace = true

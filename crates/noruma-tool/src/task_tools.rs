@@ -1,27 +1,30 @@
 //! Background task tools: Monitor, TaskList, TaskOutput, TaskStop, Wait.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
-use noruma_llm::context::{Ctx, Error};
+use noruma_llm::context::Ctx;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::bash::bash_permissions;
-use super::helpers::capture;
-use super::input::{decode, decode_lenient};
-use super::schema::{Value, any_strings, map, prop, s};
-use super::task::{
+use crate::bash::bash_permissions;
+use crate::error::Result;
+use crate::helpers::capture;
+use crate::input::{decode, decode_lenient};
+use crate::schema::{Value, any_strings, map, prop, s};
+use crate::task::{
     KIND_MONITOR, Notification, SpawnSpec, TASK_COMPLETED, TASK_FAILED, TASK_RUNNING, WaitOutcome,
     short, task_status_terminal,
 };
-use super::tool::{
-    Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, errorf, run_fn, text,
+use crate::tool::{
+    Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, error_result, run_fn, text,
 };
 
 const NOT_ENABLED: &str = "Error: background tasks are not enabled";
 
 /// Starts a long-running streaming process in the background.
-pub fn new_monitor() -> Tool {
+#[must_use]
+pub fn monitor_tool() -> Tool {
     build(Spec {
         name: "Monitor".into(),
         description: "Starts a long-running streaming process in the background (e.g. tail -f, watch, a dev server, a polling loop) and returns immediately with a task id and output-file path. Use Read or TaskOutput to inspect it and TaskStop to end it.".into(),
@@ -39,7 +42,7 @@ pub fn new_monitor() -> Tool {
         ])),
         read_only: None,
         concurrent: None,
-        permissions: bash_permissions(),
+        permissions: Some(bash_permissions()),
         run: run_fn(|_, input, tc| Box::pin(async move { run_monitor(input, tc) })),
         raw_input: false,
     })
@@ -52,13 +55,13 @@ struct MonitorIn {
     description: String,
 }
 
-fn run_monitor(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, Error> {
+fn run_monitor(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
     let r#in: MonitorIn = decode(input)?;
     if r#in.command.trim().is_empty() {
-        return Ok(errorf("Error: command is required"));
+        return Ok(error_result("Error: command is required"));
     }
     let Some((tc, tasks)) = tc.and_then(|tc| tc.tasks.as_ref().map(|t| (tc, t))) else {
-        return Ok(errorf(NOT_ENABLED));
+        return Ok(error_result(NOT_ENABLED));
     };
     let t = match tasks.spawn(&SpawnSpec {
         command: r#in.command.clone(),
@@ -68,7 +71,7 @@ fn run_monitor(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult,
         env: Vec::new(),
     }) {
         Ok(t) => t,
-        Err(e) => return Ok(errorf(format!("Error: failed to start monitor: {e}"))),
+        Err(e) => return Ok(error_result(format!("Error: failed to start monitor: {e}"))),
     };
     tasks.background(&t.id);
     let id = format!("{:?}", t.id);
@@ -79,7 +82,8 @@ fn run_monitor(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult,
 }
 
 /// Lists background tasks with status, exit code, and command.
-pub fn new_task_list() -> Tool {
+#[must_use]
+pub fn task_list_tool() -> Tool {
     build(Spec {
         name: "TaskList".into(),
         description: "Lists the background tasks started in this session with their status, exit code, and command."
@@ -99,7 +103,7 @@ pub fn new_task_list() -> Tool {
 
 fn run_task_list(tc: Option<&ToolContext>) -> ToolResult {
     let Some(tasks) = tc.and_then(|tc| tc.tasks.as_ref()) else {
-        return errorf(NOT_ENABLED);
+        return error_result(NOT_ENABLED);
     };
     let list = tasks.list();
     if list.is_empty() {
@@ -107,17 +111,18 @@ fn run_task_list(tc: Option<&ToolContext>) -> ToolResult {
     }
     let mut b = String::new();
     for t in list {
-        b.push_str(&format!("{} [{}] {}", t.id, t.kind, t.status));
+        let _ = write!(b, "{} [{}] {}", t.id, t.kind, t.status);
         if t.status == TASK_COMPLETED || t.status == TASK_FAILED {
-            b.push_str(&format!(" exit={}", t.exit_code));
+            let _ = write!(b, " exit={}", t.exit_code);
         }
-        b.push_str(&format!("  {}\n", short(&t.command)));
+        let _ = writeln!(b, "  {}", short(&t.command));
     }
     text(b)
 }
 
 /// Reads a background task's output, optionally waiting for completion.
-pub fn new_task_output() -> Tool {
+#[must_use]
+pub fn task_output_tool() -> Tool {
     build(Spec {
         name: "TaskOutput".into(),
         description: "Reads the output of a background task started by Bash (run_in_background) or Monitor. You can also Read the task's output-file path directly. Set block=true to wait for the task to finish first.".into(),
@@ -156,16 +161,19 @@ async fn run_task_output(
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: TaskOutputIn = decode(input)?;
     let Some(tasks) = tc.and_then(|tc| tc.tasks.as_ref()) else {
-        return Ok(errorf(NOT_ENABLED));
+        return Ok(error_result(NOT_ENABLED));
     };
     if r#in.task_id.is_empty() {
-        return Ok(errorf("Error: task_id is required"));
+        return Ok(error_result("Error: task_id is required"));
     }
     let Some(mut info) = tasks.get(&r#in.task_id) else {
-        return Ok(errorf(format!("Error: unknown task {:?}", r#in.task_id)));
+        return Ok(error_result(format!(
+            "Error: unknown task {:?}",
+            r#in.task_id
+        )));
     };
     if r#in.block && !task_status_terminal(&info.status) {
         let timeout = if r#in.timeout_ms > 0 {
@@ -179,13 +187,14 @@ async fn run_task_output(
             .0
             .unwrap_or_default();
     }
-    let out = match tasks.output(&r#in.task_id, r#in.max_bytes) {
+    let max_bytes = usize::try_from(r#in.max_bytes).ok().filter(|&n| n > 0);
+    let out = match tasks.output(&r#in.task_id, max_bytes) {
         Ok(o) => o,
-        Err(e) => return Ok(errorf(format!("Error: {e}"))),
+        Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
     let mut header = format!("[task {} | {}", info.id, info.status);
     if info.status == TASK_COMPLETED || info.status == TASK_FAILED {
-        header.push_str(&format!(" | exit {}", info.exit_code));
+        let _ = write!(header, " | exit {}", info.exit_code);
     }
     header.push_str("]\n");
     header.push_str(&out);
@@ -193,7 +202,8 @@ async fn run_task_output(
 }
 
 /// Blocks until a backgrounded task finishes and returns the queued completion notifications.
-pub fn new_wait() -> Tool {
+#[must_use]
+pub fn wait_tool() -> Tool {
     build(Spec {
         name: "Wait".into(),
         description: "Blocks until a background task or agent finishes, then returns its completion notifications.".into(),
@@ -226,10 +236,10 @@ async fn run_wait(
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: WaitIn = decode_lenient(input);
     let Some(tasks) = tc.and_then(|tc| tc.tasks.as_ref()) else {
-        return Ok(errorf(NOT_ENABLED));
+        return Ok(error_result(NOT_ENABLED));
     };
     let secs = if r#in.timeout_seconds == 0 {
         120
@@ -260,13 +270,14 @@ async fn run_wait(
                     ids.join(", ")
                 ))
             }
-            WaitOutcome::Cancelled => errorf("Error: wait cancelled"),
+            WaitOutcome::Cancelled => error_result("Error: wait cancelled"),
         },
     )
 }
 
 /// Kills a running background task, or all of them.
-pub fn new_task_stop() -> Tool {
+#[must_use]
+pub fn task_stop_tool() -> Tool {
     build(Spec {
         name: "TaskStop".into(),
         description: "Stops a running background task, killing its process tree. Pass a task_id, or omit it to stop all running tasks.".into(),
@@ -298,7 +309,7 @@ struct TaskStopIn {
 fn run_task_stop(input: &RawValue, tc: Option<&ToolContext>) -> ToolResult {
     let r#in: TaskStopIn = decode_lenient(input);
     let Some(tasks) = tc.and_then(|tc| tc.tasks.as_ref()) else {
-        return errorf(NOT_ENABLED);
+        return error_result(NOT_ENABLED);
     };
     if r#in.task_id.is_empty() {
         let n = tasks.kill_all();
@@ -307,7 +318,7 @@ fn run_task_stop(input: &RawValue, tc: Option<&ToolContext>) -> ToolResult {
     if tasks.kill(&r#in.task_id) {
         return text(format!("Stopped task {}.", r#in.task_id));
     }
-    errorf(format!("Error: unknown task {:?}", r#in.task_id))
+    error_result(format!("Error: unknown task {:?}", r#in.task_id))
 }
 
 #[cfg(test)]

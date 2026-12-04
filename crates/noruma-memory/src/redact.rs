@@ -5,6 +5,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 const REDACTED: &str = "[REDACTED]";
+const URL_CRED_REDACTED: &str = "${1}[REDACTED]${3}";
+const PREFIX_REDACTED: &str = "${1}[REDACTED]";
 
 static PEM_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
@@ -41,10 +43,10 @@ pub fn redact_memory_secrets(text: &str) -> String {
         return String::new();
     }
     let s = PEM_BLOCK_RE.replace_all(text, REDACTED);
-    let s = URL_CRED_RE.replace_all(&s, format!("${{1}}{REDACTED}${{3}}"));
-    let s = BEARER_RE.replace_all(&s, format!("${{1}}{REDACTED}"));
+    let s = URL_CRED_RE.replace_all(&s, URL_CRED_REDACTED);
+    let s = BEARER_RE.replace_all(&s, PREFIX_REDACTED);
     let s = PROVIDER_KEY_RE.replace_all(&s, REDACTED);
-    let s = ENV_SECRET_RE.replace_all(&s, format!("${{1}}{REDACTED}"));
+    let s = ENV_SECRET_RE.replace_all(&s, PREFIX_REDACTED);
     s.into_owned()
 }
 

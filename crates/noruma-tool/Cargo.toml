@@ -41,6 +41,7 @@ reqwest.workspace = true
 rustix = { workspace = true, features = ["fs", "process", "pty", "termios", "stdio", "event"] }
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
 

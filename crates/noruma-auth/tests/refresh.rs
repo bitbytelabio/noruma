@@ -12,7 +12,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::future::join_all;
 use noruma_auth::blocks::{SCOPE_AUTH, provider_key};
-use noruma_auth::{OAuthCredential, Pool, PoolOptions};
+use noruma_auth::{AuthProvider, OAuthCredential, Pool, PoolOptions};
 use serde_json::{Value, json};
 
 enum TokenMode {
@@ -103,7 +103,7 @@ async fn eight_concurrent_resolves_refresh_expired_credential_once() {
     let pool = pool_at(&base, "single-flight-8").await;
     pool.store()
         .upsert(
-            "openai-codex",
+            AuthProvider::OpenAiCodex,
             &OAuthCredential {
                 access: "tok-expired".into(),
                 refresh: "ref-1".into(),
@@ -119,8 +119,13 @@ async fn eight_concurrent_resolves_refresh_expired_credential_once() {
     let futs = (0..8).map(|i| {
         let pool = pool.clone();
         async move {
-            pool.resolve("openai-codex", "gpt-5.3-codex", &format!("sess-{i}"), false)
-                .await
+            pool.resolve(
+                AuthProvider::OpenAiCodex,
+                "gpt-5.3-codex",
+                &format!("sess-{i}"),
+                false,
+            )
+            .await
         }
     });
     let results = join_all(futs).await;
@@ -141,7 +146,7 @@ async fn invalid_grant_disables_credential_row() {
     let id = pool
         .store()
         .upsert(
-            "openai-codex",
+            AuthProvider::OpenAiCodex,
             &OAuthCredential {
                 access: "tok-old".into(),
                 refresh: "ref-dead".into(),
@@ -155,7 +160,7 @@ async fn invalid_grant_disables_credential_row() {
         .expect("upsert");
 
     let resolved = pool
-        .resolve("openai-codex", "gpt-5.3-codex", "s1", false)
+        .resolve(AuthProvider::OpenAiCodex, "gpt-5.3-codex", "s1", false)
         .await;
     assert!(resolved.is_none());
 
@@ -176,7 +181,7 @@ async fn transient_refresh_error_blocks_auth_five_minutes_without_disabling() {
     let id = pool
         .store()
         .upsert(
-            "openai-codex",
+            AuthProvider::OpenAiCodex,
             &OAuthCredential {
                 access: "tok-old".into(),
                 refresh: "ref-1".into(),
@@ -191,7 +196,7 @@ async fn transient_refresh_error_blocks_auth_five_minutes_without_disabling() {
 
     let before = noruma_auth::store::now_ms();
     assert!(
-        pool.resolve("openai-codex", "gpt-5.3-codex", "s1", false)
+        pool.resolve(AuthProvider::OpenAiCodex, "gpt-5.3-codex", "s1", false)
             .await
             .is_none()
     );
@@ -200,7 +205,7 @@ async fn transient_refresh_error_blocks_auth_five_minutes_without_disabling() {
     assert!(row.disabled_cause.is_none(), "transient must not disable");
     let blocks = pool
         .store()
-        .blocks_load(&provider_key("openai-codex"))
+        .blocks_load(provider_key(AuthProvider::OpenAiCodex))
         .await
         .unwrap();
     let auth_block = blocks

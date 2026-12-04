@@ -2,7 +2,8 @@
 
 use std::cmp::Ordering;
 
-use crate::store::{Account, PROVIDER_ANTHROPIC, PROVIDER_OPENAI_CODEX};
+use crate::contains_ascii_ignore_case;
+use crate::store::{Account, AuthProvider};
 use crate::usage::{LimitStatus, UsageLimit, UsageReport, claude, codex};
 
 /// Plan gating is inactive because the gateway has no model plan catalog.
@@ -32,7 +33,7 @@ pub fn normalize_codex_plan_type(plan_type: &str) -> CodexPlanClass {
         .trim()
         .to_ascii_lowercase()
         .replace([' ', '-'], "_");
-    let stripped = normalized.strip_prefix("chatgpt_").unwrap_or(&normalized);
+    let stripped = normalized.trim_prefix("chatgpt_");
     if stripped.is_empty() {
         return CodexPlanClass::Unknown;
     }
@@ -106,14 +107,13 @@ pub struct Metrics {
 }
 
 fn claude_model_family(model: &str) -> Option<&'static str> {
-    let lower = model.to_ascii_lowercase();
-    if lower.contains("fable") {
+    if contains_ascii_ignore_case(model, "fable") {
         Some("fable")
-    } else if lower.contains("mythos") {
+    } else if contains_ascii_ignore_case(model, "mythos") {
         Some("mythos")
-    } else if lower.contains("opus") {
+    } else if contains_ascii_ignore_case(model, "opus") {
         Some("opus")
-    } else if lower.contains("sonnet") {
+    } else if contains_ascii_ignore_case(model, "sonnet") {
         Some("sonnet")
     } else {
         None
@@ -121,70 +121,80 @@ fn claude_model_family(model: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn is_codex_spark(model: &str) -> bool {
-    model.to_ascii_lowercase().contains("spark")
+    contains_ascii_ignore_case(model, "spark")
 }
 
 /// Returns the quota limits in `report` that apply to `(provider, model)`.
+#[must_use]
 pub fn scoped_limits<'a>(
-    provider: &str,
+    provider: AuthProvider,
     model: &str,
     report: &'a UsageReport,
 ) -> Vec<&'a UsageLimit> {
-    if provider == PROVIDER_ANTHROPIC {
-        let family = claude_model_family(model);
-        if matches!(family, Some("fable" | "mythos")) {
-            let scoped_weekly: Vec<&UsageLimit> = report
+    match provider {
+        AuthProvider::Anthropic => {
+            let family = claude_model_family(model);
+            if matches!(family, Some("fable" | "mythos")) {
+                let scoped_weekly: Vec<&UsageLimit> = report
+                    .limits
+                    .iter()
+                    .filter(|l| {
+                        !l.scope.shared
+                            && matches!(l.scope.tier.as_deref(), Some("fable" | "mythos"))
+                            && (l.scope.window_id.is_empty() || l.scope.window_id == "7d")
+                    })
+                    .collect();
+                let labelled: Vec<&UsageLimit> = scoped_weekly
+                    .iter()
+                    .copied()
+                    .filter(|l| l.scope.tier.as_deref() == family)
+                    .collect();
+                let active_tiers = if labelled.is_empty() {
+                    scoped_weekly
+                } else {
+                    labelled
+                };
+                return report
+                    .limits
+                    .iter()
+                    .filter(|l| {
+                        l.scope.shared || active_tiers.iter().any(|t| std::ptr::eq(*t, *l))
+                    })
+                    .collect();
+            }
+            report
                 .limits
                 .iter()
                 .filter(|l| {
-                    !l.scope.shared
-                        && matches!(l.scope.tier.as_deref(), Some("fable" | "mythos"))
-                        && (l.scope.window_id.is_empty() || l.scope.window_id == "7d")
+                    l.scope.shared || (family.is_some() && l.scope.tier.as_deref() == family)
                 })
-                .collect();
-            let labelled: Vec<&UsageLimit> = scoped_weekly
-                .iter()
-                .copied()
-                .filter(|l| l.scope.tier.as_deref() == family)
-                .collect();
-            let active_tiers = if labelled.is_empty() {
-                scoped_weekly
-            } else {
-                labelled
-            };
-            return report
+                .collect()
+        }
+        AuthProvider::OpenAiCodex => {
+            let spark = is_codex_spark(model);
+            let has_plan = codex::has_plan_windows(report);
+            report
                 .limits
                 .iter()
-                .filter(|l| l.scope.shared || active_tiers.iter().any(|t| std::ptr::eq(*t, *l)))
-                .collect();
+                .filter(|l| {
+                    if spark {
+                        l.id.starts_with("openai-codex:spark:")
+                    } else if has_plan {
+                        l.id == codex::ID_PRIMARY || l.id == codex::ID_SECONDARY
+                    } else {
+                        l.id == codex::ID_SPEND_CAP
+                    }
+                })
+                .collect()
         }
-        report
-            .limits
-            .iter()
-            .filter(|l| l.scope.shared || (family.is_some() && l.scope.tier.as_deref() == family))
-            .collect()
-    } else {
-        let spark = is_codex_spark(model);
-        let has_plan = codex::has_plan_windows(report);
-        report
-            .limits
-            .iter()
-            .filter(|l| {
-                if spark {
-                    l.id.starts_with("openai-codex:spark:")
-                } else if has_plan {
-                    l.id == codex::ID_PRIMARY || l.id == codex::ID_SECONDARY
-                } else {
-                    l.id == codex::ID_SPEND_CAP
-                }
-            })
-            .collect()
     }
 }
 
-/// Returns true if any scoped limit in `report` is currently `Exhausted` (and not already reset).
+/// Returns `Some(latest_reset)` if any scoped limit in `report` is currently `Exhausted`
+/// (and not already reset).
+#[must_use]
 pub fn scoped_exhausted_reset_ms(
-    provider: &str,
+    provider: AuthProvider,
     model: &str,
     report: &UsageReport,
     now: i64,
@@ -207,9 +217,8 @@ pub fn scoped_exhausted_reset_ms(
     any_exhausted.then_some(latest_reset)
 }
 
-/// True when any scoped non-expired limit in `report` has spent its renewable allowance (`used >= 1.0`).
-pub fn is_allowance_spent(provider: &str, model: &str, report: &UsageReport, now: i64) -> bool {
-    scoped_limits(provider, model, report).iter().any(|l| {
+fn allowance_spent_in(scoped: &[&UsageLimit], now: i64) -> bool {
+    scoped.iter().any(|l| {
         if let Some(reset) = l.resets_at_ms
             && reset <= now
         {
@@ -219,50 +228,58 @@ pub fn is_allowance_spent(provider: &str, model: &str, report: &UsageReport, now
     })
 }
 
-fn find_windows<'a>(
-    provider: &str,
+/// True when any scoped non-expired limit in `report` has spent its renewable allowance (`used >= 1.0`).
+#[must_use]
+pub fn is_allowance_spent(
+    provider: AuthProvider,
     model: &str,
-    report: &'a UsageReport,
+    report: &UsageReport,
+    now: i64,
+) -> bool {
+    allowance_spent_in(&scoped_limits(provider, model, report), now)
+}
+
+fn find_windows_in<'a>(
+    provider: AuthProvider,
+    scoped: &[&'a UsageLimit],
     now: i64,
 ) -> (Option<&'a UsageLimit>, Option<&'a UsageLimit>) {
-    let scoped = scoped_limits(provider, model, report);
-    if provider == PROVIDER_ANTHROPIC {
-        let primary = scoped
-            .iter()
-            .copied()
-            .find(|l| l.id == claude::ID_FIVE_HOUR);
-        let secondary = scoped
-            .iter()
-            .copied()
-            .filter(|l| l.scope.window_id == "7d" || l.id.starts_with(claude::ID_SEVEN_DAY))
-            .max_by(|a, b| compare_claude_pressure(a, b, now));
-        (primary, secondary)
-    } else {
-        let find_slot = |slot: &str, fallback_wid: &str| -> Option<&'a UsageLimit> {
-            scoped
+    match provider {
+        AuthProvider::Anthropic => {
+            let primary = scoped
                 .iter()
                 .copied()
-                .find(|l| l.id == format!("openai-codex:{slot}"))
-                .or_else(|| {
+                .find(|l| l.id == claude::ID_FIVE_HOUR);
+            let secondary = scoped
+                .iter()
+                .copied()
+                .filter(|l| l.scope.window_id == "7d" || l.id.starts_with(claude::ID_SEVEN_DAY))
+                .max_by(|a, b| compare_claude_pressure(a, b, now));
+            (primary, secondary)
+        }
+        AuthProvider::OpenAiCodex => {
+            let find_slot =
+                |exact_id: &str, suffix: &str, fallback_wid: &str| -> Option<&'a UsageLimit> {
                     scoped
                         .iter()
                         .copied()
-                        .find(|l| l.id.ends_with(&format!(":{slot}")))
-                })
-                .or_else(|| {
-                    scoped
-                        .iter()
-                        .copied()
-                        .find(|l| l.scope.window_id.eq_ignore_ascii_case(fallback_wid))
-                })
-        };
-        let raw_primary = find_slot("primary", "1h");
-        let raw_secondary = find_slot("secondary", "7d");
-        // Codex can report a single weekly meter in its primary slot; treat it as secondary.
-        if raw_primary.is_some_and(|l| l.scope.window_id.eq_ignore_ascii_case("7d")) {
-            (None, raw_secondary.or(raw_primary))
-        } else {
-            (raw_primary, raw_secondary)
+                        .find(|l| l.id == exact_id)
+                        .or_else(|| scoped.iter().copied().find(|l| l.id.ends_with(suffix)))
+                        .or_else(|| {
+                            scoped
+                                .iter()
+                                .copied()
+                                .find(|l| l.scope.window_id.eq_ignore_ascii_case(fallback_wid))
+                        })
+                };
+            let raw_primary = find_slot(codex::ID_PRIMARY, ":primary", "1h");
+            let raw_secondary = find_slot(codex::ID_SECONDARY, ":secondary", "7d");
+            // Codex can report a single weekly meter in its primary slot; treat it as secondary.
+            if raw_primary.is_some_and(|l| l.scope.window_id.eq_ignore_ascii_case("7d")) {
+                (None, raw_secondary.or(raw_primary))
+            } else {
+                (raw_primary, raw_secondary)
+            }
         }
     }
 }
@@ -312,44 +329,41 @@ fn has_codex_priority_boost(
 }
 
 /// Computes the ranking metrics for `candidate` under `(provider, model)`.
-pub fn metrics(provider: &str, model: &str, candidate: &Candidate, now: i64) -> Metrics {
-    let (primary_default, secondary_default) = if provider == PROVIDER_ANTHROPIC {
-        (CLAUDE_PRIMARY_DEFAULT_MS, CLAUDE_SECONDARY_DEFAULT_MS)
-    } else {
-        (CODEX_PRIMARY_DEFAULT_MS, CODEX_SECONDARY_DEFAULT_MS)
+#[must_use]
+pub fn metrics(provider: AuthProvider, model: &str, candidate: &Candidate, now: i64) -> Metrics {
+    let (primary_default, secondary_default) = match provider {
+        AuthProvider::Anthropic => (CLAUDE_PRIMARY_DEFAULT_MS, CLAUDE_SECONDARY_DEFAULT_MS),
+        AuthProvider::OpenAiCodex => (CODEX_PRIMARY_DEFAULT_MS, CODEX_SECONDARY_DEFAULT_MS),
     };
 
-    let (primary, secondary) = candidate
+    let scoped = candidate
         .usage
         .as_ref()
-        .map_or((None, None), |u| find_windows(provider, model, u, now));
+        .map(|u| scoped_limits(provider, model, u));
+    let scoped_slice = scoped.as_deref().unwrap_or(&[]);
 
-    let allowance_spent = candidate
-        .usage
-        .as_ref()
-        .is_some_and(|u| is_allowance_spent(provider, model, u, now));
+    let (primary, secondary) = if scoped.is_some() {
+        find_windows_in(provider, scoped_slice, now)
+    } else {
+        (None, None)
+    };
 
-    let in_reserve = candidate.usage.as_ref().is_some_and(|u| {
-        scoped_limits(provider, model, u).iter().any(|l| {
-            if let Some(reset) = l.resets_at_ms
-                && reset <= now
-            {
-                return false;
-            }
-            l.used_fraction
-                .is_some_and(|used| used >= RESERVE_USED_THRESHOLD)
-        })
+    let allowance_spent = allowance_spent_in(scoped_slice, now);
+
+    let in_reserve = scoped_slice.iter().any(|l| {
+        if let Some(reset) = l.resets_at_ms
+            && reset <= now
+        {
+            return false;
+        }
+        l.used_fraction
+            .is_some_and(|used| used >= RESERVE_USED_THRESHOLD)
     });
 
     let priority_boost =
-        provider == PROVIDER_OPENAI_CODEX && has_codex_priority_boost(model, primary, secondary);
+        provider == AuthProvider::OpenAiCodex && has_codex_priority_boost(model, primary, secondary);
 
-    let measured = primary.is_some()
-        || secondary.is_some()
-        || candidate
-            .usage
-            .as_ref()
-            .is_some_and(|u| !scoped_limits(provider, model, u).is_empty());
+    let measured = primary.is_some() || secondary.is_some() || !scoped_slice.is_empty();
 
     Metrics {
         blocked: candidate.blocked_until.is_some_and(|until| until > now),
@@ -402,7 +416,13 @@ fn compare_metric(left: f64, right: f64) -> Ordering {
 }
 
 /// Sorts `candidates` best-first for `(provider, model)` and returns them.
-pub fn rank(provider: &str, model: &str, candidates: Vec<Candidate>, now: i64) -> Vec<Candidate> {
+#[must_use]
+pub fn rank(
+    provider: AuthProvider,
+    model: &str,
+    candidates: Vec<Candidate>,
+    now: i64,
+) -> Vec<Candidate> {
     let mut decorated: Vec<(Metrics, Candidate)> = candidates
         .into_iter()
         .map(|c| (metrics(provider, model, &c, now), c))
@@ -466,10 +486,10 @@ mod tests {
 
     const NOW: i64 = 1_000_000;
 
-    fn account(id: i64, provider: &str) -> Account {
+    fn account(id: i64, provider: AuthProvider) -> Account {
         Account {
             id,
-            provider: provider.to_owned(),
+            provider,
             identity_key: format!("account:{id}"),
             email: None,
             account_id: None,
@@ -515,9 +535,9 @@ mod tests {
         limit(id, true, window_id, None, used, Some(window_ms), reset_ms)
     }
 
-    fn report(provider: &str, limits: Vec<UsageLimit>) -> UsageReport {
+    fn report(provider: AuthProvider, limits: Vec<UsageLimit>) -> UsageReport {
         UsageReport {
-            provider: provider.to_owned(),
+            provider: provider.as_str().to_owned(),
             fetched_at_ms: 1_000,
             limits,
             metadata: Default::default(),
@@ -526,7 +546,7 @@ mod tests {
 
     fn candidate(
         id: i64,
-        provider: &str,
+        provider: AuthProvider,
         order_pos: i64,
         limits: Vec<UsageLimit>,
         blocked_until: Option<i64>,
@@ -566,7 +586,7 @@ mod tests {
                 Some(9_000_000),
             ));
         }
-        candidate(id, PROVIDER_OPENAI_CODEX, order_pos, limits, blocked_until)
+        candidate(id, AuthProvider::OpenAiCodex, order_pos, limits, blocked_until)
     }
 
     fn ids(candidates: Vec<Candidate>) -> Vec<i64> {
@@ -633,7 +653,7 @@ mod tests {
     fn scoped_exhausted_reset_ms_variants() {
         let model = "claude-sonnet-4";
         let ok = report(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             vec![limit(
                 "anthropic:5h",
                 true,
@@ -645,40 +665,40 @@ mod tests {
             )],
         );
         assert_eq!(
-            scoped_exhausted_reset_ms(PROVIDER_ANTHROPIC, model, &ok, NOW),
+            scoped_exhausted_reset_ms(AuthProvider::Anthropic, model, &ok, NOW),
             None
         );
 
         let no_reset = report(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             vec![limit("anthropic:5h", true, "5h", None, 1.0, None, None)],
         );
         assert_eq!(
-            scoped_exhausted_reset_ms(PROVIDER_ANTHROPIC, model, &no_reset, NOW),
+            scoped_exhausted_reset_ms(AuthProvider::Anthropic, model, &no_reset, NOW),
             Some(None)
         );
 
         let two = report(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             vec![
                 limit("anthropic:5h", true, "5h", None, 1.0, None, Some(NOW + 10)),
                 limit("anthropic:7d", true, "7d", None, 1.0, None, Some(NOW + 20)),
             ],
         );
         assert_eq!(
-            scoped_exhausted_reset_ms(PROVIDER_ANTHROPIC, model, &two, NOW),
+            scoped_exhausted_reset_ms(AuthProvider::Anthropic, model, &two, NOW),
             Some(Some(NOW + 20))
         );
 
         let expired = report(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             vec![
                 limit("anthropic:5h", true, "5h", None, 1.0, None, Some(NOW)),
                 limit("anthropic:7d", true, "7d", None, 1.0, None, Some(NOW - 5)),
             ],
         );
         assert_eq!(
-            scoped_exhausted_reset_ms(PROVIDER_ANTHROPIC, model, &expired, NOW),
+            scoped_exhausted_reset_ms(AuthProvider::Anthropic, model, &expired, NOW),
             None
         );
     }
@@ -687,18 +707,18 @@ mod tests {
     fn allowance_spent_via_fraction_ignores_expired() {
         let mut l = limit("anthropic:5h", true, "5h", None, 1.0, None, Some(NOW + 1));
         l.status = LimitStatus::Warning;
-        let r = report(PROVIDER_ANTHROPIC, vec![l.clone()]);
+        let r = report(AuthProvider::Anthropic, vec![l.clone()]);
         assert!(is_allowance_spent(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             "claude-opus",
             &r,
             NOW
         ));
 
         l.resets_at_ms = Some(NOW);
-        let r = report(PROVIDER_ANTHROPIC, vec![l]);
+        let r = report(AuthProvider::Anthropic, vec![l]);
         assert!(!is_allowance_spent(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             "claude-opus",
             &r,
             NOW
@@ -708,7 +728,7 @@ mod tests {
     #[test]
     fn scoped_limits_claude_families() {
         let r = report(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             vec![
                 limit("anthropic:5h", true, "5h", None, 0.1, None, None),
                 limit("anthropic:7d", true, "7d", None, 0.1, None, None),
@@ -733,17 +753,25 @@ mod tests {
             ],
         );
         assert_eq!(
-            limit_ids(scoped_limits(PROVIDER_ANTHROPIC, "claude-sonnet-4-5", &r)),
+            limit_ids(scoped_limits(
+                AuthProvider::Anthropic,
+                "claude-sonnet-4-5",
+                &r
+            )),
             ["anthropic:5h", "anthropic:7d", "anthropic:7d:sonnet"]
         );
         assert_eq!(
-            limit_ids(scoped_limits(PROVIDER_ANTHROPIC, "claude-haiku-4-5", &r)),
+            limit_ids(scoped_limits(
+                AuthProvider::Anthropic,
+                "claude-haiku-4-5",
+                &r
+            )),
             ["anthropic:5h", "anthropic:7d"]
         );
 
         // Fable with only a mythos weekly row falls back to that row.
         let r = report(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             vec![
                 limit("anthropic:5h", true, "5h", None, 0.1, None, None),
                 limit(
@@ -758,13 +786,13 @@ mod tests {
             ],
         );
         assert_eq!(
-            limit_ids(scoped_limits(PROVIDER_ANTHROPIC, "claude-fable-1", &r)),
+            limit_ids(scoped_limits(AuthProvider::Anthropic, "claude-fable-1", &r)),
             ["anthropic:5h", "anthropic:7d:mythos"]
         );
 
         // A tier row with a 5h window is not a weekly tier gate.
         let r = report(
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             vec![
                 limit("anthropic:5h", true, "5h", None, 0.1, None, None),
                 limit(
@@ -788,7 +816,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            limit_ids(scoped_limits(PROVIDER_ANTHROPIC, "claude-fable-1", &r)),
+            limit_ids(scoped_limits(AuthProvider::Anthropic, "claude-fable-1", &r)),
             ["anthropic:5h", "anthropic:7d:fable"]
         );
     }
@@ -797,7 +825,7 @@ mod tests {
     fn scoped_limits_codex_selection() {
         let spend = codex_limit(codex::ID_SPEND_CAP, "spend-cap", 0, 0.1, None);
         let r = report(
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             vec![
                 codex_limit(codex::ID_PRIMARY, "5h", 1, 0.1, None),
                 codex_limit(codex::ID_SECONDARY, "7d", 1, 0.1, None),
@@ -807,20 +835,20 @@ mod tests {
         );
         assert_eq!(
             limit_ids(scoped_limits(
-                PROVIDER_OPENAI_CODEX,
+                AuthProvider::OpenAiCodex,
                 "gpt-5.3-codex-spark",
                 &r
             )),
             ["openai-codex:spark:primary"]
         );
         assert_eq!(
-            limit_ids(scoped_limits(PROVIDER_OPENAI_CODEX, "gpt-5.3-codex", &r)),
+            limit_ids(scoped_limits(AuthProvider::OpenAiCodex, "gpt-5.3-codex", &r)),
             [codex::ID_PRIMARY, codex::ID_SECONDARY]
         );
 
-        let r = report(PROVIDER_OPENAI_CODEX, vec![spend]);
+        let r = report(AuthProvider::OpenAiCodex, vec![spend]);
         assert_eq!(
-            limit_ids(scoped_limits(PROVIDER_OPENAI_CODEX, "gpt-5.3-codex", &r)),
+            limit_ids(scoped_limits(AuthProvider::OpenAiCodex, "gpt-5.3-codex", &r)),
             [codex::ID_SPEND_CAP]
         );
     }
@@ -829,7 +857,7 @@ mod tests {
     fn codex_weekly_only_primary_is_secondary_and_boosted() {
         let c = candidate(
             1,
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             0,
             vec![codex_limit(
                 codex::ID_PRIMARY,
@@ -840,14 +868,14 @@ mod tests {
             )],
             None,
         );
-        let m = metrics(PROVIDER_OPENAI_CODEX, "gpt-5.3-codex", &c, NOW);
+        let m = metrics(AuthProvider::OpenAiCodex, "gpt-5.3-codex", &c, NOW);
         assert_eq!(m.primary_used, None);
         assert_eq!(m.secondary_used, Some(0.4));
         assert!(m.priority_boost);
 
         let c = candidate(
             1,
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             0,
             vec![codex_limit(
                 "openai-codex:spark:primary",
@@ -858,7 +886,7 @@ mod tests {
             )],
             None,
         );
-        let m = metrics(PROVIDER_OPENAI_CODEX, "gpt-5.3-codex-spark", &c, NOW);
+        let m = metrics(AuthProvider::OpenAiCodex, "gpt-5.3-codex-spark", &c, NOW);
         assert_eq!(m.primary_used, None);
         assert_eq!(m.secondary_used, Some(0.4));
         assert!(!m.priority_boost);
@@ -868,14 +896,14 @@ mod tests {
     fn reserve_and_blocked_boundaries() {
         let model = "gpt-5.3-codex";
         let m = metrics(
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             model,
             &codex_candidate(1, 0, Some(0.1), Some(0.90), None),
             NOW,
         );
         assert!(m.in_reserve);
         let m = metrics(
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             model,
             &codex_candidate(1, 0, Some(0.1), Some(0.89), None),
             NOW,
@@ -883,14 +911,14 @@ mod tests {
         assert!(!m.in_reserve);
 
         let m = metrics(
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             model,
             &codex_candidate(1, 0, Some(0.1), Some(0.1), Some(NOW)),
             NOW,
         );
         assert!(!m.blocked);
         let m = metrics(
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             model,
             &codex_candidate(1, 0, Some(0.1), Some(0.1), Some(NOW + 1)),
             NOW,
@@ -901,7 +929,7 @@ mod tests {
     #[test]
     fn rank_ties_within_epsilon_fall_to_order_pos() {
         let ranked = rank(
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             "gpt-5.3-codex",
             vec![
                 codex_candidate(10, 1, Some(0.3), Some(0.5), None),
@@ -915,7 +943,7 @@ mod tests {
     #[test]
     fn blocked_equal_deadline_uses_order_pos() {
         let ranked = rank(
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             "gpt-5.3-codex",
             vec![
                 codex_candidate(10, 1, Some(0.3), Some(0.1), Some(NOW + 100)),
@@ -931,7 +959,7 @@ mod tests {
         let model = "gpt-5.3-codex";
         // A has the better secondary but a hot (0.85) primary, so it ranks last.
         let ranked = rank(
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             model,
             vec![
                 codex_candidate(1, 0, Some(0.85), Some(0.1), None),
@@ -943,7 +971,7 @@ mod tests {
 
         // 0.8499 is not hot: the better secondary wins.
         let ranked = rank(
-            PROVIDER_OPENAI_CODEX,
+            AuthProvider::OpenAiCodex,
             model,
             vec![
                 codex_candidate(1, 1, Some(0.8499), Some(0.1), None),
@@ -959,7 +987,7 @@ mod tests {
         let now = 100 * 86_400_000;
         let c = candidate(
             1,
-            PROVIDER_ANTHROPIC,
+            AuthProvider::Anthropic,
             0,
             vec![
                 limit(
@@ -983,7 +1011,7 @@ mod tests {
             ],
             None,
         );
-        let m = metrics(PROVIDER_ANTHROPIC, "claude-fable-1", &c, now);
+        let m = metrics(AuthProvider::Anthropic, "claude-fable-1", &c, now);
         assert_eq!(m.secondary_used, Some(0.3));
     }
 

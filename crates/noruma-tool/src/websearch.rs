@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use noruma_llm::context::{Ctx, Error};
-use noruma_permission::pipeline as permission;
+use noruma_llm::context::Ctx;
+use noruma_permission::Decision;
 use reqwest::Method;
 use reqwest::header::{
     ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue, REFERER, USER_AGENT,
@@ -14,13 +14,14 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use url::Url;
 
-use super::helpers::truncate;
-use super::html::{self, Document, NodeId, NodeType};
-use super::http::{FetchClient, FetchResponse, Transport};
-use super::input::{decode, decode_lenient};
-use super::schema::{any_strings, map, prop, s};
-use super::tool::{Spec, Tool, ToolResult, build, constant, errorf, run_fn, text};
-use super::webfetch::{MAX_FETCH_BYTES, WebFetchConfig, attr, new_fetch_client, text_only};
+use crate::error::{Result, ToolError};
+use crate::helpers::truncate;
+use crate::html::{self, Document, NodeId, NodeType};
+use crate::http::{FetchClient, FetchResponse, Transport};
+use crate::input::{decode, decode_lenient};
+use crate::schema::{any_strings, map, prop, s};
+use crate::tool::{Spec, Tool, ToolResult, build, constant, error_result, run_fn, text};
+use crate::webfetch::{MAX_FETCH_BYTES, WebFetchConfig, attr, new_fetch_client, text_only};
 
 /// One normalized search hit across backends.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -56,20 +57,19 @@ const DEEPSEEK_ENDPOINT: &str = "https://api.deepseek.com/v1/tools/search";
 const EXA_ENDPOINT: &str = "https://api.exa.ai/search";
 
 /// Search failure error text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
 pub struct SearchError(pub String);
-
-impl std::fmt::Display for SearchError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for SearchError {}
 
 impl From<String> for SearchError {
     fn from(s: String) -> SearchError {
         SearchError(s)
+    }
+}
+
+impl From<ToolError> for SearchError {
+    fn from(e: ToolError) -> SearchError {
+        SearchError(e.to_string())
     }
 }
 
@@ -167,6 +167,7 @@ impl Provider {
         let (body, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
         if ctx.err().is_some() {
             return Err(read_err
+                .map(|e| e.to_string())
                 .unwrap_or_else(|| "context canceled".to_owned())
                 .into());
         }
@@ -201,6 +202,7 @@ impl Provider {
         let (body, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
         if ctx.err().is_some() {
             return Err(read_err
+                .map(|e| e.to_string())
                 .unwrap_or_else(|| "context canceled".to_owned())
                 .into());
         }
@@ -243,6 +245,7 @@ impl Provider {
         let (raw, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
         if ctx.err().is_some() {
             return Err(read_err
+                .map(|e| e.to_string())
                 .unwrap_or_else(|| "context canceled".to_owned())
                 .into());
         }
@@ -306,6 +309,7 @@ impl Provider {
         let (raw, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
         if ctx.err().is_some() {
             return Err(read_err
+                .map(|e| e.to_string())
                 .unwrap_or_else(|| "context canceled".to_owned())
                 .into());
         }
@@ -350,6 +354,7 @@ impl Provider {
         let (raw, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
         if ctx.err().is_some() {
             return Err(read_err
+                .map(|e| e.to_string())
                 .unwrap_or_else(|| "context canceled".to_owned())
                 .into());
         }
@@ -403,6 +408,7 @@ impl Provider {
         let (raw, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
         if ctx.err().is_some() {
             return Err(read_err
+                .map(|e| e.to_string())
                 .unwrap_or_else(|| "context canceled".to_owned())
                 .into());
         }
@@ -555,16 +561,16 @@ struct ExaErrorBody {
 }
 
 /// Builds the `web_search` tool.
-pub fn new_web_search(cfg: &WebSearchConfig) -> Result<Tool, String> {
-    new_web_search_with(cfg, None)
+pub fn web_search_tool(cfg: &WebSearchConfig) -> Result<Tool> {
+    web_search_tool_with(cfg, None)
 }
 
 /// Builds the `web_search` tool with an optional custom [`Transport`] test seam.
-pub fn new_web_search_with(
+pub fn web_search_tool_with(
     cfg: &WebSearchConfig,
-    transport: Option<Transport>,
-) -> Result<Tool, String> {
-    let prov = new_search_provider(cfg, transport.as_ref())?;
+    transport: Option<&Transport>,
+) -> Result<Tool> {
+    let prov = new_search_provider(cfg, transport).map_err(ToolError::Search)?;
     Ok(build(Spec {
         name: "web_search".into(),
         description: "Search the web and return a ranked list of results (title, URL, description) — metadata only, up to 5 by default. Use WebFetch to read the full content of a specific URL. This makes an external network request.".into(),
@@ -592,7 +598,7 @@ pub fn new_web_search_with(
         concurrent: constant(true),
         permissions: Some(Arc::new(|_, input: &RawValue, _| {
             let r#in: QueryIn = decode_lenient(input);
-            permission::ask_user(&format!("web search: {}", r#in.query))
+            Decision::ask(format!("web search: {}", r#in.query))
         })),
         run: run_fn(move |ctx, input, _| {
             let prov = prov.clone();
@@ -611,7 +617,7 @@ struct QueryIn {
 fn new_search_provider(
     cfg: &WebSearchConfig,
     transport: Option<&Transport>,
-) -> Result<Provider, String> {
+) -> std::result::Result<Provider, SearchError> {
     let mut backend = cfg.backend.trim().to_lowercase();
     if backend.is_empty() {
         backend = "ddgs".to_owned();
@@ -631,18 +637,18 @@ fn new_search_provider(
         "brave-free" => {
             let key = cfg.brave_api_key.trim().to_owned();
             if key.is_empty() {
-                return Err(format!(
+                return Err(SearchError(format!(
                     "web_search: backend {backend:?} requires a Brave Search API key"
-                ));
+                )));
             }
             (Backend::Brave { api_key: key }, BRAVE_ENDPOINT.to_owned())
         }
         "tavily" => {
             let key = cfg.tavily_api_key.trim().to_owned();
             if key.is_empty() {
-                return Err(format!(
+                return Err(SearchError(format!(
                     "web_search: backend {backend:?} requires a Tavily API key"
-                ));
+                )));
             }
             (Backend::Tavily { api_key: key }, TAVILY_ENDPOINT.to_owned())
         }
@@ -652,10 +658,10 @@ fn new_search_provider(
                 title = KEENABLE_DEFAULT_TITLE.to_owned();
             }
             if title.chars().any(|r| (r as u32) < 0x20 || r == '\u{7f}') {
-                return Err(
+                return Err(SearchError(
                     "web_search: Keenable title must not contain control characters or newlines"
                         .to_owned(),
-                );
+                ));
             }
             let key = cfg.keenable_api_key.trim().to_owned();
             let endpoint = if key.is_empty() {
@@ -674,9 +680,9 @@ fn new_search_provider(
         "deepseek" => {
             let key = cfg.deepseek_api_key.trim().to_owned();
             if key.is_empty() {
-                return Err(format!(
+                return Err(SearchError(format!(
                     "web_search: backend {backend:?} requires a DeepSeek API key"
-                ));
+                )));
             }
             (
                 Backend::DeepSeek { api_key: key },
@@ -686,16 +692,16 @@ fn new_search_provider(
         "exa" => {
             let key = cfg.exa_api_key.trim().to_owned();
             if key.is_empty() {
-                return Err(format!(
+                return Err(SearchError(format!(
                     "web_search: backend {backend:?} requires an Exa API key"
-                ));
+                )));
             }
             (Backend::Exa { api_key: key }, EXA_ENDPOINT.to_owned())
         }
         _ => {
-            return Err(format!(
+            return Err(SearchError(format!(
                 "web_search: unknown backend {backend:?} (want \"ddgs\", \"brave-free\", \"tavily\", \"keenable\", \"deepseek\", or \"exa\")"
-            ));
+            )));
         }
     };
     Ok(Provider {
@@ -711,7 +717,7 @@ pub async fn web_search_probe(
     cfg: &WebSearchConfig,
     query: &str,
     limit: i64,
-) -> Result<Vec<SearchResult>, SearchError> {
+) -> std::result::Result<Vec<SearchResult>, SearchError> {
     web_search_probe_with(ctx, cfg, query, limit, None).await
 }
 
@@ -722,7 +728,7 @@ pub async fn web_search_probe_with(
     query: &str,
     limit: i64,
     transport: Option<Transport>,
-) -> Result<Vec<SearchResult>, SearchError> {
+) -> std::result::Result<Vec<SearchResult>, SearchError> {
     let prov = new_search_provider(cfg, transport.as_ref())?;
     let limit = if limit <= 0 { 3 } else { limit };
     prov.search(ctx, query, limit).await
@@ -742,11 +748,11 @@ struct SearchOut<'a> {
     results: Option<&'a [SearchResult]>,
 }
 
-async fn web_search(prov: &Provider, ctx: &Ctx, input: &RawValue) -> Result<ToolResult, Error> {
+async fn web_search(prov: &Provider, ctx: &Ctx, input: &RawValue) -> Result<ToolResult> {
     let r#in: SearchIn = decode(input)?;
     let query = r#in.query.trim();
     if query.is_empty() {
-        return Ok(errorf("Error: query must not be empty"));
+        return Ok(error_result("Error: query must not be empty"));
     }
     let limit = if r#in.limit <= 0 {
         5
@@ -758,7 +764,7 @@ async fn web_search(prov: &Provider, ctx: &Ctx, input: &RawValue) -> Result<Tool
     let results = match prov.search(&cctx, query, limit).await {
         Ok(r) => r,
         Err(e) => {
-            return Ok(errorf(format!(
+            return Ok(error_result(format!(
                 "Error searching web via {}: {}",
                 prov.name(),
                 e.0
@@ -949,7 +955,7 @@ mod tests {
     }
 
     async fn run(cfg: &WebSearchConfig, t: Transport) -> ToolResult {
-        let tool = new_web_search_with(cfg, Some(t)).expect("valid config");
+        let tool = web_search_tool_with(cfg, Some(&t)).expect("valid config");
         let input = RawValue::from_string(r#"{"query":"rust","limit":2}"#.into()).unwrap();
         tool.call(&Ctx::background(), &input, None).await.unwrap()
     }
@@ -1046,12 +1052,12 @@ mod tests {
 
     #[test]
     fn exa_requires_key() {
-        let err = new_web_search(&WebSearchConfig {
+        let err = web_search_tool(&WebSearchConfig {
             backend: "exa".into(),
             ..WebSearchConfig::default()
         })
         .err()
         .expect("missing key rejected");
-        assert!(err.contains("requires an Exa API key"), "{err}");
+        assert!(err.to_string().contains("requires an Exa API key"), "{err}");
     }
 }

@@ -2,50 +2,50 @@
 //! truncation helpers.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::sys::{self, OsSys, Sys};
-use super::tool::ToolContext;
+use crate::sys::{self, OsSys, Sys};
+use crate::tool::ToolContext;
 
 /// Default maximum tool output size in bytes.
-pub const DEFAULT_MAX_OUTPUT: i64 = 30000;
+pub const DEFAULT_MAX_OUTPUT: usize = 30_000;
 
 /// Slack for spill/truncation notices in [`capture_once`].
-pub const CAPTURE_NOTICE_SLACK: i64 = 4096;
+pub const CAPTURE_NOTICE_SLACK: usize = 4_096;
 
-static SPILL_SEQ: AtomicI64 = AtomicI64::new(0);
+static SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn max_out(tc: Option<&ToolContext>) -> i64 {
-    match tc {
-        Some(tc) if tc.max_output_chars > 0 => tc.max_output_chars,
-        _ => DEFAULT_MAX_OUTPUT,
-    }
+#[inline]
+pub(crate) fn max_out(tc: Option<&ToolContext>) -> usize {
+    tc.and_then(|t| t.max_output_chars)
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_OUTPUT)
 }
 
 /// Output cap in effect for `tc`.
-pub fn max_output(tc: Option<&ToolContext>) -> i64 {
+#[must_use]
+pub fn max_output(tc: Option<&ToolContext>) -> usize {
     max_out(tc)
 }
 
-pub(crate) fn slen(s: &str) -> i64 {
-    i64::try_from(s.len()).unwrap_or(i64::MAX)
-}
-
 /// Bounds `s` to `max_out(tc)`; spills to `tc.output_dir` when set, else truncates head+tail.
+#[must_use]
 pub fn capture(tc: Option<&ToolContext>, s: &str) -> String {
     capture_with(&OsSys, tc, s)
 }
 
 /// [`capture`] with working directory from `sys`.
+#[must_use]
 pub fn capture_with(sys: &dyn Sys, tc: Option<&ToolContext>, s: &str) -> String {
     let max = max_out(tc);
-    if slen(s) <= max {
+    if s.len() <= max {
         return s.to_owned();
     }
-    if let Some(tc) = tc
-        && !tc.output_dir.is_empty()
-        && let Ok(path) = spill_output(sys, Path::new(&tc.output_dir), s)
+    if let Some(dir) = tc
+        .and_then(|t| t.output_dir.as_deref())
+        .filter(|d| !d.as_os_str().is_empty())
+        && let Ok(path) = spill_output(sys, dir, s)
     {
         let lines = s.bytes().filter(|&b| b == b'\n').count() + 1;
         let head = cut_head(s, max);
@@ -63,13 +63,15 @@ fn already_captured(s: &str) -> bool {
 }
 
 /// Idempotent [`capture`]: leaves already-captured output unchanged if within slack.
+#[must_use]
 pub fn capture_once(tc: Option<&ToolContext>, s: &str) -> String {
     capture_once_with(&OsSys, tc, s)
 }
 
 /// [`capture_once`] with working directory from `sys`.
+#[must_use]
 pub fn capture_once_with(sys: &dyn Sys, tc: Option<&ToolContext>, s: &str) -> String {
-    if already_captured(s) && slen(s) <= max_out(tc).saturating_add(CAPTURE_NOTICE_SLACK) {
+    if already_captured(s) && s.len() <= max_out(tc).saturating_add(CAPTURE_NOTICE_SLACK) {
         return s.to_owned();
     }
     capture_with(sys, tc, s)
@@ -81,7 +83,7 @@ fn spill_output(sys: &dyn Sys, dir: &Path, s: &str) -> Result<PathBuf, std::io::
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let seq = SPILL_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let name = format!("output-{now}-{seq}.txt");
     let path = sys::join(&[&abs, Path::new(&name)]);
     sys::write_file(&path, s.as_bytes(), 0o600)?;
@@ -91,17 +93,18 @@ fn spill_output(sys: &dyn Sys, dir: &Path, s: &str) -> Result<PathBuf, std::io::
 /// Joins a relative path to `tc.working_dir`.
 pub(crate) fn resolve_path(tc: Option<&ToolContext>, p: &str) -> PathBuf {
     let path = Path::new(p);
-    match tc {
-        Some(tc) if !path.is_absolute() && !tc.working_dir.is_empty() => {
-            sys::join(&[Path::new(&tc.working_dir), path])
-        }
+    match tc
+        .and_then(|t| t.working_dir.as_deref())
+        .filter(|d| !d.as_os_str().is_empty())
+    {
+        Some(dir) if !path.is_absolute() => sys::join(&[dir, path]),
         _ => path.to_path_buf(),
     }
 }
 
 /// Cuts `s` to `max` bytes, keeping char-boundary head and tail around a notice.
-pub(crate) fn truncate(s: &str, max: i64) -> String {
-    if max <= 0 || slen(s) <= max {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
+    if max == 0 || s.len() <= max {
         return s.to_owned();
     }
     let half = max / 2;
@@ -109,40 +112,33 @@ pub(crate) fn truncate(s: &str, max: i64) -> String {
     let tail = cut_tail(s, half);
     format!(
         "{head}\n\n... [{} characters truncated] ...\n\n{tail}",
-        slen(s) - max
+        s.len() - max
     )
 }
 
 /// Largest byte length `<= max` ending on a UTF-8 char boundary.
-pub(crate) fn char_safe_len(s: &str, max: i64) -> usize {
-    if max <= 0 {
+pub(crate) fn char_safe_len(s: &str, max: usize) -> usize {
+    if max == 0 {
         return 0;
     }
-    if slen(s) <= max {
+    if s.len() <= max {
         return s.len();
     }
-    let mut m = usize::try_from(max).unwrap_or(s.len());
-    while m > 0 && !s.is_char_boundary(m) {
-        m -= 1;
-    }
-    m
+    s.floor_char_boundary(max)
 }
 
-pub(crate) fn cut_head(s: &str, max: i64) -> &str {
+pub(crate) fn cut_head(s: &str, max: usize) -> &str {
     &s[..char_safe_len(s, max)]
 }
 
-pub(crate) fn cut_tail(s: &str, max: i64) -> &str {
-    if max <= 0 {
+pub(crate) fn cut_tail(s: &str, max: usize) -> &str {
+    if max == 0 {
         return "";
     }
-    if slen(s) <= max {
+    if s.len() <= max {
         return s;
     }
-    let mut start = s.len() - usize::try_from(max).unwrap_or(s.len());
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = s.ceil_char_boundary(s.len() - max);
     &s[start..]
 }
 
@@ -170,7 +166,7 @@ mod tests {
     fn truncate_keeps_char_boundaries() {
         let long = "测".repeat(400);
         let tc = ToolContext {
-            max_output_chars: 101,
+            max_output_chars: Some(101),
             ..ToolContext::default()
         };
         let out = capture(Some(&tc), &(long + "尾部"));
@@ -182,12 +178,12 @@ mod tests {
     #[test]
     fn capture_once_is_idempotent() {
         let tc = ToolContext {
-            max_output_chars: 100,
+            max_output_chars: Some(100),
             ..ToolContext::default()
         };
         let first = capture_once(Some(&tc), &"y".repeat(5000));
         assert_eq!(capture_once(Some(&tc), &first), first);
         let spoof = format!("<persisted-output>{}", "x".repeat(100 * 1024));
-        assert!(slen(&capture_once(Some(&tc), &spoof)) <= 100 + CAPTURE_NOTICE_SLACK);
+        assert!(capture_once(Some(&tc), &spoof).len() <= 100 + CAPTURE_NOTICE_SLACK);
     }
 }

@@ -4,39 +4,41 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use noruma_llm::context::Ctx;
-use noruma_permission::pipeline as permission;
+use noruma_permission::Decision;
 use regex::bytes::Regex;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
-use super::bash::check_catastrophic;
-use super::input::decode_lenient;
-use super::schema::{Schema, any_strings, map, prop, s};
-use super::shell_session::{
+use crate::bash::check_catastrophic;
+use crate::input::decode_lenient;
+use crate::schema::{Schema, any_strings, map, prop, s};
+use crate::shell_session::{
     SESS_DEF_GRACE_MS, SESS_DEF_QUIET_MS, SESS_DEF_READ_BYTE, SESS_DEF_READ_LINE, SESS_WAIT_CAP_MS,
     fmt_exit, hex_to_bytes, interactive_shell_disabled_with, key_to_bytes,
 };
-use super::sys::{OsSys, Sys};
-use super::task::Manager;
-use super::tool::{
-    PermissionsFn, RunFn, Spec, Tool, ToolContext, ToolResult, build, constant, errorf, run_fn,
-    text,
+use crate::sys::{OsSys, Sys};
+use crate::task::Manager;
+use crate::tool::{
+    PermissionsFn, RunFn, Spec, Tool, ToolContext, ToolResult, build, constant, error_result,
+    run_fn, text,
 };
 
 /// Returns the five interactive-shell tools.
+#[must_use]
 pub fn shell_session_tools() -> Vec<Tool> {
     shell_session_tools_with(Arc::new(OsSys))
 }
 
 /// [`shell_session_tools`] reading `AGENT_CORE_DISABLE_INTERACTIVE_SHELL` from `sys`.
+#[must_use]
 pub fn shell_session_tools_with(sys: Arc<dyn Sys>) -> Vec<Tool> {
     vec![
-        new_shell_open_with(Arc::clone(&sys)),
-        new_shell_send_with(Arc::clone(&sys)),
-        new_shell_read_with(Arc::clone(&sys)),
-        new_shell_close_with(Arc::clone(&sys)),
-        new_shell_list_with(sys),
+        shell_open_tool_with(Arc::clone(&sys)),
+        shell_send_tool_with(Arc::clone(&sys)),
+        shell_read_tool_with(Arc::clone(&sys)),
+        shell_close_tool_with(Arc::clone(&sys)),
+        shell_list_tool_with(sys),
     ]
 }
 
@@ -92,7 +94,7 @@ fn arr_str(d: &str) -> Value {
 fn json_result(v: &Value) -> ToolResult {
     match serde_json::to_string(v) {
         Ok(s) => text(s),
-        Err(e) => errorf(format!("marshal: {e}")),
+        Err(e) => error_result(format!("marshal: {e}")),
     }
 }
 
@@ -101,12 +103,12 @@ fn sess_manager<'a>(
     tc: Option<&'a ToolContext>,
 ) -> Result<&'a Arc<Manager>, ToolResult> {
     if interactive_shell_disabled_with(sys) {
-        return Err(errorf(
+        return Err(error_result(
             "interactive shell is globally disabled (AGENT_CORE_DISABLE_INTERACTIVE_SHELL)",
         ));
     }
     tc.and_then(|tc| tc.tasks.as_ref()).ok_or_else(|| {
-        errorf("interactive shell requires the background task manager (not enabled)")
+        error_result("interactive shell requires the background task manager (not enabled)")
     })
 }
 
@@ -130,11 +132,13 @@ struct OpenIn {
     startup_grace_ms: i64,
 }
 
-pub fn new_shell_open() -> Tool {
-    new_shell_open_with(Arc::new(OsSys))
+#[must_use]
+pub fn shell_open_tool() -> Tool {
+    shell_open_tool_with(Arc::new(OsSys))
 }
 
-pub fn new_shell_open_with(sys: Arc<dyn Sys>) -> Tool {
+#[must_use]
+pub fn shell_open_tool_with(sys: Arc<dyn Sys>) -> Tool {
     let schema = obj(
         map([
             (
@@ -182,9 +186,9 @@ pub fn new_shell_open_with(sys: Arc<dyn Sys>) -> Tool {
         Some(Arc::new(|_, input: &RawValue, _| {
             let a: OpenIn = decode_lenient(input);
             if let Some(msg) = check_catastrophic(&a.command) {
-                return permission::denied(msg);
+                return Decision::deny(msg);
             }
-            permission::ask_user(&format!("open interactive shell: {}", a.command))
+            Decision::ask(format!("open interactive shell: {}", a.command))
         })),
         run_fn(move |ctx, input, tc| {
             let sys = Arc::clone(&sys);
@@ -205,7 +209,7 @@ async fn shell_open(
     };
     let a: OpenIn = decode_lenient(input);
     if a.command.is_empty() {
-        return errorf("command is required");
+        return error_result("command is required");
     }
     let mode = if a.mode.is_empty() {
         "hands-free".to_owned()
@@ -216,17 +220,17 @@ async fn shell_open(
         mode.as_str(),
         "hands-free" | "interactive" | "dispatch" | "monitor"
     ) {
-        return errorf("mode must be interactive | hands-free | dispatch | monitor");
+        return error_result("mode must be interactive | hands-free | dispatch | monitor");
     }
     let mut watch = Vec::new();
     if mode == "monitor" {
         if a.watch.is_empty() {
-            return errorf("monitor mode requires watch (the keywords/regexes to watch)");
+            return error_result("monitor mode requires watch (the keywords/regexes to watch)");
         }
         for w in &a.watch {
             match Regex::new(w) {
                 Ok(re) => watch.push(re),
-                Err(e) => return errorf(format!("invalid watch regex {w}: {e}")),
+                Err(e) => return error_result(format!("invalid watch regex {w}: {e}")),
             }
         }
     }
@@ -234,15 +238,15 @@ async fn shell_open(
     if !a.prompt_regex.is_empty() {
         match Regex::new(&a.prompt_regex) {
             Ok(re) => pr = Some(re),
-            Err(e) => return errorf(format!("invalid prompt_regex: {e}")),
+            Err(e) => return error_result(format!("invalid prompt_regex: {e}")),
         }
     }
-    let (work_dir, env) = tc.map_or(("", &[][..]), |tc| {
-        (tc.working_dir.as_str(), tc.env.as_slice())
+    let (work_dir, env) = tc.map_or((None, &[][..]), |tc| {
+        (tc.working_dir.as_deref(), tc.env.as_slice())
     });
     let sess = match m.open_session(&a.command, work_dir, env, a.rows, a.cols, &mode, pr.clone()) {
         Ok(s) => s,
-        Err(e) => return errorf(format!("failed to open session: {e}")),
+        Err(e) => return error_result(format!("failed to open session: {e}")),
     };
     let (quiet, grace) = (
         ms(a.quiet_ms, SESS_DEF_QUIET_MS),
@@ -315,11 +319,13 @@ struct SendIn {
     timeout_ms: i64,
 }
 
-pub fn new_shell_send() -> Tool {
-    new_shell_send_with(Arc::new(OsSys))
+#[must_use]
+pub fn shell_send_tool() -> Tool {
+    shell_send_tool_with(Arc::new(OsSys))
 }
 
-pub fn new_shell_send_with(sys: Arc<dyn Sys>) -> Tool {
+#[must_use]
+pub fn shell_send_tool_with(sys: Arc<dyn Sys>) -> Tool {
     let schema = obj(
         map([
             (
@@ -375,9 +381,9 @@ pub fn new_shell_send_with(sys: Arc<dyn Sys>) -> Tool {
             let a: SendIn = decode_lenient(input);
             if let Some(msg) = check_catastrophic(&a.text).or_else(|| check_catastrophic(&a.paste))
             {
-                return permission::denied(msg);
+                return Decision::deny(msg);
             }
-            permission::ask_user(&format!(
+            Decision::ask(format!(
                 "send input to interactive shell session {}",
                 a.session_id
             ))
@@ -401,10 +407,10 @@ async fn shell_send(
     };
     let a: SendIn = decode_lenient(input);
     let Some(sess) = m.session(&a.session_id) else {
-        return errorf(format!("session not found: {}", a.session_id));
+        return error_result(format!("session not found: {}", a.session_id));
     };
     if !sess.running() {
-        return errorf(format!(
+        return error_result(format!(
             "session has ended (exit {}); use shell_read to read the tail of the output, or shell_close",
             fmt_exit(sess.exit())
         ));
@@ -414,7 +420,7 @@ async fn shell_send(
     } else {
         match Regex::new(&a.prompt_regex) {
             Ok(re) => Some(re),
-            Err(e) => return errorf(format!("invalid prompt_regex: {e}")),
+            Err(e) => return error_result(format!("invalid prompt_regex: {e}")),
         }
     };
     let before = sess.total();
@@ -426,7 +432,7 @@ async fn shell_send(
     for k in &a.keys {
         match key_to_bytes(k) {
             Some(b) => payload.extend_from_slice(b),
-            None => return errorf(format!("unknown key: {k}")),
+            None => return error_result(format!("unknown key: {k}")),
         }
     }
     payload.extend_from_slice(&hex_to_bytes(&a.hex));
@@ -436,10 +442,10 @@ async fn shell_send(
         payload.extend_from_slice(b"\x1b[201~");
     }
     if payload.is_empty() {
-        return errorf("nothing to send (give at least one of text/submit/keys/hex/paste)");
+        return error_result("nothing to send (give at least one of text/submit/keys/hex/paste)");
     }
     if let Err(e) = sess.write_input(&payload) {
-        return errorf(format!("write failed: {e}"));
+        return error_result(format!("write failed: {e}"));
     }
     let sent = i64::try_from(payload.len()).unwrap_or(i64::MAX);
     if !a.wait.unwrap_or(true) {
@@ -483,11 +489,13 @@ struct ReadIn {
     drain: bool,
 }
 
-pub fn new_shell_read() -> Tool {
-    new_shell_read_with(Arc::new(OsSys))
+#[must_use]
+pub fn shell_read_tool() -> Tool {
+    shell_read_tool_with(Arc::new(OsSys))
 }
 
-pub fn new_shell_read_with(sys: Arc<dyn Sys>) -> Tool {
+#[must_use]
+pub fn shell_read_tool_with(sys: Arc<dyn Sys>) -> Tool {
     let schema = obj(
         map([
             ("session_id", str_prop("session id")),
@@ -520,7 +528,7 @@ pub fn new_shell_read_with(sys: Arc<dyn Sys>) -> Tool {
         "Read an interactive session's output (sends no input). view=stream (default): the incremental raw stream (preferred for streaming output; continues from the last read, drain returns everything); view=screen: a full-screen vt snapshot (suited to full-screen programs such as vim/htop).",
         schema,
         true,
-        Some(Arc::new(|_, _, _| permission::allowed())),
+        Some(Arc::new(|_, _, _| Decision::allow())),
         run_fn(move |_, input, tc| {
             let sys = Arc::clone(&sys);
             Box::pin(async move { Ok(shell_read(sys.as_ref(), input, tc)) })
@@ -535,7 +543,7 @@ fn shell_read(sys: &dyn Sys, input: &RawValue, tc: Option<&ToolContext>) -> Tool
     };
     let a: ReadIn = decode_lenient(input);
     let Some(sess) = m.session(&a.session_id) else {
-        return errorf(format!("session not found: {}", a.session_id));
+        return error_result(format!("session not found: {}", a.session_id));
     };
     if a.view == "screen" {
         let sc = sess.screen();
@@ -582,11 +590,13 @@ struct SessionIn {
     session_id: String,
 }
 
-pub fn new_shell_close() -> Tool {
-    new_shell_close_with(Arc::new(OsSys))
+#[must_use]
+pub fn shell_close_tool() -> Tool {
+    shell_close_tool_with(Arc::new(OsSys))
 }
 
-pub fn new_shell_close_with(sys: Arc<dyn Sys>) -> Tool {
+#[must_use]
+pub fn shell_close_tool_with(sys: Arc<dyn Sys>) -> Tool {
     sess_tool(
         "shell_close",
         "Close an interactive session (kills the process and releases the PTY).",
@@ -595,7 +605,7 @@ pub fn new_shell_close_with(sys: Arc<dyn Sys>) -> Tool {
             &["session_id"],
         ),
         false,
-        Some(Arc::new(|_, _, _| permission::allowed())),
+        Some(Arc::new(|_, _, _| Decision::allow())),
         run_fn(move |_, input, tc| {
             let sys = Arc::clone(&sys);
             Box::pin(async move { Ok(shell_close(sys.as_ref(), input, tc)) })
@@ -610,7 +620,7 @@ fn shell_close(sys: &dyn Sys, input: &RawValue, tc: Option<&ToolContext>) -> Too
     };
     let a: SessionIn = decode_lenient(input);
     let Some(sess) = m.session(&a.session_id) else {
-        return errorf(format!("session not found: {}", a.session_id));
+        return error_result(format!("session not found: {}", a.session_id));
     };
     let ec = sess.exit();
     sess.kill();
@@ -621,17 +631,19 @@ fn shell_close(sys: &dyn Sys, input: &RawValue, tc: Option<&ToolContext>) -> Too
     }))
 }
 
-pub fn new_shell_list() -> Tool {
-    new_shell_list_with(Arc::new(OsSys))
+#[must_use]
+pub fn shell_list_tool() -> Tool {
+    shell_list_tool_with(Arc::new(OsSys))
 }
 
-pub fn new_shell_list_with(sys: Arc<dyn Sys>) -> Tool {
+#[must_use]
+pub fn shell_list_tool_with(sys: Arc<dyn Sys>) -> Tool {
     sess_tool(
         "shell_list",
         "List all current interactive sessions and their status.",
         obj(map([]), &[]),
         true,
-        Some(Arc::new(|_, _, _| permission::allowed())),
+        Some(Arc::new(|_, _, _| Decision::allow())),
         run_fn(move |_, _, tc| {
             let sys = Arc::clone(&sys);
             Box::pin(async move { Ok(shell_list(sys.as_ref(), tc)) })
@@ -843,24 +855,27 @@ mod tests {
 
     #[test]
     fn shell_open_and_send_require_permissions_and_block_catastrophic() {
+        use noruma_permission::Behavior;
+        use noruma_permission::pipeline::Context as PermissionContext;
+
         let tools = shell_session_tools_with(sys("perm", false));
         let (open, send) = (&tools[0], &tools[1]);
         let ctx = Ctx::background();
-        let pc = permission::Context::default();
+        let pc = PermissionContext::default();
         assert_eq!(
             open.check_permissions(&ctx, &raw(r#"{"command":"python3"}"#), &pc)
                 .behavior,
-            permission::ASK
+            Behavior::Ask
         );
         assert_eq!(
             open.check_permissions(&ctx, &raw(r#"{"command":"rm -rf /"}"#), &pc)
                 .behavior,
-            permission::DENY
+            Behavior::Deny
         );
         assert_eq!(
             send.check_permissions(&ctx, &raw(r#"{"session_id":"sh_1","text":"ls"}"#), &pc)
                 .behavior,
-            permission::ASK
+            Behavior::Ask
         );
         assert_eq!(
             send.check_permissions(
@@ -869,7 +884,7 @@ mod tests {
                 &pc
             )
             .behavior,
-            permission::DENY
+            Behavior::Deny
         );
     }
 }

@@ -1,10 +1,12 @@
 //! Multi-source rule discovery with OMP-compatible provider precedence and pre-dedup
 //! `enabled: false` filtering.
 
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use rustc_hash::FxHashSet;
+
+use crate::error::{Result, TtsrError};
 use crate::parse::parse_detailed;
 use crate::rule::{Rule, RuleProviderKind, SourceMeta};
 
@@ -81,8 +83,11 @@ pub struct DiscoveryResult {
 ///
 /// Unlike [`discover`], explicit directory loading preserves rules with `enabled: false` so callers
 /// can inspect them directly.
-pub fn load_dir(dir: &Path) -> Result<Vec<Rule>, String> {
-    let entries = sorted_entries(dir).map_err(|e| format!("open {}: {e}", dir.display()))?;
+pub fn load_dir(dir: &Path) -> Result<Vec<Rule>> {
+    let entries = sorted_entries(dir).map_err(|source| TtsrError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
     let mut out = Vec::new();
     for (name, is_dir, path) in entries {
         if is_dir || !is_rule_ext(&name, &["md", "mdc"]) {
@@ -331,7 +336,7 @@ pub fn discover(opts: &DiscoveryOptions) -> DiscoveryResult {
 
 #[derive(Default)]
 struct Accumulator {
-    seen: HashSet<String>,
+    seen: FxHashSet<String>,
     rules: Vec<Rule>,
     warnings: Vec<String>,
 }
@@ -499,8 +504,8 @@ fn sorted_entries(dir: &Path) -> std::io::Result<Vec<(String, bool, PathBuf)>> {
 }
 
 fn is_rule_ext(name: &str, exts: &[&str]) -> bool {
-    let lower = name.to_ascii_lowercase();
-    exts.iter().any(|ext| lower.ends_with(&format!(".{ext}")))
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| exts.iter().any(|e| ext.eq_ignore_ascii_case(e)))
 }
 
 fn strip_rule_ext(name: &str) -> &str {

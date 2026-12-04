@@ -11,10 +11,12 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow, PgSslMode};
 use sqlx::{AssertSqlSafe, Row as _};
 
 use crate::config::{DEFAULT_POSTGRES_SCHEMA, redact_dsn};
+use crate::error::{AuthError, Result};
+use crate::starts_with_ascii_ignore_case;
 
 use super::{
-    OAuthCredential, StoredBlock, StoredCredential, compute_identity_key, identity_base, now_ms,
-    now_secs, parse_cred_row,
+    AuthProvider, OAuthCredential, StoredBlock, StoredCredential, compute_identity_key,
+    identity_base, now_ms, now_secs, parse_cred_row,
 };
 
 /// Advisory lock key for `noruma-auth` PostgreSQL schema initialization.
@@ -35,14 +37,14 @@ impl PgStore {
         max_connections: u32,
         acquire_timeout: Duration,
         auto_migrate: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self> {
         let opts = parse_pg_connect_options(dsn)?;
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(acquire_timeout)
             .connect_with(opts)
             .await
-            .map_err(|e| format!("connect postgres ({}): {e}", redact_dsn(dsn)))?;
+            .map_err(|e| AuthError::database(format!("connect postgres ({}): {e}", redact_dsn(dsn))))?;
         Self::from_pool(pool, schema, auto_migrate).await
     }
 
@@ -50,7 +52,7 @@ impl PgStore {
         pool: PgPool,
         schema: &str,
         auto_migrate: bool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self> {
         let store = PgStore {
             pool,
             schema: schema.to_owned(),
@@ -65,18 +67,13 @@ impl PgStore {
         format!("\"{}\".{table}", self.schema)
     }
 
-    async fn init_schema(&self) -> Result<(), String> {
-        let mut conn = self
-            .pool
-            .acquire()
-            .await
-            .map_err(|e| format!("acquire postgres conn for schema: {e}"))?;
+    async fn init_schema(&self) -> Result<()> {
+        let mut conn = self.pool.acquire().await?;
 
         sqlx::query("SELECT pg_advisory_lock($1)")
             .bind(PG_SCHEMA_LOCK_KEY)
             .execute(&mut *conn)
-            .await
-            .map_err(|e| format!("postgres schema advisory lock: {e}"))?;
+            .await?;
 
         let init_res = self.apply_schema_locked(&mut conn).await;
 
@@ -89,14 +86,14 @@ impl PgStore {
             // Never return a connection still holding a session advisory lock to the pool.
             let _ = conn.detach();
             if init_res.is_ok() {
-                return Err(format!("postgres schema advisory unlock: {unlock_err}"));
+                return Err(AuthError::Sqlx(unlock_err));
             }
         }
 
         init_res
     }
 
-    async fn apply_schema_locked(&self, conn: &mut sqlx::PgConnection) -> Result<(), String> {
+    async fn apply_schema_locked(&self, conn: &mut sqlx::PgConnection) -> Result<()> {
         let s = &self.schema;
         let create_schema = if s != DEFAULT_POSTGRES_SCHEMA {
             format!("CREATE SCHEMA IF NOT EXISTS \"{s}\";\n")
@@ -183,10 +180,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
 "
         );
 
-        sqlx::raw_sql(AssertSqlSafe(ddl))
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| format!("init postgres schema \"{s}\": {e}"))?;
+        sqlx::raw_sql(AssertSqlSafe(ddl)).execute(&mut *conn).await?;
 
         let now = now_ms();
         let blocks = self.q("auth_credential_blocks");
@@ -218,7 +212,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         .flatten()
     }
 
-    pub(crate) async fn list(&self, provider: &str) -> Result<Vec<StoredCredential>, String> {
+    pub(crate) async fn list(&self, provider: AuthProvider) -> Result<Vec<StoredCredential>> {
         let tbl = self.q("auth_credentials");
         let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT id, provider, credential_type, data, disabled_cause, identity_key, created_at, updated_at
@@ -226,21 +220,20 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
              WHERE provider = $1
              ORDER BY id ASC"
         )))
-        .bind(provider)
+        .bind(provider.as_str())
         .fetch_all(&self.pool)
-        .await
-        .map_err(|e| format!("query list: {e}"))?;
+        .await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            if let Some(c) = map_cred_row(&row).map_err(|e| format!("read list row: {e}"))? {
+            if let Some(c) = map_cred_row(&row)? {
                 out.push(c);
             }
         }
         Ok(out)
     }
 
-    pub(crate) async fn list_all(&self) -> Result<Vec<StoredCredential>, String> {
+    pub(crate) async fn list_all(&self) -> Result<Vec<StoredCredential>> {
         let tbl = self.q("auth_credentials");
         let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT id, provider, credential_type, data, disabled_cause, identity_key, created_at, updated_at
@@ -248,19 +241,18 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
              ORDER BY provider ASC, id ASC"
         )))
         .fetch_all(&self.pool)
-        .await
-        .map_err(|e| format!("query list_all: {e}"))?;
+        .await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            if let Some(c) = map_cred_row(&row).map_err(|e| format!("read list_all row: {e}"))? {
+            if let Some(c) = map_cred_row(&row)? {
                 out.push(c);
             }
         }
         Ok(out)
     }
 
-    pub(crate) async fn get(&self, id: i64) -> Result<Option<StoredCredential>, String> {
+    pub(crate) async fn get(&self, id: i64) -> Result<Option<StoredCredential>> {
         let tbl = self.q("auth_credentials");
         let row = sqlx::query(AssertSqlSafe(format!(
             "SELECT id, provider, credential_type, data, disabled_cause, identity_key, created_at, updated_at
@@ -269,40 +261,35 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         )))
         .bind(id)
         .fetch_optional(&self.pool)
-        .await
-        .map_err(|e| format!("get credential {id}: {e}"))?;
+        .await?;
 
         match row {
-            Some(r) => map_cred_row(&r).map_err(|e| format!("read credential {id}: {e}")),
+            Some(r) => Ok(map_cred_row(&r)?),
             None => Ok(None),
         }
     }
 
     pub(crate) async fn upsert(
         &self,
-        provider: &str,
+        provider: AuthProvider,
         cred: &OAuthCredential,
-    ) -> Result<i64, String> {
+    ) -> Result<i64> {
+        let provider_str = provider.as_str();
         let tbl = self.q("auth_credentials");
         let id_key = compute_identity_key(cred);
-        let data = serde_json::to_string(cred).map_err(|e| format!("serialize cred: {e}"))?;
+        let data = serde_json::to_string(cred)?;
         let now = now_secs();
 
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("begin upsert tx: {e}"))?;
+        let mut tx = self.pool.begin().await?;
 
         // Serialize concurrent upserts for the same (schema, provider, identity_base) across
         // processes so two logins cannot both observe "missing" and insert duplicate rows.
         if let Some(ref key) = id_key {
-            let lock_key = upsert_lock_key(&self.schema, provider, identity_base(key));
+            let lock_key = upsert_lock_key(&self.schema, provider_str, identity_base(key));
             sqlx::query("SELECT pg_advisory_xact_lock($1)")
                 .bind(lock_key)
                 .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("upsert advisory lock: {e}"))?;
+                .await?;
         }
 
         let existing: Option<i64> = if let Some(ref key) = id_key {
@@ -313,11 +300,10 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
                  LIMIT 1
                  FOR UPDATE"
             )))
-            .bind(provider)
+            .bind(provider_str)
             .bind(key)
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| format!("lookup identity_key: {e}"))?;
+            .await?;
 
             if exact.is_some() {
                 exact
@@ -331,11 +317,10 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
                          LIMIT 1
                          FOR UPDATE"
                     )))
-                    .bind(provider)
+                    .bind(provider_str)
                     .bind(base)
                     .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| format!("lookup pre-org identity_key: {e}"))?
+                    .await?
                 } else {
                     None
                 }
@@ -355,8 +340,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
             .bind(now)
             .bind(id)
             .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("update credential {id}: {e}"))?;
+            .await?;
             id
         } else {
             sqlx::query_scalar(AssertSqlSafe(format!(
@@ -364,18 +348,15 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
                  VALUES ($1, 'oauth', $2, NULL, $3, $4, $4)
                  RETURNING id"
             )))
-            .bind(provider)
+            .bind(provider_str)
             .bind(&data)
             .bind(&id_key)
             .bind(now)
             .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| format!("insert credential: {e}"))?
+            .await?
         };
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("upsert commit: {e}"))?;
+        tx.commit().await?;
         Ok(id)
     }
 
@@ -385,14 +366,10 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         expected_access: &str,
         new_cred: &OAuthCredential,
         lease_owner: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool> {
         let tbl = self.q("auth_credentials");
         let lease_tbl = self.q("auth_credential_refresh_leases");
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("begin cas tx: {e}"))?;
+        let mut tx = self.pool.begin().await?;
 
         if let Some(owner) = lease_owner {
             let held: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
@@ -400,8 +377,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
             )))
             .bind(id)
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| format!("cas lease check {id}: {e}"))?;
+            .await?;
             if held.as_deref() != Some(owner) {
                 return Ok(false);
             }
@@ -412,29 +388,22 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         )))
         .bind(id)
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| format!("cas read {id}: {e}"))?;
+        .await?;
 
         let Some(row) = row else {
             return Ok(false);
         };
-        let raw: String = row
-            .try_get(0)
-            .map_err(|e| format!("cas decode data: {e}"))?;
-        let disabled_cause: Option<String> = row
-            .try_get(1)
-            .map_err(|e| format!("cas decode disabled_cause: {e}"))?;
+        let raw: String = row.try_get(0)?;
+        let disabled_cause: Option<String> = row.try_get(1)?;
         if disabled_cause.is_some() {
             return Ok(false);
         }
-        let current: OAuthCredential =
-            serde_json::from_str(&raw).map_err(|e| format!("cas parse {id}: {e}"))?;
+        let current: OAuthCredential = serde_json::from_str(&raw)?;
         if current.access != expected_access {
             return Ok(false);
         }
 
-        let new_data =
-            serde_json::to_string(new_cred).map_err(|e| format!("cas serialize: {e}"))?;
+        let new_data = serde_json::to_string(new_cred)?;
         let id_key = compute_identity_key(new_cred);
         let now = now_secs();
         sqlx::query(AssertSqlSafe(format!(
@@ -447,10 +416,9 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         .bind(now)
         .bind(id)
         .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("cas update {id}: {e}"))?;
+        .await?;
 
-        tx.commit().await.map_err(|e| format!("cas commit: {e}"))?;
+        tx.commit().await?;
         Ok(true)
     }
 
@@ -460,14 +428,10 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         expected_access: &str,
         cause: &str,
         lease_owner: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool> {
         let tbl = self.q("auth_credentials");
         let lease_tbl = self.q("auth_credential_refresh_leases");
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("begin cas disable tx: {e}"))?;
+        let mut tx = self.pool.begin().await?;
 
         if let Some(owner) = lease_owner {
             let held: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
@@ -475,8 +439,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
             )))
             .bind(id)
             .fetch_optional(&mut *tx)
-            .await
-            .map_err(|e| format!("cas disable lease check {id}: {e}"))?;
+            .await?;
             if held.as_deref() != Some(owner) {
                 return Ok(false);
             }
@@ -487,18 +450,13 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         )))
         .bind(id)
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| format!("cas disable read {id}: {e}"))?;
+        .await?;
 
         let Some(row) = row else {
             return Ok(false);
         };
-        let raw: String = row
-            .try_get(0)
-            .map_err(|e| format!("cas disable decode data: {e}"))?;
-        let disabled_cause: Option<String> = row
-            .try_get(1)
-            .map_err(|e| format!("cas disable decode disabled_cause: {e}"))?;
+        let raw: String = row.try_get(0)?;
+        let disabled_cause: Option<String> = row.try_get(1)?;
         if disabled_cause.is_some() {
             return Ok(false);
         }
@@ -516,16 +474,13 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         .bind(now_secs())
         .bind(id)
         .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("cas disable {id}: {e}"))?;
+        .await?;
 
-        tx.commit()
-            .await
-            .map_err(|e| format!("cas disable commit: {e}"))?;
+        tx.commit().await?;
         Ok(true)
     }
 
-    pub(crate) async fn disable(&self, id: i64, cause: &str) -> Result<(), String> {
+    pub(crate) async fn disable(&self, id: i64, cause: &str) -> Result<()> {
         let tbl = self.q("auth_credentials");
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE {tbl} SET disabled_cause = $1, updated_at = $2 WHERE id = $3"
@@ -534,21 +489,16 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         .bind(now_secs())
         .bind(id)
         .execute(&self.pool)
-        .await
-        .map_err(|e| format!("disable {id}: {e}"))?;
+        .await?;
         Ok(())
     }
 
-    pub(crate) async fn remove(&self, id: i64) -> Result<bool, String> {
+    pub(crate) async fn remove(&self, id: i64) -> Result<bool> {
         let creds = self.q("auth_credentials");
         let blocks = self.q("auth_credential_blocks");
         let leases = self.q("auth_credential_refresh_leases");
 
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("begin remove tx {id}: {e}"))?;
+        let mut tx = self.pool.begin().await?;
         let _ = sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM {blocks} WHERE credential_id = $1"
         )))
@@ -564,11 +514,8 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         let res = sqlx::query(AssertSqlSafe(format!("DELETE FROM {creds} WHERE id = $1")))
             .bind(id)
             .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("remove {id}: {e}"))?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("remove commit: {e}"))?;
+            .await?;
+        tx.commit().await?;
         Ok(res.rows_affected() > 0)
     }
 
@@ -578,7 +525,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         &self,
         provider_key: &str,
         now_ms: i64,
-    ) -> Result<Vec<StoredBlock>, String> {
+    ) -> Result<Vec<StoredBlock>> {
         let tbl = self.q("auth_credential_blocks");
         let rows = sqlx::query(AssertSqlSafe(format!(
             "SELECT credential_id, provider_key, block_scope, blocked_until_ms, updated_at
@@ -588,27 +535,16 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         .bind(provider_key)
         .bind(now_ms)
         .fetch_all(&self.pool)
-        .await
-        .map_err(|e| format!("blocks_load query: {e}"))?;
+        .await?;
 
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             out.push(StoredBlock {
-                credential_id: r
-                    .try_get(0)
-                    .map_err(|e| format!("blocks_load col 0: {e}"))?,
-                provider_key: r
-                    .try_get(1)
-                    .map_err(|e| format!("blocks_load col 1: {e}"))?,
-                block_scope: r
-                    .try_get(2)
-                    .map_err(|e| format!("blocks_load col 2: {e}"))?,
-                blocked_until_ms: r
-                    .try_get(3)
-                    .map_err(|e| format!("blocks_load col 3: {e}"))?,
-                updated_at: r
-                    .try_get(4)
-                    .map_err(|e| format!("blocks_load col 4: {e}"))?,
+                credential_id: r.try_get(0)?,
+                provider_key: r.try_get(1)?,
+                block_scope: r.try_get(2)?,
+                blocked_until_ms: r.try_get(3)?,
+                updated_at: r.try_get(4)?,
             });
         }
         Ok(out)
@@ -621,7 +557,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         block_scope: &str,
         blocked_until_ms: i64,
         now_secs: i64,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         let tbl = self.q("auth_credential_blocks");
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {tbl} (credential_id, provider_key, block_scope, blocked_until_ms, updated_at)
@@ -637,8 +573,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         .bind(blocked_until_ms)
         .bind(now_secs)
         .execute(&self.pool)
-        .await
-        .map_err(|e| format!("blocks_upsert: {e}"))?;
+        .await?;
         Ok(())
     }
 
@@ -647,7 +582,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         credential_id: i64,
         provider_key: &str,
         block_scope: &str,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         let tbl = self.q("auth_credential_blocks");
         sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM {tbl}
@@ -657,8 +592,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         .bind(provider_key)
         .bind(block_scope)
         .execute(&self.pool)
-        .await
-        .map_err(|e| format!("blocks_delete_scope: {e}"))?;
+        .await?;
         Ok(())
     }
 
@@ -666,7 +600,7 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         &self,
         credential_id: i64,
         provider_key: &str,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         let tbl = self.q("auth_credential_blocks");
         sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM {tbl} WHERE credential_id = $1 AND provider_key = $2"
@@ -674,20 +608,18 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         .bind(credential_id)
         .bind(provider_key)
         .execute(&self.pool)
-        .await
-        .map_err(|e| format!("blocks_delete_for_credential: {e}"))?;
+        .await?;
         Ok(())
     }
 
-    pub(crate) async fn blocks_delete_expired(&self, now_ms: i64) -> Result<(), String> {
+    pub(crate) async fn blocks_delete_expired(&self, now_ms: i64) -> Result<()> {
         let tbl = self.q("auth_credential_blocks");
         sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM {tbl} WHERE blocked_until_ms <= $1"
         )))
         .bind(now_ms)
         .execute(&self.pool)
-        .await
-        .map_err(|e| format!("blocks_delete_expired: {e}"))?;
+        .await?;
         Ok(())
     }
 
@@ -699,21 +631,16 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         owner: &str,
         ttl_ms: i64,
         now_ms: i64,
-    ) -> Result<(bool, bool), String> {
+    ) -> Result<(bool, bool)> {
         let tbl = self.q("auth_credential_refresh_leases");
         let exp = now_ms + ttl_ms;
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| format!("lease acquire begin: {e}"))?;
+        let mut tx = self.pool.begin().await?;
         let existing: Option<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT owner, expires_at_ms FROM {tbl} WHERE credential_id = $1 FOR UPDATE"
         )))
         .bind(credential_id)
         .fetch_optional(&mut *tx)
-        .await
-        .map_err(|e| format!("lease acquire read: {e}"))?;
+        .await?;
         let taken_over = matches!(
             existing.as_ref(),
             Some((prev_owner, prev_exp)) if prev_owner != owner && *prev_exp <= now_ms
@@ -734,11 +661,8 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         .bind(now_ms / 1000)
         .bind(now_ms)
         .execute(&mut *tx)
-        .await
-        .map_err(|e| format!("lease acquire: {e}"))?;
-        tx.commit()
-            .await
-            .map_err(|e| format!("lease acquire commit: {e}"))?;
+        .await?;
+        tx.commit().await?;
         let acquired = res.rows_affected() > 0;
         Ok((acquired, acquired && taken_over))
     }
@@ -828,12 +752,14 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
     }
 }
 
-fn map_cred_row(r: &PgRow) -> Result<Option<StoredCredential>, sqlx::Error> {
+fn map_cred_row(r: &PgRow) -> std::result::Result<Option<StoredCredential>, sqlx::Error> {
+    let provider: String = r.try_get(1)?;
+    let data: String = r.try_get(3)?;
     Ok(parse_cred_row(
         r.try_get(0)?,
-        r.try_get(1)?,
+        &provider,
         r.try_get(2)?,
-        r.try_get(3)?,
+        &data,
         r.try_get(4)?,
         r.try_get(5)?,
         r.try_get(6)?,
@@ -856,17 +782,22 @@ fn upsert_lock_key(schema: &str, provider: &str, identity_base: &str) -> i64 {
 
 /// Parses either a `postgres://`/`postgresql://` URL or a libpq `key=value` DSN into
 /// [`PgConnectOptions`].
-fn parse_pg_connect_options(dsn: &str) -> Result<PgConnectOptions, String> {
+fn parse_pg_connect_options(dsn: &str) -> Result<PgConnectOptions> {
     let trimmed = dsn.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
-        return PgConnectOptions::from_str(trimmed)
-            .map_err(|e| format!("parse postgres url ({}): {e}", redact_dsn(trimmed)));
+    if starts_with_ascii_ignore_case(trimmed, "postgres://")
+        || starts_with_ascii_ignore_case(trimmed, "postgresql://")
+    {
+        return PgConnectOptions::from_str(trimmed).map_err(|e| {
+            AuthError::invalid_config(format!("parse postgres url ({}): {e}", redact_dsn(trimmed)))
+        });
     }
 
     let pairs = parse_libpq_kv(trimmed)?;
     if pairs.is_empty() {
-        return Err(format!("invalid postgres DSN ({})", redact_dsn(trimmed)));
+        return Err(AuthError::invalid_config(format!(
+            "invalid postgres DSN ({})",
+            redact_dsn(trimmed)
+        )));
     }
     let mut opts = PgConnectOptions::new();
     let mut extra_params: Vec<(String, String)> = Vec::new();
@@ -876,7 +807,7 @@ fn parse_pg_connect_options(dsn: &str) -> Result<PgConnectOptions, String> {
             "port" => {
                 let port = v
                     .parse::<u16>()
-                    .map_err(|_| format!("invalid postgres port {v:?}"))?;
+                    .map_err(|_| AuthError::invalid_config(format!("invalid postgres port {v:?}")))?;
                 opts = opts.port(port);
             }
             "user" => opts = opts.username(&v),
@@ -900,19 +831,28 @@ fn parse_pg_connect_options(dsn: &str) -> Result<PgConnectOptions, String> {
     Ok(opts)
 }
 
-fn parse_ssl_mode(raw: &str) -> Result<PgSslMode, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "disable" => Ok(PgSslMode::Disable),
-        "allow" => Ok(PgSslMode::Allow),
-        "prefer" => Ok(PgSslMode::Prefer),
-        "require" => Ok(PgSslMode::Require),
-        "verify-ca" => Ok(PgSslMode::VerifyCa),
-        "verify-full" => Ok(PgSslMode::VerifyFull),
-        other => Err(format!("unsupported postgres sslmode {other:?}")),
+fn parse_ssl_mode(raw: &str) -> Result<PgSslMode> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("disable") {
+        Ok(PgSslMode::Disable)
+    } else if trimmed.eq_ignore_ascii_case("allow") {
+        Ok(PgSslMode::Allow)
+    } else if trimmed.eq_ignore_ascii_case("prefer") {
+        Ok(PgSslMode::Prefer)
+    } else if trimmed.eq_ignore_ascii_case("require") {
+        Ok(PgSslMode::Require)
+    } else if trimmed.eq_ignore_ascii_case("verify-ca") {
+        Ok(PgSslMode::VerifyCa)
+    } else if trimmed.eq_ignore_ascii_case("verify-full") {
+        Ok(PgSslMode::VerifyFull)
+    } else {
+        Err(AuthError::invalid_config(format!(
+            "unsupported postgres sslmode {trimmed:?}"
+        )))
     }
 }
 
-fn parse_libpq_kv(input: &str) -> Result<Vec<(String, String)>, String> {
+fn parse_libpq_kv(input: &str) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     let mut chars = input.chars().peekable();
     while let Some(&ch) = chars.peek() {
@@ -936,7 +876,9 @@ fn parse_libpq_kv(input: &str) -> Result<Vec<(String, String)>, String> {
             }
         }
         if chars.next() != Some('=') {
-            return Err(format!("invalid libpq DSN near {key:?}"));
+            return Err(AuthError::invalid_config(format!(
+                "invalid libpq DSN near {key:?}"
+            )));
         }
         while let Some(&c) = chars.peek() {
             if c.is_ascii_whitespace() {
@@ -963,7 +905,9 @@ fn parse_libpq_kv(input: &str) -> Result<Vec<(String, String)>, String> {
                     }
                 }
                 if !closed {
-                    return Err(format!("unterminated quote in libpq DSN for key {key:?}"));
+                    return Err(AuthError::invalid_config(format!(
+                        "unterminated quote in libpq DSN for key {key:?}"
+                    )));
                 }
             }
             Some(_) => {

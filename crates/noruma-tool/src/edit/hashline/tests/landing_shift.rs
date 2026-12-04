@@ -66,6 +66,7 @@ fn assert_match(text: &str, pattern: &str) {
     assert!(re(pattern).is_match(text), "{text:?} !~ /{pattern}/");
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn stub_resolver(r: &BlockResolverRequest<'_>) -> Option<BlockSpan> {
     Some(BlockSpan {
         start: r.line,
@@ -73,6 +74,7 @@ fn stub_resolver(r: &BlockResolverRequest<'_>) -> Option<BlockSpan> {
     })
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn span_two_resolver(r: &BlockResolverRequest<'_>) -> Option<BlockSpan> {
     Some(BlockSpan {
         start: r.line,
@@ -80,6 +82,7 @@ fn span_two_resolver(r: &BlockResolverRequest<'_>) -> Option<BlockSpan> {
     })
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn whole_resolver(_: &BlockResolverRequest<'_>) -> Option<BlockSpan> {
     Some(BlockSpan { start: 1, end: 5 })
 }

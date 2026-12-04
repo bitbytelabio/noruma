@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::StreamExt as _;
 use futures::future::BoxFuture;
-use noruma_llm::context::{BoxStream, Ctx, Error, errorf};
+use noruma_llm::context::{BoxStream, Ctx};
+use noruma_llm::error::{LlmError, Result as LlmResult};
 use noruma_llm::provider::{Completion, Provider};
-use noruma_llm::types::{CompletionRequest, Message, ROLE_ASSISTANT, StreamEvent, text_block};
+use noruma_llm::types::{CompletionRequest, Message, StreamEvent};
 use serde_json::value::RawValue;
 
 use crate::tool::{Tool, ToolContext, ToolResult};
@@ -54,7 +55,7 @@ impl TestDir {
 
     pub fn tc(&self) -> ToolContext {
         ToolContext {
-            working_dir: self.root.to_string_lossy().into_owned(),
+            working_dir: Some(self.root.clone()),
             ..ToolContext::default()
         }
     }
@@ -67,6 +68,7 @@ impl Drop for TestDir {
 }
 
 /// Calls `tool` with `input` in `dir`.
+#[allow(clippy::needless_pass_by_value)]
 pub async fn call(tool: &Tool, dir: &TestDir, input: serde_json::Value) -> ToolResult {
     let raw = RawValue::from_string(input.to_string()).expect("json input");
     let tc = dir.tc();
@@ -75,7 +77,7 @@ pub async fn call(tool: &Tool, dir: &TestDir, input: serde_json::Value) -> ToolR
         .expect("tool call")
 }
 
-type Reply = dyn Fn(&CompletionRequest) -> Result<String, String> + Send + Sync;
+type Reply = dyn Fn(&CompletionRequest) -> LlmResult<String> + Send + Sync;
 
 /// Provider whose replies come from a closure over the request.
 pub struct FakeProvider {
@@ -85,7 +87,7 @@ pub struct FakeProvider {
 
 impl FakeProvider {
     pub fn new(
-        reply: impl Fn(&CompletionRequest) -> Result<String, String> + Send + Sync + 'static,
+        reply: impl Fn(&CompletionRequest) -> LlmResult<String> + Send + Sync + 'static,
     ) -> FakeProvider {
         FakeProvider {
             reply: Box::new(reply),
@@ -96,20 +98,20 @@ impl FakeProvider {
 
 impl Provider for FakeProvider {
     fn stream(&self, _ctx: &Ctx, _req: CompletionRequest) -> BoxStream<StreamEvent> {
-        futures::stream::iter(vec![Err(errorf("FakeProvider does not stream"))]).boxed()
+        futures::stream::iter(vec![Err(LlmError::message("FakeProvider does not stream"))]).boxed()
     }
 
     fn complete<'a>(
         &'a self,
         _ctx: &'a Ctx,
         req: CompletionRequest,
-    ) -> BoxFuture<'a, Result<Completion, Error>> {
+    ) -> BoxFuture<'a, LlmResult<Completion>> {
         let out = (self.reply)(&req);
         self.requests.lock().expect("requests lock").push(req);
         Box::pin(async move {
-            let text = out.map_err(errorf)?;
+            let text = out?;
             Ok(Completion {
-                message: Message::new(ROLE_ASSISTANT, vec![text_block(text)]),
+                message: Message::assistant_text(text),
                 stop_reason: "end_turn".into(),
                 ..Completion::default()
             })

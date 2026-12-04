@@ -2,10 +2,9 @@
 //! capability structures, and decoders, with tolerant decoding for legacy MCP 1.x servers.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 
-use noruma_llm::context::{Error, errorf};
-use noruma_llm::types::{ContentBlock as LlmContentBlock, RawJson, image_block, text_block};
+use noruma_llm::types::{ContentBlock as LlmContentBlock, RawJson};
 use noruma_tool::helpers::capture;
 use noruma_tool::schema::Schema;
 use noruma_tool::tool::{ToolContext, ToolResult};
@@ -13,6 +12,8 @@ use serde::de::{self, DeserializeOwned};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
+
+use crate::error::{McpError, Result};
 
 /// Latest MCP 2.0 stateless protocol version (`2026-07-28`).
 pub const PROTOCOL_VERSION_2_0: &str = "2026-07-28";
@@ -178,7 +179,8 @@ pub struct MissingClientCapabilityData {
 }
 
 /// JSON-RPC error object returned by an MCP server.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("mcp rpc error {code}: {message}")]
 #[serde(default)]
 pub struct RpcError {
     pub code: i64,
@@ -221,14 +223,6 @@ impl RpcError {
         serde_json::from_value(data.clone()).ok()
     }
 }
-
-impl fmt::Display for RpcError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "mcp rpc error {}: {}", self.code, self.message)
-    }
-}
-
-impl std::error::Error for RpcError {}
 
 // ---------------------------------------------------------------- Protocol mode & caching
 
@@ -570,7 +564,7 @@ impl ToolDef {
     ///
     /// Only primitive property types (`string`, `integer`, `boolean`) are projected. Header tokens
     /// must match RFC 9110 `1*tchar` and be case-insensitively unique across the tool.
-    pub fn header_param_mappings(&self) -> Result<BTreeMap<String, String>, String> {
+    pub fn header_param_mappings(&self) -> Result<BTreeMap<String, String>> {
         let mut out = BTreeMap::new();
         let Some(schema) = &self.input_schema else {
             return Ok(out);
@@ -587,26 +581,26 @@ impl ToolDef {
                 continue;
             };
             let Some(hdr_token) = hdr_val.as_str() else {
-                return Err(format!(
+                return Err(McpError::Protocol(format!(
                     "mcp: tool {:?} property {:?} has non-string x-mcp-header",
                     self.name, prop_name
-                ));
+                )));
             };
             if !is_valid_header_token(hdr_token) {
-                return Err(format!(
+                return Err(McpError::Protocol(format!(
                     "mcp: tool {:?} property {:?} has invalid x-mcp-header token {:?}",
                     self.name, prop_name, hdr_token
-                ));
+                )));
             }
             if !is_primitive_header_schema(prop_obj) {
                 continue;
             }
             let lower = hdr_token.to_ascii_lowercase();
             if !seen_lower.insert(lower) {
-                return Err(format!(
+                return Err(McpError::Protocol(format!(
                     "mcp: tool {:?} has duplicate x-mcp-header token {:?}",
                     self.name, hdr_token
-                ));
+                )));
             }
             out.insert(prop_name.clone(), hdr_token.to_owned());
         }
@@ -619,7 +613,7 @@ impl ToolDef {
 pub fn project_header_params(
     mappings: &BTreeMap<String, String>,
     arguments: &Value,
-) -> Result<Vec<(String, String)>, Error> {
+) -> Result<Vec<(String, String)>> {
     if mappings.is_empty() {
         return Ok(Vec::new());
     }
@@ -645,7 +639,7 @@ pub fn project_header_params(
             _ => continue,
         };
         if !is_valid_header_value(&projected) {
-            return Err(errorf(format!(
+            return Err(McpError::Protocol(format!(
                 "mcp: argument {prop:?} cannot be projected to Mcp-Param-{token}: invalid HTTP header value"
             )));
         }
@@ -826,8 +820,8 @@ impl ContentBlock {
 }
 
 impl Serialize for ContentBlock {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut v = match self {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let v = match self {
             ContentBlock::Text(c) => {
                 let mut m = to_object(c).map_err(serde::ser::Error::custom)?;
                 m.insert("type".into(), Value::String("text".into()));
@@ -855,15 +849,11 @@ impl Serialize for ContentBlock {
             }
             ContentBlock::Unknown(v) => v.clone(),
         };
-        if let Value::Object(_) = &mut v {
-            v.serialize(s)
-        } else {
-            v.serialize(s)
-        }
+        v.serialize(s)
     }
 }
 
-fn to_object<T: Serialize>(v: &T) -> Result<Map<String, Value>, serde_json::Error> {
+fn to_object<T: Serialize>(v: &T) -> std::result::Result<Map<String, Value>, serde_json::Error> {
     match serde_json::to_value(v)? {
         Value::Object(m) => Ok(m),
         _ => Ok(Map::new()),
@@ -871,7 +861,7 @@ fn to_object<T: Serialize>(v: &T) -> Result<Map<String, Value>, serde_json::Erro
 }
 
 impl<'de> Deserialize<'de> for ContentBlock {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
         let typ = v.get("type").and_then(Value::as_str);
         match typ {
@@ -921,7 +911,7 @@ impl CallToolResult {
         let flush_text = |buf: &mut String, out: &mut Vec<LlmContentBlock>| {
             if !buf.is_empty() {
                 let s = std::mem::take(buf);
-                out.push(text_block(capture(tc, &s)));
+                out.push(LlmContentBlock::text(capture(tc, &s)));
             }
         };
 
@@ -935,7 +925,7 @@ impl CallToolResult {
                 ContentBlock::Image(img) => {
                     saw_text_or_data = true;
                     flush_text(&mut text_buf, &mut blocks);
-                    blocks.push(image_block(json!({
+                    blocks.push(LlmContentBlock::image(json!({
                         "type": "base64",
                         "media_type": img.mime_type,
                         "data": img.data,
@@ -946,25 +936,26 @@ impl CallToolResult {
                     if !text_buf.is_empty() {
                         text_buf.push('\n');
                     }
-                    text_buf.push_str(&format!(
+                    let _ = write!(
+                        text_buf,
                         "[audio: {} ({} base64 chars)]",
                         aud.mime_type,
                         aud.data.len()
-                    ));
+                    );
                 }
                 ContentBlock::ResourceLink(link) => {
                     saw_text_or_data = true;
                     if !text_buf.is_empty() {
                         text_buf.push('\n');
                     }
-                    text_buf.push_str(&format!("[resource_link: {}", link.uri));
+                    let _ = write!(text_buf, "[resource_link: {}", link.uri);
                     if !link.name.is_empty() {
-                        text_buf.push_str(&format!(" ({})", link.name));
+                        let _ = write!(text_buf, " ({})", link.name);
                     }
                     if let Some(desc) = &link.description
                         && !desc.is_empty()
                     {
-                        text_buf.push_str(&format!(" — {desc}"));
+                        let _ = write!(text_buf, " — {desc}");
                     }
                     text_buf.push(']');
                 }
@@ -977,11 +968,12 @@ impl CallToolResult {
                         ResourceContents::Text(t) => text_buf.push_str(&t.text),
                         ResourceContents::Blob(b) => {
                             let mime = b.mime_type.as_deref().unwrap_or("application/octet-stream");
-                            text_buf.push_str(&format!(
+                            let _ = write!(
+                                text_buf,
                                 "[resource: {} ({mime}, {} base64 chars)]",
                                 b.uri,
                                 b.blob.len()
-                            ));
+                            );
                         }
                     }
                 }
@@ -990,7 +982,7 @@ impl CallToolResult {
                     if !text_buf.is_empty() {
                         text_buf.push('\n');
                     }
-                    text_buf.push_str(&v.to_string());
+                    let _ = write!(text_buf, "{v}");
                 }
             }
         }
@@ -1004,7 +996,7 @@ impl CallToolResult {
 
         flush_text(&mut text_buf, &mut blocks);
         if blocks.is_empty() {
-            blocks.push(text_block(capture(tc, "")));
+            blocks.push(LlmContentBlock::text(capture(tc, "")));
         }
 
         ToolResult {
@@ -1242,7 +1234,7 @@ pub enum ElicitRequest {
 }
 
 impl Serialize for ElicitRequest {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         match self {
             ElicitRequest::Form {
                 message,
@@ -1264,7 +1256,7 @@ impl Serialize for ElicitRequest {
 }
 
 impl<'de> Deserialize<'de> for ElicitRequest {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
         let mode = v.get("mode").and_then(Value::as_str);
         let message = v
@@ -1359,7 +1351,7 @@ pub enum InputRequest {
 }
 
 impl Serialize for InputRequest {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         match self {
             InputRequest::Elicit(req) => json!({
                 "method": "elicitation/create",
@@ -1376,7 +1368,7 @@ impl Serialize for InputRequest {
 }
 
 impl<'de> Deserialize<'de> for InputRequest {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let v = Value::deserialize(d)?;
         let method = v
             .get("method")
@@ -1555,17 +1547,15 @@ pub struct CancelledNotification {
 /// Decodes a JSON result value, treating `None` or `null` as `T::default()`.
 pub(crate) fn decode_or_default<T: DeserializeOwned + Default>(
     raw: Option<&RawValue>,
-) -> Result<T, Error> {
+) -> Result<T> {
     let Some(raw) = raw else {
         return Ok(T::default());
     };
-    serde_json::from_str::<Option<T>>(raw.get())
-        .map(Option::unwrap_or_default)
-        .map_err(|e| errorf(e.to_string()))
+    Ok(serde_json::from_str::<Option<T>>(raw.get())?.unwrap_or_default())
 }
 
 /// Decodes a `DiscoverResult` and hydrates `server_info` from `_meta["io.modelcontextprotocol/serverInfo"]`.
-pub(crate) fn decode_discover(raw: Option<&RawValue>) -> Result<DiscoverResult, Error> {
+pub(crate) fn decode_discover(raw: Option<&RawValue>) -> Result<DiscoverResult> {
     let mut res: DiscoverResult = decode_or_default(raw)?;
     res.hydrate_server_info();
     Ok(res)
@@ -1575,11 +1565,11 @@ pub(crate) fn decode_discover(raw: Option<&RawValue>) -> Result<DiscoverResult, 
 /// to `"complete"` for legacy 1.x compatibility).
 pub(crate) fn decode_outcome<T: DeserializeOwned + Default>(
     raw: Option<&RawValue>,
-) -> Result<CallOutcome<T>, Error> {
+) -> Result<CallOutcome<T>> {
     let Some(raw) = raw else {
         return Ok(CallOutcome::Complete(T::default()));
     };
-    let val: Value = serde_json::from_str(raw.get()).map_err(|e| errorf(e.to_string()))?;
+    let val: Value = serde_json::from_str(raw.get())?;
     if val.is_null() {
         return Ok(CallOutcome::Complete(T::default()));
     }
@@ -1588,22 +1578,21 @@ pub(crate) fn decode_outcome<T: DeserializeOwned + Default>(
         .and_then(Value::as_str)
         .unwrap_or(result_type::COMPLETE);
     match rt {
-        result_type::COMPLETE => serde_json::from_value::<T>(val)
-            .map(CallOutcome::Complete)
-            .map_err(|e| errorf(e.to_string())),
-        result_type::INPUT_REQUIRED => serde_json::from_value::<InputRequiredResult>(val)
-            .map(CallOutcome::InputRequired)
-            .map_err(|e| errorf(e.to_string())),
-        result_type::TASK => serde_json::from_value::<CreateTaskResult>(val)
-            .map(CallOutcome::Task)
-            .map_err(|e| errorf(e.to_string())),
-        other => Err(errorf(format!("mcp: unsupported resultType {other:?}"))),
+        result_type::COMPLETE => Ok(CallOutcome::Complete(serde_json::from_value::<T>(val)?)),
+        result_type::INPUT_REQUIRED => Ok(CallOutcome::InputRequired(serde_json::from_value::<
+            InputRequiredResult,
+        >(val)?)),
+        result_type::TASK => Ok(CallOutcome::Task(
+            serde_json::from_value::<CreateTaskResult>(val)?,
+        )),
+        other => Err(McpError::Protocol(format!(
+            "mcp: unsupported resultType {other:?}"
+        ))),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use noruma_llm::types::{BLOCK_IMAGE, BLOCK_TEXT};
     use noruma_tool::schema::{map, s};
 
     use super::*;
@@ -1760,15 +1749,15 @@ mod tests {
         let tr = res.into_tool_result(None);
         assert!(!tr.is_error);
         assert_eq!(tr.content.len(), 3);
-        assert_eq!(tr.content[0].r#type, BLOCK_TEXT);
-        assert_eq!(tr.content[0].text, "hello");
-        assert_eq!(tr.content[1].r#type, BLOCK_IMAGE);
-        assert_eq!(
-            tr.content[1].source,
-            Some(json!({ "type": "base64", "media_type": "image/png", "data": "AAAA" }))
-        );
-        assert!(tr.content[2].text.contains("file:///a.txt"));
-        assert!(tr.content[2].text.contains("body"));
+        assert_eq!(tr.content[0].as_text(), Some("hello"));
+        assert!(matches!(
+            &tr.content[1],
+            LlmContentBlock::Image { source }
+                if *source == json!({ "type": "base64", "media_type": "image/png", "data": "AAAA" })
+        ));
+        let tail = tr.content[2].as_text().expect("trailing text block");
+        assert!(tail.contains("file:///a.txt"));
+        assert!(tail.contains("body"));
 
         // Structured content fallback when content is empty.
         let structured: CallToolResult = serde_json::from_value(json!({

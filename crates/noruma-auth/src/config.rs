@@ -4,6 +4,7 @@
 //! (via URL/libpq DSN or Fujin-compatible `host`/`port`/`user`/`password`/`dbname`/`sslmode`
 //! component fields, with optional PostgreSQL schema isolation).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -13,6 +14,9 @@ use std::time::Duration;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use url::Url;
+
+use crate::error::{AuthError, Result};
+use crate::starts_with_ascii_ignore_case;
 
 /// Default SQLite pool size (WAL allows concurrent readers alongside one writer).
 pub const DEFAULT_SQLITE_MAX_CONNECTIONS: u32 = 5;
@@ -45,7 +49,8 @@ pub enum DbBackend {
 
 impl DbBackend {
     /// Canonical lowercase backend name.
-    pub fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             DbBackend::Sqlite => "sqlite",
             DbBackend::Postgres => "postgres",
@@ -60,15 +65,21 @@ impl fmt::Display for DbBackend {
 }
 
 impl FromStr for DbBackend {
-    type Err = String;
+    type Err = AuthError;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "sqlite" | "sqlite3" => Ok(DbBackend::Sqlite),
-            "postgres" | "postgresql" | "pg" => Ok(DbBackend::Postgres),
-            other => Err(format!(
-                "unsupported database backend {other:?} (expected \"sqlite\" or \"postgres\")"
-            )),
+    fn from_str(s: &str) -> Result<Self> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("sqlite") || trimmed.eq_ignore_ascii_case("sqlite3") {
+            Ok(DbBackend::Sqlite)
+        } else if trimmed.eq_ignore_ascii_case("postgres")
+            || trimmed.eq_ignore_ascii_case("postgresql")
+            || trimmed.eq_ignore_ascii_case("pg")
+        {
+            Ok(DbBackend::Postgres)
+        } else {
+            Err(AuthError::invalid_config(format!(
+                "unsupported database backend {trimmed:?} (expected \"sqlite\" or \"postgres\")"
+            )))
         }
     }
 }
@@ -177,12 +188,12 @@ impl DatabaseConfig {
     ///
     /// Deliberately ignores generic `DATABASE_URL` so unrelated shell environments do not
     /// redirect a standalone `noruma-auth-gateway` invocation.
-    pub fn from_env() -> Result<Self, String> {
+    pub fn from_env() -> Result<Self> {
         Self::from_env_with(|key| std::env::var(key).ok())
     }
 
     /// Same as [`Self::from_env`], reading from an injected environment lookup (for tests).
-    pub fn from_env_with<F>(getenv: F) -> Result<Self, String>
+    pub fn from_env_with<F>(getenv: F) -> Result<Self>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -203,10 +214,14 @@ impl DatabaseConfig {
         let max_connections = match trimmed("NORUMA_DB_MAX_CONNECTIONS") {
             Some(raw) => {
                 let n = raw.parse::<u32>().map_err(|_| {
-                    format!("NORUMA_DB_MAX_CONNECTIONS {raw:?} is not a positive integer")
+                    AuthError::invalid_config(format!(
+                        "NORUMA_DB_MAX_CONNECTIONS {raw:?} is not a positive integer"
+                    ))
                 })?;
                 if n == 0 {
-                    return Err("NORUMA_DB_MAX_CONNECTIONS must be >= 1".to_owned());
+                    return Err(AuthError::invalid_config(
+                        "NORUMA_DB_MAX_CONNECTIONS must be >= 1",
+                    ));
                 }
                 Some(n)
             }
@@ -216,10 +231,14 @@ impl DatabaseConfig {
         let acquire_timeout_secs = match trimmed("NORUMA_DB_ACQUIRE_TIMEOUT_SECS") {
             Some(raw) => {
                 let n = raw.parse::<u64>().map_err(|_| {
-                    format!("NORUMA_DB_ACQUIRE_TIMEOUT_SECS {raw:?} is not a positive integer")
+                    AuthError::invalid_config(format!(
+                        "NORUMA_DB_ACQUIRE_TIMEOUT_SECS {raw:?} is not a positive integer"
+                    ))
                 })?;
                 if n == 0 {
-                    return Err("NORUMA_DB_ACQUIRE_TIMEOUT_SECS must be >= 1".to_owned());
+                    return Err(AuthError::invalid_config(
+                        "NORUMA_DB_ACQUIRE_TIMEOUT_SECS must be >= 1",
+                    ));
                 }
                 Some(n)
             }
@@ -229,11 +248,15 @@ impl DatabaseConfig {
         let host = trimmed("NORUMA_PG_HOST");
         let port = match trimmed("NORUMA_PG_PORT") {
             Some(raw) => {
-                let p = raw
-                    .parse::<u16>()
-                    .map_err(|_| format!("NORUMA_PG_PORT {raw:?} is not a valid TCP port"))?;
+                let p = raw.parse::<u16>().map_err(|_| {
+                    AuthError::invalid_config(format!(
+                        "NORUMA_PG_PORT {raw:?} is not a valid TCP port"
+                    ))
+                })?;
                 if p == 0 {
-                    return Err(format!("NORUMA_PG_PORT {raw:?} is not a valid TCP port"));
+                    return Err(AuthError::invalid_config(format!(
+                        "NORUMA_PG_PORT {raw:?} is not a valid TCP port"
+                    )));
                 }
                 Some(p)
             }
@@ -389,7 +412,7 @@ impl DatabaseConfig {
     }
 
     /// Resolves this config into a validated backend target ready to connect.
-    pub(crate) fn resolve(&self, home: &Path) -> Result<ResolvedDatabase, String> {
+    pub(crate) fn resolve(&self, home: &Path) -> Result<ResolvedDatabase> {
         let url_trimmed = non_empty(self.url.as_deref());
         let url_backend = url_trimmed.and_then(infer_backend_from_url);
 
@@ -398,10 +421,10 @@ impl DatabaseConfig {
                 if let Some(inferred) = url_backend
                     && inferred != explicit
                 {
-                    return Err(format!(
+                    return Err(AuthError::invalid_config(format!(
                         "database config mismatch: backend is {explicit} but url targets {inferred} ({})",
                         redact_dsn(url_trimmed.unwrap_or_default())
-                    ));
+                    )));
                 }
                 explicit
             }
@@ -409,10 +432,10 @@ impl DatabaseConfig {
                 if let Some(inferred) = url_backend {
                     inferred
                 } else if url_trimmed.is_some() {
-                    return Err(format!(
+                    return Err(AuthError::invalid_config(format!(
                         "cannot infer database backend from url {}; set backend = \"sqlite\" or \"postgres\"",
                         redact_dsn(url_trimmed.unwrap_or_default())
-                    ));
+                    )));
                 } else if self.path.is_some() {
                     DbBackend::Sqlite
                 } else if self.has_pg_components() {
@@ -486,9 +509,9 @@ impl DatabaseConfig {
                         self.sslmode.as_deref(),
                     )?
                 } else {
-                    return Err(
-                        "postgres backend configured without connection details: set database.url (or NORUMA_DB_URL) or host/user/dbname".to_owned(),
-                    );
+                    return Err(AuthError::invalid_config(
+                        "postgres backend configured without connection details: set database.url (or NORUMA_DB_URL) or host/user/dbname",
+                    ));
                 };
                 let redacted_dsn = redact_dsn(&dsn);
                 Ok(ResolvedDatabase::Postgres {
@@ -528,16 +551,16 @@ fn non_empty(s: Option<&str>) -> Option<&str> {
 }
 
 /// Infers backend from a connection URL or libpq keyword DSN.
+#[must_use]
 pub fn infer_backend_from_url(raw: &str) -> Option<DbBackend> {
     let trimmed = raw.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("postgres://")
-        || lower.starts_with("postgresql://")
+    if starts_with_ascii_ignore_case(trimmed, "postgres://")
+        || starts_with_ascii_ignore_case(trimmed, "postgresql://")
         || LIBPQ_KEY_RE.is_match(trimmed)
     {
         return Some(DbBackend::Postgres);
     }
-    if lower.starts_with("sqlite:") {
+    if starts_with_ascii_ignore_case(trimmed, "sqlite:") {
         return Some(DbBackend::Sqlite);
     }
     None
@@ -565,21 +588,21 @@ fn sqlite_path_from_url(raw: &str) -> Option<PathBuf> {
 }
 
 /// Validates a PostgreSQL schema identifier (`^[a-zA-Z_][a-zA-Z0-9_]{0,62}$`).
-pub fn validate_pg_schema(schema: &str) -> Result<String, String> {
+pub fn validate_pg_schema(schema: &str) -> Result<String> {
     let s = schema.trim();
     if s.is_empty() || s.len() > 63 {
-        return Err(format!(
+        return Err(AuthError::invalid_config(format!(
             "invalid postgres schema {schema:?}: must be 1..=63 characters"
-        ));
+        )));
     }
     let mut bytes = s.bytes();
     let first = bytes.next().unwrap_or(0);
     if !(first.is_ascii_alphabetic() || first == b'_')
         || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        return Err(format!(
+        return Err(AuthError::invalid_config(format!(
             "invalid postgres schema {schema:?}: only ASCII letters, digits, and '_' are allowed (starting with a letter or '_')"
-        ));
+        )));
     }
     Ok(s.to_owned())
 }
@@ -592,26 +615,26 @@ pub fn build_postgres_dsn_from_parts(
     password: Option<&str>,
     dbname: Option<&str>,
     sslmode: Option<&str>,
-) -> Result<String, String> {
+) -> Result<String> {
     let host = non_empty(host).unwrap_or("127.0.0.1");
     let port = port.unwrap_or(5432);
     let dbname = non_empty(dbname).unwrap_or_default();
     let sslmode = non_empty(sslmode).unwrap_or("disable");
 
     let host_bracketed = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
+        Cow::Owned(format!("[{host}]"))
     } else {
-        host.to_owned()
+        Cow::Borrowed(host)
     };
     let mut url = Url::parse(&format!("postgres://{host_bracketed}:{port}/"))
-        .map_err(|e| format!("invalid postgres host {host:?}: {e}"))?;
+        .map_err(|e| AuthError::invalid_config(format!("invalid postgres host {host:?}: {e}")))?;
 
     if let Some(u) = non_empty(user) {
         url.set_username(u)
-            .map_err(|()| format!("invalid postgres username {u:?}"))?;
+            .map_err(|()| AuthError::invalid_config(format!("invalid postgres username {u:?}")))?;
         if let Some(p) = password.filter(|p| !p.is_empty()) {
             url.set_password(Some(p))
-                .map_err(|()| "invalid postgres password".to_owned())?;
+                .map_err(|()| AuthError::invalid_config("invalid postgres password"))?;
         }
     }
     if !dbname.is_empty() {
@@ -622,6 +645,7 @@ pub fn build_postgres_dsn_from_parts(
 }
 
 /// Returns a log-safe view of a database DSN with passwords masked as `****`.
+#[must_use]
 pub fn redact_dsn(dsn: &str) -> String {
     let trimmed = dsn.trim();
     if trimmed.is_empty() {
@@ -629,16 +653,16 @@ pub fn redact_dsn(dsn: &str) -> String {
     }
 
     if let Ok(mut u) = Url::parse(trimmed) {
-        let scheme = u.scheme().to_ascii_lowercase();
-        if scheme == "postgres" || scheme == "postgresql" {
+        if u.scheme().eq_ignore_ascii_case("postgres")
+            || u.scheme().eq_ignore_ascii_case("postgresql")
+        {
             if u.password().is_some() {
                 let _ = u.set_password(Some("****"));
             }
             let pairs: Vec<(String, String)> = u
                 .query_pairs()
                 .map(|(k, v)| {
-                    let kl = k.to_ascii_lowercase();
-                    if kl == "password" || kl == "sslpassword" {
+                    if k.eq_ignore_ascii_case("password") || k.eq_ignore_ascii_case("sslpassword") {
                         (k.into_owned(), "****".to_owned())
                     } else {
                         (k.into_owned(), v.into_owned())
@@ -657,8 +681,9 @@ pub fn redact_dsn(dsn: &str) -> String {
         return trimmed.to_owned();
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("postgres://") || lower.starts_with("postgresql://") {
+    if starts_with_ascii_ignore_case(trimmed, "postgres://")
+        || starts_with_ascii_ignore_case(trimmed, "postgresql://")
+    {
         // Fail closed on malformed postgres URLs that could embed raw user:pass@.
         return "postgres://[redacted]".to_owned();
     }
@@ -671,7 +696,7 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    fn env(pairs: &[(&str, &str)]) -> Result<DatabaseConfig, String> {
+    fn env(pairs: &[(&str, &str)]) -> Result<DatabaseConfig> {
         let map: HashMap<String, String> = pairs
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
@@ -712,12 +737,17 @@ mod tests {
 
     #[test]
     fn backend_from_str_aliases() {
-        assert_eq!(DbBackend::from_str(" SQLite3 "), Ok(DbBackend::Sqlite));
-        assert_eq!(DbBackend::from_str("pg"), Ok(DbBackend::Postgres));
-        assert_eq!(DbBackend::from_str("PostgreSQL"), Ok(DbBackend::Postgres));
+        assert_eq!(DbBackend::from_str(" SQLite3 ").unwrap(), DbBackend::Sqlite);
+        assert_eq!(DbBackend::from_str("pg").unwrap(), DbBackend::Postgres);
+        assert_eq!(
+            DbBackend::from_str("PostgreSQL").unwrap(),
+            DbBackend::Postgres
+        );
         let err = DbBackend::from_str("mysql").unwrap_err();
+        assert!(matches!(err, AuthError::InvalidConfig(_)));
         assert!(
-            err.contains("unsupported database backend \"mysql\""),
+            err.to_string()
+                .contains("unsupported database backend \"mysql\""),
             "{err}"
         );
         assert_eq!(
@@ -729,14 +759,18 @@ mod tests {
     #[test]
     fn env_rejects_invalid_numbers() {
         assert_eq!(
-            env(&[("NORUMA_DB_MAX_CONNECTIONS", "0")]).unwrap_err(),
+            env(&[("NORUMA_DB_MAX_CONNECTIONS", "0")])
+                .unwrap_err()
+                .to_string(),
             "NORUMA_DB_MAX_CONNECTIONS must be >= 1"
         );
-        let err = env(&[("NORUMA_DB_MAX_CONNECTIONS", "abc")]).unwrap_err();
+        let err = env(&[("NORUMA_DB_MAX_CONNECTIONS", "abc")])
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("not a positive integer"), "{err}");
         assert!(env(&[("NORUMA_DB_ACQUIRE_TIMEOUT_SECS", "0")]).is_err());
         for port in ["0", "70000"] {
-            let err = env(&[("NORUMA_PG_PORT", port)]).unwrap_err();
+            let err = env(&[("NORUMA_PG_PORT", port)]).unwrap_err().to_string();
             assert!(err.contains("not a valid TCP port"), "{err}");
         }
         assert!(env(&[("NORUMA_DB_BACKEND", "x")]).is_err());
@@ -849,7 +883,7 @@ mod tests {
             url: Some("postgres://u:secret@h/db".to_owned()),
             ..DatabaseConfig::default()
         };
-        let err = mismatch.resolve(&home()).unwrap_err();
+        let err = mismatch.resolve(&home()).unwrap_err().to_string();
         assert!(err.contains("database config mismatch"), "{err}");
         assert!(!err.contains("secret"), "{err}");
 
@@ -857,7 +891,7 @@ mod tests {
             url: Some("mysql://x".to_owned()),
             ..DatabaseConfig::default()
         };
-        let err = unknown.resolve(&home()).unwrap_err();
+        let err = unknown.resolve(&home()).unwrap_err().to_string();
         assert!(err.contains("cannot infer database backend"), "{err}");
 
         let host_only = DatabaseConfig {
@@ -873,7 +907,7 @@ mod tests {
             backend: Some(DbBackend::Postgres),
             ..DatabaseConfig::default()
         };
-        let err = bare_pg.resolve(&home()).unwrap_err();
+        let err = bare_pg.resolve(&home()).unwrap_err().to_string();
         assert!(err.contains("without connection details"), "{err}");
     }
 
@@ -958,7 +992,8 @@ mod tests {
         let dsn = build_postgres_dsn_from_parts(None, None, None, Some("pw"), None, None).unwrap();
         assert!(!dsn.contains("pw"), "{dsn}");
         let err = build_postgres_dsn_from_parts(Some("bad host"), None, None, None, None, None)
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("invalid postgres host"), "{err}");
     }
 

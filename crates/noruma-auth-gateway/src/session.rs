@@ -108,7 +108,7 @@ fn non_empty_str(v: Option<&Value>) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use noruma_llm::types::user_text;
+    use noruma_llm::Message;
     use serde_json::json;
 
     use super::*;
@@ -120,7 +120,7 @@ mod tests {
 
         let req = CompletionRequest {
             system: vec!["sys".into()],
-            messages: vec![user_text("hi")],
+            messages: vec![Message::user_text("hi")],
             ..Default::default()
         };
 

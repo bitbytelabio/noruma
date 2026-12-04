@@ -6,14 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use noruma_harness::event::{
-    KIND_RESULT, KIND_TOOL_RESULT, KIND_TOOL_USE, REASON_COMPLETED, REASON_MAX_TURNS,
-};
 use noruma_harness::query::{CallModelFn, query};
-use noruma_harness::{Compactor, Event, QueryDeps, QueryInput, Terminal};
-use noruma_llm::context::{BoxFuture, Ctx, Error};
-use noruma_llm::types::{Message, StreamEvent, Usage, se, user_text};
-use noruma_permission::pipeline::{self as permission, Context, Decision};
+use noruma_harness::{Compactor, Event, QueryDeps, QueryInput, Terminal, TerminalReason};
+use noruma_llm::context::{BoxFuture, Ctx};
+use noruma_llm::error::LlmError;
+use noruma_llm::types::{ContentBlock, Message, StreamEvent, Usage};
+use noruma_permission::{Decision, PermissionMode};
+use noruma_permission::pipeline::Context;
+use noruma_tool::Result as ToolCallResult;
 use noruma_tool::registry::Registry;
 use noruma_tool::schema::{Schema, Value, any_strings, map, s};
 use noruma_tool::sys::{OsSys, Sys};
@@ -21,58 +21,58 @@ use noruma_tool::tool::{self as tool, CoreTool, Spec, ToolContext, ToolResult, r
 use serde_json::value::RawValue;
 use tokio::sync::{Notify, mpsc};
 
-fn ev(t: &'static str, text: &str) -> StreamEvent {
-    StreamEvent::text(t, text)
-}
-
-fn stop(reason: &str, output_tokens: i64) -> StreamEvent {
-    StreamEvent {
-        stop_reason: reason.into(),
+fn stop(reason: &str, output_tokens: u64) -> StreamEvent {
+    StreamEvent::MessageDelta {
+        stop_reason: Some(reason.into()),
         usage: Usage {
             output_tokens,
             ..Usage::default()
         },
-        ..StreamEvent::of(se::MESSAGE_DELTA)
     }
 }
 
 fn tool_start(id: &str, name: &str) -> StreamEvent {
-    StreamEvent {
-        tool_id: id.into(),
-        tool_name: name.into(),
-        ..StreamEvent::of(se::TOOL_USE_START)
+    StreamEvent::ToolUseStart {
+        index: 0,
+        id: id.into(),
+        name: name.into(),
+    }
+}
+
+fn tool_input(json: &str) -> StreamEvent {
+    StreamEvent::ToolInputJson {
+        index: 0,
+        partial_json: json.into(),
     }
 }
 
 fn scripted(turns: Vec<Vec<StreamEvent>>, calls: Arc<AtomicUsize>) -> CallModelFn {
     Arc::new(move |_ctx, _req| {
         let i = calls.fetch_add(1, Ordering::SeqCst).min(turns.len() - 1);
-        let items: Vec<Result<StreamEvent, Error>> = turns[i].iter().cloned().map(Ok).collect();
+        let items: Vec<Result<StreamEvent, LlmError>> = turns[i].iter().cloned().map(Ok).collect();
         futures::stream::iter(items).boxed()
     })
 }
 
-fn object_schema() -> Option<Schema> {
-    Some(map([("type", s("object"))]))
+fn object_schema() -> Schema {
+    map([("type", s("object"))])
 }
 
-fn allow_all() -> Option<tool::PermissionsFn> {
-    Some(Arc::new(|_: &Ctx, _: &RawValue, _: &Context| {
-        permission::allowed()
-    }))
+fn allow_all() -> tool::PermissionsFn {
+    Arc::new(|_: &Ctx, _: &RawValue, _: &Context| Decision::allow())
 }
 
 async fn drain(input: QueryInput, deps: QueryDeps) -> Vec<Event> {
     let mut out = Vec::new();
     let mut stream = query(&Ctx::background(), input, deps);
-    while let Some(item) = stream.next().await {
-        out.push(item.unwrap_or_default());
+    while let Some(ev) = stream.next().await {
+        out.push(ev);
     }
     out
 }
 
 fn terminal(evs: &[Event]) -> &Terminal {
-    let last = evs.last().and_then(|e| e.terminal.as_deref());
+    let last = evs.last().and_then(Event::as_terminal);
     last.unwrap_or_else(|| panic!("the run must end with a terminal event, got {evs:?}"))
 }
 
@@ -82,7 +82,7 @@ async fn tool_turn_without_hooks_or_recorder() {
         name: "Bash".into(),
         description: String::new(),
         prompt: String::new(),
-        schema: object_schema(),
+        schema: Some(object_schema()),
         read_only: None,
         concurrent: None,
         permissions: None,
@@ -94,17 +94,17 @@ async fn tool_turn_without_hooks_or_recorder() {
         vec![
             vec![
                 tool_start("c1", "Bash"),
-                ev(se::TOOL_INPUT_JSON, r#"{"command":"echo hi"}"#),
+                tool_input(r#"{"command":"echo hi"}"#),
                 stop("tool_use", 0),
             ],
-            vec![ev(se::TEXT_DELTA, "done"), stop("end_turn", 0)],
+            vec![StreamEvent::TextDelta("done".into()), stop("end_turn", 0)],
         ],
         Arc::clone(&calls),
     );
     let input = QueryInput {
-        messages: vec![user_text("go")],
+        messages: vec![Message::user_text("go")],
         tools: Some(Arc::new(Registry::new([bash]))),
-        permission_mode: permission::mode::BYPASS.into(),
+        permission_mode: PermissionMode::BypassPermissions,
         ..QueryInput::default()
     };
     let evs = drain(
@@ -115,34 +115,36 @@ async fn tool_turn_without_hooks_or_recorder() {
         },
     )
     .await;
-    let kinds: Vec<&str> = evs.iter().map(|e| e.kind.as_ref()).collect();
+    let kinds: Vec<&str> = evs.iter().map(Event::kind).collect();
     assert_eq!(kinds, ["tool_use", "tool_result", "text", "result"]);
     let t = terminal(&evs);
     assert_eq!(
-        (t.reason.as_ref(), t.text.as_str(), t.turns),
-        (REASON_COMPLETED, "done", 2)
+        (t.reason, t.text.as_str(), t.turns),
+        (TerminalReason::Completed, "done", 2)
     );
     assert_eq!(t.messages.len(), 4);
-    let res = &t.messages[2].blocks()[0];
-    assert_eq!(
-        (res.tool_use_id.as_str(), res.content[0].text.as_str()),
-        ("c1", "hi\n")
-    );
+    match &t.messages[2].content[0] {
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            ..
+        } => {
+            assert_eq!(tool_use_id, "c1");
+            assert_eq!(content[0].as_text(), Some("hi\n"));
+        }
+        other => panic!("expected tool_result, got {other:?}"),
+    }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 struct EmptyView;
 
 impl Compactor for EmptyView {
-    fn pre<'a>(&'a self, _: &'a Ctx, msgs: Vec<Message>, _: i64) -> BoxFuture<'a, Vec<Message>> {
+    fn pre<'a>(&'a self, _: &'a Ctx, msgs: Vec<Message>, _: u64) -> BoxFuture<'a, Vec<Message>> {
         Box::pin(async move { msgs })
     }
-    fn reactive<'a>(
-        &'a self,
-        _: &'a Ctx,
-        msgs: Vec<Message>,
-    ) -> BoxFuture<'a, (Vec<Message>, bool)> {
-        Box::pin(async move { (msgs, false) })
+    fn reactive<'a>(&'a self, _: &'a Ctx, _: &[Message]) -> BoxFuture<'a, Option<Vec<Message>>> {
+        Box::pin(async move { None })
     }
     fn is_overflow(&self, _: &(dyn std::error::Error + 'static)) -> bool {
         false
@@ -156,11 +158,11 @@ impl Compactor for EmptyView {
 async fn iteration_backstop_ends_with_max_turns() {
     let calls = Arc::new(AtomicUsize::new(0));
     let model = scripted(
-        vec![vec![ev(se::TEXT_DELTA, "x"), stop("end_turn", 1000)]],
+        vec![vec![StreamEvent::TextDelta("x".into()), stop("end_turn", 1000)]],
         Arc::clone(&calls),
     );
     let input = QueryInput {
-        token_budget: i64::MAX,
+        token_budget: Some(u64::MAX),
         compactor: Some(Arc::new(EmptyView)),
         ..QueryInput::default()
     };
@@ -173,11 +175,11 @@ async fn iteration_backstop_ends_with_max_turns() {
         },
     );
     let mut last = None;
-    while let Some(item) = stream.next().await {
-        last = item.ok();
+    while let Some(ev) = stream.next().await {
+        last = Some(ev);
     }
-    let t = last.and_then(|e| e.terminal).unwrap_or_default();
-    assert_eq!(t.reason, REASON_MAX_TURNS);
+    let t = last.and_then(Event::into_terminal).unwrap_or_default();
+    assert_eq!(t.reason, TerminalReason::MaxTurns);
     assert_eq!(calls.load(Ordering::SeqCst), 10000);
     assert_eq!(t.turns, 1);
     assert_eq!(t.messages.len(), 20000);
@@ -230,10 +232,10 @@ async fn dropped_stream_leaves_tools_running_and_ends_the_deadline_context() {
             name: "Slow".into(),
             description: String::new(),
             prompt: String::new(),
-            schema: object_schema(),
+            schema: Some(object_schema()),
             read_only: None,
             concurrent: None,
-            permissions: allow_all(),
+            permissions: Some(allow_all()),
             run: run_fn(move |ctx, _, _| {
                 let (release, tx) = (Arc::clone(&release), tx.clone());
                 Box::pin(async move {
@@ -266,8 +268,8 @@ async fn dropped_stream_leaves_tools_running_and_ends_the_deadline_context() {
             ..QueryDeps::default()
         },
     );
-    let first = stream.next().await.and_then(Result::ok).unwrap_or_default();
-    assert_eq!(first.kind, KIND_TOOL_USE);
+    let first = stream.next().await.expect("first event");
+    assert_eq!(first.kind(), "tool_use");
     let next = tokio::time::timeout(Duration::from_millis(200), stream.next()).await;
     assert!(next.is_err(), "the run waits for the tool");
     assert_eq!(rx.recv().await, Some("started"));
@@ -311,10 +313,10 @@ async fn relative_output_dir_resolves_against_deps_sys() {
             name: "Probe".into(),
             description: String::new(),
             prompt: String::new(),
-            schema: object_schema(),
+            schema: Some(object_schema()),
             read_only: None,
             concurrent: None,
-            permissions: allow_all(),
+            permissions: Some(allow_all()),
             run: run_fn(move |_, _, tc| {
                 if let (Ok(mut s), Some(tc)) = (seen.lock(), tc) {
                     s.push((tc.max_output_chars, tc.output_dir.clone()));
@@ -328,13 +330,13 @@ async fn relative_output_dir_resolves_against_deps_sys() {
     let model = scripted(
         vec![
             vec![tool_start("p", "Probe"), stop("tool_use", 0)],
-            vec![ev(se::TEXT_DELTA, "x"), stop("end_turn", 0)],
+            vec![StreamEvent::TextDelta("x".into()), stop("end_turn", 0)],
         ],
         calls,
     );
     let input = QueryInput {
         tools: Some(Arc::new(Registry::new([probe]))),
-        tool_output_dir: "rel".into(),
+        tool_output_dir: Some(PathBuf::from("rel")),
         untrusted_output_boundary: true,
         ..QueryInput::default()
     };
@@ -344,9 +346,12 @@ async fn relative_output_dir_resolves_against_deps_sys() {
         ..QueryDeps::default()
     };
     let evs = drain(input, deps).await;
-    assert_eq!(terminal(&evs).reason, REASON_COMPLETED);
+    assert_eq!(terminal(&evs).reason, TerminalReason::Completed);
     let seen = seen.lock().map(|s| s.clone()).unwrap_or_default();
-    assert_eq!(seen, [(30000 - (256 + 192 + 6), "rel".to_owned())]);
+    assert_eq!(
+        seen,
+        [(Some(30000 - (256 + 192 + 6)), Some(PathBuf::from("rel")))]
+    );
 }
 
 struct Bare;
@@ -377,14 +382,14 @@ impl CoreTool for Bare {
         false
     }
     fn check_permissions(&self, _: &Ctx, _: &RawValue, _: &Context) -> Decision {
-        permission::allowed()
+        Decision::allow()
     }
     fn call<'a>(
         &'a self,
         _: &'a Ctx,
         _: &'a RawValue,
         _: Option<&'a ToolContext>,
-    ) -> BoxFuture<'a, Result<ToolResult, Error>> {
+    ) -> BoxFuture<'a, ToolCallResult<ToolResult>> {
         Box::pin(async { Ok(text("ran")) })
     }
 }
@@ -396,10 +401,10 @@ async fn tools_without_the_optional_interface_are_validated() {
         vec![
             vec![
                 tool_start("b", "Bare"),
-                ev(se::TOOL_INPUT_JSON, r#"{"content":[{"a"#),
+                tool_input(r#"{"content":[{"a"#),
                 stop("tool_use", 0),
             ],
-            vec![ev(se::TEXT_DELTA, "x"), stop("end_turn", 0)],
+            vec![StreamEvent::TextDelta("x".into()), stop("end_turn", 0)],
         ],
         calls,
     );
@@ -417,15 +422,28 @@ async fn tools_without_the_optional_interface_are_validated() {
     .await;
     let res = evs
         .iter()
-        .find(|e| e.kind == KIND_TOOL_RESULT)
-        .and_then(|e| e.tool_result.clone())
-        .unwrap_or_default();
-    assert!(
-        res.is_error,
-        "a host tool without AcceptsRawInput is schema-checked"
-    );
-    assert!(res.content[0].text.contains("invalid tool input"));
-    assert_eq!(evs.last().map(|e| e.kind.as_ref()), Some(KIND_RESULT));
+        .find_map(|e| match e {
+            Event::ToolResult(b) => Some(b),
+            _ => None,
+        })
+        .expect("tool result event");
+    match res {
+        ContentBlock::ToolResult {
+            is_error, content, ..
+        } => {
+            assert!(
+                *is_error,
+                "a host tool without AcceptsRawInput is schema-checked"
+            );
+            assert!(
+                content[0]
+                    .as_text()
+                    .is_some_and(|t| t.contains("invalid tool input"))
+            );
+        }
+        other => panic!("expected tool_result, got {other:?}"),
+    }
+    assert_eq!(evs.last().map(Event::kind), Some("result"));
     assert_eq!(
         Bare.input_schema().and_then(|s| s.get("type")),
         Some(&Value::String("object".into()))
@@ -434,13 +452,12 @@ async fn tools_without_the_optional_interface_are_validated() {
 
 type Requests = Arc<Mutex<Vec<noruma_llm::types::CompletionRequest>>>;
 
-/// Like [`scripted`], recording each request.
 fn recording(turns: Vec<Vec<StreamEvent>>, reqs: Requests) -> CallModelFn {
     Arc::new(move |_ctx, req| {
         let mut g = reqs.lock().expect("requests lock");
         let i = g.len().min(turns.len() - 1);
         g.push(req);
-        let items: Vec<Result<StreamEvent, Error>> = turns[i].iter().cloned().map(Ok).collect();
+        let items: Vec<Result<StreamEvent, LlmError>> = turns[i].iter().cloned().map(Ok).collect();
         futures::stream::iter(items).boxed()
     })
 }
@@ -460,10 +477,10 @@ async fn inbox_message_reaches_next_request() {
         name: "Poke".into(),
         description: String::new(),
         prompt: String::new(),
-        schema: object_schema(),
+        schema: Some(object_schema()),
         read_only: None,
         concurrent: None,
-        permissions: allow_all(),
+        permissions: Some(allow_all()),
         run: run_fn(move |_, _, _| {
             tool_inbox.push("<message from=\"scout-1\">hello main</message>".into());
             Box::pin(async { Ok(text("ok")) })
@@ -475,21 +492,21 @@ async fn inbox_message_reaches_next_request() {
         vec![
             vec![
                 tool_start("c1", "Poke"),
-                ev(se::TOOL_INPUT_JSON, "{}"),
+                tool_input("{}"),
                 stop("tool_use", 0),
             ],
-            vec![ev(se::TEXT_DELTA, "done"), stop("end_turn", 0)],
+            vec![StreamEvent::TextDelta("done".into()), stop("end_turn", 0)],
         ],
         Arc::clone(&reqs),
     );
     let input = QueryInput {
-        messages: vec![user_text("go")],
+        messages: vec![Message::user_text("go")],
         tools: Some(Arc::new(Registry::new([poke]))),
         inbox: Some(inbox),
         ..QueryInput::default()
     };
     let evs = drain(input, deps_with(model)).await;
-    assert_eq!(terminal(&evs).reason.as_ref(), REASON_COMPLETED);
+    assert_eq!(terminal(&evs).reason, TerminalReason::Completed);
     let reqs = reqs.lock().expect("requests lock");
     assert_eq!(reqs.len(), 2);
     let last = reqs[1].messages.last().expect("a message");
@@ -520,13 +537,13 @@ async fn held_background_task_delays_stop() {
     let reqs = Requests::default();
     let model = recording(
         vec![
-            vec![ev(se::TEXT_DELTA, "waiting"), stop("end_turn", 0)],
-            vec![ev(se::TEXT_DELTA, "final"), stop("end_turn", 0)],
+            vec![StreamEvent::TextDelta("waiting".into()), stop("end_turn", 0)],
+            vec![StreamEvent::TextDelta("final".into()), stop("end_turn", 0)],
         ],
         Arc::clone(&reqs),
     );
     let input = QueryInput {
-        messages: vec![user_text("go")],
+        messages: vec![Message::user_text("go")],
         tools: Some(Arc::new(Registry::default())),
         tasks: Some(Arc::clone(&mgr)),
         ..QueryInput::default()
@@ -534,8 +551,8 @@ async fn held_background_task_delays_stop() {
     let evs = drain(input, deps_with(model)).await;
     let t = terminal(&evs);
     assert_eq!(
-        (t.reason.as_ref(), t.text.as_str()),
-        (REASON_COMPLETED, "final")
+        (t.reason, t.text.as_str()),
+        (TerminalReason::Completed, "final")
     );
     let reqs = reqs.lock().expect("requests lock");
     assert_eq!(reqs.len(), 2, "the tool-less first turn must be held");
@@ -551,18 +568,20 @@ async fn held_background_task_delays_stop() {
 async fn reasoning_effort_reaches_request() {
     let reqs = Requests::default();
     let model = recording(
-        vec![vec![ev(se::TEXT_DELTA, "ok"), stop("end_turn", 0)]],
+        vec![vec![StreamEvent::TextDelta("ok".into()), stop("end_turn", 0)]],
         Arc::clone(&reqs),
     );
     let input = QueryInput {
-        messages: vec![user_text("go")],
-        reasoning_effort: "high".into(),
+        messages: vec![Message::user_text("go")],
+        reasoning_effort: Some("high".into()),
         ..QueryInput::default()
     };
     drain(input, deps_with(model)).await;
     assert_eq!(
-        reqs.lock().expect("requests lock")[0].reasoning_effort,
-        "high"
+        reqs.lock().expect("requests lock")[0]
+            .reasoning_effort
+            .as_deref(),
+        Some("high")
     );
 }
 
@@ -581,11 +600,11 @@ async fn held_stop_ends_with_timeout_at_the_deadline() {
         .expect("register");
     let reqs = Requests::default();
     let model = recording(
-        vec![vec![ev(se::TEXT_DELTA, "waiting"), stop("end_turn", 0)]],
+        vec![vec![StreamEvent::TextDelta("waiting".into()), stop("end_turn", 0)]],
         Arc::clone(&reqs),
     );
     let input = QueryInput {
-        messages: vec![user_text("go")],
+        messages: vec![Message::user_text("go")],
         tools: Some(Arc::new(Registry::default())),
         tasks: Some(Arc::clone(&mgr)),
         max_duration: Some(Duration::from_millis(200)),
@@ -594,7 +613,7 @@ async fn held_stop_ends_with_timeout_at_the_deadline() {
     let evs = tokio::time::timeout(Duration::from_secs(5), drain(input, deps_with(model)))
         .await
         .expect("the deadline must end the held stop");
-    assert_eq!(terminal(&evs).reason.as_ref(), "timeout");
+    assert_eq!(terminal(&evs).reason, TerminalReason::Timeout);
     mgr.cleanup();
 }
 
@@ -605,7 +624,7 @@ const BOUND: Duration = Duration::from_secs(10);
 fn exec_tool(
     name: &str,
     safe: bool,
-    run: impl for<'a> Fn(&'a Ctx, Option<&'a ToolContext>) -> BoxFuture<'a, Result<ToolResult, Error>>
+    run: impl for<'a> Fn(&'a Ctx, Option<&'a ToolContext>) -> BoxFuture<'a, ToolCallResult<ToolResult>>
     + Send
     + Sync
     + 'static,
@@ -614,7 +633,7 @@ fn exec_tool(
         name: name.into(),
         description: String::new(),
         prompt: String::new(),
-        schema: object_schema(),
+        schema: Some(object_schema()),
         read_only: None,
         concurrent: Some(Arc::new(move |_: &RawValue| safe)),
         permissions: None,
@@ -623,25 +642,24 @@ fn exec_tool(
     })
 }
 
-/// One model turn calling `tools` as `(id, name)` in order, then a final text turn.
 fn multi_tool_model(calls: &[(&str, &str)]) -> CallModelFn {
     let mut first = Vec::new();
     for (id, name) in calls {
         first.push(tool_start(id, name));
-        first.push(ev(se::TOOL_INPUT_JSON, "{}"));
+        first.push(tool_input("{}"));
     }
     first.push(stop("tool_use", 0));
     scripted(
-        vec![first, vec![ev(se::TEXT_DELTA, "done"), stop("end_turn", 0)]],
+        vec![first, vec![StreamEvent::TextDelta("done".into()), stop("end_turn", 0)]],
         Arc::new(AtomicUsize::new(0)),
     )
 }
 
-fn tool_input(tools: Vec<tool::Tool>, max_concurrency: i64) -> QueryInput {
+fn tool_input_query(tools: Vec<tool::Tool>, max_concurrency: Option<usize>) -> QueryInput {
     QueryInput {
-        messages: vec![user_text("go")],
+        messages: vec![Message::user_text("go")],
         tools: Some(Arc::new(Registry::new(tools))),
-        permission_mode: permission::mode::BYPASS.into(),
+        permission_mode: PermissionMode::BypassPermissions,
         max_concurrency,
         ..QueryInput::default()
     }
@@ -655,8 +673,8 @@ async fn run_bounded(ctx: &Ctx, input: QueryInput, model: CallModelFn) -> Vec<Ev
     let fut = async {
         let mut out = Vec::new();
         let mut stream = query(ctx, input, deps);
-        while let Some(item) = stream.next().await {
-            out.push(item.unwrap_or_default());
+        while let Some(ev) = stream.next().await {
+            out.push(ev);
         }
         out
     };
@@ -667,21 +685,26 @@ async fn run_bounded(ctx: &Ctx, input: QueryInput, model: CallModelFn) -> Vec<Ev
 
 fn result_ids(evs: &[Event]) -> Vec<String> {
     evs.iter()
-        .filter_map(|e| e.tool_result.as_ref())
-        .map(|b| b.tool_use_id.clone())
+        .filter_map(|e| match e {
+            Event::ToolResult(ContentBlock::ToolResult { tool_use_id, .. }) => {
+                Some(tool_use_id.clone())
+            }
+            _ => None,
+        })
         .collect()
 }
 
 fn terminal_result_ids(t: &Terminal) -> Vec<String> {
     t.messages
         .iter()
-        .flat_map(|m| m.blocks().iter())
-        .filter(|b| b.r#type == noruma_llm::types::BLOCK_TOOL_RESULT)
-        .map(|b| b.tool_use_id.clone())
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+            _ => None,
+        })
         .collect()
 }
 
-/// Tracks the number of tools running at once and its high-water mark.
 #[derive(Default)]
 struct Gauge {
     now: AtomicUsize,
@@ -708,7 +731,6 @@ async fn concurrent_safe_tools_overlap() {
             let (g, b) = (Arc::clone(&g), Arc::clone(&b));
             Box::pin(async move {
                 g.enter();
-                // Bounded rendezvous: a serialized executor times out here instead of hanging.
                 let _ = tokio::time::timeout(BOUND, b.wait()).await;
                 g.leave();
                 Ok(text("ok"))
@@ -717,11 +739,11 @@ async fn concurrent_safe_tools_overlap() {
     };
     let evs = run_bounded(
         &Ctx::background(),
-        tool_input(vec![mk("A"), mk("B")], 0),
+        tool_input_query(vec![mk("A"), mk("B")], None),
         multi_tool_model(&[("c1", "A"), ("c2", "B")]),
     )
     .await;
-    assert_eq!(terminal(&evs).reason, REASON_COMPLETED);
+    assert_eq!(terminal(&evs).reason, TerminalReason::Completed);
     assert_eq!(gauge.peak.load(Ordering::SeqCst), 2);
 }
 
@@ -742,11 +764,11 @@ async fn unsafe_tool_waits_for_earlier_and_blocks_later() {
     };
     let evs = run_bounded(
         &Ctx::background(),
-        tool_input(vec![mk("A", true), mk("B", false), mk("C", true)], 0),
+        tool_input_query(vec![mk("A", true), mk("B", false), mk("C", true)], None),
         multi_tool_model(&[("c1", "A"), ("c2", "B"), ("c3", "C")]),
     )
     .await;
-    assert_eq!(terminal(&evs).reason, REASON_COMPLETED);
+    assert_eq!(terminal(&evs).reason, TerminalReason::Completed);
     assert_eq!(
         *log.lock().unwrap(),
         ["A start", "A end", "B start", "B end", "C start", "C end"]
@@ -779,12 +801,12 @@ async fn results_are_recorded_in_call_order_even_if_later_finishes_first() {
     };
     let evs = run_bounded(
         &Ctx::background(),
-        tool_input(vec![slow, fast], 0),
+        tool_input_query(vec![slow, fast], None),
         multi_tool_model(&[("c1", "Slow"), ("c2", "Fast")]),
     )
     .await;
     let t = terminal(&evs);
-    assert_eq!(t.reason, REASON_COMPLETED);
+    assert_eq!(t.reason, TerminalReason::Completed);
     assert_eq!(terminal_result_ids(t), ["c1", "c2"]);
     let mut streamed = result_ids(&evs);
     streamed.sort();
@@ -812,11 +834,11 @@ async fn max_concurrency_one_serializes_safe_tools() {
     };
     let evs = run_bounded(
         &Ctx::background(),
-        tool_input(vec![mk("A"), mk("B"), mk("C")], 1),
+        tool_input_query(vec![mk("A"), mk("B"), mk("C")], Some(1)),
         multi_tool_model(&[("c1", "A"), ("c2", "B"), ("c3", "C")]),
     )
     .await;
-    assert_eq!(terminal(&evs).reason, REASON_COMPLETED);
+    assert_eq!(terminal(&evs).reason, TerminalReason::Completed);
     assert_eq!(gauge.peak.load(Ordering::SeqCst), 1);
     assert_eq!(terminal_result_ids(terminal(&evs)), ["c1", "c2", "c3"]);
 }
@@ -828,7 +850,6 @@ async fn cancel_mid_tools_yields_interrupted_results() {
         let cancel = cancel.clone();
         Box::pin(async move {
             cancel.cancel();
-            // Never finishes on its own; the executor must synthesize its result.
             futures::future::pending::<()>().await;
             Ok(text("unreachable"))
         })
@@ -836,20 +857,31 @@ async fn cancel_mid_tools_yields_interrupted_results() {
     let queued = exec_tool("Mut", false, |_, _| Box::pin(async { Ok(text("ran")) }));
     let evs = run_bounded(
         &ctx,
-        tool_input(vec![blocker, queued], 0),
+        tool_input_query(vec![blocker, queued], None),
         multi_tool_model(&[("c1", "Block"), ("c2", "Mut")]),
     )
     .await;
-    assert_eq!(
-        terminal(&evs).reason,
-        noruma_harness::event::REASON_ABORTED_TOOLS
-    );
-    let results: Vec<&noruma_llm::types::ContentBlock> =
-        evs.iter().filter_map(|e| e.tool_result.as_ref()).collect();
+    assert_eq!(terminal(&evs).reason, TerminalReason::AbortedTools);
+    let results: Vec<&ContentBlock> = evs
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolResult(b) => Some(b),
+            _ => None,
+        })
+        .collect();
     assert_eq!(results.len(), 2);
     for r in results {
-        assert!(r.is_error, "{}", r.tool_use_id);
-        assert_eq!(r.content[0].text, "tool execution interrupted");
+        match r {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                is_error,
+                content,
+            } => {
+                assert!(*is_error, "{tool_use_id}");
+                assert_eq!(content[0].as_text(), Some("tool execution interrupted"));
+            }
+            other => panic!("expected tool_result, got {other:?}"),
+        }
     }
 }
 
@@ -863,19 +895,19 @@ async fn progress_emit_surfaces_as_progress_event() {
     });
     let evs = run_bounded(
         &Ctx::background(),
-        tool_input(vec![t], 0),
+        tool_input_query(vec![t], None),
         multi_tool_model(&[("c1", "Prog")]),
     )
     .await;
-    let kinds: Vec<&str> = evs.iter().map(|e| e.kind.as_ref()).collect();
+    let kinds: Vec<&str> = evs.iter().map(Event::kind).collect();
     let prog = kinds
         .iter()
-        .position(|k| *k == noruma_harness::event::KIND_PROGRESS)
+        .position(|k| *k == "progress")
         .expect("progress event");
     let res = kinds
         .iter()
-        .position(|k| *k == KIND_TOOL_RESULT)
+        .position(|k| *k == "tool_result")
         .expect("tool result");
     assert!(prog < res, "{kinds:?}");
-    assert_eq!(evs[prog].text, "working");
+    assert!(matches!(&evs[prog], Event::Progress(msg) if msg == "working"));
 }

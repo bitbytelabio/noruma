@@ -3,6 +3,9 @@
 use std::io::Read as _;
 use std::path::Path;
 
+#[cfg(feature = "doc-readers")]
+use crate::error::{Result, ToolError};
+
 /// Container formats Read can look inside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Container {
@@ -31,6 +34,7 @@ pub(crate) fn container_kind(path: &Path, head: &[u8]) -> Option<Container> {
 }
 
 /// Largest decompressed archive member or DOCX body Read will inflate.
+#[cfg(feature = "doc-readers")]
 pub(crate) const MAX_EXPANDED_BYTES: u64 = 32 * 1024 * 1024;
 /// Largest decompressed gzip stream Read will scan when inspecting a `.tar.gz`/`.tgz`.
 #[cfg(feature = "doc-readers")]
@@ -39,37 +43,43 @@ const MAX_GZIP_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 #[cfg(feature = "doc-readers")]
 const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 /// Budget for PDF extraction and SQLite queries.
+#[cfg(feature = "doc-readers")]
 pub(crate) const DOC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Reads at most [`MAX_EXPANDED_BYTES`]; larger content is an error, not an allocation.
-fn read_capped(r: &mut dyn std::io::Read, what: &str) -> Result<Vec<u8>, String> {
+#[cfg(feature = "doc-readers")]
+fn read_capped(r: &mut dyn std::io::Read, what: &str) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     r.take(MAX_EXPANDED_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ToolError::Document(e.to_string()))?;
     if buf.len() as u64 > MAX_EXPANDED_BYTES {
-        return Err(format!(
+        return Err(ToolError::Document(format!(
             "{what} expands beyond {} MiB; not read",
             MAX_EXPANDED_BYTES / (1024 * 1024)
-        ));
+        )));
     }
     Ok(buf)
 }
 
 #[cfg(feature = "doc-readers")]
 mod imp {
+    use std::fmt::Write as _;
     use std::io::Cursor;
+
+    use crate::error::{Result, ToolError};
 
     use super::{
         Container, DOC_TIMEOUT, MAX_ARCHIVE_ENTRIES, MAX_GZIP_STREAM_BYTES, Path, read_capped,
     };
 
-    fn zip_archive(data: &[u8]) -> Result<zip::ZipArchive<Cursor<&[u8]>>, String> {
-        zip::ZipArchive::new(Cursor::new(data)).map_err(|e| format!("invalid zip: {e}"))
+    fn zip_archive(data: &[u8]) -> Result<zip::ZipArchive<Cursor<&[u8]>>> {
+        zip::ZipArchive::new(Cursor::new(data))
+            .map_err(|e| ToolError::Document(format!("invalid zip: {e}")))
     }
 
     /// `{size}\t{member}` per archive entry.
-    pub(crate) fn list(kind: Container, data: &[u8]) -> Result<String, String> {
+    pub(crate) fn list(kind: Container, data: &[u8]) -> Result<String> {
         let mut out = String::new();
         match kind {
             Container::Zip => {
@@ -77,15 +87,17 @@ mod imp {
                 let total = z.len();
                 let limit = total.min(MAX_ARCHIVE_ENTRIES);
                 for i in 0..limit {
-                    let f = z.by_index(i).map_err(|e| e.to_string())?;
+                    let f = z
+                        .by_index(i)
+                        .map_err(|e| ToolError::Document(e.to_string()))?;
                     let name = f
                         .name()
-                        .map(|n| n.into_owned())
+                        .map(std::borrow::Cow::into_owned)
                         .unwrap_or_else(|_| "?".into());
-                    out.push_str(&format!("{}\t{name}\n", f.size()));
+                    let _ = writeln!(out, "{}\t{name}", f.size());
                 }
                 if total > limit {
-                    out.push_str(&format!("… ({} more entries)\n", total - limit));
+                    let _ = writeln!(out, "… ({} more entries)", total - limit);
                 }
             }
             Container::Tar | Container::TarGz => {
@@ -96,17 +108,15 @@ mod imp {
                         truncated = true;
                         return Ok(true);
                     }
-                    out.push_str(&format!("{size}\t{name}\n"));
+                    let _ = writeln!(out, "{size}\t{name}");
                     count += 1;
                     Ok(false)
                 })?;
                 if truncated {
-                    out.push_str(&format!(
-                        "… (truncated after {MAX_ARCHIVE_ENTRIES} entries)\n"
-                    ));
+                    let _ = writeln!(out, "… (truncated after {MAX_ARCHIVE_ENTRIES} entries)");
                 }
             }
-            Container::Sqlite => return Err("not an archive".into()),
+            Container::Sqlite => return Err(ToolError::Document("not an archive".into())),
         }
         Ok(out)
     }
@@ -114,8 +124,8 @@ mod imp {
     fn for_each_tar(
         kind: Container,
         data: &[u8],
-        mut f: impl FnMut(&str, u64, &mut dyn std::io::Read) -> Result<bool, String>,
-    ) -> Result<(), String> {
+        mut f: impl FnMut(&str, u64, &mut dyn std::io::Read) -> Result<bool>,
+    ) -> Result<()> {
         use std::io::Read as _;
         let reader: Box<dyn std::io::Read + '_> = match kind {
             Container::TarGz => {
@@ -124,11 +134,14 @@ mod imp {
             _ => Box::new(data),
         };
         let mut ar = tar::Archive::new(reader);
-        for entry in ar.entries().map_err(|e| format!("invalid tar: {e}"))? {
-            let mut e = entry.map_err(|e| format!("invalid tar: {e}"))?;
+        for entry in ar
+            .entries()
+            .map_err(|e| ToolError::Document(format!("invalid tar: {e}")))?
+        {
+            let mut e = entry.map_err(|e| ToolError::Document(format!("invalid tar: {e}")))?;
             let name = e
                 .path()
-                .map_err(|e| e.to_string())?
+                .map_err(|e| ToolError::Document(e.to_string()))?
                 .to_string_lossy()
                 .into_owned();
             let size = e.size();
@@ -140,14 +153,14 @@ mod imp {
     }
 
     /// Bytes of `member` inside the archive.
-    pub(crate) fn member(kind: Container, data: &[u8], member: &str) -> Result<Vec<u8>, String> {
+    pub(crate) fn member(kind: Container, data: &[u8], member: &str) -> Result<Vec<u8>> {
         let member = member.trim_start_matches('/');
         match kind {
             Container::Zip => {
                 let mut z = zip_archive(data)?;
                 let mut f = z
                     .by_name(member)
-                    .map_err(|_| format!("no member {member:?} in archive"))?;
+                    .map_err(|_| ToolError::Document(format!("no member {member:?} in archive")))?;
                 read_capped(&mut f, member)
             }
             Container::Tar | Container::TarGz => {
@@ -159,14 +172,14 @@ mod imp {
                     }
                     Ok(false)
                 })?;
-                found.ok_or_else(|| format!("no member {member:?} in archive"))
+                found.ok_or_else(|| ToolError::Document(format!("no member {member:?} in archive")))
             }
-            Container::Sqlite => Err("not an archive".into()),
+            Container::Sqlite => Err(ToolError::Document("not an archive".into())),
         }
     }
 
     /// Paragraph text of a DOCX, or `None` when the zip is not a Word document.
-    pub(crate) fn docx_text(data: &[u8]) -> Option<Result<String, String>> {
+    pub(crate) fn docx_text(data: &[u8]) -> Option<Result<String>> {
         let mut z = zip_archive(data).ok()?;
         let mut f = z.by_name("word/document.xml").ok()?;
         let xml = match read_capped(&mut f, "word/document.xml") {
@@ -176,7 +189,7 @@ mod imp {
         Some(docx_xml_text(&xml))
     }
 
-    fn docx_xml_text(xml: &str) -> Result<String, String> {
+    fn docx_xml_text(xml: &str) -> Result<String> {
         use quick_xml::Reader;
         use quick_xml::events::Event;
         let mut r = Reader::from_str(xml);
@@ -185,7 +198,7 @@ mod imp {
         loop {
             match r
                 .read_event()
-                .map_err(|e| format!("invalid DOCX XML: {e}"))?
+                .map_err(|e| ToolError::Document(format!("invalid DOCX XML: {e}")))?
             {
                 Event::Start(e) if e.name().as_ref() == "w:t" => in_text = true,
                 Event::End(e) if e.name().as_ref() == "w:t" => in_text = false,
@@ -219,7 +232,7 @@ mod imp {
 
     /// Text of a PDF. Extraction runs on a blocking thread with a hard timeout, which also
     /// contains a panic from malformed input to that thread.
-    pub(crate) async fn pdf_text(data: Vec<u8>) -> Result<String, String> {
+    pub(crate) async fn pdf_text(data: Vec<u8>) -> Result<String> {
         match tokio::time::timeout(
             DOC_TIMEOUT,
             tokio::task::spawn_blocking(move || pdf_extract::extract_text_from_mem(&data)),
@@ -227,48 +240,50 @@ mod imp {
         .await
         {
             Ok(Ok(Ok(t))) => Ok(t),
-            Ok(Ok(Err(e))) => Err(format!("PDF text extraction failed: {e}")),
-            Ok(Err(_)) => Err("PDF text extraction failed: malformed PDF".into()),
-            Err(_) => Err(format!(
+            Ok(Ok(Err(e))) => Err(ToolError::Document(format!(
+                "PDF text extraction failed: {e}"
+            ))),
+            Ok(Err(_)) => Err(ToolError::Document(
+                "PDF text extraction failed: malformed PDF".into(),
+            )),
+            Err(_) => Err(ToolError::Document(format!(
                 "PDF text extraction timed out after {}s",
                 DOC_TIMEOUT.as_secs()
-            )),
+            ))),
         }
     }
 
-    async fn connect(path: &Path) -> Result<sqlx::SqliteConnection, String> {
+    async fn connect(path: &Path) -> Result<sqlx::SqliteConnection> {
         use sqlx::Connection as _;
         let opts = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(path)
             .read_only(true);
         sqlx::SqliteConnection::connect_with(&opts)
             .await
-            .map_err(|e| format!("cannot open SQLite database: {e}"))
+            .map_err(|e| ToolError::Document(format!("cannot open SQLite database: {e}")))
     }
 
     fn quote_ident(name: &str) -> String {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
 
-    async fn timed<T>(
-        fut: impl std::future::Future<Output = Result<T, String>>,
-    ) -> Result<T, String> {
+    async fn timed<T>(fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
         tokio::time::timeout(DOC_TIMEOUT, fut)
             .await
             .unwrap_or_else(|_| {
-                Err(format!(
+                Err(ToolError::Document(format!(
                     "SQLite query timed out after {}s",
                     DOC_TIMEOUT.as_secs()
-                ))
+                )))
             })
     }
 
     /// `table {name} ({rows} rows)\n  {create sql}` per table.
-    pub(crate) async fn sqlite_tables(path: &Path) -> Result<String, String> {
+    pub(crate) async fn sqlite_tables(path: &Path) -> Result<String> {
         timed(sqlite_tables_inner(path)).await
     }
 
-    async fn sqlite_tables_inner(path: &Path) -> Result<String, String> {
+    async fn sqlite_tables_inner(path: &Path) -> Result<String> {
         use sqlx::Row as _;
         let mut conn = connect(path).await?;
         let tables = sqlx::query(
@@ -276,22 +291,27 @@ mod imp {
         )
         .fetch_all(&mut conn)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ToolError::Document(e.to_string()))?;
         let mut out = String::new();
         for t in tables {
-            let name: String = t.try_get(0).map_err(|e| e.to_string())?;
-            let sql: Option<String> = t.try_get(1).map_err(|e| e.to_string())?;
+            let name: String = t
+                .try_get(0)
+                .map_err(|e| ToolError::Document(e.to_string()))?;
+            let sql: Option<String> = t
+                .try_get(1)
+                .map_err(|e| ToolError::Document(e.to_string()))?;
             let rows: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT COUNT(*) FROM {}",
                 quote_ident(&name)
             )))
             .fetch_one(&mut conn)
             .await
-            .map_err(|e| e.to_string())?;
-            out.push_str(&format!(
-                "table {name} ({rows} rows)\n  {}\n",
+            .map_err(|e| ToolError::Document(e.to_string()))?;
+            let _ = writeln!(
+                out,
+                "table {name} ({rows} rows)\n  {}",
                 sql.unwrap_or_default()
-            ));
+            );
         }
         if out.is_empty() {
             out.push_str("(no tables)\n");
@@ -328,7 +348,7 @@ mod imp {
         table: &str,
         offset: i64,
         limit: i64,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         timed(sqlite_rows_inner(path, table, offset, limit)).await
     }
 
@@ -337,7 +357,7 @@ mod imp {
         table: &str,
         offset: i64,
         limit: i64,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         use sqlx::{Column as _, Row as _};
         let mut conn = connect(path).await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -348,7 +368,7 @@ mod imp {
         .bind(offset)
         .fetch_all(&mut conn)
         .await
-        .map_err(|e| format!("cannot read table {table:?}: {e}"))?;
+        .map_err(|e| ToolError::Document(format!("cannot read table {table:?}: {e}")))?;
         let Some(first) = rows.first() else {
             return Ok(format!("(no rows in {table} at offset {offset})"));
         };
@@ -373,28 +393,30 @@ pub(crate) use imp::{docx_text, list, member, pdf_text, sqlite_rows, sqlite_tabl
 
 #[cfg(not(feature = "doc-readers"))]
 mod disabled {
+    use crate::error::{Result, ToolError};
+
     use super::{Container, Path};
 
     const OFF: &str =
         "document readers are disabled (build noruma-tool with the doc-readers feature)";
 
-    pub(crate) fn list(_: Container, _: &[u8]) -> Result<String, String> {
-        Err(OFF.into())
+    pub(crate) fn list(_: Container, _: &[u8]) -> Result<String> {
+        Err(ToolError::Document(OFF.into()))
     }
-    pub(crate) fn member(_: Container, _: &[u8], _: &str) -> Result<Vec<u8>, String> {
-        Err(OFF.into())
+    pub(crate) fn member(_: Container, _: &[u8], _: &str) -> Result<Vec<u8>> {
+        Err(ToolError::Document(OFF.into()))
     }
-    pub(crate) fn docx_text(_: &[u8]) -> Option<Result<String, String>> {
+    pub(crate) fn docx_text(_: &[u8]) -> Option<Result<String>> {
         None
     }
-    pub(crate) async fn pdf_text(_: Vec<u8>) -> Result<String, String> {
-        Err(OFF.into())
+    pub(crate) async fn pdf_text(_: Vec<u8>) -> Result<String> {
+        Err(ToolError::Document(OFF.into()))
     }
-    pub(crate) async fn sqlite_tables(_: &Path) -> Result<String, String> {
-        Err(OFF.into())
+    pub(crate) async fn sqlite_tables(_: &Path) -> Result<String> {
+        Err(ToolError::Document(OFF.into()))
     }
-    pub(crate) async fn sqlite_rows(_: &Path, _: &str, _: i64, _: i64) -> Result<String, String> {
-        Err(OFF.into())
+    pub(crate) async fn sqlite_rows(_: &Path, _: &str, _: i64, _: i64) -> Result<String> {
+        Err(ToolError::Document(OFF.into()))
     }
 }
 
@@ -439,6 +461,6 @@ mod tests {
         let data = buf.into_inner();
         assert!(data.len() < 1024 * 1024, "zeros compress well");
         let err = member(Container::Zip, &data, "big.bin").expect_err("over the cap");
-        assert!(err.contains("expands beyond 32 MiB"), "{err}");
+        assert!(err.to_string().contains("expands beyond 32 MiB"), "{err}");
     }
 }

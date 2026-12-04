@@ -41,7 +41,7 @@ fn fixture() -> TestDir {
 }
 
 fn grep() -> Tool {
-    search::new_grep(&replace_env())
+    search::grep_tool(&replace_env())
 }
 
 async fn lines(tool: &Tool, d: &TestDir, input: serde_json::Value) -> Vec<String> {
@@ -109,7 +109,7 @@ async fn grep_records_hashline_snapshots_for_matched_files() {
     let d = fixture();
     let env = EditEnv::new(EditSettings::default(), None);
     let out = call(
-        &search::new_grep(&env),
+        &search::grep_tool(&env),
         &d,
         json!({"pattern":"shared-needle","path":"apps/","output_mode":"content"}),
     )
@@ -243,7 +243,7 @@ async fn write_reports_absolute_in_cwd_targets_relative_to_cwd() {
     let d = TestDir::new("write-abs");
     let target = d.path("written.txt");
     let out = call(
-        &files::new_write(&replace_env()),
+        &files::write_tool(&replace_env()),
         &d,
         json!({"file_path": target.to_string_lossy(), "content":"written\n"}),
     )
@@ -257,7 +257,7 @@ async fn write_reports_absolute_in_cwd_targets_relative_to_cwd() {
 async fn read_expands_comma_delimited_paths() {
     let d = fixture();
     let out = call(
-        &files::new_read(&replace_env()),
+        &files::read_tool(&replace_env()),
         &d,
         json!({"file_path":"apps/grep.txt, packages/grep.txt"}),
     )
@@ -278,7 +278,7 @@ async fn read_treats_semicolon_lists_as_explicit_scope() {
     let d = fixture();
     d.write("decoy/apps/grep.txt; packages/grep.txt", "fuzzy-decoy\n");
     let out = call(
-        &files::new_read(&replace_env()),
+        &files::read_tool(&replace_env()),
         &d,
         json!({"file_path":"apps/grep.txt; packages/grep.txt"}),
     )
@@ -296,7 +296,7 @@ async fn read_treats_semicolon_lists_as_explicit_scope() {
 async fn read_keeps_readable_paths_when_peers_are_missing() {
     let d = fixture();
     let out = call(
-        &files::new_read(&replace_env()),
+        &files::read_tool(&replace_env()),
         &d,
         json!({"file_path":"missing.txt, packages/grep.txt"}),
     )
@@ -318,7 +318,7 @@ async fn read_keeps_readable_paths_when_peers_are_missing() {
 async fn glob_accepts_a_semicolon_delimited_path_list() {
     let d = fixture();
     let mut got = lines(
-        &search::new_glob(),
+        &search::glob_tool(),
         &d,
         json!({"pattern":"*","path":"apps/; packages/; phases/"}),
     )
@@ -341,7 +341,7 @@ async fn glob_accepts_a_semicolon_delimited_path_list() {
 async fn glob_keeps_surviving_entries_and_paths_with_spaces() {
     let d = fixture();
     let got = lines(
-        &search::new_glob(),
+        &search::glob_tool(),
         &d,
         json!({"pattern":"grep.txt","path":"missing.txt, packages/grep.txt"}),
     )
@@ -351,14 +351,14 @@ async fn glob_keeps_surviving_entries_and_paths_with_spaces() {
         ["packages/grep.txt", "Skipped missing paths: missing.txt"]
     );
     let got = lines(
-        &search::new_glob(),
+        &search::glob_tool(),
         &d,
         json!({"pattern":"*","path":"folder with spaces/"}),
     )
     .await;
     assert_eq!(got, ["folder with spaces/note.txt"]);
     let mut got = lines(
-        &search::new_glob(),
+        &search::glob_tool(),
         &d,
         json!({"pattern":"*","path":"\"packages/\""}),
     )
@@ -373,7 +373,7 @@ async fn glob_keeps_paths_outside_cwd_absolute() {
     let outside = TestDir::new("find-outside");
     outside.write("outside.txt", "x\n");
     let got = lines(
-        &search::new_glob(),
+        &search::glob_tool(),
         &d,
         json!({"pattern":"*","path": outside.root.to_string_lossy()}),
     )
@@ -394,7 +394,7 @@ fn ast_grep_files(out: &str) -> Vec<&str> {
 #[tokio::test]
 async fn ast_grep_accepts_quoted_globs_and_delimited_lists() {
     let d = fixture();
-    let tool = ast::new_ast_grep();
+    let tool = ast::ast_grep_tool();
     let out = call(
         &tool,
         &d,
@@ -435,7 +435,7 @@ async fn ast_grep_accepts_quoted_globs_and_delimited_lists() {
 async fn ast_edit_applies_across_an_explicit_path_array() {
     let d = fixture();
     let out = call(
-        &ast::new_ast_edit(&replace_env()),
+        &ast::ast_edit_tool(&replace_env()),
         &d,
         json!({
             "ops":[{"pat":"legacyWrap($A, $B)","out":"modernWrap($A, $B)"}],
@@ -464,7 +464,7 @@ async fn ast_grep_reports_parse_errors_for_the_searched_file() {
     let d = TestDir::new("ast-grep-parse");
     d.write("broken.ts", "export function broken( { return 1; }");
     let out = call(
-        &ast::new_ast_grep(),
+        &ast::ast_grep_tool(),
         &d,
         json!({"pat":"someUnlikelyCall($A)","path":"broken.ts"}),
     )
@@ -494,7 +494,7 @@ async fn ast_grep_caps_parse_errors_and_reports_the_total() {
         );
     }
     let out = call(
-        &ast::new_ast_grep(),
+        &ast::ast_grep_tool(),
         &d,
         json!({"pat":"someUnlikelyCall($A)"}),
     )
@@ -525,7 +525,7 @@ async fn ast_tools_combine_base_path_and_glob() {
     );
     let pattern = format!("{}/pkg-*/src/**/*.ts", d.path("packages").to_string_lossy());
     let out = call(
-        &ast::new_ast_grep(),
+        &ast::ast_grep_tool(),
         &d,
         json!({"pat":"providerOptions","path":pattern}),
     )
@@ -540,7 +540,7 @@ async fn ast_tools_combine_base_path_and_glob() {
         "{out}"
     );
     let out = call(
-        &ast::new_ast_edit(&replace_env()),
+        &ast::ast_edit_tool(&replace_env()),
         &d,
         json!({"ops":[{"pat":"legacyWrap($A, $B)","out":"modernWrap($A, $B)"}],"paths":[pattern]}),
     )
@@ -572,7 +572,7 @@ async fn ast_grep_skip_spans_globally_ordered_targets() {
     d.write("a/a.ts", &body);
     d.write("z/z.ts", &body);
     let out = call(
-        &ast::new_ast_grep(),
+        &ast::ast_grep_tool(),
         &d,
         json!({"pat":"sharedSymbol","path":"a;z","skip":8}),
     )
@@ -588,7 +588,7 @@ async fn ast_grep_skip_spans_globally_ordered_targets() {
 async fn glob_filters_explicitly_named_files() {
     let d = fixture();
     let out = call(
-        &search::new_glob(),
+        &search::glob_tool(),
         &d,
         json!({"pattern":"*.rs","path":"apps/grep.txt"}),
     )
@@ -605,9 +605,9 @@ async fn grep_records_no_seen_lines_when_output_is_cut() {
         .collect();
     d.write("big.txt", &body);
     let env = EditEnv::new(EditSettings::default(), None);
-    let tool = search::new_grep(&env);
+    let tool = search::grep_tool(&env);
     let tc = crate::tool::ToolContext {
-        max_output_chars: 2000,
+        max_output_chars: Some(2000),
         ..d.tc()
     };
     let raw = serde_json::value::RawValue::from_string(
@@ -627,14 +627,14 @@ async fn reading_an_empty_file_gives_a_hashline_tag() {
     let d = TestDir::new("read-empty");
     d.write("e.txt", "");
     let out = call(
-        &files::new_read(&replace_env()),
+        &files::read_tool(&replace_env()),
         &d,
         json!({"file_path":"e.txt"}),
     )
     .await;
     assert_eq!(out.flatten(), "(file is empty)");
     let env = EditEnv::new(EditSettings::default(), None);
-    let out = call(&files::new_read(&env), &d, json!({"file_path":"e.txt"})).await;
+    let out = call(&files::read_tool(&env), &d, json!({"file_path":"e.txt"})).await;
     let tag = hashline::format::compute_file_hash("");
     assert_eq!(out.flatten(), format!("[e.txt#{tag}]\n(file is empty)"));
 }
@@ -644,7 +644,7 @@ async fn rejected_hashline_patch_leaves_snapshots_untouched() {
     let d = TestDir::new("hashline-noop");
     d.write("a.txt", "one\ntwo\n");
     let env = EditEnv::new(EditSettings::default(), None);
-    let read = call(&files::new_read(&env), &d, json!({"file_path":"a.txt"}))
+    let read = call(&files::read_tool(&env), &d, json!({"file_path":"a.txt"}))
         .await
         .flatten();
     let header = read.lines().next().expect("header").to_owned();

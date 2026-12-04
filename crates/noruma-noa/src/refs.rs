@@ -1,15 +1,15 @@
-//! Ports `refs.go`, `state.go` and `protected.go`: the message ref map, block ids, state
-//! helpers and hard protection.
+//! Message ref map, block IDs, state lookups, and hard protection rules.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 
 use super::types::{
     ALWAYS_PROTECTED_TOOLS, BLOCKED_REF, CompressionBlock, CompressionState, Config, CoreMessage,
     MAX_REF_INDEX, MIN_REF_INDEX, MessageRefMap, NEVER_PRESERVE_RECENT_TOOLS, REF_WIDTH,
-    SUMMARY_ID_PREFIX, copy_slice, sl,
+    SUMMARY_ID_PREFIX, de_null_default,
 };
 
 static REF_PATTERN: LazyLock<Regex> =
@@ -19,26 +19,29 @@ static BLOCK_ID_PATTERN: LazyLock<Regex> =
 static TIER_SUFFIX_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\(t\d+\)$").expect("static pattern"));
 
-/// Mirrors `IndexToRef`: `mNNNNN`, or "" out of range.
-pub fn index_to_ref(index: i64) -> String {
+/// Formats `index` as `mNNNNN`, or returns `""` when out of `[MIN_REF_INDEX, MAX_REF_INDEX]`.
+#[must_use]
+pub fn index_to_ref(index: usize) -> String {
     if !(MIN_REF_INDEX..=MAX_REF_INDEX).contains(&index) {
         return String::new();
     }
     format!("m{index:0REF_WIDTH$}")
 }
 
-/// Mirrors `RefToIndex`.
-pub fn ref_to_index(r: &str) -> Option<i64> {
-    let lowered = r.trim().to_lowercase();
+/// Parses a message ref (`m00042`, `M42`, ` m1 `) into its 1-based index.
+#[must_use]
+pub fn ref_to_index(r: &str) -> Option<usize> {
+    let lowered = r.trim().to_ascii_lowercase();
     let c = REF_PATTERN.captures(&lowered)?;
-    match c.get(1)?.as_str().parse::<i64>() {
+    match c.get(1)?.as_str().parse::<usize>() {
         Ok(n) if (MIN_REF_INDEX..=MAX_REF_INDEX).contains(&n) => Some(n),
         _ => None,
     }
 }
 
-/// Mirrors `HighestUsedIndex`.
-pub fn highest_used_index(m: &MessageRefMap) -> i64 {
+/// Returns the highest valid ref index currently assigned in `m` (0 when none).
+#[must_use]
+pub fn highest_used_index(m: &MessageRefMap) -> usize {
     let mut highest = 0;
     for r in m.by_raw.values() {
         if r == BLOCKED_REF {
@@ -56,27 +59,29 @@ pub fn highest_used_index(m: &MessageRefMap) -> i64 {
 /// A message predicate for [`AssignRefsOptions`].
 pub type MessagePredicate<'a> = &'a dyn Fn(&CoreMessage) -> bool;
 
-/// Mirrors `AssignRefsOptions`.
+/// Options controlling [`assign_refs`].
 #[derive(Default)]
 pub struct AssignRefsOptions<'a> {
     pub existing: MessageRefMap,
-    pub next_index: i64,
+    pub next_index: usize,
     pub is_protected: Option<MessagePredicate<'a>>,
     pub should_skip: Option<MessagePredicate<'a>>,
 }
 
-/// Mirrors `AssignRefsResult`.
-#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+/// Output of [`assign_refs`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AssignRefsResult {
-    #[serde(rename = "Map")]
+    #[serde(alias = "Map", deserialize_with = "de_null_default")]
     pub map: MessageRefMap,
-    #[serde(rename = "NextIndex")]
-    pub next_index: i64,
-    #[serde(rename = "NewlyAssigned")]
-    pub newly_assigned: i64,
+    #[serde(alias = "NextIndex", deserialize_with = "de_null_default")]
+    pub next_index: usize,
+    #[serde(alias = "NewlyAssigned", deserialize_with = "de_null_default")]
+    pub newly_assigned: usize,
 }
 
-/// Mirrors `AssignRefs`: a ref, once assigned, is never reassigned.
+/// Assigns stable `mNNNNN` refs to unseen messages; once assigned, a ref is never reassigned.
+#[must_use]
 pub fn assign_refs(messages: &[CoreMessage], opts: AssignRefsOptions<'_>) -> AssignRefsResult {
     let mut out = opts.existing;
     let mut cursor = opts.next_index.max(MIN_REF_INDEX);
@@ -110,7 +115,7 @@ pub fn assign_refs(messages: &[CoreMessage], opts: AssignRefsOptions<'_>) -> Ass
     }
 }
 
-fn allocate_free_ref(m: &MessageRefMap, start: i64) -> Option<(String, i64)> {
+fn allocate_free_ref(m: &MessageRefMap, start: usize) -> Option<(String, usize)> {
     for i in start.max(MIN_REF_INDEX)..=MAX_REF_INDEX {
         let r = index_to_ref(i);
         if !m.by_ref.contains_key(&r) {
@@ -120,115 +125,102 @@ fn allocate_free_ref(m: &MessageRefMap, start: i64) -> Option<(String, i64)> {
     None
 }
 
-/// Mirrors `RefForRaw`.
+/// Looks up the assigned ref (`mNNNNN` or `BLOCKED`) for a raw message ID.
+#[must_use]
 pub fn ref_for_raw<'a>(m: &'a MessageRefMap, raw_id: &str) -> Option<&'a str> {
     m.by_raw.get(raw_id).map(String::as_str)
 }
 
-/// Mirrors `RawForRef`.
+/// Looks up the raw message ID for a `mNNNNN` ref.
+#[must_use]
 pub fn raw_for_ref<'a>(m: &'a MessageRefMap, r: &str) -> Option<&'a str> {
     m.by_ref.get(r).map(String::as_str)
 }
 
-/// Mirrors `ParseBlockID`: "b5", "b005", "5", "b5(T2)" → "b5".
+/// Normalizes block ID forms (`"b5"`, `"b005"`, `"5"`, `"b5(T2)"`) into `"b5"`.
+#[must_use]
 pub fn parse_block_id(s: &str) -> Option<String> {
-    let lowered = s.trim().to_lowercase();
+    let lowered = s.trim().to_ascii_lowercase();
     let s = TIER_SUFFIX_PATTERN.replace_all(&lowered, "");
     if let Some(c) = BLOCK_ID_PATTERN.captures(&s) {
-        return match c.get(1)?.as_str().parse::<i64>() {
+        return match c.get(1)?.as_str().parse::<u64>() {
             Ok(n) if n >= 1 => Some(format!("b{n}")),
             _ => None,
         };
     }
-    match s.parse::<i64>() {
+    match s.parse::<u64>() {
         Ok(n) if n >= 1 => Some(format!("b{n}")),
         _ => None,
     }
 }
 
-/// Mirrors `AllocateBlockID`.
+/// Allocates the next monotonic `bN` block ID and advances `s.next_block_id`.
 pub fn allocate_block_id(s: &mut CompressionState) -> String {
     let id = s.next_block_id.max(1);
     s.next_block_id = id.wrapping_add(1);
     format!("b{id}")
 }
 
-/// Mirrors `SummaryMessageID`.
+/// Returns the synthetic summary message ID for `block_id` (`noa_summary_<block_id>`).
+#[must_use]
 pub fn summary_message_id(block_id: &str) -> String {
     format!("{SUMMARY_ID_PREFIX}{block_id}")
 }
 
-/// Mirrors `BlockIDFromSummaryID`.
+/// Extracts the block ID from a summary message ID, if it carries [`SUMMARY_ID_PREFIX`].
+#[must_use]
 pub fn block_id_from_summary_id(s: &str) -> Option<&str> {
     s.strip_prefix(SUMMARY_ID_PREFIX)
 }
 
-/// Mirrors `FindBlock`.
+/// Finds a block by ID in `s`.
+#[must_use]
 pub fn find_block<'a>(s: &'a CompressionState, block_id: &str) -> Option<&'a CompressionBlock> {
-    s.blocks().iter().find(|b| b.block_id == block_id)
+    s.blocks.iter().find(|b| b.block_id == block_id)
 }
 
-/// Mirrors `FindBlock` for mutation.
+/// Finds a mutable block by ID in `s`.
 pub fn find_block_mut<'a>(
     s: &'a mut CompressionState,
     block_id: &str,
 ) -> Option<&'a mut CompressionBlock> {
-    s.blocks
-        .as_mut()?
-        .iter_mut()
-        .find(|b| b.block_id == block_id)
+    s.blocks.iter_mut().find(|b| b.block_id == block_id)
 }
 
-/// Mirrors `ActiveBlocks` (never nil).
+/// Returns clones of all active blocks in `s`.
+#[must_use]
 pub fn active_blocks(s: &CompressionState) -> Vec<CompressionBlock> {
-    s.blocks().iter().filter(|b| b.active).cloned().collect()
+    s.blocks.iter().filter(|b| b.active).cloned().collect()
 }
 
-/// Mirrors `CoveredMessageIDs`.
-pub fn covered_message_ids(s: &CompressionState) -> BTreeMap<String, bool> {
-    let mut covered = BTreeMap::new();
-    for b in s.blocks().iter().filter(|b| b.active) {
-        for id in b.effective() {
-            covered.insert(id.clone(), true);
-        }
-    }
-    covered
-}
-
-/// The covered set as borrowed ids, for lookups.
-pub(crate) fn covered_set(s: &CompressionState) -> HashSet<&str> {
-    s.blocks()
+/// Returns the set of raw message IDs covered by any active block in `s`.
+#[must_use]
+pub fn covered_message_ids(s: &CompressionState) -> BTreeSet<String> {
+    s.blocks
         .iter()
         .filter(|b| b.active)
-        .flat_map(|b| b.effective().iter().map(String::as_str))
+        .flat_map(|b| b.effective_message_ids.iter().cloned())
         .collect()
 }
 
-/// Mirrors `CloneState`: blocks become a non-nil slice, their empty id lists nil.
-pub fn clone_state(s: &CompressionState) -> CompressionState {
-    let mut out = s.clone();
-    out.blocks = Some(
-        s.blocks()
-            .iter()
-            .map(|b| CompressionBlock {
-                direct_message_ids: copy_slice(&b.direct_message_ids),
-                effective_message_ids: copy_slice(&b.effective_message_ids),
-                direct_block_ids: copy_slice(&b.direct_block_ids),
-                ..b.clone()
-            })
-            .collect(),
-    );
-    out
+/// Returns the covered message IDs as borrowed `&str`s for read-only lookups.
+pub(crate) fn covered_set(s: &CompressionState) -> HashSet<&str> {
+    s.blocks
+        .iter()
+        .filter(|b| b.active)
+        .flat_map(|b| b.effective_message_ids.iter().map(String::as_str))
+        .collect()
 }
 
-/// Mirrors `ensureMaps` (maps are never nil in the port; only the block counter needs it).
+/// Ensures the block ID counter is initialized to at least `1`.
 pub(crate) fn ensure_maps(s: &mut CompressionState) {
     if s.next_block_id < 1 {
         s.next_block_id = 1;
     }
 }
 
-/// Mirrors `IsMessageProtected`: hard protection.
+/// Returns `true` when `m` is hard-protected from compression.
+#[must_use]
 pub fn is_message_protected(m: &CoreMessage, cfg: &Config) -> bool {
     if m.tool_name.is_empty() {
         return false;
@@ -236,7 +228,8 @@ pub fn is_message_protected(m: &CoreMessage, cfg: &Config) -> bool {
     if ALWAYS_PROTECTED_TOOLS.contains(&m.tool_name.as_str()) {
         return true;
     }
-    if sl(&cfg.protected_tools)
+    if cfg
+        .protected_tools
         .iter()
         .any(|p| match_tool_pattern(p, &m.tool_name))
     {
@@ -247,10 +240,19 @@ pub fn is_message_protected(m: &CoreMessage, cfg: &Config) -> bool {
         .is_some_and(|f| f(&m.tool_name))
 }
 
-/// Mirrors `MatchToolPattern`: exact (case-insensitive) or a trailing `*` prefix.
+/// Matches a tool name against a case-insensitive exact pattern or trailing `*` prefix.
+#[must_use]
 pub fn match_tool_pattern(pattern: &str, tool_name: &str) -> bool {
     if pattern.is_empty() || tool_name.is_empty() {
         return false;
+    }
+    if pattern.is_ascii() && tool_name.is_ascii() {
+        return match pattern.strip_suffix('*') {
+            Some(prefix) => tool_name
+                .get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix)),
+            None => tool_name.eq_ignore_ascii_case(pattern),
+        };
     }
     let (p, n) = (pattern.to_lowercase(), tool_name.to_lowercase());
     match p.strip_suffix('*') {
@@ -259,7 +261,8 @@ pub fn match_tool_pattern(pattern: &str, tool_name: &str) -> bool {
     }
 }
 
-/// Mirrors `IsNeverPreserveRecentTool`.
+/// Returns `true` when `m`'s tool should never be preserved in the recent tail zone.
+#[must_use]
 pub fn is_never_preserve_recent_tool(m: &CoreMessage) -> bool {
     if m.tool_name.is_empty() {
         return false;
@@ -269,7 +272,7 @@ pub fn is_never_preserve_recent_tool(m: &CoreMessage) -> bool {
         .any(|n| m.tool_name.eq_ignore_ascii_case(n))
 }
 
-/// Mirrors `collectProtectedToolCallIDs`.
+/// Collects `tool_call_id`s belonging to any hard-protected message in `messages`.
 pub(crate) fn collect_protected_tool_call_ids<'a>(
     messages: &'a [CoreMessage],
     cfg: &Config,
@@ -281,7 +284,7 @@ pub(crate) fn collect_protected_tool_call_ids<'a>(
         .collect()
 }
 
-/// Mirrors `isMessageProtectedWithPairing`.
+/// Returns `true` if `m` is hard-protected directly or paired with a hard-protected call ID.
 pub(crate) fn is_message_protected_with_pairing(
     m: &CoreMessage,
     cfg: &Config,
@@ -291,8 +294,7 @@ pub(crate) fn is_message_protected_with_pairing(
         || (!m.tool_call_id.is_empty() && protected_call_ids.contains(m.tool_call_id.as_str()))
 }
 
-/// Mirrors `strconv.Atoi` with its value on error: 0 on a syntax error, the clamped bound on a
-/// range error (`n, _ := strconv.Atoi(...)`).
+/// Lossy decimal integer parse: `0` on syntax error, saturated bound on overflow.
 pub(crate) fn atoi_lossy(s: &str) -> i64 {
     use std::num::IntErrorKind;
     match s.parse::<i64>() {
@@ -306,13 +308,13 @@ pub(crate) fn atoi_lossy(s: &str) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{CT_TEXT, ROLE_USER};
+    use crate::types::{NoaContentType, NoaRole};
 
     fn msg(id: &str) -> CoreMessage {
         CoreMessage {
             id: id.into(),
-            role: ROLE_USER.into(),
-            content_type: CT_TEXT.into(),
+            role: NoaRole::User,
+            content_type: NoaContentType::Text,
             text: "x".into(),
             ..CoreMessage::default()
         }
@@ -448,40 +450,28 @@ mod tests {
     }
 
     #[test]
-    fn clone_state_normalizes() {
-        let s = CompressionState::default();
-        assert_eq!(clone_state(&s).blocks, Some(vec![]));
-
+    fn block_queries_and_covered_ids() {
         let s = CompressionState {
-            blocks: Some(vec![
+            blocks: vec![
                 CompressionBlock {
                     block_id: "b1".into(),
                     active: true,
-                    direct_message_ids: Some(vec![]),
-                    effective_message_ids: Some(vec!["a".into(), "b".into()]),
+                    effective_message_ids: vec!["a".into(), "b".into()],
                     ..CompressionBlock::default()
                 },
                 CompressionBlock {
                     block_id: "b2".into(),
                     active: false,
-                    direct_message_ids: Some(vec!["a".into()]),
-                    effective_message_ids: Some(vec!["c".into()]),
+                    direct_message_ids: vec!["a".into()],
+                    effective_message_ids: vec!["c".into()],
                     ..CompressionBlock::default()
                 },
-            ]),
+            ],
             ..CompressionState::default()
         };
-        let c = clone_state(&s);
-        let bs = c.blocks();
-        assert_eq!(bs[0].direct_message_ids, None);
-        assert_eq!(bs[1].direct_message_ids, Some(vec!["a".to_owned()]));
-        assert_eq!(
-            bs[0].effective_message_ids,
-            s.blocks()[0].effective_message_ids
-        );
 
         let covered = covered_message_ids(&s);
-        assert_eq!(covered.keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(covered.iter().map(String::as_str).collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(active_blocks(&s).len(), 1);
         assert_eq!(find_block(&s, "b2").map(|b| b.active), Some(false));
         assert!(find_block(&s, "b9").is_none());
@@ -500,18 +490,18 @@ mod tests {
 
     #[test]
     fn is_message_protected_cases() {
-        let mut cfg = crate::types::default_config(200_000);
+        let mut cfg = Config::new(200_000);
         assert!(!is_message_protected(&msg("a"), &cfg));
         assert!(is_message_protected(&tool_msg("Compress"), &cfg));
         assert!(!is_message_protected(&tool_msg("MCP__a"), &cfg));
-        cfg.protected_tools = Some(vec!["mcp__*".into()]);
+        cfg.protected_tools = vec!["mcp__*".into()];
         assert!(is_message_protected(&tool_msg("MCP__a"), &cfg));
         assert!(!is_message_protected(&tool_msg("Bash"), &cfg));
     }
 
     #[test]
     fn protected_pairing() {
-        let cfg = crate::types::default_config(200_000);
+        let cfg = Config::new(200_000);
         let call = CoreMessage {
             tool_call_id: "c1".into(),
             ..tool_msg("Compress")
@@ -541,5 +531,26 @@ mod tests {
         assert_eq!(atoi_lossy("x"), 0);
         assert_eq!(atoi_lossy("99999999999999999999"), i64::MAX);
         assert_eq!(atoi_lossy("-99999999999999999999"), i64::MIN);
+    }
+
+    #[test]
+    fn assign_refs_result_serde_snake_and_legacy() {
+        let res = AssignRefsResult {
+            map: MessageRefMap {
+                by_raw: [("a".into(), "m00001".into())].into(),
+                by_ref: [("m00001".into(), "a".into())].into(),
+            },
+            next_index: 2,
+            newly_assigned: 1,
+        };
+        let json = serde_json::to_string(&res).unwrap();
+        assert!(json.contains("\"next_index\":2"), "{json}");
+        assert_eq!(serde_json::from_str::<AssignRefsResult>(&json).unwrap(), res);
+
+        let legacy = r#"{"Map":{"ByRaw":{"a":"m00001"},"ByRef":{"m00001":"a"}},"NextIndex":2,"NewlyAssigned":1}"#;
+        assert_eq!(
+            serde_json::from_str::<AssignRefsResult>(legacy).unwrap(),
+            res
+        );
     }
 }

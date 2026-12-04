@@ -7,19 +7,19 @@ pub(crate) mod postgres;
 #[cfg(feature = "sqlite")]
 pub(crate) mod sqlite;
 
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
-use noruma_llm::context::{self, Error};
 use noruma_llm::types::Usage;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
+use crate::error::{Result, TranscriptError};
 use crate::jsonl::MsgProbe;
 use crate::transcript::{
-    LoadError, Record, Resumed, SessionInfo, SharedError, TYPE_BOUNDARY, TYPE_MESSAGE, TYPE_MODEL,
-    TYPE_TTSR_INJECTION, latch, lock, preview_of, push_rules,
+    Record, RecordKind, Resumed, SessionInfo, latch, lock, preview_of, push_rules,
 };
 
 /// Rows a writer's drain task gathers into one transaction (a single `Op::Rows` is never split).
@@ -77,17 +77,17 @@ pub(crate) type HeadTuple = (
 pub(crate) const HEAD_COLUMNS: &str = "created_at_ms, updated_at_ms, records, boundary_seq, \
      last_uuid, usage, injected_rules, preview, parent_session, model";
 
-fn decode_err(what: &str, e: serde_json::Error) -> Error {
-    context::wrap(format!("transcript: corrupt {what}: {e}"), Box::new(e))
+fn decode_err(what: &str, e: serde_json::Error) -> TranscriptError {
+    TranscriptError::Json(e).with_context(format!("transcript: corrupt {what}"))
 }
 
-pub(crate) fn db_err(op: &str, e: sqlx::Error) -> Error {
-    context::wrap(format!("transcript: {op}: {e}"), Box::new(e))
+pub(crate) fn db_err(op: &str, e: sqlx::Error) -> TranscriptError {
+    TranscriptError::Sqlx(e).with_context(format!("transcript: {op}"))
 }
 
 impl Head {
-    fn fresh() -> Head {
-        Head {
+    fn fresh() -> Self {
+        Self {
             created_at_ms: 0,
             updated_at_ms: 0,
             records: 0,
@@ -101,10 +101,10 @@ impl Head {
         }
     }
 
-    pub(crate) fn from_tuple(t: HeadTuple) -> Result<Head, Error> {
+    pub(crate) fn from_tuple(t: HeadTuple) -> Result<Self> {
         let (created_at_ms, updated_at_ms, records, boundary_seq, last_uuid, usage, rules) =
             (t.0, t.1, t.2, t.3, t.4, t.5, t.6);
-        Ok(Head {
+        Ok(Self {
             created_at_ms,
             updated_at_ms,
             records,
@@ -139,7 +139,7 @@ impl Head {
                 self.boundary_seq = seq;
             }
             if let Some(u) = row.usage {
-                self.usage.add(u);
+                self.usage += u;
             }
             push_rules(&mut self.rules, &row.rules);
             if self.preview.is_empty() && !row.preview.is_empty() {
@@ -189,30 +189,30 @@ pub(crate) enum SqlStore {
 }
 
 impl SqlStore {
-    pub(crate) fn kind(&self) -> &'static str {
+    pub(crate) const fn kind(&self) -> &'static str {
         match self {
             #[cfg(feature = "sqlite")]
-            SqlStore::Sqlite(_) => "sqlite",
+            Self::Sqlite(_) => "sqlite",
             #[cfg(feature = "postgres")]
-            SqlStore::Postgres(_) => "postgres",
+            Self::Postgres(_) => "postgres",
         }
     }
 
     fn rt(&self) -> &Handle {
         match self {
             #[cfg(feature = "sqlite")]
-            SqlStore::Sqlite(s) => &s.rt,
+            Self::Sqlite(s) => &s.rt,
             #[cfg(feature = "postgres")]
-            SqlStore::Postgres(s) => &s.rt,
+            Self::Postgres(s) => &s.rt,
         }
     }
 
-    async fn head(&self, session_id: &str, agent_id: &str) -> Result<Option<Head>, Error> {
+    async fn head(&self, session_id: &str, agent_id: &str) -> Result<Option<Head>> {
         let t = match self {
             #[cfg(feature = "sqlite")]
-            SqlStore::Sqlite(s) => s.head(session_id, agent_id).await,
+            Self::Sqlite(s) => s.head(session_id, agent_id).await,
             #[cfg(feature = "postgres")]
-            SqlStore::Postgres(s) => s.head(session_id, agent_id).await,
+            Self::Postgres(s) => s.head(session_id, agent_id).await,
         }
         .map_err(|e| db_err("read chain", e))?;
         t.map(Head::from_tuple).transpose()
@@ -227,61 +227,56 @@ impl SqlStore {
         agent_id: &str,
         rows: &[Row],
         only_if_empty: bool,
-    ) -> Result<bool, Error> {
+    ) -> Result<bool> {
         match self {
             #[cfg(feature = "sqlite")]
-            SqlStore::Sqlite(s) => {
+            Self::Sqlite(s) => {
                 s.append_rows(session_id, agent_id, rows, only_if_empty)
                     .await
             }
             #[cfg(feature = "postgres")]
-            SqlStore::Postgres(s) => {
+            Self::Postgres(s) => {
                 s.append_rows(session_id, agent_id, rows, only_if_empty)
                     .await
             }
         }
     }
 
-    fn encode_records(agent_id: &str, recs: &[Record]) -> Result<Vec<Row>, Error> {
+    fn encode_records(agent_id: &str, recs: &[Record]) -> Result<Vec<Row>> {
         let mut preview_sent = !agent_id.is_empty();
         let mut rows = Vec::with_capacity(recs.len());
         for r in recs {
             let mut preview = String::new();
             if !preview_sent
-                && r.r#type == TYPE_MESSAGE
+                && r.kind == RecordKind::Message
                 && let Some(m) = &r.message
-                && m.role == noruma_llm::types::ROLE_USER
+                && m.role.is_user()
             {
                 preview = preview_of(m);
                 preview_sent = !preview.is_empty();
             }
             rows.push(Row {
-                boundary: r.r#type == TYPE_BOUNDARY,
+                boundary: r.kind == RecordKind::Boundary,
                 uuid: r.uuid.clone(),
-                payload: serde_json::to_string(r).map_err(|e| Box::new(e) as Error)?,
+                payload: serde_json::to_string(r)?,
                 ts_ms: DateTime::parse_from_rfc3339(&r.timestamp)
                     .map_or_else(|_| Utc::now().timestamp_millis(), |t| t.timestamp_millis()),
                 usage: r.usage,
-                rules: if r.r#type == TYPE_TTSR_INJECTION {
+                rules: if r.kind == RecordKind::TtsrInjection {
                     r.injected_rules.clone()
                 } else {
                     Vec::new()
                 },
                 preview,
                 parent_session: r.parent_session.clone(),
-                model: (r.r#type == TYPE_MODEL).then(|| r.model.clone()),
+                model: (r.kind == RecordKind::Model).then(|| r.model.clone()),
             });
         }
         Ok(rows)
     }
 
     /// Appends `recs` unchanged.
-    pub(crate) async fn append(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        recs: &[Record],
-    ) -> Result<(), Error> {
+    pub(crate) async fn append(&self, session_id: &str, agent_id: &str, recs: &[Record]) -> Result<()> {
         if recs.is_empty() {
             return Ok(());
         }
@@ -296,7 +291,7 @@ impl SqlStore {
         session_id: &str,
         agent_id: &str,
         recs: &[Record],
-    ) -> Result<bool, Error> {
+    ) -> Result<bool> {
         if recs.is_empty() {
             return Ok(false);
         }
@@ -304,37 +299,31 @@ impl SqlStore {
         self.append_rows(session_id, agent_id, &rows, true).await
     }
 
-    pub(crate) async fn load(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-    ) -> Result<Vec<Record>, LoadError> {
-        let fail = |err| LoadError {
-            records: Vec::new(),
-            err,
-        };
+    pub(crate) async fn load(&self, session_id: &str, agent_id: &str) -> Result<Vec<Record>> {
         let payloads = match self {
             #[cfg(feature = "sqlite")]
-            SqlStore::Sqlite(s) => s.payloads(session_id, agent_id, -1).await,
+            Self::Sqlite(s) => s.payloads(session_id, agent_id, -1).await,
             #[cfg(feature = "postgres")]
-            SqlStore::Postgres(s) => s.payloads(session_id, agent_id, -1).await,
+            Self::Postgres(s) => s.payloads(session_id, agent_id, -1).await,
         }
-        .map_err(|e| fail(db_err("load", e)))?;
+        .map_err(|e| db_err("load", e).into_load(Vec::new()))?;
         payloads
             .iter()
-            .map(|p| serde_json::from_str(p).map_err(|e| fail(decode_err("record", e))))
+            .map(|p| {
+                serde_json::from_str(p).map_err(|e| decode_err("record", e).into_load(Vec::new()))
+            })
             .collect()
     }
 
-    pub(crate) async fn resume(&self, session_id: &str) -> Result<Resumed, Error> {
+    pub(crate) async fn resume(&self, session_id: &str) -> Result<Resumed> {
         let Some(head) = self.head(session_id, "").await? else {
             return Ok(Resumed::default());
         };
         let payloads = match self {
             #[cfg(feature = "sqlite")]
-            SqlStore::Sqlite(s) => s.payloads(session_id, "", head.boundary_seq).await,
+            Self::Sqlite(s) => s.payloads(session_id, "", head.boundary_seq).await,
             #[cfg(feature = "postgres")]
-            SqlStore::Postgres(s) => s.payloads(session_id, "", head.boundary_seq).await,
+            Self::Postgres(s) => s.payloads(session_id, "", head.boundary_seq).await,
         }
         .map_err(|e| db_err("resume", e))?;
         let mut messages = Vec::with_capacity(payloads.len());
@@ -351,27 +340,23 @@ impl SqlStore {
         })
     }
 
-    pub(crate) async fn agent_ids(&self, session_id: &str) -> Result<Vec<String>, Error> {
+    pub(crate) async fn agent_ids(&self, session_id: &str) -> Result<Vec<String>> {
         match self {
             #[cfg(feature = "sqlite")]
-            SqlStore::Sqlite(s) => s.agent_ids(session_id).await,
+            Self::Sqlite(s) => s.agent_ids(session_id).await,
             #[cfg(feature = "postgres")]
-            SqlStore::Postgres(s) => s.agent_ids(session_id).await,
+            Self::Postgres(s) => s.agent_ids(session_id).await,
         }
         .map_err(|e| db_err("list subagents", e))
     }
 
-    pub(crate) async fn list(&self, limit: usize) -> Result<Vec<SessionInfo>, Error> {
-        let limit = if limit == 0 {
-            i64::MAX
-        } else {
-            i64::try_from(limit).unwrap_or(i64::MAX)
-        };
+    pub(crate) async fn list(&self, limit: Option<usize>) -> Result<Vec<SessionInfo>> {
+        let limit = limit.map_or(i64::MAX, |n| i64::try_from(n).unwrap_or(i64::MAX));
         let rows = match self {
             #[cfg(feature = "sqlite")]
-            SqlStore::Sqlite(s) => s.list(limit).await,
+            Self::Sqlite(s) => s.list(limit).await,
             #[cfg(feature = "postgres")]
-            SqlStore::Postgres(s) => s.list(limit).await,
+            Self::Postgres(s) => s.list(limit).await,
         }
         .map_err(|e| db_err("list sessions", e))?;
         rows.into_iter()
@@ -384,7 +369,7 @@ impl SqlStore {
         &self,
         session_id: &str,
         agent_id: &str,
-        err: Arc<Mutex<Option<SharedError>>>,
+        err: Arc<Mutex<Option<Arc<TranscriptError>>>>,
     ) -> UnboundedSender<Op> {
         let (tx, rx) = mpsc::unbounded_channel();
         let task = drain(
@@ -404,7 +389,7 @@ async fn drain(
     session_id: String,
     agent_id: String,
     mut rx: UnboundedReceiver<Op>,
-    err: Arc<Mutex<Option<SharedError>>>,
+    err: Arc<Mutex<Option<Arc<TranscriptError>>>>,
 ) {
     let mut rows = Vec::new();
     let mut flushes = Vec::new();
@@ -446,7 +431,7 @@ pub(crate) fn record_placeholders(n: usize, numbered: bool) -> String {
         }
         if numbered {
             let b = i * 4;
-            s.push_str(&format!("(${}, ${}, ${}, ${})", b + 1, b + 2, b + 3, b + 4));
+            let _ = write!(s, "(${}, ${}, ${}, ${})", b + 1, b + 2, b + 3, b + 4);
         } else {
             s.push_str("(?, ?, ?, ?)");
         }

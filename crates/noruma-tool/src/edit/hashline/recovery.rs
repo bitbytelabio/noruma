@@ -32,7 +32,7 @@ pub struct RecoveryResult {
     pub warnings: Vec<String>,
 }
 
-fn range_lines(range: &ParsedRange) -> impl Iterator<Item = usize> {
+fn range_lines(range: ParsedRange) -> impl Iterator<Item = usize> {
     range.start.line..=range.end.line
 }
 
@@ -41,9 +41,9 @@ fn edit_anchor_lines(edit: &Edit) -> Vec<usize> {
         Edit::Delete(d) => vec![d.anchor.line],
         Edit::Block(b) => vec![b.anchor.line],
         // Every captured line is an anchor: changed interior content is unsafe.
-        Edit::Cut(c) => range_lines(&c.range).collect(),
+        Edit::Cut(c) => range_lines(c.range).collect(),
         Edit::Paste(p) => match p.at {
-            PasteTarget::Span(r) => range_lines(&r).collect(),
+            PasteTarget::Span(r) => range_lines(r).collect(),
             PasteTarget::Gap(c) => c.anchor().map(|a| a.line).into_iter().collect(),
         },
         Edit::Insert(i) => i.cursor.anchor().map(|a| a.line).into_iter().collect(),
@@ -190,7 +190,7 @@ type LineMapper<'a> = dyn FnMut(usize) -> Option<usize> + 'a;
 
 /// Maps every line of `r`; an unmapped interior line means the content drifted. Uniform
 /// offsets (checked by the caller) keep the mapped range contiguous.
-fn map_range(r: &ParsedRange, map_line: &mut LineMapper<'_>) -> Option<ParsedRange> {
+fn map_range(r: ParsedRange, map_line: &mut LineMapper<'_>) -> Option<ParsedRange> {
     let start = map_line(r.start.line)?;
     let mut end = start;
     for line in r.start.line + 1..=r.end.line {
@@ -242,7 +242,7 @@ fn remap_edits_to_current(previous: &str, current: &str, edits: &[Edit]) -> Opti
             }
             Edit::Cut(c) => {
                 let mut c = c.clone();
-                c.range = map_range(&c.range, &mut map_line)?;
+                c.range = map_range(c.range, &mut map_line)?;
                 Edit::Cut(c)
             }
             Edit::Paste(p) => {
@@ -251,7 +251,7 @@ fn remap_edits_to_current(previous: &str, current: &str, edits: &[Edit]) -> Opti
                     p.block_start = Some(map_line(bs)?);
                 }
                 p.at = match p.at {
-                    PasteTarget::Span(r) => PasteTarget::Span(map_range(&r, &mut map_line)?),
+                    PasteTarget::Span(r) => PasteTarget::Span(map_range(r, &mut map_line)?),
                     PasteTarget::Gap(c) => PasteTarget::Gap(map_cursor(c, &mut map_line)?),
                 };
                 Edit::Paste(p)
@@ -322,7 +322,7 @@ impl<'s> Recovery<'s> {
     }
 
     /// Attempts recovery; `None` means the caller should surface a mismatch.
-    pub fn try_recover(&self, args: RecoveryArgs<'_>) -> Option<RecoveryResult> {
+    pub fn try_recover(self, args: RecoveryArgs<'_>) -> Option<RecoveryResult> {
         // On a 16-bit tag collision the latest retained text wins; anchors and context must
         // still map unambiguously.
         let snapshot = self.store.by_hash(args.path, args.file_hash)?;

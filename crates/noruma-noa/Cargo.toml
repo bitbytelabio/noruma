@@ -11,6 +11,7 @@ description = "Model-driven context-compression engine (NOA) for noruma"
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

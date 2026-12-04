@@ -1,13 +1,15 @@
 //! 3-bucket rule routing (`TTSR` -> `alwaysApply` -> `rulebook`), `ActiveRules` (`rule://`)
 //! resolver, `ReadRule` tool, and system-prompt renderers.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use noruma_llm::context::{Ctx, errorf};
-use noruma_permission::pipeline::{self as permission, Context as PermissionContext};
+use noruma_llm::context::Ctx;
+use noruma_permission::Decision;
+use noruma_permission::pipeline::Context as PermissionContext;
+use noruma_tool::input::decode;
 use noruma_tool::schema::{Value, any_strings, map, prop, s};
-use noruma_tool::tool::{Spec, Tool, ToolResult, build, errorf as tool_errorf, run_fn, text};
+use noruma_tool::tool::{Spec, Tool, ToolResult, build, error_result, run_fn, text};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -54,7 +56,7 @@ pub struct RuleBuckets {
 #[derive(Clone, Debug, Default)]
 pub struct ActiveRules {
     order: Vec<String>,
-    by_name: HashMap<String, Rule>,
+    by_name: FxHashMap<String, Rule>,
 }
 
 impl ActiveRules {
@@ -87,11 +89,13 @@ impl ActiveRules {
             .collect()
     }
 
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.by_name.is_empty()
     }
 
     /// Builds a read-only `ReadRule` tool that resolves `rule://<name>` or `<name>` on demand.
+    #[must_use]
     pub fn read_tool(&self) -> Tool {
         let snapshot = self.clone();
         build(Spec {
@@ -112,7 +116,7 @@ impl ActiveRules {
             read_only: Some(Arc::new(|_: &RawValue| true)),
             concurrent: Some(Arc::new(|_: &RawValue| true)),
             permissions: Some(Arc::new(|_: &Ctx, _: &RawValue, _: &PermissionContext| {
-                permission::allowed()
+                Decision::allow()
             })),
             run: run_fn(move |_, input, _| {
                 let res = invoke_read_rule(&snapshot, input);
@@ -129,15 +133,12 @@ struct ReadRuleIn {
     name: String,
 }
 
-fn invoke_read_rule(
-    rules: &ActiveRules,
-    input: &RawValue,
-) -> Result<ToolResult, noruma_llm::context::Error> {
-    let inp: ReadRuleIn = serde_json::from_str(input.get()).map_err(|e| errorf(e.to_string()))?;
+fn invoke_read_rule(rules: &ActiveRules, input: &RawValue) -> noruma_tool::Result<ToolResult> {
+    let inp: ReadRuleIn = decode(input)?;
     let Some(rule) = rules.resolve(&inp.name) else {
         let mut names = rules.order.clone();
         names.sort();
-        return Ok(tool_errorf(format!(
+        return Ok(error_result(format!(
             "Error: unknown rule {:?}. Available: {}",
             inp.name,
             names.join(", ")
@@ -152,7 +153,7 @@ fn invoke_read_rule(
 /// 3. Route remaining `always_apply == true` rules to `always_apply`.
 /// 4. Route remaining rules with non-empty `description` to `rulebook`.
 pub fn bucket_rules(rules: Vec<Rule>, manager: &TtsrManager, opts: &BucketOptions) -> RuleBuckets {
-    let disabled: HashSet<&str> = opts.disabled_rules.iter().map(String::as_str).collect();
+    let disabled: FxHashSet<&str> = opts.disabled_rules.iter().map(String::as_str).collect();
     let agent = if opts.agent_name.trim().is_empty() {
         "main"
     } else {

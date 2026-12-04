@@ -1,52 +1,62 @@
-//! Port of `compaction/summarizer.go`: [`provider_summarizer`], a [`Summarizer`] backed by a
-//! [`Provider`]. It replays the real conversation (not a rendered transcript) followed by the
-//! summary-request message, with thinking disabled and output capped at
-//! min(20000, max output tokens); it retries transient stream failures and, when the summary
-//! request itself overflows, drops the oldest API rounds and retries.
+//! [`provider_summarizer`], a [`Summarizer`] backed by an LLM [`Provider`].
+//!
+//! Replays the real conversation (not a rendered transcript) followed by the summary-request
+//! message, with thinking disabled and output capped at `min(20_000, max_output_tokens)`; retries
+//! transient stream failures and, when the summary request itself overflows, drops the oldest API
+//! rounds and retries.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 use futures::StreamExt as _;
 use noruma_llm::accumulate::Accumulator;
-use noruma_llm::context::{Ctx, Error};
+use noruma_llm::boundary::pair_tool_blocks;
+use noruma_llm::context::Ctx;
 use noruma_llm::provider::Provider;
-use noruma_llm::types::{
-    BLOCK_TEXT, BLOCK_TOOL_RESULT, BLOCK_TOOL_USE, CompletionRequest, ContentBlock, Message,
-    ROLE_ASSISTANT, ROLE_USER, user_text,
-};
+use noruma_llm::types::{CompletionRequest, ContentBlock, Message};
 use regex::Regex;
 
-use super::compaction::{Summarizer, is_overflow, new_summarizer};
+use crate::compaction::{Summarizer, is_overflow, summarizer};
+use crate::error::{CompactionError, Result};
 
-/// `compactMaxOutputTokens` (claude-code COMPACT_MAX_OUTPUT_TOKENS).
-const COMPACT_MAX_OUTPUT_TOKENS: i64 = 20_000;
-/// `maxPTLRetries`: head truncations after the summary request overflows.
+/// Maximum output tokens for compaction summaries.
+const COMPACT_MAX_OUTPUT_TOKENS: u32 = 20_000;
+/// Head truncations after the summary request overflows.
 const MAX_PTL_RETRIES: usize = 3;
-/// `maxStreamingRetries`: attempts per summary request on transient failures.
+/// Attempts per summary request on transient failures.
 const MAX_STREAMING_RETRIES: usize = 2;
-/// `ptlRetryMarker`: leads a truncated head that would otherwise start with the assistant.
+/// Leads a truncated head that would otherwise start with the assistant.
 const PTL_RETRY_MARKER: &str = "[earlier conversation truncated for compaction retry]";
-/// `summarySystemPrompt` (claude-code streamCompactSummary fallback path).
+/// System prompt for compaction summary generation.
 const SUMMARY_SYSTEM_PROMPT: &str =
     "You are a helpful AI assistant tasked with summarizing conversations.";
 
-/// `ProviderSummarizer`: summaries from `p`, output capped at min(20000, `max_output_tokens`)
-/// (a non-positive value keeps 20000); `non_streaming` uses `Provider::complete`.
+static ANALYSIS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<analysis>.*?</analysis>").expect("valid static analysis regex")
+});
+static SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)<summary>(.*?)</summary>").expect("valid static summary regex")
+});
+static BLANK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\n{2,}").expect("valid static blank-line regex"));
+
+/// Builds a [`Summarizer`] backed by `p`, with output capped at `min(20_000, max_output_tokens)`
+/// (`None` or `Some(0)` uses `20_000`). Set `non_streaming` to use [`Provider::complete`].
+#[must_use]
 pub fn provider_summarizer(
     p: Arc<dyn Provider>,
-    max_output_tokens: i64,
+    max_output_tokens: Option<u32>,
     non_streaming: bool,
 ) -> Summarizer {
-    let max_out = if max_output_tokens > 0 && max_output_tokens < COMPACT_MAX_OUTPUT_TOKENS {
-        max_output_tokens
-    } else {
-        COMPACT_MAX_OUTPUT_TOKENS
-    };
-    new_summarizer(move |ctx, msgs| {
+    let max_out = max_output_tokens
+        .filter(|&n| n > 0)
+        .map_or(COMPACT_MAX_OUTPUT_TOKENS, |n| {
+            n.min(COMPACT_MAX_OUTPUT_TOKENS)
+        });
+    summarizer(move |ctx, msgs| {
         let p = Arc::clone(&p);
         Box::pin(async move {
-            let mut work = pair_for_replay(msgs);
+            let mut work = pair_tool_blocks(msgs);
             let mut attempt = 0;
             loop {
                 let err = match stream_summary(ctx, p.as_ref(), max_out, &work, non_streaming).await
@@ -54,7 +64,7 @@ pub fn provider_summarizer(
                     Ok(raw) => return Ok(format_compact_summary(&raw)),
                     Err(err) => err,
                 };
-                if !is_overflow(Some(err.as_ref())) || attempt == MAX_PTL_RETRIES {
+                if !is_overflow(&err) || attempt == MAX_PTL_RETRIES {
                     return Err(err);
                 }
                 match truncate_head_for_ptl_retry(&work) {
@@ -67,39 +77,40 @@ pub fn provider_summarizer(
     })
 }
 
-/// `streamSummary`: one summary request (head + summary-request message), retrying
-/// transient failures. An overflow returns at once so the caller can truncate.
+/// Runs one summary request (head + summary-request message), retrying transient failures. An
+/// overflow returns immediately so the caller can truncate.
 async fn stream_summary(
     ctx: &Ctx,
     p: &dyn Provider,
-    max_out: i64,
+    max_out: u32,
     head: &[Message],
     non_streaming: bool,
-) -> Result<String, Error> {
+) -> Result<String> {
     let mut messages = Vec::with_capacity(head.len() + 1);
     messages.extend_from_slice(head);
-    messages.push(user_text(COMPACT_PROMPT));
+    messages.push(Message::user_text(COMPACT_PROMPT));
     let req = CompletionRequest {
         system: vec![SUMMARY_SYSTEM_PROMPT.to_owned()],
         messages,
-        max_tokens: max_out,
-        thinking: "disabled".to_owned(),
+        max_tokens: Some(max_out),
+        thinking: Some("disabled".to_owned()),
         ..CompletionRequest::default()
     };
     let mut attempt = 1;
     loop {
-        if let Some(e) = ctx.err() {
-            return Err(Box::new(e));
-        }
-        let result = if non_streaming {
-            p.complete(ctx, req.clone()).await.map(|c| c.message.text())
+        ctx.check()?;
+        let result: Result<String> = if non_streaming {
+            p.complete(ctx, req.clone())
+                .await
+                .map(|c| c.message.text())
+                .map_err(CompactionError::Llm)
         } else {
             let mut acc = Accumulator::new();
             let mut events = p.stream(ctx, req.clone());
             let mut failed = None;
             while let Some(item) = events.next().await {
                 match item {
-                    Ok(ev) => acc.add(&ev),
+                    Ok(ev) => acc.add_owned(ev),
                     Err(e) => {
                         failed = Some(e);
                         break;
@@ -107,8 +118,8 @@ async fn stream_summary(
                 }
             }
             match failed {
-                Some(e) => Err(e),
-                None => Ok(acc.message().text()),
+                Some(e) => Err(CompactionError::Llm(e)),
+                None => Ok(acc.into_message().text()),
             }
         };
         let err = match result {
@@ -116,45 +127,16 @@ async fn stream_summary(
             Err(err) => err,
         };
         // An overflow is the caller's to truncate: do not burn streaming retries on it.
-        if is_overflow(Some(err.as_ref())) || attempt == MAX_STREAMING_RETRIES {
+        if is_overflow(&err) || attempt == MAX_STREAMING_RETRIES {
             return Err(err);
         }
         attempt += 1;
     }
 }
 
-/// `pairForReplay`: drops dangling tool_use / tool_result blocks (the working-set boundary may
-/// split a pair), then messages left empty.
-fn pair_for_replay(msgs: &[Message]) -> Vec<Message> {
-    let mut use_ids = HashSet::new();
-    let mut res_ids = HashSet::new();
-    for b in msgs.iter().flat_map(Message::blocks) {
-        match b.r#type.as_str() {
-            BLOCK_TOOL_USE => {
-                use_ids.insert(b.id.as_str());
-            }
-            BLOCK_TOOL_RESULT => {
-                res_ids.insert(b.tool_use_id.as_str());
-            }
-            _ => {}
-        }
-    }
-    let paired = |b: &&ContentBlock| match b.r#type.as_str() {
-        BLOCK_TOOL_USE => res_ids.contains(b.id.as_str()),
-        BLOCK_TOOL_RESULT => use_ids.contains(b.tool_use_id.as_str()),
-        _ => true,
-    };
-    msgs.iter()
-        .filter_map(|m| {
-            let nc: Vec<ContentBlock> = m.blocks().iter().filter(paired).cloned().collect();
-            (!nc.is_empty()).then(|| Message::new(m.role.clone(), nc))
-        })
-        .collect()
-}
-
-/// `truncateHeadForPTLRetry`: strips a leading retry marker, drops floor(20%) of the oldest
-/// API-round groups (at least one, keeping one) and re-prepends the marker when the rest
-/// would start with the assistant. `None` when there is nothing to drop.
+/// Strips a leading retry marker, drops `floor(20%)` of the oldest API-round groups (at least one,
+/// keeping one), and re-prepends the marker when the remainder would start with the assistant.
+/// Returns `None` when there is nothing to drop.
 fn truncate_head_for_ptl_retry(msgs: &[Message]) -> Option<Vec<Message>> {
     let input = match msgs.split_first() {
         Some((first, rest)) if is_ptl_marker(first) => rest,
@@ -167,24 +149,24 @@ fn truncate_head_for_ptl_retry(msgs: &[Message]) -> Option<Vec<Message>> {
     let drop = (groups.len() / 5).max(1).min(groups.len() - 1);
     let mut sliced: Vec<Message> = groups[drop..].concat();
     let first = sliced.first()?;
-    if first.role == ROLE_ASSISTANT {
-        sliced.insert(0, user_text(PTL_RETRY_MARKER));
+    if first.role.is_assistant() {
+        sliced.insert(0, Message::user_text(PTL_RETRY_MARKER));
     }
     Some(sliced)
 }
 
 fn is_ptl_marker(m: &Message) -> bool {
-    m.role == ROLE_USER
-        && matches!(m.blocks(), [b] if b.r#type == BLOCK_TEXT && b.text == PTL_RETRY_MARKER)
+    m.role.is_user()
+        && matches!(m.blocks(), [ContentBlock::Text { text }] if text == PTL_RETRY_MARKER)
 }
 
-/// `groupByAPIRound`: one group per API round trip, a new group at each assistant message;
-/// the first group holds any leading preamble.
+/// One group per API round trip, starting a new group at each assistant message; the first group
+/// holds any leading preamble.
 fn group_by_api_round(msgs: &[Message]) -> Vec<&[Message]> {
     let mut groups = Vec::new();
     let mut start = 0;
     for (i, m) in msgs.iter().enumerate() {
-        if m.role == ROLE_ASSISTANT && i > start {
+        if m.role.is_assistant() && i > start {
             groups.push(&msgs[start..i]);
             start = i;
         }
@@ -195,33 +177,21 @@ fn group_by_api_round(msgs: &[Message]) -> Vec<&[Message]> {
     groups
 }
 
-/// Compiles one of this file's fixed patterns.
-fn must_compile(pattern: &str) -> Regex {
-    // INFALLIBLE: Go's regexp.MustCompile of the same constant patterns succeeds at init.
-    Regex::new(pattern).expect("constant pattern compiles")
-}
-
-static ANALYSIS_RE: LazyLock<Regex> =
-    LazyLock::new(|| must_compile(r"(?s)<analysis>.*?</analysis>"));
-static SUMMARY_RE: LazyLock<Regex> =
-    LazyLock::new(|| must_compile(r"(?s)<summary>(.*?)</summary>"));
-static BLANK_RE: LazyLock<Regex> = LazyLock::new(|| must_compile(r"\n{2,}"));
-
-/// `formatCompactSummary`: strips the `<analysis>` scratchpad, unwraps `<summary>` under a
-/// "Summary:" header and collapses blank-line runs (Go string bytes in and out).
+/// Strips the `<analysis>` scratchpad, unwraps `<summary>` under a `"Summary:"` header, and
+/// collapses blank-line runs.
 fn format_compact_summary(raw: &str) -> String {
-    let mut s = ANALYSIS_RE.replace_all(raw, "").into_owned();
-    if let Some(m) = SUMMARY_RE.captures(&s) {
-        let body = m.get(1).map_or("", |g| g.as_str()).trim();
-        s = format!("Summary:\n{body}");
-    }
-    BLANK_RE.replace_all(&s, "\n\n").trim().to_owned()
+    let stripped = ANALYSIS_RE.replace_all(raw, "");
+    let body = if let Some(m) = SUMMARY_RE.captures(&stripped) {
+        let inner = m.get(1).map_or("", |g| g.as_str()).trim();
+        Cow::Owned(format!("Summary:\n{inner}"))
+    } else {
+        stripped
+    };
+    BLANK_RE.replace_all(&body, "\n\n").trim().to_owned()
 }
 
-/// `compactPrompt`: NO_TOOLS_PREAMBLE + BASE_COMPACT_PROMPT + NO_TOOLS_TRAILER, the
-/// summary-request user message (claude-code prompt.ts, verbatim).
+/// Summary-request user message (no-tools preamble + base compact prompt + no-tools trailer).
 const COMPACT_PROMPT: &str = concat!(
-    // noToolsPreamble (prompt.ts:19-26)
     r#"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.
 
 - Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.
@@ -230,7 +200,6 @@ const COMPACT_PROMPT: &str = concat!(
 - Your entire response must be plain text: an <analysis> block followed by a <summary> block.
 
 "#,
-    // baseCompactPrompt (prompt.ts:61-143)
     r#"Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions.
 This summary should be thorough in capturing technical details, code patterns, and architectural decisions that would be essential for continuing development work without losing context.
 
@@ -326,27 +295,26 @@ When summarizing the conversation focus on typescript code changes and also reme
 # Summary instructions
 When you are using compact - please focus on test output and code changes. Include file reads verbatim.
 </example>"#,
-    // noToolsTrailer (prompt.ts:269-272)
     r#"
 
 REMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."#,
 );
 
-/// Ports of Norma's `summarizer_helpers_test.go` and the summarizer half of `spec3_test.go`.
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
     use futures::executor::block_on;
     use futures::future::BoxFuture;
-    use noruma_llm::context::{BoxStream, CtxError, errorf};
+    use noruma_llm::context::{BoxStream, CtxError};
+    use noruma_llm::error::{LlmError, Result as LlmResult};
     use noruma_llm::provider::Completion;
-    use noruma_llm::types::{StreamEvent, se, text_block, tool_result_text};
+    use noruma_llm::types::{Role, StreamEvent};
 
     use super::*;
 
-    /// `captureProvider`: records each request; the first `fail_n` calls fail with `fail_err`
-    /// (an overflow by default), the others stream `reply`.
+    /// Records each request; the first `fail_n` calls fail with `fail_err`, the rest stream
+    /// `reply`.
     struct Capture {
         reqs: Mutex<Vec<CompletionRequest>>,
         reply: String,
@@ -373,12 +341,13 @@ mod tests {
         fn stream(&self, _ctx: &Ctx, req: CompletionRequest) -> BoxStream<StreamEvent> {
             let mut reqs = self.reqs.lock().expect("capture lock");
             reqs.push(req);
-            let items: Vec<Result<StreamEvent, Error>> = if reqs.len() <= self.fail_n {
-                vec![Err(errorf(self.fail_err))]
+            let items: Vec<LlmResult<StreamEvent>> = if reqs.len() <= self.fail_n {
+                vec![Err(LlmError::message(self.fail_err))]
             } else {
-                let mut delta = StreamEvent::of(se::TEXT_DELTA);
-                delta.text.clone_from(&self.reply);
-                vec![Ok(delta), Ok(StreamEvent::of(se::MESSAGE_STOP))]
+                vec![
+                    Ok(StreamEvent::TextDelta(self.reply.clone())),
+                    Ok(StreamEvent::MessageStop),
+                ]
             };
             futures::stream::iter(items).boxed()
         }
@@ -387,17 +356,18 @@ mod tests {
             &'a self,
             ctx: &'a Ctx,
             req: CompletionRequest,
-        ) -> BoxFuture<'a, Result<Completion, Error>> {
+        ) -> BoxFuture<'a, LlmResult<Completion>> {
             Box::pin(async move {
                 let mut acc = Accumulator::new();
                 let mut events = self.stream(ctx, req);
                 while let Some(ev) = events.next().await {
-                    acc.add(&ev?);
+                    acc.add_owned(ev?);
                 }
+                let (message, stop_reason, usage) = acc.finish();
                 Ok(Completion {
-                    message: acc.message(),
-                    stop_reason: acc.stop_reason,
-                    usage: acc.usage,
+                    message,
+                    stop_reason,
+                    usage,
                 })
             })
         }
@@ -405,41 +375,35 @@ mod tests {
 
     const PTL: &str = "prompt is too long";
 
-    fn asst(s: &str) -> Message {
-        Message::new(ROLE_ASSISTANT, vec![text_block(s)])
-    }
-
     fn rounds() -> Vec<Message> {
-        vec![user_text("u0"), asst("a1"), user_text("u1"), asst("a2")]
+        vec![
+            Message::user_text("u0"),
+            Message::assistant_text("a1"),
+            Message::user_text("u1"),
+            Message::assistant_text("a2"),
+        ]
     }
 
-    fn summarize(p: &Arc<Capture>, max_out: i64, msgs: &[Message]) -> Result<String, Error> {
-        summarize_in(&Ctx::background(), p, max_out, msgs)
+    fn summarize(p: &Arc<Capture>, max_out: Option<u32>, msgs: &[Message]) -> Result<String> {
+        summarize_in(&Ctx::background(), p, max_out, msgs, false)
     }
 
     fn summarize_in(
         ctx: &Ctx,
         p: &Arc<Capture>,
-        max_out: i64,
+        max_out: Option<u32>,
         msgs: &[Message],
-    ) -> Result<String, Error> {
-        let s = provider_summarizer(Arc::clone(p) as Arc<dyn Provider>, max_out, false);
+        non_streaming: bool,
+    ) -> Result<String> {
+        let s = provider_summarizer(Arc::clone(p) as Arc<dyn Provider>, max_out, non_streaming);
         block_on(s(ctx, msgs))
-    }
-
-    fn text_of(m: &Message) -> String {
-        m.text()
-    }
-
-    fn format(raw: &str) -> String {
-        format_compact_summary(raw)
     }
 
     #[test]
     fn format_compact_summary_cases() {
         let raw =
             "<analysis>\nscratch thoughts\n</analysis>\n\n<summary>\nThe outcome.\n</summary>";
-        assert_eq!(format(raw), "Summary:\nThe outcome.");
+        assert_eq!(format_compact_summary(raw), "Summary:\nThe outcome.");
         for (name, input, want) in [
             ("plain passthrough", "just text", "just text"),
             (
@@ -464,13 +428,13 @@ mod tests {
             ),
             ("unicode space trimmed", "\u{a0}text\u{2028}", "text"),
         ] {
-            assert_eq!(format(input), want, "{name}");
+            assert_eq!(format_compact_summary(input), want, "{name}");
         }
     }
 
     #[test]
     fn group_by_api_round_shapes() {
-        let (u, a) = (user_text("u"), asst("a"));
+        let (u, a) = (Message::user_text("u"), Message::assistant_text("a"));
         for (name, input, want) in [
             ("empty", vec![], 0),
             ("one user", vec![u.clone()], 1),
@@ -492,98 +456,121 @@ mod tests {
     #[test]
     fn truncate_head_for_ptl_retry_shapes() {
         let out = truncate_head_for_ptl_retry(&rounds()).expect("3 groups truncate");
-        assert_eq!(text_of(&out[0]), PTL_RETRY_MARKER);
-        assert!(truncate_head_for_ptl_retry(&[user_text("solo")]).is_none());
+        assert_eq!(out[0].text(), PTL_RETRY_MARKER);
+        assert!(truncate_head_for_ptl_retry(&[Message::user_text("solo")]).is_none());
 
-        let mut ten = vec![user_text("u0")];
-        ten.extend((0..9).map(|_| asst("a")));
+        let mut ten = vec![Message::user_text("u0")];
+        ten.extend((0..9).map(|_| Message::assistant_text("a")));
         let out = truncate_head_for_ptl_retry(&ten).expect("10 groups truncate");
-        assert_eq!(
-            (text_of(&out[0]).as_str(), out.len()),
-            (PTL_RETRY_MARKER, 9)
-        );
+        assert_eq!((out[0].text().as_str(), out.len()), (PTL_RETRY_MARKER, 9));
 
-        let out = truncate_head_for_ptl_retry(&[user_text("u"), asst("a")]).expect("2 groups");
-        assert_eq!(
-            (text_of(&out[0]).as_str(), out.len()),
-            (PTL_RETRY_MARKER, 2)
-        );
+        let out = truncate_head_for_ptl_retry(&[
+            Message::user_text("u"),
+            Message::assistant_text("a"),
+        ])
+        .expect("2 groups");
+        assert_eq!((out[0].text().as_str(), out.len()), (PTL_RETRY_MARKER, 2));
 
         let marked = [
-            user_text(PTL_RETRY_MARKER),
-            user_text("u"),
-            asst("a"),
-            user_text("u2"),
-            asst("a2"),
+            Message::user_text(PTL_RETRY_MARKER),
+            Message::user_text("u"),
+            Message::assistant_text("a"),
+            Message::user_text("u2"),
+            Message::assistant_text("a2"),
         ];
         let out = truncate_head_for_ptl_retry(&marked).expect("truncates");
-        assert_eq!(text_of(&out[0]), PTL_RETRY_MARKER);
-        assert_ne!(text_of(&out[1]), PTL_RETRY_MARKER);
+        assert_eq!(out[0].text(), PTL_RETRY_MARKER);
+        assert_ne!(out[1].text(), PTL_RETRY_MARKER);
     }
 
     #[test]
     fn pair_for_replay_drops_dangling() {
-        let use_block = |id: &str| ContentBlock {
-            r#type: BLOCK_TOOL_USE.into(),
-            id: id.into(),
-            name: "Read".into(),
-            ..ContentBlock::default()
-        };
         let msgs = [
-            Message::new(ROLE_ASSISTANT, vec![use_block("x")]),
-            user_text("keep me"),
-            Message::new(ROLE_USER, vec![tool_result_text("y", "orphan", false)]),
+            Message::new(Role::Assistant, vec![ContentBlock::tool_use("x", "Read", None)]),
+            Message::user_text("keep me"),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::tool_result_text("y", "orphan", false)],
+            ),
         ];
-        let out = pair_for_replay(&msgs);
+        let out = pair_tool_blocks(&msgs);
         assert_eq!(out.len(), 1);
-        assert_eq!(text_of(&out[0]), "keep me");
+        assert_eq!(out[0].text(), "keep me");
 
         let paired = [
-            user_text("q"),
-            Message::new(ROLE_ASSISTANT, vec![use_block("a")]),
-            Message::new(ROLE_USER, vec![tool_result_text("a", "body", false)]),
-            asst("done"),
+            Message::user_text("q"),
+            Message::new(Role::Assistant, vec![ContentBlock::tool_use("a", "Read", None)]),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::tool_result_text("a", "body", false)],
+            ),
+            Message::assistant_text("done"),
         ];
-        assert_eq!(pair_for_replay(&paired).len(), 4);
+        assert_eq!(pair_tool_blocks(&paired).len(), 4);
 
         let sibling = [Message::new(
-            ROLE_USER,
-            vec![text_block("keep"), tool_result_text("gone", "x", false)],
+            Role::User,
+            vec![
+                ContentBlock::text("keep"),
+                ContentBlock::tool_result_text("gone", "x", false),
+            ],
         )];
-        let out = pair_for_replay(&sibling);
+        let out = pair_tool_blocks(&sibling);
         assert_eq!((out.len(), out[0].blocks().len()), (1, 1));
-        assert_eq!(out[0].blocks()[0].text, "keep");
+        assert_eq!(out[0].blocks()[0].as_text(), Some("keep"));
     }
 
     #[test]
     fn provider_summarizer_replays_real_messages() {
         let p = capture("<summary>DONE</summary>", 0, PTL);
-        let got = summarize(&p, 8000, &[user_text("hello"), asst("hi")]).expect("summary");
+        let got = summarize(
+            &p,
+            Some(8000),
+            &[Message::user_text("hello"), Message::assistant_text("hi")],
+        )
+        .expect("summary");
         assert_eq!(got, "Summary:\nDONE");
         let reqs = p.reqs();
         assert_eq!(reqs.len(), 1);
         let req = &reqs[0];
-        assert_eq!(req.thinking, "disabled");
-        assert_eq!(req.max_tokens, 8000);
+        assert_eq!(req.thinking.as_deref(), Some("disabled"));
+        assert_eq!(req.max_tokens, Some(8000));
         assert_eq!(req.system, [SUMMARY_SYSTEM_PROMPT]);
         assert_eq!(req.messages.len(), 3);
-        assert_eq!(text_of(&req.messages[0]), "hello");
-        assert!(text_of(&req.messages[2]).starts_with("CRITICAL: Respond with TEXT ONLY"));
+        assert_eq!(req.messages[0].text(), "hello");
+        assert!(
+            req.messages[2]
+                .text()
+                .starts_with("CRITICAL: Respond with TEXT ONLY")
+        );
         assert!(COMPACT_PROMPT.ends_with("you will fail the task."));
+
+        // Non-streaming path uses Provider::complete.
+        let p2 = capture("<summary>COMPLETE</summary>", 0, PTL);
+        let got2 = summarize_in(
+            &Ctx::background(),
+            &p2,
+            Some(4000),
+            &[Message::user_text("hi")],
+            true,
+        )
+        .expect("non-streaming summary");
+        assert_eq!(got2, "Summary:\nCOMPLETE");
     }
 
     #[test]
     fn provider_summarizer_max_out_cap() {
         for (mo, want) in [
-            (0, 20_000),
-            (8000, 8000),
-            (20_000, 20_000),
-            (25_000, 20_000),
-            (19_999, 19_999),
+            (None, 20_000),
+            (Some(0), 20_000),
+            (Some(8_000), 8_000),
+            (Some(20_000), 20_000),
+            (Some(25_000), 20_000),
+            (Some(19_999), 19_999),
         ] {
             let p = capture("<summary>x</summary>", 0, PTL);
-            summarize(&p, mo, &[user_text("hi")]).expect("summary");
-            assert_eq!(p.reqs()[0].max_tokens, want, "mo={mo}");
+            summarize(&p, mo, &[Message::user_text("hi")]).expect("summary");
+            assert_eq!(p.reqs()[0].max_tokens, Some(want), "mo={mo:?}");
         }
     }
 
@@ -591,26 +578,26 @@ mod tests {
     fn provider_summarizer_ptl_retry() {
         let p = capture("<summary>OK</summary>", 1, PTL);
         assert_eq!(
-            summarize(&p, 0, &rounds()).expect("summary"),
+            summarize(&p, None, &rounds()).expect("summary"),
             "Summary:\nOK"
         );
         let reqs = p.reqs();
         assert_eq!(reqs.len(), 2);
-        assert_eq!(text_of(&reqs[1].messages[0]), PTL_RETRY_MARKER);
-        assert!(reqs[1].messages.iter().all(|m| text_of(m) != "u0"));
+        assert_eq!(reqs[1].messages[0].text(), PTL_RETRY_MARKER);
+        assert!(reqs[1].messages.iter().all(|m| m.text() != "u0"));
     }
 
     #[test]
     fn provider_summarizer_streaming_retry_and_surfacing() {
         let p = capture("<summary>R</summary>", 1, "network blip");
         assert_eq!(
-            summarize(&p, 0, &[user_text("hi")]).expect("summary"),
+            summarize(&p, None, &[Message::user_text("hi")]).expect("summary"),
             "Summary:\nR"
         );
         assert_eq!(p.reqs().len(), 2);
 
         let p = capture("x", 99, "boom");
-        let err = summarize(&p, 0, &[user_text("hi")]).expect_err("boom surfaces");
+        let err = summarize(&p, None, &[Message::user_text("hi")]).expect_err("boom surfaces");
         assert_eq!(err.to_string(), "boom");
         assert_eq!(p.reqs().len(), MAX_STREAMING_RETRIES);
     }
@@ -620,16 +607,19 @@ mod tests {
         let (ctx, cancel) = Ctx::background().with_cancel();
         cancel.cancel();
         let p = capture("x", 0, PTL);
-        let err = summarize_in(&ctx, &p, 0, &[user_text("hi")]).expect_err("cancelled");
-        assert_eq!(err.downcast_ref::<CtxError>(), Some(&CtxError::Canceled));
+        let err = summarize_in(&ctx, &p, None, &[Message::user_text("hi")], false)
+            .expect_err("cancelled");
+        assert!(matches!(err, CompactionError::Ctx(CtxError::Canceled)));
+        assert_eq!(err.as_ctx_error(), Some(CtxError::Canceled));
+        assert!(err.is_canceled());
         assert!(p.reqs().is_empty());
     }
 
     #[test]
     fn provider_summarizer_ptl_exhausts() {
         let p = capture("", 999, PTL);
-        let err = summarize(&p, 0, &rounds()).expect_err("overflow surfaces");
-        assert!(is_overflow(Some(err.as_ref())));
+        let err = summarize(&p, None, &rounds()).expect_err("overflow surfaces");
+        assert!(is_overflow(&err));
         assert!(p.reqs().len() >= 2);
     }
 }

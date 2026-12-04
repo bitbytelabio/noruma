@@ -2,4 +2,6 @@
 
 pub mod hook;
 
-pub use hook::{Event, EventType, Func, HookResult, Registry, func};
+pub use hook::{
+    Event, Func, HookDecision, HookEventKind, HookResult, Registry, func, mcp_session_meta,
+};

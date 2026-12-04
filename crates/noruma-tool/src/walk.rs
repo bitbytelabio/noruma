@@ -8,15 +8,15 @@ use std::path::{Path, PathBuf};
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
 
+use crate::error::{Result, ToolError};
 use crate::helpers::resolve_path;
 use crate::tool::ToolContext;
 
 /// Default search root: the working directory, else `.`.
 pub(crate) fn default_root(tc: Option<&ToolContext>) -> PathBuf {
-    match tc {
-        Some(tc) if !tc.working_dir.is_empty() => PathBuf::from(&tc.working_dir),
-        _ => PathBuf::from("."),
-    }
+    tc.and_then(|t| t.working_dir.as_deref())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
 
 pub(crate) fn has_glob_chars(s: &str) -> bool {
@@ -272,16 +272,16 @@ pub(crate) fn parse_path_entries(tc: Option<&ToolContext>, raw_entries: &[String
     out
 }
 
-fn compile(pattern: &str) -> Result<Glob, String> {
+fn compile(pattern: &str) -> Result<Glob> {
     GlobBuilder::new(pattern)
         .literal_separator(true)
         .build()
-        .map_err(|e| format!("invalid glob {pattern:?}: {e}"))
+        .map_err(|e| ToolError::InvalidInput(format!("invalid glob {pattern:?}: {e}")))
 }
 
 /// Glob set with omp/rg semantics: a pattern without `/` matches the basename at any depth;
 /// a directory exclude also excludes everything below it.
-pub(crate) fn glob_set(patterns: &[String], dir_suffix: bool) -> Result<Option<GlobSet>, String> {
+pub(crate) fn glob_set(patterns: &[String], dir_suffix: bool) -> Result<Option<GlobSet>> {
     if patterns.is_empty() {
         return Ok(None);
     }
@@ -298,7 +298,9 @@ pub(crate) fn glob_set(patterns: &[String], dir_suffix: bool) -> Result<Option<G
             b.add(compile(&format!("{base}/**"))?);
         }
     }
-    b.build().map(Some).map_err(|e| e.to_string())
+    b.build()
+        .map(Some)
+        .map_err(|e| ToolError::InvalidInput(e.to_string()))
 }
 
 /// Walk options.
@@ -346,12 +348,12 @@ pub(crate) fn walk_files(
     spec: &PathSpec,
     opts: WalkOpts,
     extra_includes: &[GlobSet],
-) -> Result<Vec<Found>, String> {
+) -> Result<Vec<Found>> {
     if spec.targets.is_empty() {
-        return Err(format!(
+        return Err(ToolError::Message(format!(
             "no such file or directory: {}",
             spec.missing.join(", ")
-        ));
+        )));
     }
     let excludes = glob_set(&spec.excludes, true)?;
     let wd = default_root(tc);
@@ -497,14 +499,14 @@ mod tests {
         split_delimited_path_entry(Some(&d.tc()), entry)
     }
 
-    fn strings(v: &[&str]) -> Option<Vec<String>> {
-        Some(v.iter().map(|s| (*s).to_owned()).collect())
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
     }
 
     #[test]
     fn splits_comma_semicolon_and_space_lists_when_parts_resolve() {
         let d = delimited_fixture();
-        let want = strings(&["apps/a.txt", "packages/b.txt"]);
+        let want = Some(strings(&["apps/a.txt", "packages/b.txt"]));
         assert_eq!(split(&d, "apps/a.txt, packages/b.txt"), want);
         assert_eq!(split(&d, "apps/a.txt;packages/b.txt"), want);
         assert_eq!(split(&d, "apps/a.txt packages/b.txt"), want);
@@ -526,7 +528,7 @@ mod tests {
         assert_eq!(split(&d, "src/{a,b}.txt"), None);
         assert_eq!(
             split(&d, "src/{a,b}.txt, packages/b.txt"),
-            strings(&["src/{a,b}.txt", "packages/b.txt"])
+            Some(strings(&["src/{a,b}.txt", "packages/b.txt"]))
         );
     }
 
@@ -544,7 +546,7 @@ mod tests {
     #[test]
     fn strong_delimiters_split_leniently_whitespace_conservatively() {
         let d = delimited_fixture();
-        let want = strings(&["missing.txt", "packages/b.txt"]);
+        let want = Some(strings(&["missing.txt", "packages/b.txt"]));
         assert_eq!(split(&d, "missing.txt, packages/b.txt"), want);
         assert_eq!(split(&d, "missing.txt;packages/b.txt"), want);
         assert_eq!(split(&d, "missing.txt packages/b.txt"), None);

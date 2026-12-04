@@ -7,26 +7,21 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use noruma_llm::boundary::{BoundaryMeta, boundary_message, is_boundary_marker};
-use noruma_llm::types::{Message, ROLE_ASSISTANT, Usage, text_block, user_text};
+use noruma_llm::types::{Message, Usage};
 use noruma_transcript::{
-    Record, Resumed, Store, TYPE_FORK, TYPE_MESSAGE, last_uuid, messages, new_session_id, new_store,
+    Record, RecordKind, Resumed, Store, TranscriptError, generate_session_id, last_uuid, messages,
 };
 
-type Case = for<'a> fn(&'a Arc<Store>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+type Case = for<'a> fn(&'a Store) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 fn temp_dir(tag: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("ftr-backends-{tag}-{}", new_session_id()))
+    std::env::temp_dir().join(format!("ftr-backends-{tag}-{}", generate_session_id()))
 }
 
-fn assistant(text: &str) -> Message {
-    Message::new(ROLE_ASSISTANT, vec![text_block(text)])
-}
-
-fn usage(input: i64, output: i64) -> Usage {
+fn usage(input: u64, output: u64) -> Usage {
     Usage {
         input_tokens: input,
         output_tokens: output,
@@ -41,13 +36,11 @@ fn texts(msgs: &[Message]) -> Vec<String> {
 /// Runs `case` against each backend, each on a fresh store.
 async fn on_backends(case: Case) {
     let dir = temp_dir("store");
-    let jsonl = new_store(dir.join("jsonl"));
+    let jsonl = Store::open(dir.join("jsonl"));
     case(&jsonl).await;
-    let sqlite = Arc::new(
-        Store::open_sqlite(dir.join("t.db"))
-            .await
-            .expect("open sqlite"),
-    );
+    let sqlite = Store::open_sqlite(dir.join("t.db"))
+        .await
+        .expect("open sqlite");
     case(&sqlite).await;
     on_postgres(case).await;
     let _ = std::fs::remove_dir_all(&dir);
@@ -69,18 +62,16 @@ async fn on_postgres(case: Case) {
     let schema = format!(
         "noruma_transcript_test_{}_{}",
         std::process::id(),
-        &new_session_id()[..8]
+        &generate_session_id()[..8]
     );
     let pool = PgPoolOptions::new()
         .max_connections(5)
         .connect(&dsn)
         .await
         .expect("connect postgres");
-    let pg = Arc::new(
-        Store::from_pg_pool(pool.clone(), &schema)
-            .await
-            .expect("open postgres"),
-    );
+    let pg = Store::from_pg_pool(pool.clone(), &schema)
+        .await
+        .expect("open postgres");
     case(&pg).await;
     sqlx::query(AssertSqlSafe(format!(
         "DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"
@@ -117,11 +108,11 @@ backend_tests!(
 mod cases {
     use super::*;
 
-    pub(super) async fn tail_resume(s: &Arc<Store>) {
-        let sid = new_session_id();
+    pub(super) async fn tail_resume(s: &Store) {
+        let sid = generate_session_id();
         let w = s.new_writer(&sid, "");
-        w.record_message(&user_text("old-1"), Usage::default());
-        w.record_message(&assistant("old-2"), usage(10, 5));
+        w.record_message(&Message::user_text("old-1"), Usage::default());
+        w.record_message(&Message::assistant_text("old-2"), usage(10, 5));
         w.record_ttsr_injection(&["r1".into()]);
         let meta = BoundaryMeta {
             trigger: "auto".into(),
@@ -132,11 +123,11 @@ mod cases {
             &meta,
             &[
                 boundary_message(&meta),
-                user_text("summary"),
-                user_text("kept"),
+                Message::user_text("summary"),
+                Message::user_text("kept"),
             ],
         );
-        w.record_message(&assistant("new"), usage(3, 1));
+        w.record_message(&Message::assistant_text("new"), usage(3, 1));
         w.record_ttsr_injection(&["r2".into(), "r1".into()]);
         w.flush().await.expect("flush");
 
@@ -150,14 +141,14 @@ mod cases {
         assert_eq!(r.injected_rules, ["r1", "r2"]);
         let recs = s.load(&sid, "").await.expect("load");
         assert_eq!(recs.len(), 9);
-        assert_eq!(r.last_uuid, last_uuid(&recs));
+        assert_eq!(Some(r.last_uuid.as_str()), last_uuid(&recs));
     }
 
-    pub(super) async fn round_trip(s: &Arc<Store>) {
-        let sid = new_session_id();
+    pub(super) async fn round_trip(s: &Store) {
+        let sid = generate_session_id();
         let w = s.new_writer(&sid, "");
-        w.record_message(&user_text("hi"), Usage::default());
-        w.record_message(&assistant("yo"), usage(10, 5));
+        w.record_message(&Message::user_text("hi"), Usage::default());
+        w.record_message(&Message::assistant_text("yo"), usage(10, 5));
         w.flush().await.expect("flush");
         let recs = s.load(&sid, "").await.expect("load");
         assert_eq!(recs.len(), 2);
@@ -167,21 +158,21 @@ mod cases {
         assert_eq!(total, usage(10, 5));
     }
 
-    pub(super) async fn resume_missing_session(s: &Arc<Store>) {
-        let sid = new_session_id();
+    pub(super) async fn resume_missing_session(s: &Store) {
+        let sid = generate_session_id();
         assert_eq!(s.resume(&sid).await.expect("resume"), Resumed::default());
         assert!(s.load(&sid, "").await.expect("load").is_empty());
         assert!(s.agent_ids(&sid).await.expect("agent ids").is_empty());
     }
 
-    pub(super) async fn resume_writer_continues_chain(s: &Arc<Store>) {
-        let sid = new_session_id();
+    pub(super) async fn resume_writer_continues_chain(s: &Store) {
+        let sid = generate_session_id();
         let w = s.new_writer(&sid, "");
-        w.record_message(&user_text("first"), Usage::default());
+        w.record_message(&Message::user_text("first"), Usage::default());
         w.flush().await.expect("flush");
         let r = s.resume(&sid).await.expect("resume");
         let w2 = s.resume_writer(&sid, &r.last_uuid);
-        w2.record_message(&user_text("second"), Usage::default());
+        w2.record_message(&Message::user_text("second"), Usage::default());
         w2.flush().await.expect("flush");
         let recs = s.load(&sid, "").await.expect("load");
         assert_eq!(recs.len(), 2);
@@ -191,10 +182,10 @@ mod cases {
         assert_eq!(r2.last_uuid, recs[1].uuid);
     }
 
-    pub(super) async fn sidechain(s: &Arc<Store>) {
-        let sid = new_session_id();
+    pub(super) async fn sidechain(s: &Store) {
+        let sid = generate_session_id();
         let w = s.new_writer(&sid, "agent1");
-        w.record_message(&user_text("sub"), Usage::default());
+        w.record_message(&Message::user_text("sub"), Usage::default());
         w.flush().await.expect("flush");
         let side = s.load(&sid, "agent1").await.expect("load");
         assert_eq!(side.len(), 1);
@@ -204,18 +195,18 @@ mod cases {
         assert_eq!(s.agent_ids(&sid).await.expect("agent ids"), ["agent1"]);
     }
 
-    pub(super) async fn list_sessions(s: &Arc<Store>) {
-        let (a, b) = (new_session_id(), new_session_id());
+    pub(super) async fn list_sessions(s: &Store) {
+        let (a, b) = (generate_session_id(), generate_session_id());
         let wa = s.new_writer(&a, "");
-        wa.record_message(&user_text("hello A"), Usage::default());
-        wa.record_message(&assistant("reply"), usage(7, 2));
+        wa.record_message(&Message::user_text("hello A"), Usage::default());
+        wa.record_message(&Message::assistant_text("reply"), usage(7, 2));
         wa.flush().await.expect("flush");
         tokio::time::sleep(Duration::from_millis(5)).await;
         let wb = s.new_writer(&b, "");
-        wb.record_message(&user_text("hello B"), Usage::default());
+        wb.record_message(&Message::user_text("hello B"), Usage::default());
         wb.flush().await.expect("flush");
 
-        let all = s.list_sessions(0).await.expect("list");
+        let all = s.list_sessions(None).await.expect("list");
         let pos = |id: &str| all.iter().position(|i| i.session_id == id).expect("listed");
         assert!(pos(&b) < pos(&a), "newest first: {all:?}");
         let info = &all[pos(&a)];
@@ -224,32 +215,33 @@ mod cases {
         assert_eq!(info.usage, usage(7, 2));
         assert_eq!(info.parent_session, "");
         assert!(info.created_at_ms > 0 && info.created_at_ms <= info.updated_at_ms);
-        assert_eq!(s.list_sessions(1).await.expect("list").len(), 1);
+        assert_eq!(s.list_sessions(Some(1)).await.expect("list").len(), 1);
+        assert!(s.list_sessions(Some(0)).await.expect("list").is_empty());
     }
 
-    pub(super) async fn fork(s: &Arc<Store>) {
-        let sid = new_session_id();
+    pub(super) async fn fork(s: &Store) {
+        let sid = generate_session_id();
         let w = s.new_writer(&sid, "");
-        w.record_message(&user_text("u1"), Usage::default());
-        w.record_message(&assistant("a1"), Usage::default());
-        w.record_message(&user_text("u2"), Usage::default());
-        w.record_message(&assistant("a2"), Usage::default());
+        w.record_message(&Message::user_text("u1"), Usage::default());
+        w.record_message(&Message::assistant_text("a1"), Usage::default());
+        w.record_message(&Message::user_text("u2"), Usage::default());
+        w.record_message(&Message::assistant_text("a2"), Usage::default());
         w.flush().await.expect("flush");
         let src = s.load(&sid, "").await.expect("load");
         let at = src[1].uuid.clone();
 
-        let new = new_session_id();
+        let new = generate_session_id();
         assert_eq!(s.fork(&sid, Some(&at), &new).await.expect("fork"), 2);
         let r = s.resume(&new).await.expect("resume");
         assert_eq!(texts(&r.messages), ["u1", "a1"]);
         let recs = s.load(&new, "").await.expect("load");
         assert_eq!(recs.len(), 3);
         let marker = &recs[2];
-        assert_eq!(marker.r#type, TYPE_FORK);
+        assert_eq!(marker.kind, RecordKind::Fork);
         assert_eq!(marker.parent_session, sid);
         assert_eq!(marker.parent_uuid, at);
         assert!(recs.iter().all(|r| r.session_id == new));
-        let listed = s.list_sessions(0).await.expect("list");
+        let listed = s.list_sessions(None).await.expect("list");
         let info = listed
             .iter()
             .find(|i| i.session_id == new)
@@ -257,27 +249,31 @@ mod cases {
         assert_eq!(info.parent_session, sid);
 
         let err = s
-            .fork(&sid, Some("nope"), &new_session_id())
+            .fork(&sid, Some("nope"), &generate_session_id())
             .await
             .expect_err("unknown uuid");
+        assert!(matches!(err, TranscriptError::NotFound(_)), "{err:?}");
         assert!(err.to_string().contains("not found"), "{err}");
         let err = s.fork(&sid, None, &new).await.expect_err("target exists");
+        assert!(matches!(err, TranscriptError::InvalidInput(_)), "{err:?}");
         assert!(err.to_string().contains("already exists"), "{err}");
         assert_eq!(
-            s.fork(&sid, None, &new_session_id()).await.expect("fork"),
+            s.fork(&sid, None, &generate_session_id())
+                .await
+                .expect("fork"),
             4
         );
     }
 
-    pub(super) async fn import_session(s: &Arc<Store>) {
+    pub(super) async fn import_session(s: &Store) {
         let dir = temp_dir("import-src");
-        let src = new_store(&dir);
-        let sid = new_session_id();
+        let src = Store::open(&dir);
+        let sid = generate_session_id();
         let w = src.new_writer(&sid, "");
-        w.record_message(&user_text("main"), Usage::default());
-        w.record_message(&assistant("reply"), usage(4, 2));
+        w.record_message(&Message::user_text("main"), Usage::default());
+        w.record_message(&Message::assistant_text("reply"), usage(4, 2));
         src.new_writer(&sid, "agent1")
-            .record_message(&user_text("side"), Usage::default());
+            .record_message(&Message::user_text("side"), Usage::default());
 
         assert_eq!(s.import_session(&src, &sid).await.expect("import"), 3);
         for agent in ["", "agent1"] {
@@ -293,27 +289,30 @@ mod cases {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    pub(super) async fn model_resume(s: &Arc<Store>) {
-        let sid = new_session_id();
+    pub(super) async fn model_resume(s: &Store) {
+        let sid = generate_session_id();
         let w = s.new_writer(&sid, "");
-        w.record_message(&user_text("a"), Usage::default());
+        w.record_message(&Message::user_text("a"), Usage::default());
         w.record_model("opus");
-        w.record_message(&assistant("b"), Usage::default());
+        w.record_message(&Message::assistant_text("b"), Usage::default());
         w.record_model("deepseek");
         let meta = BoundaryMeta {
             trigger: "auto".into(),
             ..BoundaryMeta::default()
         };
-        w.record_compaction(&meta, &[boundary_message(&meta), user_text("summary")]);
-        w.record_message(&assistant("c"), Usage::default());
+        w.record_compaction(
+            &meta,
+            &[boundary_message(&meta), Message::user_text("summary")],
+        );
+        w.record_message(&Message::assistant_text("c"), Usage::default());
         w.flush().await.expect("flush");
         let r = s.resume(&sid).await.expect("resume");
         assert_eq!(r.model, "deepseek", "the last switch survives the boundary");
         assert_eq!(texts(&r.messages[1..]), ["summary", "c"]);
 
-        let plain = new_session_id();
+        let plain = generate_session_id();
         let w = s.new_writer(&plain, "");
-        w.record_message(&user_text("a"), Usage::default());
+        w.record_message(&Message::user_text("a"), Usage::default());
         w.flush().await.expect("flush");
         assert_eq!(s.resume(&plain).await.expect("resume").model, "");
     }
@@ -374,8 +373,8 @@ CREATE TABLE transcript_records (
         uuid: "u1".into(),
         session_id: sid.into(),
         timestamp: "2024-01-01T00:00:00Z".into(),
-        r#type: TYPE_MESSAGE.into(),
-        message: Some(user_text("hi")),
+        kind: RecordKind::Message,
+        message: Some(Message::user_text("hi")),
         ..Record::default()
     };
     sqlx::query(
@@ -395,7 +394,7 @@ CREATE TABLE transcript_records (
     .await
     .expect("insert head");
 
-    let s = Arc::new(Store::open_sqlite(&path).await.expect("open migrated"));
+    let s = Store::open_sqlite(&path).await.expect("open migrated");
     let r = s.resume(sid).await.expect("resume v1 chain");
     assert_eq!(texts(&r.messages), ["hi"]);
     assert_eq!(r.model, "");

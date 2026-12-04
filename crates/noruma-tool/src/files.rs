@@ -1,36 +1,38 @@
 //! File tools: Read and Write.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use base64::Engine as _;
-use noruma_llm::context::Error;
-use noruma_llm::types::{image_block, text_block};
+use noruma_llm::types::ContentBlock;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::docs;
-use super::edit::EditEnv;
-use super::edit::hashline::format::{
+use crate::docs;
+use crate::edit::EditEnv;
+use crate::edit::hashline::format::{
     compute_file_hash, format_hashline_header, split_addressable_file_lines,
 };
-use super::edit::normalize::Decoded;
-use super::edit::write::{PlannedWrite, display_path, record_snapshot, snap_key};
-use super::helpers::{capture, char_safe_len, max_out, resolve_path, slen};
-use super::input::decode;
-use super::schema::{Value, any_strings, map, prop, s};
-use super::sys;
-use super::tool::{
-    Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, errorf, run_fn, text,
+use crate::edit::normalize::Decoded;
+use crate::edit::write::{PlannedWrite, display_path, record_snapshot, snap_key};
+use crate::error::Result;
+use crate::helpers::{capture, char_safe_len, max_out, resolve_path};
+use crate::input::decode;
+use crate::schema::{Value, any_strings, map, prop, s};
+use crate::sys;
+use crate::tool::{
+    Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, error_result, run_fn, text,
 };
-use super::walk::split_delimited_path_entry;
+use crate::walk::split_delimited_path_entry;
 
 const MAX_LINE_LEN: usize = 2000;
-const READ_OUTPUT_BONUS: i64 = 1000;
+const READ_OUTPUT_BONUS: usize = 1000;
 
 /// Reads files (with line selectors), directories, images, PDF/DOCX text, archives, and SQLite.
-pub fn new_read(env: &Arc<EditEnv>) -> Tool {
+#[must_use]
+pub fn read_tool(env: &Arc<EditEnv>) -> Tool {
     let env = Arc::clone(env);
     build(Spec {
         name: "Read".into(),
@@ -107,7 +109,7 @@ struct View {
     raw: bool,
 }
 
-fn parse_range_chunk(chunk: &str, multi: bool) -> Result<Option<LineRange>, String> {
+fn parse_range_chunk(chunk: &str, multi: bool) -> std::result::Result<Option<LineRange>, String> {
     let Some(c) = RANGE_PIECE.captures(chunk) else {
         return Ok(None);
     };
@@ -150,7 +152,7 @@ fn parse_range_chunk(chunk: &str, multi: bool) -> Result<Option<LineRange>, Stri
 }
 
 /// Sorted ranges with overlapping and adjacent ones merged; an open-ended range absorbs the rest.
-fn parse_line_ranges(sel: &str) -> Result<Option<Vec<LineRange>>, String> {
+fn parse_line_ranges(sel: &str) -> std::result::Result<Option<Vec<LineRange>>, String> {
     let chunks: Vec<&str> = sel.split(',').collect();
     let multi = chunks.len() > 1;
     let mut parsed = Vec::new();
@@ -180,7 +182,7 @@ fn parse_line_ranges(sel: &str) -> Result<Option<Vec<LineRange>>, String> {
     Ok(Some(merged))
 }
 
-fn parse_tail(sel: &str) -> Result<Option<usize>, String> {
+fn parse_tail(sel: &str) -> std::result::Result<Option<usize>, String> {
     let Some(c) = TAIL_SPEC.captures(sel) else {
         return Ok(None);
     };
@@ -198,7 +200,7 @@ fn is_raw(s: &str) -> bool {
 }
 
 /// Splits a trailing selector (`:N-M`, `:-K`, `:raw`, `:raw:N-M`, `:N-M:raw`) off `path`.
-fn split_selector(path: &str) -> Result<Option<(&str, View)>, String> {
+fn split_selector(path: &str) -> std::result::Result<Option<(&str, View)>, String> {
     let Some(colon) = path.rfind(':').filter(|&c| c > 0) else {
         return Ok(None);
     };
@@ -267,7 +269,10 @@ fn split_container(p: &Path) -> Option<(PathBuf, String)> {
     None
 }
 
-fn resolve_target(tc: Option<&ToolContext>, file_path: &str) -> Result<(Target, View), String> {
+fn resolve_target(
+    tc: Option<&ToolContext>,
+    file_path: &str,
+) -> std::result::Result<(Target, View), String> {
     let literal = resolve_path(tc, file_path);
     if literal.exists() {
         return Ok((Target::Path(literal), View::default()));
@@ -308,13 +313,15 @@ fn list_dir(
     window: Option<(usize, Option<usize>)>,
     tail: Option<usize>,
 ) -> ToolResult {
-    let (mut entries, err) = sys::read_dir(dir);
-    if let Some(e) = err {
-        return errorf(format!(
-            "Error listing {shown}: {}",
-            sys::path_error("open", dir, &e)
-        ));
-    }
+    let mut entries = match sys::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) => {
+            return error_result(format!(
+                "Error listing {shown}: {}",
+                sys::path_error("open", dir, &e)
+            ));
+        }
+    };
     entries.retain(|e| e.name != ".git");
     if entries.is_empty() {
         return text("(empty directory)");
@@ -325,7 +332,7 @@ fn list_dir(
         if e.is_dir {
             rows.push(format!("{}/", e.name));
         } else {
-            let size = e.info().map_or(0, |i| u64::try_from(i.size).unwrap_or(0));
+            let size = e.info().map_or(0, |i| i.size);
             rows.push(format!("{}  {}", e.name, human_size(size)));
         }
     }
@@ -346,11 +353,12 @@ fn list_dir(
     let end = limit.map_or(total, |l| start.saturating_add(l).min(total));
     let mut out = rows[start..end].join("\n");
     if end < total {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "\n\n[{} more lines in listing. Use :{} to continue]",
             total - end,
             end + 1
-        ));
+        );
     }
     text(capture(tc, &out))
 }
@@ -404,7 +412,7 @@ fn image_dims(data: &[u8]) -> Option<(u32, u32)> {
 
 fn image_result(shown: &str, data: &[u8], mime: &str) -> ToolResult {
     if data.len() > MAX_IMAGE_BYTES {
-        return errorf(format!(
+        return error_result(format!(
             "image too large ({}); resize it first",
             human_size(data.len() as u64)
         ));
@@ -414,11 +422,11 @@ fn image_result(shown: &str, data: &[u8], mime: &str) -> ToolResult {
         .unwrap_or_default();
     ToolResult {
         content: vec![
-            text_block(format!(
+            ContentBlock::text(format!(
                 "[image {shown}{dims}, {}]",
                 human_size(data.len() as u64)
             )),
-            image_block(serde_json::json!({
+            ContentBlock::image(serde_json::json!({
                 "type": "base64",
                 "media_type": mime,
                 "data": base64::engine::general_purpose::STANDARD.encode(data),
@@ -544,7 +552,7 @@ fn render_text(
         let line = lines[i];
         let truncated = line.len() > MAX_LINE_LEN;
         let body = if truncated {
-            let cut = char_safe_len(line, MAX_LINE_LEN as i64);
+            let cut = char_safe_len(line, MAX_LINE_LEN);
             format!("{}… [line truncated]", &line[..cut])
         } else {
             line.to_owned()
@@ -552,22 +560,22 @@ fn render_text(
         if view.raw {
             b.push_str(&body);
         } else if hashline {
-            b.push_str(&format!("{}:{body}", i + 1));
+            let _ = write!(b, "{}:{body}", i + 1);
         } else {
-            b.push_str(&format!("{:6}\t{body}", i + 1));
+            let _ = write!(b, "{:6}\t{body}", i + 1);
         }
         if record_seen {
             seen.push(i + 1);
         }
         b.push('\n');
     }
-    let start = i64::try_from(picked.first().copied().unwrap_or(0)).unwrap_or(0);
+    let start = picked.first().copied().unwrap_or(0);
     let mut body = read_capture(tc, &b, start);
     let truncation_marker = "\n... [Read truncated";
     let was_truncated = body.contains(truncation_marker) || body.starts_with("... [Read truncated");
     let captured = !was_truncated;
     if captured && let Some(f) = footer {
-        body.push_str(&format!("\n{f}\n"));
+        let _ = writeln!(body, "\n{f}");
     }
     for notice in notices {
         body.push_str(&notice);
@@ -622,7 +630,7 @@ async fn render_bytes(
     if data.starts_with(b"%PDF-") {
         return match docs::pdf_text(data).await {
             Ok(t) => render_text(env, tc, &TextSource { snap_path: None }, &t, view, r#in),
-            Err(e) => errorf(e),
+            Err(e) => error_result(e.to_string()),
         };
     }
     let kind = snap_path
@@ -633,13 +641,13 @@ async fn render_bytes(
     {
         return match docx {
             Ok(t) => render_text(env, tc, &TextSource { snap_path: None }, &t, view, r#in),
-            Err(e) => errorf(format!("Error reading {shown}: {e}")),
+            Err(e) => error_result(format!("Error reading {shown}: {e}")),
         };
     }
     if let Some(k) = kind.filter(|k| *k != docs::Container::Sqlite) {
         return match docs::list(k, &data) {
             Ok(l) => text(capture(tc, &l)),
-            Err(e) => errorf(format!("Error reading {shown}: {e}")),
+            Err(e) => error_result(format!("Error reading {shown}: {e}")),
         };
     }
     if is_binary(&data) {
@@ -656,7 +664,7 @@ async fn run_read(
     env: &EditEnv,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: ReadIn = decode(input)?;
     if !resolve_path(tc, &r#in.file_path).exists()
         && let Some(parts) = split_delimited_path_entry(tc, &r#in.file_path)
@@ -674,7 +682,7 @@ async fn read_many(
     parts: &[String],
 ) -> ToolResult {
     let mut out = ToolResult::default();
-    out.content.push(text_block(format!(
+    out.content.push(ContentBlock::text(format!(
         "Note: interpreted as {} paths: {}",
         parts.len(),
         parts.join(", ")
@@ -696,7 +704,7 @@ async fn read_many(
                 res.flatten()
             };
             out.content
-                .push(text_block(format!("[Could not read {p}: {why}]")));
+                .push(ContentBlock::text(format!("[Could not read {p}: {why}]")));
         } else {
             any_ok = true;
             out.content.extend(res.content);
@@ -710,7 +718,7 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
     let shown = r#in.file_path.as_str();
     let (target, view) = match resolve_target(tc, shown) {
         Ok(t) => t,
-        Err(e) => return errorf(format!("Error: {e}")),
+        Err(e) => return error_result(format!("Error: {e}")),
     };
     let path = match target {
         Target::Path(p) => p,
@@ -718,7 +726,7 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
             let head = match docs::head_bytes(&container, 512) {
                 Ok(h) => h,
                 Err(e) => {
-                    return errorf(format!(
+                    return error_result(format!(
                         "Error reading {shown}: {}",
                         sys::path_error("read", &container, &e)
                     ));
@@ -743,17 +751,17 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
                     };
                     match docs::sqlite_rows(&container, &member, sql_offset, sql_limit).await {
                         Ok(t) => text(capture(tc, &t)),
-                        Err(e) => errorf(format!("Error reading {shown}: {e}")),
+                        Err(e) => error_result(format!("Error reading {shown}: {e}")),
                     }
                 }
                 Some(kind) => match sys::read_file(&container)
-                    .map_err(|e| sys::path_error("read", &container, &e))
+                    .map_err(|e| crate::error::ToolError::Document(sys::path_error("read", &container, &e)))
                     .and_then(|data| docs::member(kind, &data, &member))
                 {
                     Ok(bytes) => render_bytes(env, tc, shown, None, bytes, &view, r#in).await,
-                    Err(e) => errorf(format!("Error reading {shown}: {e}")),
+                    Err(e) => error_result(format!("Error reading {shown}: {e}")),
                 },
-                None => errorf(format!(
+                None => error_result(format!(
                     "Error reading {shown}: {}",
                     sys::path_error_text(
                         "stat",
@@ -767,7 +775,7 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
     let info = match sys::stat(&path) {
         Ok(i) => i,
         Err(e) => {
-            return errorf(format!(
+            return error_result(format!(
                 "Error reading {shown}: {}",
                 sys::path_error("stat", &path, &e)
             ));
@@ -797,22 +805,22 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
         if head.starts_with(b"SQLite format 3\0") {
             return match docs::sqlite_tables(&path).await {
                 Ok(t) => text(capture(tc, &t)),
-                Err(e) => errorf(format!("Error reading {shown}: {e}")),
+                Err(e) => error_result(format!("Error reading {shown}: {e}")),
             };
         }
         if image_mime(&head).is_some()
             && usize::try_from(info.size).is_ok_and(|sz| sz > MAX_IMAGE_BYTES)
         {
-            return errorf(format!(
+            return error_result(format!(
                 "image too large ({}); resize it first",
-                human_size(u64::try_from(info.size).unwrap_or(0))
+                human_size(info.size)
             ));
         }
     }
     let data = match sys::read_file(&path) {
         Ok(d) => d,
         Err(e) => {
-            return errorf(format!(
+            return error_result(format!(
                 "Error reading {shown}: {}",
                 sys::path_error("read", &path, &e)
             ));
@@ -821,9 +829,9 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
     render_bytes(env, tc, shown, Some(&path), data, &view, r#in).await
 }
 
-fn read_capture(tc: Option<&ToolContext>, s: &str, start: i64) -> String {
+fn read_capture(tc: Option<&ToolContext>, s: &str, start: usize) -> String {
     let max = max_out(tc).saturating_add(READ_OUTPUT_BONUS);
-    if slen(s) <= max {
+    if s.len() <= max {
         return s.to_owned();
     }
     let (head, head_lines) = head_within_budget(s, max);
@@ -833,10 +841,9 @@ fn read_capture(tc: Option<&ToolContext>, s: &str, start: i64) -> String {
     )
 }
 
-fn head_within_budget(s: &str, max: i64) -> (&str, i64) {
-    let count =
-        |b: &str| i64::try_from(b.bytes().filter(|&c| c == b'\n').count()).unwrap_or(i64::MAX);
-    if slen(s) <= max {
+fn head_within_budget(s: &str, max: usize) -> (&str, usize) {
+    let count = |b: &str| b.bytes().filter(|&c| c == b'\n').count();
+    if s.len() <= max {
         return (s, count(s));
     }
     let m = char_safe_len(s, max);
@@ -855,7 +862,8 @@ pub(crate) fn is_binary(data: &[u8]) -> bool {
 }
 
 /// Creates or overwrites a file. In hashline mode the result carries the new `[path#TAG]`.
-pub fn new_write(env: &Arc<EditEnv>) -> Tool {
+#[must_use]
+pub fn write_tool(env: &Arc<EditEnv>) -> Tool {
     let env = Arc::clone(env);
     build(Spec {
         name: "Write".into(),
@@ -894,13 +902,13 @@ fn run_write(
     env: &EditEnv,
     input: &RawValue,
     tc: Option<&ToolContext>,
-) -> Result<ToolResult, Error> {
+) -> Result<ToolResult> {
     let r#in: WriteIn = decode(input)?;
     let path = resolve_path(tc, &r#in.file_path);
     let mut existed = false;
     if let Ok(info) = sys::stat(&path) {
         if info.is_dir {
-            return Ok(errorf(format!(
+            return Ok(error_result(format!(
                 "Error: {} is an existing directory, not a file.",
                 r#in.file_path
             )));
@@ -911,13 +919,13 @@ fn run_write(
         && !parent.as_os_str().is_empty()
         && let Err(e) = sys::mkdir_all(parent, 0o755)
     {
-        return Ok(errorf(format!(
+        return Ok(error_result(format!(
             "Error creating directory: {}",
             sys::path_error("mkdir", parent, &e)
         )));
     }
     if let Err(e) = sys::write_file(&path, r#in.content.as_bytes(), 0o644) {
-        return Ok(errorf(format!(
+        return Ok(error_result(format!(
             "Error writing {}: {}",
             r#in.file_path,
             sys::path_error("write", &path, &e)
@@ -1015,7 +1023,7 @@ mod tests {
     async fn read_selector_and_hashline() {
         let d = TestDir::new("read-sel");
         d.write("f.txt", "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n");
-        let read = new_read(&replace_env());
+        let read = read_tool(&replace_env());
         let out = call(&read, &d, serde_json::json!({"file_path":"f.txt:3-3"})).await;
         assert_eq!(
             out.flatten(),
@@ -1030,7 +1038,7 @@ mod tests {
         );
         let env = EditEnv::new(EditSettings::default(), None);
         let out = call(
-            &new_read(&env),
+            &read_tool(&env),
             &d,
             serde_json::json!({"file_path":"f.txt:raw:2-3"}),
         )
@@ -1041,7 +1049,7 @@ mod tests {
             "raw reads carry no hashline header"
         );
         let out = call(
-            &new_read(&env),
+            &read_tool(&env),
             &d,
             serde_json::json!({"file_path":"f.txt:7-"}),
         )
@@ -1065,7 +1073,7 @@ mod tests {
         let d = TestDir::new("read-raw-range");
         let lines: Vec<String> = (1..=60).map(|i| format!("L{i:02}")).collect();
         d.write("data.txt", lines.join("\n"));
-        let read = new_read(&replace_env());
+        let read = read_tool(&replace_env());
         let get = |sel: &'static str| {
             let read = &read;
             let d = &d;
@@ -1098,7 +1106,7 @@ mod tests {
         for i in 1..=60 {
             d.write(&format!("file-{i:03}.txt"), "");
         }
-        let read = new_read(&replace_env());
+        let read = read_tool(&replace_env());
         let out = call(&read, &d, serde_json::json!({"file_path":"."}))
             .await
             .flatten();
@@ -1132,23 +1140,23 @@ mod tests {
         png.extend_from_slice(&[0; 8]);
         d.write("p.png", &png);
         let env = replace_env();
-        let out = call(&new_read(&env), &d, serde_json::json!({"file_path":"."})).await;
+        let out = call(&read_tool(&env), &d, serde_json::json!({"file_path":"."})).await;
         assert_eq!(
             out.flatten(),
             format!("sub/\nb.txt  5 B\np.png  {} B\n", png.len())
         );
         let out = call(
-            &new_read(&env),
+            &read_tool(&env),
             &d,
             serde_json::json!({"file_path":"p.png"}),
         )
         .await;
         assert_eq!(out.content.len(), 2);
         assert_eq!(
-            out.content[0].text,
-            format!("[image p.png 3x2, {} B]", png.len())
+            out.content[0].as_text(),
+            Some(format!("[image p.png 3x2, {} B]", png.len()).as_str())
         );
-        assert_eq!(out.content[1].r#type, noruma_llm::types::BLOCK_IMAGE);
+        assert!(matches!(out.content[1], ContentBlock::Image { .. }));
     }
 
     #[cfg(feature = "doc-readers")]
@@ -1167,14 +1175,14 @@ mod tests {
         d.write("a.zip", buf.into_inner());
         let env = replace_env();
         let out = call(
-            &new_read(&env),
+            &read_tool(&env),
             &d,
             serde_json::json!({"file_path":"a.zip"}),
         )
         .await;
         assert_eq!(out.flatten(), "11\tdir/m.txt\n");
         let out = call(
-            &new_read(&env),
+            &read_tool(&env),
             &d,
             serde_json::json!({"file_path":"a.zip/dir/m.txt:raw:2"}),
         )
@@ -1200,27 +1208,27 @@ mod tests {
                 .expect("insert");
             c.close().await.expect("close");
         }
-        let out = call(&new_read(&env), &d, serde_json::json!({"file_path":"t.db"})).await;
+        let out = call(&read_tool(&env), &d, serde_json::json!({"file_path":"t.db"})).await;
         assert_eq!(
             out.flatten(),
             "table users (2 rows)\n  CREATE TABLE users (id INTEGER, name TEXT)\n"
         );
         let out = call(
-            &new_read(&env),
+            &read_tool(&env),
             &d,
             serde_json::json!({"file_path":"t.db:users"}),
         )
         .await;
         assert_eq!(out.flatten(), "id\tname\n1\tann\n2\tNULL\n");
         let out = call(
-            &new_read(&env),
+            &read_tool(&env),
             &d,
             serde_json::json!({"file_path":"t.db:users","offset":2,"limit":1}),
         )
         .await;
         assert_eq!(out.flatten(), "id\tname\n2\tNULL\n");
         let out = call(
-            &new_read(&env),
+            &read_tool(&env),
             &d,
             serde_json::json!({"file_path":"t.db:users:2-2"}),
         )
@@ -1228,7 +1236,7 @@ mod tests {
         assert_eq!(out.flatten(), "id\tname\n2\tNULL\n");
         d.write("tail.txt", "a\nb\nc\nd\ne\n");
         let out = call(
-            &new_read(&env),
+            &read_tool(&env),
             &d,
             serde_json::json!({"file_path":"tail.txt:raw:-2"}),
         )
@@ -1241,7 +1249,7 @@ mod tests {
         let d = TestDir::new("write-tag");
         let env = EditEnv::new(EditSettings::default(), None);
         let out = call(
-            &new_write(&env),
+            &write_tool(&env),
             &d,
             serde_json::json!({"file_path":"n.txt","content":"a\nb\n"}),
         )

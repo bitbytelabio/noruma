@@ -2,16 +2,18 @@
 
 use std::time::Duration;
 
-use noruma_llm::context::{Ctx, Error};
+use noruma_llm::context::Ctx;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::input::decode_lenient;
-use super::schema::{Value, any_strings, map, prop, s};
-use super::tool::{Spec, Tool, ToolResult, allow_read_only, always, build, run_fn, text};
+use crate::error::Result;
+use crate::input::decode_lenient;
+use crate::schema::{Value, any_strings, map, prop, s};
+use crate::tool::{Spec, Tool, ToolResult, allow_read_only, always, build, run_fn, text};
 
 /// Waits N seconds (1–3600), returning early once `ctx` is done.
-pub fn new_sleep() -> Tool {
+#[must_use]
+pub fn sleep_tool() -> Tool {
     build(Spec {
         name: "sleep".into(),
         description: "Waits for N seconds, then returns. Use to let a backgrounded command make progress before reading its partial output with TaskOutput. Interrupted immediately if the run is paused or stopped.".into(),
@@ -41,7 +43,7 @@ struct SleepIn {
     seconds: i64,
 }
 
-async fn run_sleep(ctx: &Ctx, input: &RawValue) -> Result<ToolResult, Error> {
+async fn run_sleep(ctx: &Ctx, input: &RawValue) -> Result<ToolResult> {
     let mut a: SleepIn = decode_lenient(input);
     a.seconds = a.seconds.clamp(1, 3600);
     let secs = u64::try_from(a.seconds).unwrap_or(1);
@@ -60,7 +62,7 @@ mod tests {
         let (ctx, cancel) = Ctx::background().with_cancel();
         cancel.cancel();
         let input = RawValue::from_string(r#"{"seconds":0}"#.into()).unwrap();
-        let r = new_sleep().call(&ctx, &input, None).await.unwrap();
+        let r = sleep_tool().call(&ctx, &input, None).await.unwrap();
         assert!(!r.is_error);
         assert_eq!(r.flatten(), "sleep interrupted");
     }

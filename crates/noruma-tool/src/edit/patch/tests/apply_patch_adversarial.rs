@@ -14,7 +14,7 @@ fn rejects_rename_when_it_matches_path() {
     let s = sandbox();
     s.write("same.txt", "foo\n");
     let err = s
-        .apply(update_rename("same.txt", "same.txt", "@@\n-foo\n+bar"))
+        .apply(&update_rename("same.txt", "same.txt", "@@\n-foo\n+bar"))
         .expect_err("same path");
     assert_matches!(err, PatchError::Apply(_));
     assert_eq!(s.read("same.txt"), "foo\n");
