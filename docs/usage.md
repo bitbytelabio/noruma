@@ -101,13 +101,15 @@ session.close_async().await?;
 |---|---|
 | `provider` | The LLM backend from section 2. |
 | `system_prompt` | System prompt parts, sent in order. |
-| `tools` | `None` gives the default toolset: Read, Write, Edit, MultiEdit, LS, Glob, Grep, Bash, Sleep. |
+| `tools` | `None` gives the default toolset: Read, Write, the edit tools for the active model, Glob, Grep, AstGrep, AstEdit, Bash, sleep. |
+| `edit` | Edit variant per model, omp-style: `model_variants` maps model-key substrings to `replace` (Edit + MultiEdit), `apply_patch`, or `hashline` (the default for other models; defaults map `claude` → `replace`, `codex` → `apply_patch`). Switching models swaps the edit tools. `auto_repair` asks a model to fix an edit that breaks a file's syntax. |
+| `find` / `eval` | `Some(..)` adds Find (semantic search judged by a model) / Eval (persistent Python kernel via uv). |
 | `working_dir` | Directory file tools and Bash operate in. |
 | `permission_mode` | `default` (ask for non-read-only tools), `acceptEdits` (auto-allow file edits), `bypassPermissions` (allow everything), `plan` (read-only tools only). Constants live in `noruma::permission::mode`. |
 | `can_use_tool` | `Arc<dyn Fn(&str, &RawValue, &Context) -> Decision>` called when a tool needs approval; return `permission::allowed()` or `permission::denied(reason)`. Without it, approval requests are denied. |
 | `max_turns` | Cap on model round trips per prompt. |
 
-Read-only tools (Read, LS, Glob, Grep) never ask for approval.
+Read-only tools (Read, Glob, Grep, AstGrep, Find) never ask for approval.
 
 ### Events
 

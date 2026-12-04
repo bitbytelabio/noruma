@@ -1,11 +1,22 @@
-//! File tools: Read, Write, Edit, MultiEdit, and LS.
+//! File tools: Read and Write.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
+use base64::Engine as _;
 use noruma_llm::context::Error;
+use noruma_llm::types::{image_block, text_block};
+use regex::Regex;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use super::docs;
+use super::edit::EditEnv;
+use super::edit::hashline::format::{
+    compute_file_hash, format_hashline_header, split_addressable_file_lines,
+};
+use super::edit::normalize::Decoded;
+use super::edit::write::{PlannedWrite, display_path, record_snapshot, snap_key};
 use super::helpers::{capture, char_safe_len, max_out, resolve_path, slen};
 use super::input::decode;
 use super::schema::{Value, any_strings, map, prop, s};
@@ -13,22 +24,30 @@ use super::sys;
 use super::tool::{
     Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, errorf, run_fn, text,
 };
+use super::walk::split_delimited_path_entry;
 
 const MAX_LINE_LEN: usize = 2000;
 const READ_OUTPUT_BONUS: i64 = 1000;
 
-/// Reads a file with `cat -n` style line numbers and optional offset/limit.
-pub fn new_read() -> Tool {
+/// Reads files (with line selectors), directories, images, PDF/DOCX text, archives, and SQLite.
+pub fn new_read(env: &Arc<EditEnv>) -> Tool {
+    let env = Arc::clone(env);
     build(Spec {
         name: "Read".into(),
-        description: "Reads a file from the local filesystem and returns its contents with line numbers. Use offset/limit for large files. Always read a file before editing it.".into(),
+        description: "Reads a file from the local filesystem and returns its contents with line numbers. Also lists directories, shows images, extracts PDF/DOCX text, lists and reads zip/tar archive members (archive.zip/member/path), and inspects SQLite databases (db.sqlite:table). Use offset/limit or a line selector for large files. Always read a file before editing it.".into(),
         prompt: "file_path may be absolute or relative to the working directory. Output lines are prefixed with their 1-based line number.".into(),
         schema: Some(map([
             ("type", s("object")),
             (
                 "properties",
                 Value::Object(map([
-                    ("file_path", prop("string", "Path to the file to read.")),
+                    (
+                        "file_path",
+                        prop(
+                            "string",
+                            "Path to the file to read; may end with a selector :N, :N-M, :N+K, :N-, :-K, comma lists (:5-9,20-30), or :raw",
+                        ),
+                    ),
                     ("offset", prop("integer", "1-based line to start from.")),
                     ("limit", prop("integer", "Max lines to read (default 2000).")),
                 ])),
@@ -38,7 +57,10 @@ pub fn new_read() -> Tool {
         read_only: always(),
         concurrent: always(),
         permissions: allow_read_only(),
-        run: run_fn(|_, input, tc| Box::pin(async move { run_read(input, tc) })),
+        run: run_fn(move |_, input, tc| {
+            let env = Arc::clone(&env);
+            Box::pin(async move { run_read(&env, input, tc).await })
+        }),
         raw_input: false,
     })
 }
@@ -51,77 +73,653 @@ struct ReadIn {
     limit: i64,
 }
 
-fn run_read(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, Error> {
+const DEFAULT_LIMIT: i64 = 2000;
+const MAX_DIR_ENTRIES: usize = 1000;
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+// Selector grammar (omp v18.0.5 `tools/path-utils.ts`): `N` and `N-` read from N onward,
+// `N-M` and `N..M` are inclusive, `N+K` reads K lines; chunks join with `,`; `raw` combines
+// with a range as `raw:N-M` or `N-M:raw`.
+const RANGE_CHUNK: &str = r"L?\d+(?:(?:[-+]|\.\.)L?\d+|-|\.\.)?";
+
+static RANGE_LIST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!("(?i)^{RANGE_CHUNK}(?:,{RANGE_CHUNK})*$")).expect("fixed pattern compiles")
+});
+static RANGE_PIECE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^L?(\d+)(?:(\.\.|[-+])(?:L?(\d+))?)?$").expect("fixed pattern compiles")
+});
+
+/// A 1-based inclusive line range; `None` end reads to EOF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LineRange {
+    start: usize,
+    end: Option<usize>,
+}
+
+/// Which lines to show and how.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct View {
+    ranges: Vec<LineRange>,
+    raw: bool,
+}
+
+fn parse_range_chunk(chunk: &str) -> Result<Option<LineRange>, String> {
+    let Some(c) = RANGE_PIECE.captures(chunk) else {
+        return Ok(None);
+    };
+    let start: usize = c[1]
+        .parse()
+        .map_err(|_| format!("Invalid line number {}", &c[1]))?;
+    if start < 1 {
+        return Err("Line selector 0 is invalid; lines are 1-indexed. Use :1.".into());
+    }
+    let rhs: Option<usize> = c.get(3).and_then(|m| m.as_str().parse().ok());
+    let end = match c.get(2).map(|m| m.as_str()) {
+        None => None,
+        Some("+") => match rhs {
+            Some(k) if k >= 1 => Some(start + k - 1),
+            _ => {
+                return Err(format!(
+                    "Invalid range {start}+{}: count must be >= 1.",
+                    rhs.unwrap_or(0)
+                ));
+            }
+        },
+        Some(_) => match rhs {
+            Some(e) if e < start => {
+                return Err(format!("Invalid range {start}-{e}: end must be >= start."));
+            }
+            e => e,
+        },
+    };
+    Ok(Some(LineRange { start, end }))
+}
+
+/// Sorted ranges with overlapping and adjacent ones merged; an open-ended range absorbs the rest.
+fn parse_line_ranges(sel: &str) -> Result<Option<Vec<LineRange>>, String> {
+    let mut parsed = Vec::new();
+    for chunk in sel.split(',') {
+        match parse_range_chunk(chunk)? {
+            Some(r) => parsed.push(r),
+            None => return Ok(None),
+        }
+    }
+    parsed.sort_by_key(|r| r.start);
+    let mut merged: Vec<LineRange> = Vec::new();
+    for cur in parsed {
+        match merged.last_mut() {
+            Some(last) => {
+                let Some(last_end) = last.end else { continue };
+                if cur.start <= last_end + 1 {
+                    if cur.end.is_none_or(|e| e > last_end) {
+                        last.end = cur.end;
+                    }
+                } else {
+                    merged.push(cur);
+                }
+            }
+            None => merged.push(cur),
+        }
+    }
+    Ok(Some(merged))
+}
+
+fn is_raw(s: &str) -> bool {
+    s.eq_ignore_ascii_case("raw")
+}
+
+/// Splits a trailing selector (`:N-M`, `:raw`, `:raw:N-M`, `:N-M:raw`) off `path`.
+fn split_selector(path: &str) -> Result<Option<(&str, View)>, String> {
+    let Some(colon) = path.rfind(':').filter(|&c| c > 0) else {
+        return Ok(None);
+    };
+    let candidate = &path[colon + 1..];
+    let is_range = |s: &str| RANGE_LIST.is_match(s);
+    if !is_range(candidate) && !is_raw(candidate) {
+        return Ok(None);
+    }
+    let mut base = &path[..colon];
+    let mut raw = is_raw(candidate);
+    let mut range = (!raw).then_some(candidate);
+    if let Some(inner) = base.rfind(':').filter(|&c| c > 0) {
+        let inner_sel = &base[inner + 1..];
+        if (is_raw(inner_sel) && !raw) || (is_range(inner_sel) && raw) {
+            if is_raw(inner_sel) {
+                raw = true;
+            } else {
+                range = Some(inner_sel);
+            }
+            base = &base[..inner];
+        }
+    }
+    let ranges = match range {
+        Some(r) => parse_line_ranges(r)?.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Ok(Some((base, View { ranges, raw })))
+}
+
+/// What the path names after selector and container resolution.
+enum Target {
+    Path(PathBuf),
+    /// A member of a zip/tar archive, or a table of a SQLite database.
+    Inside(PathBuf, String),
+}
+
+/// Longest existing-file prefix of `p` with the rest as a member, split on `/` or a final `:`.
+fn split_container(p: &Path) -> Option<(PathBuf, String)> {
+    let s = p.to_string_lossy();
+    if let Some((db, table)) = s.rsplit_once(':')
+        && !table.is_empty()
+        && !table.contains('/')
+        && Path::new(db).is_file()
+    {
+        return Some((PathBuf::from(db), table.to_owned()));
+    }
+    let mut prefix = p.to_path_buf();
+    while prefix.pop() {
+        if prefix.as_os_str().is_empty() {
+            break;
+        }
+        if prefix.is_file() {
+            let rest = p.strip_prefix(&prefix).ok()?.to_string_lossy().into_owned();
+            return Some((prefix, rest));
+        }
+        if prefix.is_dir() {
+            break;
+        }
+    }
+    None
+}
+
+fn resolve_target(tc: Option<&ToolContext>, file_path: &str) -> Result<(Target, View), String> {
+    let literal = resolve_path(tc, file_path);
+    if literal.exists() {
+        return Ok((Target::Path(literal), View::default()));
+    }
+    if let Some((prefix, view)) = split_selector(file_path)? {
+        let p = resolve_path(tc, prefix);
+        if p.exists() {
+            return Ok((Target::Path(p), view));
+        }
+        if let Some((c, m)) = split_container(&p) {
+            return Ok((Target::Inside(c, m), view));
+        }
+    }
+    Ok(match split_container(&literal) {
+        Some((c, m)) => (Target::Inside(c, m), View::default()),
+        None => (Target::Path(literal), View::default()),
+    })
+}
+
+fn human_size(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.1} {}", UNITS[u])
+}
+
+fn list_dir(
+    tc: Option<&ToolContext>,
+    shown: &str,
+    dir: &Path,
+    window: Option<(usize, Option<usize>)>,
+) -> ToolResult {
+    let (mut entries, err) = sys::read_dir(dir);
+    if let Some(e) = err {
+        return errorf(format!(
+            "Error listing {shown}: {}",
+            sys::path_error("open", dir, &e)
+        ));
+    }
+    entries.retain(|e| e.name != ".git");
+    if entries.is_empty() {
+        return text("(empty directory)");
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    let mut rows: Vec<String> = Vec::with_capacity(entries.len().min(MAX_DIR_ENTRIES) + 1);
+    for e in entries.iter().take(MAX_DIR_ENTRIES) {
+        if e.is_dir {
+            rows.push(format!("{}/", e.name));
+        } else {
+            let size = e.info().map_or(0, |i| u64::try_from(i.size).unwrap_or(0));
+            rows.push(format!("{}  {}", e.name, human_size(size)));
+        }
+    }
+    if entries.len() > MAX_DIR_ENTRIES {
+        rows.push(format!("… {} more", entries.len() - MAX_DIR_ENTRIES));
+    }
+    let Some((start, limit)) = window else {
+        return text(capture(tc, &(rows.join("\n") + "\n")));
+    };
+    let total = rows.len();
+    if start >= total {
+        return text(format!(
+            "Line {} is beyond end of listing ({total} lines total). Use :1 to read from the start, or :{total} to read the last line.",
+            start + 1
+        ));
+    }
+    let end = limit.map_or(total, |l| (start + l).min(total));
+    let mut out = rows[start..end].join("\n");
+    if end < total {
+        out.push_str(&format!(
+            "\n\n[{} more lines in listing. Use :{} to continue]",
+            total - end,
+            end + 1
+        ));
+    }
+    text(capture(tc, &out))
+}
+
+fn image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG") {
+        Some("image/png")
+    } else if data.starts_with(b"\xFF\xD8\xFF") {
+        Some("image/jpeg")
+    } else if data.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn be16(d: &[u8], i: usize) -> Option<u32> {
+    Some(u32::from(u16::from_be_bytes([*d.get(i)?, *d.get(i + 1)?])))
+}
+
+/// Pixel size from the header, when cheap to find.
+fn image_dims(data: &[u8]) -> Option<(u32, u32)> {
+    if data.starts_with(b"\x89PNG") && data.len() >= 24 {
+        let w = u32::from_be_bytes(data[16..20].try_into().ok()?);
+        let h = u32::from_be_bytes(data[20..24].try_into().ok()?);
+        return Some((w, h));
+    }
+    if data.starts_with(b"GIF8") && data.len() >= 10 {
+        let w = u32::from(u16::from_le_bytes([data[6], data[7]]));
+        let h = u32::from(u16::from_le_bytes([data[8], data[9]]));
+        return Some((w, h));
+    }
+    if data.starts_with(b"\xFF\xD8") {
+        let mut i = 2;
+        while i + 9 < data.len() {
+            if data[i] != 0xFF {
+                return None;
+            }
+            let marker = data[i + 1];
+            let len = usize::try_from(be16(data, i + 2)?).ok()?;
+            if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+                return Some((be16(data, i + 7)?, be16(data, i + 5)?));
+            }
+            i += 2 + len;
+        }
+    }
+    None
+}
+
+fn image_result(shown: &str, data: &[u8], mime: &str) -> ToolResult {
+    if data.len() > MAX_IMAGE_BYTES {
+        return errorf(format!(
+            "image too large ({}); resize it first",
+            human_size(data.len() as u64)
+        ));
+    }
+    let dims = image_dims(data)
+        .map(|(w, h)| format!(" {w}x{h}"))
+        .unwrap_or_default();
+    ToolResult {
+        content: vec![
+            text_block(format!(
+                "[image {shown}{dims}, {}]",
+                human_size(data.len() as u64)
+            )),
+            image_block(serde_json::json!({
+                "type": "base64",
+                "media_type": mime,
+                "data": base64::engine::general_purpose::STANDARD.encode(data),
+            })),
+        ],
+        ..ToolResult::default()
+    }
+}
+
+/// Where text came from: a real file gets hashline tags, extracted text does not.
+struct TextSource<'a> {
+    snap_path: Option<&'a Path>,
+}
+
+/// Leading and trailing context lines around a numbered range read (omp `read-format.ts`).
+const RANGE_LEADING_CONTEXT_LINES: usize = 1;
+const RANGE_TRAILING_CONTEXT_LINES: usize = 3;
+
+/// The requested ranges: the selector's, else one built from `offset`/`limit`.
+fn requested_ranges(view: &View, r#in: &ReadIn) -> Vec<LineRange> {
+    if !view.ranges.is_empty() {
+        return view.ranges.clone();
+    }
+    let start = usize::try_from(r#in.offset.max(1)).unwrap_or(1);
+    let end = (r#in.limit > 0).then(|| start + usize::try_from(r#in.limit).unwrap_or(0) - 1);
+    vec![LineRange { start, end }]
+}
+
+fn render_text(
+    env: &EditEnv,
+    tc: Option<&ToolContext>,
+    src: &TextSource<'_>,
+    content: &str,
+    view: &View,
+    r#in: &ReadIn,
+) -> ToolResult {
+    let lf = Decoded::new(content).text;
+    let lines = split_addressable_file_lines(&lf);
+    let n = if lf.is_empty() { 0 } else { lines.len() };
+    if n == 0 {
+        let hashline = env.hashline() && !view.raw;
+        if let (true, Some(p)) = (hashline, src.snap_path) {
+            let tag = env
+                .snapshots
+                .record(&snap_key(p), &lf, Some(&mut std::iter::once(1)));
+            return text(format!(
+                "{}\n(file is empty)",
+                format_hashline_header(&display_path(tc, p), &tag)
+            ));
+        }
+        return text("(file is empty)");
+    }
+    let ranges = requested_ranges(view, r#in);
+    let default_limit = usize::try_from(DEFAULT_LIMIT).unwrap_or(2000);
+    let mut picked: Vec<usize> = Vec::new();
+    let mut notices = Vec::new();
+    let mut footer = None;
+    for (ri, r) in ranges.iter().enumerate() {
+        if r.start > n {
+            if ranges.len() == 1 {
+                let hint = if n == 0 {
+                    "The file is empty.".to_owned()
+                } else {
+                    format!("Use :1 to read from the start, or :{n} to read the last line.")
+                };
+                return text(format!(
+                    "Line {} is beyond end of file ({n} lines total). {hint}",
+                    r.start
+                ));
+            }
+            let label = r
+                .end
+                .map_or(format!("{}-", r.start), |e| format!("{}-{e}", r.start));
+            notices.push(format!(
+                "[Range {label} is beyond end of file ({n} lines total); skipped]"
+            ));
+            continue;
+        }
+        // Raw reads never pad: without line numbers padding is indistinguishable from content.
+        let lead = if view.raw || r.start <= 1 {
+            0
+        } else {
+            RANGE_LEADING_CONTEXT_LINES
+        };
+        let first = r.start - 1 - lead;
+        let last = match r.end {
+            Some(e) if view.raw => e.min(n),
+            Some(e) => (e + RANGE_TRAILING_CONTEXT_LINES).min(n),
+            None => (r.start - 1 + default_limit).min(n),
+        };
+        if ri == ranges.len() - 1 && last < n && !view.raw {
+            footer = Some(format!(
+                "[{} more lines in file. Use :{} to continue]",
+                n - last,
+                last + 1
+            ));
+        }
+        for i in first..last {
+            if picked.last().is_none_or(|&p| i > p) {
+                picked.push(i);
+            }
+        }
+    }
+    let hashline = env.hashline() && !view.raw && src.snap_path.is_some();
+    let mut b = String::new();
+    // Per shown line: its 1-based number when it counts as seen (not truncated).
+    let mut seen: Vec<Option<usize>> = Vec::with_capacity(picked.len());
+    for &i in &picked {
+        let line = lines[i];
+        let truncated = line.len() > MAX_LINE_LEN;
+        let body = if truncated {
+            let cut = char_safe_len(line, MAX_LINE_LEN as i64);
+            format!("{}… [line truncated]", &line[..cut])
+        } else {
+            line.to_owned()
+        };
+        if view.raw {
+            b.push_str(&body);
+        } else if hashline {
+            b.push_str(&format!("{}:{body}", i + 1));
+            seen.push((!truncated).then_some(i + 1));
+        } else {
+            b.push_str(&format!("{:6}\t{body}", i + 1));
+        }
+        b.push('\n');
+    }
+    let start = i64::try_from(picked.first().copied().unwrap_or(0)).unwrap_or(0);
+    let mut body = read_capture(tc, &b, start);
+    let captured = body.len() == b.len();
+    if captured && let Some(f) = footer {
+        body.push_str(&format!("\n{f}\n"));
+    }
+    for notice in notices {
+        body.push_str(&notice);
+        body.push('\n');
+    }
+    if let (true, Some(p)) = (hashline, src.snap_path) {
+        // Lines cut by the output budget were not shown.
+        let kept = if captured {
+            seen.len()
+        } else {
+            body.split("\n... [Read truncated")
+                .next()
+                .map_or(0, |h| h.lines().count())
+        };
+        let mut lines_seen = seen.into_iter().take(kept).flatten();
+        let tag = env
+            .snapshots
+            .record(&snap_key(p), &lf, Some(&mut lines_seen));
+        return text(format!(
+            "{}\n{body}",
+            format_hashline_header(&display_path(tc, p), &tag)
+        ));
+    }
+    text(body)
+}
+
+async fn render_bytes(
+    env: &EditEnv,
+    tc: Option<&ToolContext>,
+    shown: &str,
+    snap_path: Option<&Path>,
+    data: Vec<u8>,
+    view: &View,
+    r#in: &ReadIn,
+) -> ToolResult {
+    if let Some(mime) = image_mime(&data) {
+        return image_result(shown, &data, mime);
+    }
+    if data.starts_with(b"%PDF-") {
+        return match docs::pdf_text(data).await {
+            Ok(t) => render_text(env, tc, &TextSource { snap_path: None }, &t, view, r#in),
+            Err(e) => errorf(e),
+        };
+    }
+    let kind = snap_path.and_then(|p| docs::container_kind(p, &data));
+    if kind == Some(docs::Container::Zip)
+        && let Some(docx) = docs::docx_text(&data)
+    {
+        return match docx {
+            Ok(t) => render_text(env, tc, &TextSource { snap_path: None }, &t, view, r#in),
+            Err(e) => errorf(format!("Error reading {shown}: {e}")),
+        };
+    }
+    if let Some(k) = kind.filter(|k| *k != docs::Container::Sqlite) {
+        return match docs::list(k, &data) {
+            Ok(l) => text(capture(tc, &l)),
+            Err(e) => errorf(format!("Error reading {shown}: {e}")),
+        };
+    }
+    if is_binary(&data) {
+        return text(format!(
+            "[binary file {shown} not shown — {} bytes]",
+            data.len()
+        ));
+    }
+    let content = String::from_utf8_lossy(&data);
+    render_text(env, tc, &TextSource { snap_path }, &content, view, r#in)
+}
+
+async fn run_read(
+    env: &EditEnv,
+    input: &RawValue,
+    tc: Option<&ToolContext>,
+) -> Result<ToolResult, Error> {
     let r#in: ReadIn = decode(input)?;
-    let path = resolve_path(tc, &r#in.file_path);
+    if !resolve_path(tc, &r#in.file_path).exists()
+        && let Some(parts) = split_delimited_path_entry(tc, &r#in.file_path)
+    {
+        return Ok(read_many(env, tc, &r#in, &parts).await);
+    }
+    Ok(read_one(env, tc, &r#in).await)
+}
+
+/// Reads each of several paths flattened into one argument, noting the interpretation.
+async fn read_many(
+    env: &EditEnv,
+    tc: Option<&ToolContext>,
+    r#in: &ReadIn,
+    parts: &[String],
+) -> ToolResult {
+    let mut out = ToolResult::default();
+    out.content.push(text_block(format!(
+        "Note: interpreted as {} paths: {}",
+        parts.len(),
+        parts.join(", ")
+    )));
+    let mut any_ok = false;
+    for p in parts {
+        let one = ReadIn {
+            file_path: p.clone(),
+            offset: r#in.offset,
+            limit: r#in.limit,
+        };
+        let res = read_one(env, tc, &one).await;
+        if res.is_error {
+            let missing =
+                !resolve_path(tc, p).exists() && split_selector(p).ok().flatten().is_none();
+            let why = if missing {
+                format!("Path '{p}' not found")
+            } else {
+                res.flatten()
+            };
+            out.content
+                .push(text_block(format!("[Could not read {p}: {why}]")));
+        } else {
+            any_ok = true;
+            out.content.extend(res.content);
+        }
+    }
+    out.is_error = !any_ok;
+    out
+}
+
+async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> ToolResult {
+    let shown = r#in.file_path.as_str();
+    let (target, view) = match resolve_target(tc, shown) {
+        Ok(t) => t,
+        Err(e) => return errorf(format!("Error: {e}")),
+    };
+    let path = match target {
+        Target::Path(p) => p,
+        Target::Inside(container, member) => {
+            let head = match docs::head_bytes(&container, 512) {
+                Ok(h) => h,
+                Err(e) => {
+                    return errorf(format!(
+                        "Error reading {shown}: {}",
+                        sys::path_error("read", &container, &e)
+                    ));
+                }
+            };
+            return match docs::container_kind(&container, &head) {
+                Some(docs::Container::Sqlite) => {
+                    let limit = if r#in.limit <= 0 { 100 } else { r#in.limit };
+                    match docs::sqlite_rows(&container, &member, r#in.offset.max(0), limit).await {
+                        Ok(t) => text(capture(tc, &t)),
+                        Err(e) => errorf(format!("Error reading {shown}: {e}")),
+                    }
+                }
+                Some(kind) => match sys::read_file(&container)
+                    .map_err(|e| sys::path_error("read", &container, &e))
+                    .and_then(|data| docs::member(kind, &data, &member))
+                {
+                    Ok(bytes) => render_bytes(env, tc, shown, None, bytes, &view, r#in).await,
+                    Err(e) => errorf(format!("Error reading {shown}: {e}")),
+                },
+                None => errorf(format!(
+                    "Error reading {shown}: {}",
+                    sys::path_error_text(
+                        "stat",
+                        &resolve_path(tc, shown),
+                        "no such file or directory"
+                    )
+                )),
+            };
+        }
+    };
     let info = match sys::stat(&path) {
         Ok(i) => i,
         Err(e) => {
-            return Ok(errorf(format!(
-                "Error reading {}: {}",
-                r#in.file_path,
+            return errorf(format!(
+                "Error reading {shown}: {}",
                 sys::path_error("stat", &path, &e)
-            )));
+            ));
         }
     };
     if info.is_dir {
-        return Ok(errorf(format!(
-            "Error: {} is a directory, not a file. Use LS or Glob to list its contents.",
-            r#in.file_path
-        )));
+        let window = view
+            .ranges
+            .first()
+            .map(|r| (r.start - 1, r.end.map(|e| e + 1 - r.start)))
+            .or_else(|| {
+                (r#in.offset > 0 || r#in.limit > 0).then(|| {
+                    (
+                        usize::try_from(r#in.offset.max(1) - 1).unwrap_or(0),
+                        usize::try_from(r#in.limit).ok().filter(|&l| l > 0),
+                    )
+                })
+            });
+        return list_dir(tc, shown, &path, window);
     }
     let data = match sys::read_file(&path) {
         Ok(d) => d,
         Err(e) => {
-            return Ok(errorf(format!(
-                "Error reading {}: {}",
-                r#in.file_path,
+            return errorf(format!(
+                "Error reading {shown}: {}",
                 sys::path_error("read", &path, &e)
-            )));
+            ));
         }
     };
-    if is_binary(&data) {
-        return Ok(text(format!(
-            "[binary file {} not shown — {} bytes]",
-            r#in.file_path,
-            data.len()
-        )));
+    if data.starts_with(b"SQLite format 3\0") {
+        return match docs::sqlite_tables(&path).await {
+            Ok(t) => text(capture(tc, &t)),
+            Err(e) => errorf(format!("Error reading {shown}: {e}")),
+        };
     }
-    let content = String::from_utf8_lossy(&data);
-    let lines: Vec<&str> = content.split('\n').collect();
-    let n = i64::try_from(lines.len()).unwrap_or(i64::MAX);
-    let mut start: i64 = 0;
-    if r#in.offset > 0 {
-        start = r#in.offset - 1;
-    }
-    if start > n {
-        start = n;
-    }
-    let limit = if r#in.limit <= 0 { 2000 } else { r#in.limit };
-    let end = start.saturating_add(limit).min(n);
-    let mut b = String::new();
-    let (from, to) = (
-        usize::try_from(start).unwrap_or(0),
-        usize::try_from(end).unwrap_or(0),
-    );
-    for (i, line) in lines.iter().enumerate().take(to).skip(from) {
-        b.push_str(&format!("{:6}\t", i + 1));
-        if line.len() > MAX_LINE_LEN {
-            let cut = char_safe_len(line, MAX_LINE_LEN as i64);
-            b.push_str(&line[..cut]);
-            b.push_str("… [line truncated]");
-        } else {
-            b.push_str(line);
-        }
-        b.push('\n');
-    }
-    if b.is_empty() {
-        if data.is_empty() {
-            return Ok(text("(file is empty)"));
-        }
-        return Ok(text("(no lines in the requested range)"));
-    }
-    Ok(text(read_capture(tc, &b, start)))
+    render_bytes(env, tc, shown, Some(&path), data, &view, r#in).await
 }
 
 fn read_capture(tc: Option<&ToolContext>, s: &str, start: i64) -> String {
@@ -157,8 +755,9 @@ pub(crate) fn is_binary(data: &[u8]) -> bool {
     data.iter().take(8000).any(|&b| b == 0)
 }
 
-/// Creates or overwrites a file.
-pub fn new_write() -> Tool {
+/// Creates or overwrites a file. In hashline mode the result carries the new `[path#TAG]`.
+pub fn new_write(env: &Arc<EditEnv>) -> Tool {
+    let env = Arc::clone(env);
     build(Spec {
         name: "Write".into(),
         description: "Writes a file to the local filesystem, creating parent directories and overwriting any existing file. Prefer Edit for modifying existing files.".into(),
@@ -177,7 +776,10 @@ pub fn new_write() -> Tool {
         read_only: None,
         concurrent: None,
         permissions: None,
-        run: run_fn(|_, input, tc| Box::pin(async move { run_write(input, tc) })),
+        run: run_fn(move |_, input, tc| {
+            let env = Arc::clone(&env);
+            Box::pin(async move { run_write(&env, input, tc) })
+        }),
         raw_input: false,
     })
 }
@@ -189,7 +791,11 @@ struct WriteIn {
     content: String,
 }
 
-fn run_write(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, Error> {
+fn run_write(
+    env: &EditEnv,
+    input: &RawValue,
+    tc: Option<&ToolContext>,
+) -> Result<ToolResult, Error> {
     let r#in: WriteIn = decode(input)?;
     let path = resolve_path(tc, &r#in.file_path);
     let mut existed = false;
@@ -219,285 +825,302 @@ fn run_write(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, E
         )));
     }
     let verb = if existed { "Overwrote" } else { "Created" };
-    Ok(text(format!(
+    let mut out = format!(
         "{verb} {} ({} bytes)",
-        r#in.file_path,
+        display_path(tc, &path),
         r#in.content.len()
-    )))
-}
-
-/// Exact string replacement with a uniqueness check.
-pub fn new_edit() -> Tool {
-    build(Spec {
-        name: "Edit".into(),
-        description: "Performs an exact string replacement in a file. old_string must match exactly once unless replace_all is set. Read the file first so old_string matches precisely.".into(),
-        prompt: "old_string must match the file exactly (whitespace included) and be unique unless replace_all is true. new_string must differ from old_string.".into(),
-        schema: Some(map([
-            ("type", s("object")),
-            (
-                "properties",
-                Value::Object(map([
-                    ("file_path", prop("string", "Path of the file to edit.")),
-                    ("old_string", prop("string", "Exact text to replace.")),
-                    ("new_string", prop("string", "Replacement text.")),
-                    ("replace_all", prop("boolean", "Replace all occurrences.")),
-                ])),
-            ),
-            ("required", any_strings(&["file_path", "old_string", "new_string"])),
-        ])),
-        read_only: None,
-        concurrent: None,
-        permissions: None,
-        run: run_fn(|_, input, tc| Box::pin(async move { run_edit(input, tc) })),
-        raw_input: false,
-    })
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct EditIn {
-    file_path: String,
-    old_string: String,
-    new_string: String,
-    replace_all: bool,
-}
-
-fn run_edit(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, Error> {
-    let r#in: EditIn = decode(input)?;
-    if r#in.old_string == r#in.new_string {
-        return Ok(errorf("Error: old_string and new_string are identical"));
+    );
+    let lf = Decoded::new(&r#in.content).text;
+    record_snapshot(
+        env,
+        &PlannedWrite::new(path.clone(), None, Some(lf.clone())),
+    );
+    if env.hashline() {
+        let tag = compute_file_hash(&lf);
+        out.push('\n');
+        out.push_str(&format_hashline_header(&display_path(tc, &path), &tag));
     }
-    let path = resolve_path(tc, &r#in.file_path);
-    let raw = match sys::read_file(&path) {
-        Ok(d) => d,
-        Err(e) => {
-            return Ok(errorf(format!(
-                "Error reading {}: {}",
-                r#in.file_path,
-                sys::path_error("read", &path, &e)
-            )));
-        }
-    };
-    let content = String::from_utf8_lossy(&raw);
-    let count = content.matches(&r#in.old_string).count();
-    if count == 0 {
-        return Ok(errorf(format!(
-            "Error: old_string not found in {}",
-            r#in.file_path
-        )));
-    }
-    if count > 1 && !r#in.replace_all {
-        return Ok(errorf(format!(
-            "Error: old_string is not unique in {} ({count} matches); add context or set replace_all",
-            r#in.file_path
-        )));
-    }
-    let updated = if r#in.replace_all {
-        content.replace(&r#in.old_string, &r#in.new_string)
-    } else {
-        content.replacen(&r#in.old_string, &r#in.new_string, 1)
-    };
-    if let Err(e) = sys::write_file(&path, updated.as_bytes(), 0o644) {
-        return Ok(errorf(format!(
-            "Error writing {}: {}",
-            r#in.file_path,
-            sys::path_error("write", &path, &e)
-        )));
-    }
-    Ok(text(format!(
-        "Edited {} ({count} replacement(s))",
-        r#in.file_path
-    )))
-}
-
-/// Applies several exact replacements to one file atomically.
-pub fn new_multi_edit() -> Tool {
-    build(Spec {
-        name: "MultiEdit".into(),
-        description: "Applies several exact string replacements to a single file in one atomic operation. Edits are applied in order; if any old_string fails to match (or isn't unique without replace_all), the whole operation aborts and the file is left unchanged.".into(),
-        prompt: "Use this instead of multiple Edit calls on the same file. Each edit's old_string must match the file as modified by the preceding edits. Read the file first.".into(),
-        schema: Some(map([
-            ("type", s("object")),
-            (
-                "properties",
-                Value::Object(map([
-                    ("file_path", prop("string", "Path of the file to edit.")),
-                    (
-                        "edits",
-                        Value::Object(map([
-                            ("type", s("array")),
-                            ("description", s("Edits to apply in order.")),
-                            (
-                                "items",
-                                Value::Object(map([
-                                    ("type", s("object")),
-                                    (
-                                        "properties",
-                                        Value::Object(map([
-                                            ("old_string", prop("string", "Exact text to replace.")),
-                                            ("new_string", prop("string", "Replacement text.")),
-                                            ("replace_all", prop("boolean", "Replace all occurrences.")),
-                                        ])),
-                                    ),
-                                    ("required", any_strings(&["old_string", "new_string"])),
-                                ])),
-                            ),
-                        ])),
-                    ),
-                ])),
-            ),
-            ("required", any_strings(&["file_path", "edits"])),
-        ])),
-        read_only: None,
-        concurrent: None,
-        permissions: None,
-        run: run_fn(|_, input, tc| Box::pin(async move { run_multi_edit(input, tc) })),
-        raw_input: false,
-    })
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct MultiEditIn {
-    file_path: String,
-    edits: Vec<OneEdit>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct OneEdit {
-    old_string: String,
-    new_string: String,
-    replace_all: bool,
-}
-
-fn run_multi_edit(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, Error> {
-    let r#in: MultiEditIn = decode(input)?;
-    if r#in.edits.is_empty() {
-        return Ok(errorf("Error: no edits provided"));
-    }
-    let path = resolve_path(tc, &r#in.file_path);
-    let raw = match sys::read_file(&path) {
-        Ok(d) => d,
-        Err(e) => {
-            return Ok(errorf(format!(
-                "Error reading {}: {}",
-                r#in.file_path,
-                sys::path_error("read", &path, &e)
-            )));
-        }
-    };
-    let mut content = String::from_utf8_lossy(&raw).into_owned();
-    let mut total: usize = 0;
-    for (i, e) in r#in.edits.iter().enumerate() {
-        let n = i + 1;
-        if e.old_string == e.new_string {
-            return Ok(errorf(format!(
-                "Error in edit {n}: old_string and new_string are identical"
-            )));
-        }
-        let count = content.matches(&e.old_string).count();
-        if count == 0 {
-            return Ok(errorf(format!("Error in edit {n}: old_string not found")));
-        }
-        if count > 1 && !e.replace_all {
-            return Ok(errorf(format!(
-                "Error in edit {n}: old_string is not unique ({count} matches); add context or set replace_all"
-            )));
-        }
-        content = if e.replace_all {
-            content.replace(&e.old_string, &e.new_string)
-        } else {
-            content.replacen(&e.old_string, &e.new_string, 1)
-        };
-        total += count;
-    }
-    if let Err(e) = sys::write_file(&path, content.as_bytes(), 0o644) {
-        return Ok(errorf(format!(
-            "Error writing {}: {}",
-            r#in.file_path,
-            sys::path_error("write", &path, &e)
-        )));
-    }
-    Ok(text(format!(
-        "Applied {} edits to {} ({total} replacement(s))",
-        r#in.edits.len(),
-        r#in.file_path
-    )))
-}
-
-/// Lists a directory (non-recursive), directories first.
-pub fn new_ls() -> Tool {
-    build(Spec {
-        name: "LS".into(),
-        description: "Lists the files and subdirectories of a directory (non-recursive). Use Glob to match by pattern across depth, or Grep to search contents.".into(),
-        prompt: "path may be absolute or relative to the working directory; defaults to the working directory.".into(),
-        schema: Some(map([
-            ("type", s("object")),
-            (
-                "properties",
-                Value::Object(map([(
-                    "path",
-                    prop("string", "Directory to list (default working directory)."),
-                )])),
-            ),
-        ])),
-        read_only: always(),
-        concurrent: always(),
-        permissions: allow_read_only(),
-        run: run_fn(|_, input, tc| Box::pin(async move { run_ls(input, tc) })),
-        raw_input: false,
-    })
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct PathIn {
-    path: String,
-}
-
-fn run_ls(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, Error> {
-    let r#in: PathIn = decode(input)?;
-    let mut dir = if !r#in.path.is_empty() {
-        resolve_path(tc, &r#in.path)
-    } else if let Some(ctx) = tc
-        && !ctx.working_dir.is_empty()
-    {
-        PathBuf::from(&ctx.working_dir)
-    } else {
-        PathBuf::from(".")
-    };
-    if dir.as_os_str().is_empty() {
-        dir = PathBuf::from(".");
-    }
-    let (mut entries, err) = sys::read_dir(&dir);
-    if let Some(e) = err {
-        return Ok(errorf(format!(
-            "Error listing {}: {}",
-            r#in.path,
-            sys::path_error("open", &dir, &e)
-        )));
-    }
-    if entries.is_empty() {
-        return Ok(text("(empty directory)"));
-    }
-    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
-    let mut b = String::new();
-    for e in &entries {
-        b.push_str(&e.name);
-        if e.is_dir {
-            b.push_str("/\n");
-            continue;
-        }
-        let size = e.info().map_or(0, |i| i.size);
-        b.push_str(&format!("\t{size} bytes\n"));
-    }
-    Ok(text(capture(tc, &b)))
+    Ok(text(out))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::edit::settings::{EditMode, EditSettings};
+    use crate::edit::test_support::{TestDir, call};
+
+    fn replace_env() -> Arc<EditEnv> {
+        EditEnv::new(
+            EditSettings {
+                mode: EditMode::Replace,
+                model_variants: Default::default(),
+                ..EditSettings::default()
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn selector_parsing() {
+        let r = |start, end| LineRange { start, end };
+        let (p, v) = split_selector("a.rs:12-,2-3,7-7,9+2,L4..5:raw")
+            .expect("valid")
+            .expect("selector");
+        assert_eq!(p, "a.rs");
+        assert!(v.raw);
+        assert_eq!(
+            v.ranges,
+            [r(2, Some(5)), r(7, Some(7)), r(9, Some(10)), r(12, None)]
+        );
+        let (p, v) = split_selector("a.rs:raw:31-31")
+            .expect("valid")
+            .expect("selector");
+        assert_eq!(
+            (p, v.raw, v.ranges.as_slice()),
+            ("a.rs", true, &[r(31, Some(31))][..])
+        );
+        let (_, v) = split_selector("a.rs:30").expect("valid").expect("selector");
+        assert_eq!(v.ranges, [r(30, None)], "bare N reads from N onward");
+        assert_eq!(split_selector("db.sqlite:users"), Ok(None));
+        assert_eq!(split_selector("plain.rs"), Ok(None));
+        assert_eq!(
+            split_selector("a.rs:0"),
+            Err("Line selector 0 is invalid; lines are 1-indexed. Use :1.".into())
+        );
+        assert_eq!(
+            split_selector("a.rs:5-3"),
+            Err("Invalid range 5-3: end must be >= start.".into())
+        );
+        assert_eq!(
+            split_selector("a.rs:5+0"),
+            Err("Invalid range 5+0: count must be >= 1.".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn read_selector_and_hashline() {
+        let d = TestDir::new("read-sel");
+        d.write("f.txt", "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n");
+        let read = new_read(&replace_env());
+        let out = call(&read, &d, serde_json::json!({"file_path":"f.txt:3-3"})).await;
+        assert_eq!(
+            out.flatten(),
+            "     2\ttwo\n     3\tthree\n     4\tfour\n     5\tfive\n     6\tsix\n\n[2 more lines in file. Use :7 to continue]\n"
+        );
+        let out = call(&read, &d, serde_json::json!({"file_path":"f.txt:raw:8"})).await;
+        assert_eq!(out.flatten(), "eight\n");
+        let out = call(&read, &d, serde_json::json!({"file_path":"f.txt:99"})).await;
+        assert_eq!(
+            out.flatten(),
+            "Line 99 is beyond end of file (8 lines total). Use :1 to read from the start, or :8 to read the last line."
+        );
+        let env = EditEnv::new(EditSettings::default(), None);
+        let out = call(
+            &new_read(&env),
+            &d,
+            serde_json::json!({"file_path":"f.txt:raw:2-3"}),
+        )
+        .await;
+        assert_eq!(
+            out.flatten(),
+            "two\nthree\n",
+            "raw reads carry no hashline header"
+        );
+        let out = call(
+            &new_read(&env),
+            &d,
+            serde_json::json!({"file_path":"f.txt:7-"}),
+        )
+        .await;
+        let tag = compute_file_hash("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\n");
+        assert_eq!(
+            out.flatten(),
+            format!("[f.txt#{tag}]\n6:six\n7:seven\n8:eight\n")
+        );
+        let snap = env
+            .snapshots
+            .head(&snap_key(&d.path("f.txt")))
+            .expect("recorded");
+        assert_eq!(snap.seen_lines, Some([6, 7, 8].into()));
+    }
+
+    // Ported from omp v18.0.5 `test/tools/read-raw-range.test.ts`.
+    #[tokio::test]
+    async fn raw_range_exactness() {
+        let d = TestDir::new("read-raw-range");
+        let lines: Vec<String> = (1..=60).map(|i| format!("L{i:02}")).collect();
+        d.write("data.txt", lines.join("\n"));
+        let read = new_read(&replace_env());
+        let get = |sel: &'static str| {
+            let read = &read;
+            let d = &d;
+            async move {
+                call(
+                    read,
+                    d,
+                    serde_json::json!({ "file_path": format!("data.txt:{sel}") }),
+                )
+                .await
+                .flatten()
+            }
+        };
+        assert_eq!(get("raw:31-31").await.trim_end(), "L31");
+        assert_eq!(get("raw:1-2").await.trim_end(), "L01\nL02");
+        assert!(get("raw:31-").await.trim_end().ends_with("L60"));
+        let numbered = get("31-31").await;
+        for want in ["L30", "L31", "L32"] {
+            assert!(
+                numbered.contains(want),
+                "numbered range keeps context padding: {numbered}"
+            );
+        }
+    }
+
+    // Ported from omp v18.0.5 `test/tools/read-directory-range.test.ts`.
+    #[tokio::test]
+    async fn directory_listing_honors_selectors() {
+        let d = TestDir::new("read-dir-range");
+        for i in 1..=60 {
+            d.write(&format!("file-{i:03}.txt"), "");
+        }
+        let read = new_read(&replace_env());
+        let out = call(&read, &d, serde_json::json!({"file_path":"."}))
+            .await
+            .flatten();
+        assert!(out.contains("file-001.txt") && out.contains("file-060.txt"));
+        let out = call(&read, &d, serde_json::json!({"file_path":".:30-40"}))
+            .await
+            .flatten();
+        let rows = out.lines().filter(|l| l.contains("file-")).count();
+        assert!(rows <= 11, "{out}");
+        assert!(out.contains("more lines in listing"), "{out}");
+        assert!(out.contains("Use :41 to continue"), "{out}");
+        let out = call(&read, &d, serde_json::json!({"file_path":".:30"}))
+            .await
+            .flatten();
+        assert!(out.lines().filter(|l| l.contains("file-")).count() > 10);
+        assert!(!out.contains("Use :"), "{out}");
+        let out = call(&read, &d, serde_json::json!({"file_path":".:9999"}))
+            .await
+            .flatten();
+        assert!(out.contains("Line 9999 is beyond end of listing"), "{out}");
+        assert!(out.contains("lines total"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn read_directory_and_image() {
+        let d = TestDir::new("read-dir");
+        d.write("sub/x.txt", "x");
+        d.write("b.txt", "hello");
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 3, 0, 0, 0, 2]);
+        png.extend_from_slice(&[0; 8]);
+        d.write("p.png", &png);
+        let env = replace_env();
+        let out = call(&new_read(&env), &d, serde_json::json!({"file_path":"."})).await;
+        assert_eq!(
+            out.flatten(),
+            format!("sub/\nb.txt  5 B\np.png  {} B\n", png.len())
+        );
+        let out = call(
+            &new_read(&env),
+            &d,
+            serde_json::json!({"file_path":"p.png"}),
+        )
+        .await;
+        assert_eq!(out.content.len(), 2);
+        assert_eq!(
+            out.content[0].text,
+            format!("[image p.png 3x2, {} B]", png.len())
+        );
+        assert_eq!(out.content[1].r#type, noruma_llm::types::BLOCK_IMAGE);
+    }
+
+    #[cfg(feature = "doc-readers")]
+    #[tokio::test]
+    async fn read_zip_and_sqlite() {
+        use std::io::Write as _;
+        let d = TestDir::new("read-docs");
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut buf);
+            z.start_file("dir/m.txt", zip::write::SimpleFileOptions::default())
+                .expect("zip entry");
+            z.write_all(b"alpha\nbeta\n").expect("zip write");
+            z.finish().expect("zip finish");
+        }
+        d.write("a.zip", buf.into_inner());
+        let env = replace_env();
+        let out = call(
+            &new_read(&env),
+            &d,
+            serde_json::json!({"file_path":"a.zip"}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "11\tdir/m.txt\n");
+        let out = call(
+            &new_read(&env),
+            &d,
+            serde_json::json!({"file_path":"a.zip/dir/m.txt:raw:2"}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "beta\n");
+
+        let db = d.path("t.db");
+        {
+            use sqlx::Connection as _;
+            let opts = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true);
+            let mut c = sqlx::SqliteConnection::connect_with(&opts)
+                .await
+                .expect("open db");
+            sqlx::query("CREATE TABLE users (id INTEGER, name TEXT)")
+                .execute(&mut c)
+                .await
+                .expect("create");
+            sqlx::query("INSERT INTO users VALUES (1, 'ann'), (2, NULL)")
+                .execute(&mut c)
+                .await
+                .expect("insert");
+            c.close().await.expect("close");
+        }
+        let out = call(&new_read(&env), &d, serde_json::json!({"file_path":"t.db"})).await;
+        assert_eq!(
+            out.flatten(),
+            "table users (2 rows)\n  CREATE TABLE users (id INTEGER, name TEXT)\n"
+        );
+        let out = call(
+            &new_read(&env),
+            &d,
+            serde_json::json!({"file_path":"t.db:users"}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "id\tname\n1\tann\n2\tNULL\n");
+    }
+
+    #[tokio::test]
+    async fn write_reports_hashline_tag() {
+        let d = TestDir::new("write-tag");
+        let env = EditEnv::new(EditSettings::default(), None);
+        let out = call(
+            &new_write(&env),
+            &d,
+            serde_json::json!({"file_path":"n.txt","content":"a\nb\n"}),
+        )
+        .await;
+        let tag = compute_file_hash("a\nb\n");
+        assert_eq!(
+            out.flatten(),
+            format!("Created n.txt (4 bytes)\n[n.txt#{tag}]")
+        );
+        let snap = env
+            .snapshots
+            .head(&snap_key(&d.path("n.txt")))
+            .expect("recorded");
+        assert_eq!(snap.seen_lines, Some([1, 2].into()));
+    }
 
     #[test]
     fn binary_and_budget() {

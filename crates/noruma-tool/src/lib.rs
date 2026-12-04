@@ -1,17 +1,23 @@
 //! Coding-agent tool set and tool execution contracts for noruma.
 
 pub mod ask;
+pub mod ast;
 pub mod bash;
 pub mod deferred;
+pub(crate) mod docs;
+pub mod edit;
+pub mod eval;
 pub mod files;
+pub mod find;
 pub mod helpers;
 pub mod html;
 pub mod http;
 pub mod input;
+#[cfg(test)]
+mod path_list_tests;
 pub mod process;
 pub mod pty;
 pub mod registry;
-pub mod ripgrep;
 pub mod schema;
 pub mod search;
 pub mod shell_session;
@@ -23,5 +29,6 @@ pub mod task_tools;
 pub mod todo;
 pub mod tool;
 pub mod vt10x;
+pub(crate) mod walk;
 pub mod webfetch;
 pub mod websearch;

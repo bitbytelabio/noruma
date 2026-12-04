@@ -22,7 +22,7 @@
 //! Claude first); `NORUMA_MODEL` overrides its model. In the REPL, `/use claude|codex
 //! [model]` switches backend and starts a new conversation.
 //!
-//! Read-only tools (Read, LS, Glob, Grep) run freely; Write, Edit, Bash, ... ask for
+//! Read-only tools (Read, Glob, Grep, AstGrep) run freely; Write, Edit, Bash, ... ask for
 //! approval unless `--yolo` is given (answer the `[y/N]` prompt with a line). Ctrl-C
 //! cancels the running turn; at the prompt, Ctrl-C, Ctrl-D or `/exit` quits.
 //!
@@ -53,7 +53,9 @@ use noruma::llm::{self, Ctx, FORMAT_ANTHROPIC, FORMAT_OPENAI_CODEX};
 use noruma::mcp::mcp::Client;
 use noruma::mcp::stdio::{StdioConfig, connect_stdio};
 use noruma::permission::{CanUseTool, allowed, denied, mode};
-use noruma::tool::registry::default_tools;
+use noruma::tool::edit::{EditEnv, EditSettings};
+use noruma::tool::registry::default_tools_with;
+use noruma::tool::sys::OsSys;
 use noruma::tool::tool::Tool;
 use noruma::transcript::transcript::{Store as TranscriptStore, new_store};
 use tokio::sync::Mutex;
@@ -166,7 +168,14 @@ impl Agent {
         };
         let (tools, hooks, transcript) = match &self.ida {
             Some(ida) => {
-                let mut tools = default_tools();
+                let env = EditEnv::new(
+                    EditSettings {
+                        selector: format!("{}/{model}", backend.name),
+                        ..EditSettings::default()
+                    },
+                    None,
+                );
+                let mut tools = default_tools_with(Arc::new(OsSys), env);
                 tools.extend(ida.tools.iter().cloned());
                 (
                     Some(tools),
@@ -186,6 +195,12 @@ impl Agent {
             permission_mode: permission_mode.into(),
             can_use_tool,
             max_turns: 30,
+            // No `models` table here: the backend name picks the edit variant (claude → replace,
+            // codex → apply_patch).
+            edit: EditSettings {
+                selector: format!("{}/{model}", backend.name),
+                ..EditSettings::default()
+            },
             ..Default::default()
         }))
     }

@@ -77,7 +77,7 @@ impl Config {
 
 /// `compactableTools`: tools whose results MicroCompact may clear (claude-code
 /// COMPACTABLE_TOOLS; LS, MultiEdit and NotebookEdit are deliberately absent).
-const COMPACTABLE_TOOLS: [&str; 8] = [
+const COMPACTABLE_TOOLS: [&str; 12] = [
     "Read",
     "Bash",
     "Grep",
@@ -86,6 +86,10 @@ const COMPACTABLE_TOOLS: [&str; 8] = [
     "web_search",
     "Edit",
     "Write",
+    "apply_patch",
+    "AstGrep",
+    "Find",
+    "Eval",
 ];
 /// `microClearedMessage` (claude-code TIME_BASED_MC_CLEARED_MESSAGE).
 const MICRO_CLEARED_MESSAGE: &str = "[Old tool result content cleared]";

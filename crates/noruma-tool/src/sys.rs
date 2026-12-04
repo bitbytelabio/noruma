@@ -172,23 +172,6 @@ impl DirEntry {
     pub fn info(&self) -> io::Result<FileInfo> {
         lstat(&self.dir.join(&self.name))
     }
-
-    fn of_root(path: &Path, info: &FileInfo) -> DirEntry {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        let dir = path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        DirEntry {
-            name,
-            is_dir: info.is_dir,
-            is_symlink: info.is_symlink,
-            dir,
-        }
-    }
 }
 
 /// Reads and sorts directory entries by name.
@@ -222,58 +205,6 @@ pub fn read_dir(path: &Path) -> (Vec<DirEntry>, Option<io::Error>) {
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     (out, err)
-}
-
-/// Control flow returned by [`walk_dir`] callbacks.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Walk {
-    Continue,
-    SkipDir,
-}
-
-/// Callback type for [`walk_dir`].
-pub type WalkFn<'f> = dyn FnMut(&Path, Option<&DirEntry>, Option<&io::Error>) -> Walk + 'f;
-
-/// Recursively walks `root` in sorted entry order.
-pub fn walk_dir(root: &Path, f: &mut WalkFn<'_>) {
-    match lstat(root) {
-        Err(e) => {
-            f(root, None, Some(&e));
-        }
-        Ok(info) => {
-            let d = DirEntry::of_root(root, &info);
-            walk(root, &d, f);
-        }
-    }
-}
-
-fn walk(path: &Path, d: &DirEntry, f: &mut WalkFn<'_>) -> Walk {
-    let r = f(path, Some(d), None);
-    if r != Walk::Continue || !d.is_dir {
-        return if r == Walk::SkipDir && d.is_dir {
-            Walk::Continue
-        } else {
-            r
-        };
-    }
-    let (dirs, err) = read_dir(path);
-    if let Some(e) = err {
-        let r = f(path, Some(d), Some(&e));
-        if r != Walk::Continue {
-            return if r == Walk::SkipDir && d.is_dir {
-                Walk::Continue
-            } else {
-                r
-            };
-        }
-    }
-    for d1 in &dirs {
-        let path1 = join(&[path, Path::new(&d1.name)]);
-        if walk(&path1, d1, f) == Walk::SkipDir {
-            break;
-        }
-    }
-    Walk::Continue
 }
 
 /// Lexical path cleaning (collapsing `.`, `..`, and redundant slashes).

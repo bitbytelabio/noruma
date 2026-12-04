@@ -107,6 +107,8 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
         o.deps.call_model = None;
         o.deps.call_model_sync = None;
     }
+    // The edit variant follows the child's effective model, even when it is inherited.
+    key.clone_into(&mut o.edit.selector);
     // Only an explicit selection brings the model's prompt; an empty key keeps `o.provider`.
     o.model = if !spec.model.is_empty() && !def.disable_model_prompt {
         spec.model.clone()

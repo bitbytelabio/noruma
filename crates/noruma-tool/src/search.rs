@@ -1,42 +1,74 @@
-//! Glob and Grep tools (ripgrep backend with pure-Rust fallback).
+//! Glob and Grep tools on an in-process ripgrep engine (`ignore` walker, `grep-searcher`).
 
-use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
 use noruma_llm::context::Error;
-use regex::Regex;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::helpers::{capture, resolve_path};
+use super::edit::EditEnv;
+use super::edit::hashline::format::{compute_file_hash, format_hashline_header};
+use super::edit::normalize::Decoded;
+use super::edit::write::{display_path, snap_key};
+use super::helpers::capture;
 use super::input::decode;
-use super::ripgrep::{RipgrepReq, ripgrep_path_with, run_with_ripgrep};
 use super::schema::{Value, any_strings, map, prop, s};
-use super::sys::{self, OsSys, Sys, Walk};
 use super::tool::{
     Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, errorf, run_fn, text,
 };
+use super::walk::{WalkOpts, glob_set, parse_paths, walk_files};
 
-fn skip_dir(name: &str) -> bool {
-    matches!(name, ".git" | "node_modules" | "vendor")
+const DEFAULT_GLOB_LIMIT: usize = 1000;
+
+fn walk_props() -> [(&'static str, Value); 2] {
+    [
+        (
+            "gitignore",
+            prop(
+                "boolean",
+                "Respect .gitignore/.ignore and git excludes (default true).",
+            ),
+        ),
+        (
+            "hidden",
+            prop("boolean", "Include dotfiles (default true)."),
+        ),
+    ]
 }
 
-/// Finds files matching a glob pattern, sorted newest first.
+/// Finds files matching glob patterns, sorted newest first.
 pub fn new_glob() -> Tool {
+    let mut props = map([
+        (
+            "pattern",
+            prop(
+                "string",
+                "`;`-separated globs, e.g. src/**/*.go;**/*.rs; a `!glob` entry excludes.",
+            ),
+        ),
+        (
+            "path",
+            prop(
+                "string",
+                "`;`-separated directories to search (default working dir).",
+            ),
+        ),
+        (
+            "limit",
+            prop("integer", "Max paths to return (default 1000)."),
+        ),
+    ]);
+    props.extend(walk_props().map(|(k, v)| (k.to_owned(), v)));
     build(Spec {
         name: "Glob".into(),
         description: "Finds files whose path matches a glob pattern (supports ** for any depth, e.g. \"**/*.go\"). Returns paths sorted by modification time, newest first.".into(),
-        prompt: "Use this instead of `find`. The pattern matches paths relative to the search directory.".into(),
+        prompt: "Use this instead of `find`. Patterns match paths relative to the search directory; a pattern without `/` matches file names at any depth. .gitignore'd files are skipped unless gitignore is false.".into(),
         schema: Some(map([
             ("type", s("object")),
-            (
-                "properties",
-                Value::Object(map([
-                    ("pattern", prop("string", "Glob pattern, e.g. src/**/*.go")),
-                    ("path", prop("string", "Directory to search (default working dir).")),
-                ])),
-            ),
+            ("properties", Value::Object(props)),
             ("required", any_strings(&["pattern"])),
         ])),
         read_only: always(),
@@ -47,195 +79,185 @@ pub fn new_glob() -> Tool {
     })
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 #[serde(default)]
 struct GlobIn {
     pattern: String,
     path: String,
+    gitignore: bool,
+    hidden: bool,
+    limit: i64,
 }
 
-fn root_of(tc: Option<&ToolContext>, path: &str) -> PathBuf {
-    let mut root = if !path.is_empty() {
-        resolve_path(tc, path)
-    } else if let Some(tc) = tc
-        && !tc.working_dir.is_empty()
-    {
-        PathBuf::from(&tc.working_dir)
-    } else {
-        PathBuf::from(".")
-    };
-    if root.as_os_str().is_empty() {
-        root = PathBuf::from(".");
+impl Default for GlobIn {
+    fn default() -> Self {
+        GlobIn {
+            pattern: String::new(),
+            path: String::new(),
+            gitignore: true,
+            hidden: true,
+            limit: 0,
+        }
     }
-    root
 }
 
 fn run_glob(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult, Error> {
     let r#in: GlobIn = decode(input)?;
-    let root = root_of(tc, &r#in.path);
-    let mut matches: Vec<(PathBuf, i64)> = Vec::new();
-    sys::walk_dir(&root, &mut |p, d, err| {
-        let (Some(d), None) = (d, err) else {
-            return Walk::Continue;
-        };
-        if d.is_dir {
-            return if skip_dir(&d.name) {
-                Walk::SkipDir
-            } else {
-                Walk::Continue
-            };
+    let mut includes = Vec::new();
+    let mut spec = parse_paths(tc, &r#in.path);
+    for p in r#in
+        .pattern
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        match p.strip_prefix('!') {
+            Some(ex) => spec.excludes.push(ex.trim().to_owned()),
+            None => includes.push(p.to_owned()),
         }
-        let rel = sys::rel(&root, p).unwrap_or_else(|_| p.to_path_buf());
-        let rel_str = rel.to_string_lossy();
-        if match_glob(&r#in.pattern, &rel_str) {
-            let m = d.info().map_or(0, |i| i.mod_time_unix_nano());
-            matches.push((p.to_path_buf(), m));
-        }
-        Walk::Continue
-    });
-    matches.sort_by_key(|a| std::cmp::Reverse(a.1));
+    }
+    if includes.is_empty() {
+        return Ok(errorf("Error: pattern needs at least one include glob"));
+    }
+    let set = match glob_set(&includes, false) {
+        Ok(Some(set)) => set,
+        Ok(None) => return Ok(errorf("Error: pattern needs at least one include glob")),
+        Err(e) => return Ok(errorf(format!("Error: {e}"))),
+    };
+    let opts = WalkOpts {
+        gitignore: r#in.gitignore,
+        hidden: r#in.hidden,
+        filter_named_files: true,
+    };
+    let files = match walk_files(tc, &spec, opts, std::slice::from_ref(&set)) {
+        Ok(f) => f,
+        Err(e) => return Ok(errorf(format!("Error: {e}"))),
+    };
+    let mut matches: Vec<(std::path::PathBuf, std::time::SystemTime)> = files
+        .into_iter()
+        .map(|f| {
+            let m = std::fs::metadata(&f.path)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (f.path, m)
+        })
+        .collect();
     if matches.is_empty() {
         return Ok(text("No files found"));
     }
+    matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let limit = usize::try_from(r#in.limit)
+        .ok()
+        .filter(|&l| l > 0)
+        .unwrap_or(DEFAULT_GLOB_LIMIT);
     let mut b = String::new();
-    for (p, _) in &matches {
-        b.push_str(&p.to_string_lossy());
+    for (p, _) in matches.iter().take(limit) {
+        b.push_str(&display_path(tc, p));
+        b.push('\n');
+    }
+    if matches.len() > limit {
+        b.push_str(&format!("… {} more (raise limit)\n", matches.len() - limit));
+    }
+    if let Some(note) = spec.missing_note() {
+        b.push_str(&note);
         b.push('\n');
     }
     Ok(text(capture(tc, &b)))
 }
 
-pub(crate) fn match_glob(pattern: &str, path: &str) -> bool {
-    if !pattern.contains('/') {
-        let base = Path::new(path)
-            .file_name()
-            .map(|n| n.to_string_lossy())
-            .unwrap_or_default();
-        if sys::match_pattern(pattern, &base).unwrap_or(false) {
-            return true;
-        }
-    }
-    let pat: Vec<&str> = pattern.split('/').collect();
-    let name: Vec<&str> = path.split('/').collect();
-    glob_segments(&pat, &name)
-}
+const GREP_DESCRIPTION: &str = "A powerful search tool built on ripgrep's engine (in-process)\n\nUsage:\n- ALWAYS use Grep for search tasks. NEVER invoke `grep` or `rg` as a Bash command. The Grep tool has been optimized for correct permissions and access.\n- Supports full regex syntax (e.g., \"log.*Error\", \"function\\s+\\w+\")\n- Filter files with glob parameter (e.g., \"*.js\", \"**/*.tsx\") or type parameter (e.g., \"js\", \"py\", \"rust\")\n- Output modes: \"content\" shows matching lines, \"files_with_matches\" shows only file paths (default), \"count\" shows match counts\n- Use Agent tool for open-ended searches requiring multiple rounds\n- Pattern syntax: Rust regex (ripgrep syntax), falling back to PCRE2 for lookaround/backreferences - literal braces need escaping (use `interface\\{\\}` to find `interface{}` in Go code)\n- Prefer `head_limit` to avoid large result sets.\n- Multiline matching: By default patterns match within single lines only. For cross-line patterns like `struct \\{[\\s\\S]*?field`, use `multiline: true`\n- Prefer Grep over terminal rg/grep for codebase search unless you specifically need shell features.";
 
-fn glob_segments(pat: &[&str], name: &[&str]) -> bool {
-    let Some((first, rest)) = pat.split_first() else {
-        return name.is_empty();
-    };
-    if *first == "**" {
-        return (0..=name.len()).any(|i| glob_segments(rest, &name[i..]));
-    }
-    let Some((n0, nrest)) = name.split_first() else {
-        return false;
-    };
-    if !sys::match_pattern(first, n0).unwrap_or(false) {
-        return false;
-    }
-    glob_segments(rest, nrest)
-}
-
-const GREP_DESCRIPTION: &str = "A powerful search tool built on ripgrep\n\nUsage:\n- ALWAYS use Grep for search tasks. NEVER invoke `grep` or `rg` as a Bash command. The Grep tool has been optimized for correct permissions and access.\n- Supports full regex syntax (e.g., \"log.*Error\", \"function\\s+\\w+\")\n- Filter files with glob parameter (e.g., \"*.js\", \"**/*.tsx\") or type parameter (e.g., \"js\", \"py\", \"rust\")\n- Output modes: \"content\" shows matching lines, \"files_with_matches\" shows only file paths (default), \"count\" shows match counts\n- Use Agent tool for open-ended searches requiring multiple rounds\n- Pattern syntax: Uses ripgrep (not grep) - literal braces need escaping (use `interface\\{\\}` to find `interface{}` in Go code)\n- Prefer `head_limit` to avoid large result sets.\n- Multiline matching: By default patterns match within single lines only. For cross-line patterns like `struct \\{[\\s\\S]*?field`, use `multiline: true`\n- Prefer Grep over terminal rg/grep for codebase search unless you specifically need shell features.";
-
-/// Regex content search via ripgrep with pure-Rust fallback.
-pub fn new_grep() -> Tool {
-    new_grep_with(Arc::new(OsSys))
-}
-
-/// [`new_grep`] reading ripgrep switches and `PATH` from `sys`.
-pub fn new_grep_with(sys: Arc<dyn Sys>) -> Tool {
+/// Regex content search over the working tree, in-process.
+pub fn new_grep(env: &Arc<EditEnv>) -> Tool {
+    let env = Arc::clone(env);
     let int = |d: &str| prop("integer", d);
     let boolean = |d: &str| prop("boolean", d);
+    let mut props = map([
+        (
+            "pattern",
+            prop("string", "Regular expression to search for."),
+        ),
+        (
+            "path",
+            prop(
+                "string",
+                "`;`-separated files or directories to search (default working directory); a `!glob` entry excludes.",
+            ),
+        ),
+        (
+            "glob",
+            prop(
+                "string",
+                "Only search files matching this glob, e.g. *.go or *.{ts,tsx}",
+            ),
+        ),
+        (
+            "type",
+            prop(
+                "string",
+                "Only search a file type, e.g. go, py, js, ts, rust, java. Unknown types are treated as an extension (type:foo → *.foo).",
+            ),
+        ),
+        (
+            "output_mode",
+            prop("string", "files_with_matches (default) | content | count"),
+        ),
+        ("-i", boolean("Case-insensitive.")),
+        (
+            "-n",
+            boolean("Show line numbers (content mode). Default true."),
+        ),
+        (
+            "-A",
+            int("Lines of context to show after each match (content mode)."),
+        ),
+        (
+            "-B",
+            int("Lines of context to show before each match (content mode)."),
+        ),
+        (
+            "-C",
+            int("Lines of context before and after each match (content mode)."),
+        ),
+        (
+            "multiline",
+            boolean(
+                "Multiline mode: . matches newlines and patterns may span lines. Default false.",
+            ),
+        ),
+        (
+            "head_limit",
+            int(
+                "Limit output to the first N results (lines/files/counts). Default 250; pass 0 for unlimited.",
+            ),
+        ),
+        (
+            "offset",
+            int("Skip the first N results before applying head_limit (paging). Default 0."),
+        ),
+    ]);
+    props.extend(walk_props().map(|(k, v)| (k.to_owned(), v)));
     build(Spec {
         name: "Grep".into(),
         description: GREP_DESCRIPTION.into(),
         prompt: String::new(),
         schema: Some(map([
             ("type", s("object")),
-            (
-                "properties",
-                Value::Object(map([
-                    (
-                        "pattern",
-                        prop("string", "Regular expression to search for."),
-                    ),
-                    (
-                        "path",
-                        prop(
-                            "string",
-                            "File or directory to search. Defaults to the working directory.",
-                        ),
-                    ),
-                    (
-                        "glob",
-                        prop(
-                            "string",
-                            "Only search files matching this glob, e.g. *.go or *.{ts,tsx}",
-                        ),
-                    ),
-                    (
-                        "type",
-                        prop(
-                            "string",
-                            "Only search a file type, e.g. go, py, js, ts, rust, java. Unknown types are treated as an extension (type:foo → *.foo).",
-                        ),
-                    ),
-                    (
-                        "output_mode",
-                        prop("string", "files_with_matches (default) | content | count"),
-                    ),
-                    ("-i", boolean("Case-insensitive.")),
-                    (
-                        "-n",
-                        boolean("Show line numbers (content mode). Default true."),
-                    ),
-                    (
-                        "-A",
-                        int("Lines of context to show after each match (content mode)."),
-                    ),
-                    (
-                        "-B",
-                        int("Lines of context to show before each match (content mode)."),
-                    ),
-                    (
-                        "-C",
-                        int("Lines of context before and after each match (content mode)."),
-                    ),
-                    (
-                        "multiline",
-                        boolean(
-                            "Multiline mode: . matches newlines and patterns may span lines. Default false.",
-                        ),
-                    ),
-                    (
-                        "head_limit",
-                        int(
-                            "Limit output to the first N results (lines/files/counts). Default 250; pass 0 for unlimited.",
-                        ),
-                    ),
-                    (
-                        "offset",
-                        int(
-                            "Skip the first N results before applying head_limit (paging). Default 0.",
-                        ),
-                    ),
-                ])),
-            ),
+            ("properties", Value::Object(props)),
             ("required", any_strings(&["pattern"])),
         ])),
         read_only: always(),
         concurrent: always(),
         permissions: allow_read_only(),
         run: run_fn(move |_, input, tc| {
-            let sys = Arc::clone(&sys);
-            Box::pin(async move { run_grep(sys.as_ref(), input, tc) })
+            let env = Arc::clone(&env);
+            Box::pin(async move { run_grep(&env, input, tc) })
         }),
         raw_input: false,
     })
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 #[serde(default)]
 struct GrepIn {
     pattern: String,
@@ -256,10 +278,119 @@ struct GrepIn {
     multiline: bool,
     head_limit: Option<i64>,
     offset: i64,
+    gitignore: bool,
+    hidden: bool,
+}
+
+impl Default for GrepIn {
+    fn default() -> Self {
+        GrepIn {
+            pattern: String::new(),
+            path: String::new(),
+            glob: String::new(),
+            r#type: String::new(),
+            output_mode: String::new(),
+            ignore_case: false,
+            line_nums: None,
+            after: 0,
+            before: 0,
+            context: 0,
+            multiline: false,
+            head_limit: None,
+            offset: 0,
+            gitignore: true,
+            hidden: true,
+        }
+    }
+}
+
+/// Rust regex first; PCRE2 when the pattern needs lookaround or backreferences.
+enum AnyMatcher {
+    Rust(grep_regex::RegexMatcher),
+    Pcre(grep_pcre2::RegexMatcher),
+}
+
+fn build_matcher(pattern: &str, ignore_case: bool, multiline: bool) -> Result<AnyMatcher, String> {
+    let mut b = grep_regex::RegexMatcherBuilder::new();
+    b.case_insensitive(ignore_case);
+    if multiline {
+        b.multi_line(true).dot_matches_new_line(true);
+    } else {
+        b.line_terminator(Some(b'\n'));
+    }
+    let rust_err = match b.build(pattern) {
+        Ok(m) => return Ok(AnyMatcher::Rust(m)),
+        Err(e) => e.to_string(),
+    };
+    let mut p = grep_pcre2::RegexMatcherBuilder::new();
+    p.caseless(ignore_case)
+        .utf(true)
+        .multi_line(multiline)
+        .dotall(multiline);
+    p.build(pattern).map(AnyMatcher::Pcre).map_err(|_| rust_err)
+}
+
+/// Matched and context lines of one file, keyed by 1-based line number.
+#[derive(Default)]
+struct FileHits {
+    lines: BTreeMap<u64, (bool, String)>,
+    count: usize,
+}
+
+struct Collect<'a> {
+    hits: &'a mut FileHits,
+    keep_text: bool,
+}
+
+fn line_text(b: &[u8]) -> String {
+    let b = b.strip_suffix(b"\n").unwrap_or(b);
+    let b = b.strip_suffix(b"\r").unwrap_or(b);
+    String::from_utf8_lossy(b).into_owned()
+}
+
+impl Sink for Collect<'_> {
+    type Error = std::io::Error;
+
+    fn matched(&mut self, _: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, Self::Error> {
+        let first = mat.line_number().unwrap_or(0);
+        for (i, l) in mat.lines().enumerate() {
+            self.hits.count += 1;
+            if self.keep_text {
+                self.hits
+                    .lines
+                    .insert(first + i as u64, (true, line_text(l)));
+            }
+        }
+        Ok(true)
+    }
+
+    fn context(&mut self, _: &Searcher, ctx: &SinkContext<'_>) -> Result<bool, Self::Error> {
+        if let Some(n) = ctx.line_number() {
+            self.hits
+                .lines
+                .entry(n)
+                .or_insert_with(|| (false, line_text(ctx.bytes())));
+        }
+        Ok(true)
+    }
+}
+
+fn search_file(m: &AnyMatcher, searcher: &mut Searcher, path: &Path, keep_text: bool) -> FileHits {
+    let mut hits = FileHits::default();
+    let sink = Collect {
+        hits: &mut hits,
+        keep_text,
+    };
+    // Unreadable files are skipped, as ripgrep does.
+    let _ = match m {
+        AnyMatcher::Rust(m) => searcher.search_path(m, path, sink),
+        AnyMatcher::Pcre(m) => searcher.search_path(m, path, sink),
+    };
+    hits
 }
 
 fn run_grep(
-    sys: &dyn Sys,
+    env: &EditEnv,
     input: &RawValue,
     tc: Option<&ToolContext>,
 ) -> Result<ToolResult, Error> {
@@ -268,128 +399,137 @@ fn run_grep(
     if r#in.context > 0 {
         (before, after) = (r#in.context, r#in.context);
     }
-    let mut flags = String::new();
-    if r#in.ignore_case {
-        flags.push('i');
-    }
-    if r#in.multiline {
-        flags.push('s');
-    }
-    let pat = if flags.is_empty() {
-        r#in.pattern.clone()
-    } else {
-        format!("(?{flags}){}", r#in.pattern)
-    };
-    let re = match Regex::new(&pat) {
-        Ok(re) => re,
+    let (before, after) = (
+        usize::try_from(before.max(0)).unwrap_or(0),
+        usize::try_from(after.max(0)).unwrap_or(0),
+    );
+    let matcher = match build_matcher(&r#in.pattern, r#in.ignore_case, r#in.multiline) {
+        Ok(m) => m,
         Err(e) => return Ok(errorf(format!("Error: invalid regex: {e}"))),
     };
-    let root = root_of(tc, &r#in.path);
     let mode = if r#in.output_mode.is_empty() {
-        "files_with_matches".to_owned()
+        "files_with_matches"
     } else {
-        r#in.output_mode.clone()
+        r#in.output_mode.as_str()
     };
+    let content = mode == "content";
     let show_lines = r#in.line_nums.unwrap_or(true);
-
-    if let Some(rg) = ripgrep_path_with(sys) {
-        let req = RipgrepReq {
-            pattern: &r#in.pattern,
-            glob: &r#in.glob,
-            typ: &r#in.r#type,
-            mode: &mode,
-            ignore_case: r#in.ignore_case,
-            multiline: r#in.multiline,
-            show_lines,
-            before,
-            after,
-            root: &root,
-            head_limit: r#in.head_limit,
-            offset: r#in.offset,
-        };
-        if let Some(res) = run_with_ripgrep(sys, &rg, &req, tc) {
-            return Ok(res);
+    let spec = parse_paths(tc, &r#in.path);
+    let mut filters = Vec::new();
+    for globs in [
+        if r#in.glob.is_empty() {
+            Vec::new()
+        } else {
+            vec![r#in.glob.clone()]
+        },
+        rg_type_globs(&r#in.r#type),
+    ] {
+        match glob_set(&globs, false) {
+            Ok(Some(set)) => filters.push(set),
+            Ok(None) => {}
+            Err(e) => return Ok(errorf(format!("Error: {e}"))),
         }
     }
-
-    let type_globs = rg_type_globs(&r#in.r#type);
-    let mut results: Vec<GrepHit> = Vec::new();
-    let mut scan = |p: &Path, base: &Path| {
-        if let Some(fh) = scan_file(
-            p,
-            base,
-            &re,
-            &mode,
-            show_lines,
-            r#in.multiline,
-            before,
-            after,
-        ) {
-            results.push(fh);
-        }
+    let opts = WalkOpts {
+        gitignore: r#in.gitignore,
+        hidden: r#in.hidden,
+        filter_named_files: false,
     };
-    let info = match sys::stat(&root) {
-        Ok(i) => i,
-        Err(e) => {
-            return Ok(errorf(format!(
-                "Error: {}",
-                sys::path_error("stat", &root, &e)
-            )));
-        }
+    let files = match walk_files(tc, &spec, opts, &filters) {
+        Ok(f) => f,
+        Err(e) => return Ok(errorf(format!("Error: {e}"))),
     };
-    if info.is_dir {
-        sys::walk_dir(&root, &mut |p, d, err| {
-            let (Some(d), None) = (d, err) else {
-                return Walk::Continue;
-            };
-            if d.is_dir {
-                return if skip_dir(&d.name) {
-                    Walk::SkipDir
-                } else {
-                    Walk::Continue
-                };
-            }
-            if !r#in.glob.is_empty() && !sys::match_pattern(&r#in.glob, &d.name).unwrap_or(false) {
-                return Walk::Continue;
-            }
-            if !type_globs.is_empty() && !match_any_glob(&type_globs, &d.name) {
-                return Walk::Continue;
-            }
-            scan(p, &root);
-            Walk::Continue
-        });
-    } else {
-        let parent = root
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        scan(&root, parent);
+    let mut searcher = SearcherBuilder::new()
+        .line_number(true)
+        .multi_line(r#in.multiline)
+        .binary_detection(BinaryDetection::quit(b'\x00'))
+        .before_context(if content { before } else { 0 })
+        .after_context(if content { after } else { 0 })
+        .build();
+    let mut results: Vec<(String, std::path::PathBuf, FileHits)> = Vec::new();
+    for f in files {
+        let hits = search_file(&matcher, &mut searcher, &f.path, content);
+        if hits.count > 0 {
+            results.push((display_path(tc, &f.path), f.path, hits));
+        }
     }
     if results.is_empty() {
-        return Ok(text("No matches found"));
+        let mut msg = "No matches found".to_owned();
+        if let Some(note) = spec.missing_note() {
+            msg.push('\n');
+            msg.push_str(&note);
+        }
+        return Ok(text(msg));
     }
-    results.sort_by(|a, b| a.path.cmp(&b.path));
-
-    let mut lines: Vec<String> = Vec::new();
-    match mode.as_str() {
-        "content" => {
-            for r in results {
-                lines.extend(r.lines);
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    let has_context = before > 0 || after > 0;
+    let hashline = content && env.hashline();
+    // Output rows; hashline rows remember (file index, line) for seen-line provenance.
+    let mut rows: Vec<(String, Option<(usize, u64)>)> = Vec::new();
+    let mut texts: Vec<Option<String>> = Vec::new();
+    for (fi, (rel, path, hits)) in results.iter().enumerate() {
+        match mode {
+            "content" if hashline => {
+                let lf = std::fs::read(path)
+                    .map(|d| Decoded::new(&String::from_utf8_lossy(&d)).text)
+                    .unwrap_or_default();
+                rows.push((format_hashline_header(rel, &compute_file_hash(&lf)), None));
+                texts.push(Some(lf));
+                let mut prev = None;
+                for (&n, (_, line)) in &hits.lines {
+                    if prev.is_some_and(|p| n != p + 1) {
+                        rows.push(("--".into(), None));
+                    }
+                    rows.push((format!("{n}:{line}"), Some((fi, n))));
+                    prev = Some(n);
+                }
             }
-        }
-        "count" => {
-            for r in results {
-                lines.push(format!("{}: {}", r.path, r.count));
+            "content" => {
+                let mut prev = None;
+                for (&n, (is_match, line)) in &hits.lines {
+                    if has_context && prev.is_some_and(|p| n != p + 1) {
+                        rows.push(("--".into(), None));
+                    }
+                    let sep = if *is_match { ":" } else { "-" };
+                    let row = if show_lines {
+                        format!("{rel}{sep}{n}{sep}{line}")
+                    } else {
+                        format!("{rel}{sep}{line}")
+                    };
+                    rows.push((row, None));
+                    prev = Some(n);
+                }
             }
-        }
-        _ => {
-            for r in results {
-                lines.push(r.path);
-            }
+            "count" => rows.push((format!("{rel}: {}", hits.count), None)),
+            _ => rows.push((rel.clone(), None)),
         }
     }
     let head_limit = r#in.head_limit.unwrap_or(250);
-    Ok(text(capture(tc, &page(&lines, head_limit, r#in.offset))))
+    let lines: Vec<String> = rows.iter().map(|(r, _)| r.clone()).collect();
+    let mut out = page(&lines, head_limit, r#in.offset);
+    if let Some(note) = spec.missing_note() {
+        out.push_str(&note);
+        out.push('\n');
+    }
+    let captured = capture(tc, &out);
+    // Output cut or spilled by the size cap was not shown: record seen lines only when whole.
+    if hashline && captured == out {
+        let (kept, _) = apply_head_offset(&rows, head_limit, r#in.offset);
+        let mut seen: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (fi, n) in kept.iter().filter_map(|(_, at)| *at) {
+            seen.entry(fi)
+                .or_default()
+                .push(usize::try_from(n).unwrap_or(0));
+        }
+        for (fi, lines_seen) in seen {
+            if let Some(lf) = &texts[fi] {
+                let key = snap_key(&results[fi].1);
+                env.snapshots
+                    .record(&key, lf, Some(&mut lines_seen.into_iter()));
+            }
+        }
+    }
+    Ok(text(captured))
 }
 
 pub(crate) fn page(lines: &[String], head_limit: i64, offset: i64) -> String {
@@ -452,13 +592,7 @@ fn rg_type_globs(t: &str) -> Vec<String> {
     vec![format!("*.{t}")]
 }
 
-fn match_any_glob(globs: &[String], name: &str) -> bool {
-    globs
-        .iter()
-        .any(|g| sys::match_pattern(g, name).unwrap_or(false))
-}
-
-fn apply_head_offset(lines: &[String], limit: i64, offset: i64) -> (&[String], i64) {
+fn apply_head_offset<T>(lines: &[T], limit: i64, offset: i64) -> (&[T], i64) {
     let mut lines = lines;
     if offset > 0 {
         let off = usize::try_from(offset).unwrap_or(usize::MAX);
@@ -475,120 +609,11 @@ fn apply_head_offset(lines: &[String], limit: i64, offset: i64) -> (&[String], i
     (lines, 0)
 }
 
-struct GrepHit {
-    path: String,
-    lines: Vec<String>,
-    count: usize,
-}
-
-#[expect(clippy::too_many_arguments, reason = "file scan options")]
-fn scan_file(
-    path: &Path,
-    base: &Path,
-    re: &Regex,
-    mode: &str,
-    show_lines: bool,
-    multiline: bool,
-    before: i64,
-    after: i64,
-) -> Option<GrepHit> {
-    let data = sys::read_file(path).ok()?;
-    if super::files::is_binary(&data) {
-        return None;
-    }
-    let content = String::from_utf8_lossy(&data);
-    let rel = sys::rel(base, path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned();
-    let mut lines: Vec<&str> = content.split('\n').collect();
-    if lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-
-    let mut matches: Vec<usize> = Vec::new();
-    if multiline {
-        let mut line_start = Vec::with_capacity(lines.len());
-        let mut off = 0;
-        for ln in &lines {
-            line_start.push(off);
-            off += ln.len() + 1;
-        }
-        let mut hit = vec![false; lines.len()];
-        for m in re.find_iter(&content) {
-            let (s, e) = (m.start(), m.end());
-            for (i, ln) in lines.iter().enumerate() {
-                let (ls, le) = (line_start[i], line_start[i] + ln.len());
-                if s <= le && e > ls {
-                    hit[i] = true;
-                }
-            }
-        }
-        matches.extend(hit.iter().enumerate().filter(|(_, h)| **h).map(|(i, _)| i));
-    } else {
-        matches.extend(
-            lines
-                .iter()
-                .enumerate()
-                .filter(|(_, ln)| re.is_match(ln))
-                .map(|(i, _)| i),
-        );
-    }
-    if matches.is_empty() {
-        return None;
-    }
-    let mut res = GrepHit {
-        path: rel.clone(),
-        lines: Vec::new(),
-        count: matches.len(),
-    };
-    if mode != "content" {
-        return Some(res);
-    }
-
-    let is_match: BTreeSet<usize> = matches.iter().copied().collect();
-    let n = i64::try_from(lines.len()).unwrap_or(i64::MAX);
-    let mut order: BTreeSet<i64> = BTreeSet::new();
-    for &m in &matches {
-        let m = i64::try_from(m).unwrap_or(i64::MAX);
-        let lo = m.saturating_sub(before).max(0);
-        let hi = m.saturating_add(after).min(n - 1);
-        for j in lo..=hi {
-            order.insert(j);
-        }
-    }
-
-    let has_context = before > 0 || after > 0;
-    let mut prev: i64 = -2;
-    for j in order {
-        if has_context && prev >= 0 && j != prev + 1 {
-            res.lines.push("--".to_owned());
-        }
-        let ju = usize::try_from(j).unwrap_or(0);
-        let sep = if is_match.contains(&ju) { ":" } else { "-" };
-        let mut l = format!("{rel}{sep}");
-        if show_lines {
-            l.push_str(&format!("{}{sep}", j + 1));
-        }
-        l.push_str(lines[ju]);
-        res.lines.push(l);
-        prev = j;
-    }
-    Some(res)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn glob_matching() {
-        assert!(match_glob("*.go", "a/b/c.go"));
-        assert!(match_glob("**/*.go", "c.go"));
-        assert!(match_glob("src/**/*.go", "src/a/b/c.go"));
-        assert!(!match_glob("src/*.go", "src/a/c.go"));
-        assert!(match_glob("**", "a/b"));
-    }
+    use crate::edit::settings::{EditMode, EditSettings};
+    use crate::edit::test_support::{TestDir, call};
 
     #[test]
     fn head_offset_paging() {
@@ -602,5 +627,112 @@ mod tests {
         );
         assert_eq!(page(&lines, 2, 9), "");
         assert_eq!(page(&lines, 0, 3), "d\ne\n");
+    }
+
+    fn replace_env() -> Arc<EditEnv> {
+        EditEnv::new(
+            EditSettings {
+                mode: EditMode::Replace,
+                model_variants: Default::default(),
+                ..EditSettings::default()
+            },
+            None,
+        )
+    }
+
+    fn tree() -> TestDir {
+        let d = TestDir::new("search");
+        d.write("src/a.rs", "fn foo() {}\nlet foobar = 1;\nfoo();\n");
+        d.write("src/gen/b.rs", "foobar\n");
+        d.write("src/c.txt", "foo\n");
+        d.write("skip.rs", "foobar\n");
+        d.write(".gitignore", "skip.rs\n");
+        d
+    }
+
+    #[tokio::test]
+    async fn glob_excludes_and_gitignore() {
+        let d = tree();
+        let g = new_glob();
+        let out = call(&g, &d, serde_json::json!({"pattern":"**/*.rs;!**/gen/**"})).await;
+        let body = out.flatten();
+        assert!(body.contains("src/a.rs"), "{body}");
+        assert!(
+            !body.contains("gen/b.rs") && !body.contains("skip.rs"),
+            "{body}"
+        );
+        let out = call(
+            &g,
+            &d,
+            serde_json::json!({"pattern":"*.rs","gitignore":false}),
+        )
+        .await;
+        assert!(out.flatten().contains("skip.rs"));
+        let out = call(&g, &d, serde_json::json!({"pattern":"*.rs","limit":1})).await;
+        assert!(
+            out.flatten().ends_with("… 1 more (raise limit)\n"),
+            "{}",
+            out.flatten()
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_modes_pcre_and_excludes() {
+        let d = tree();
+        let g = new_grep(&replace_env());
+        let out = call(
+            &g,
+            &d,
+            serde_json::json!({"pattern":"foo(?=bar)","output_mode":"content"}),
+        )
+        .await;
+        assert_eq!(
+            out.flatten(),
+            "src/a.rs:2:let foobar = 1;\nsrc/gen/b.rs:1:foobar\n"
+        );
+        let out = call(
+            &g,
+            &d,
+            serde_json::json!({"pattern":"foo","path":"src;!src/gen","output_mode":"count"}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "src/a.rs: 3\nsrc/c.txt: 1\n");
+        let out = call(&g, &d, serde_json::json!({"pattern":"foo","type":"rust"})).await;
+        assert_eq!(out.flatten(), "src/a.rs\nsrc/gen/b.rs\n");
+        let out = call(
+            &g,
+            &d,
+            serde_json::json!({"pattern":"^foo\\(\\)","output_mode":"content","-B":1}),
+        )
+        .await;
+        assert_eq!(
+            out.flatten(),
+            "src/a.rs-2-let foobar = 1;\nsrc/a.rs:3:foo();\n"
+        );
+        let out = call(&g, &d, serde_json::json!({"pattern":"(unclosed"})).await;
+        assert!(out.is_error && out.flatten().starts_with("Error: invalid regex:"));
+        let out = call(&g, &d, serde_json::json!({"pattern":"zzz"})).await;
+        assert_eq!(out.flatten(), "No matches found");
+    }
+
+    #[tokio::test]
+    async fn grep_hashline_groups_and_records() {
+        let d = tree();
+        let env = EditEnv::new(EditSettings::default(), None);
+        let g = new_grep(&env);
+        let out = call(
+            &g,
+            &d,
+            serde_json::json!({"pattern":"^foo","output_mode":"content","path":"src/a.rs"}),
+        )
+        .await;
+        let text = "fn foo() {}\nlet foobar = 1;\nfoo();\n";
+        let tag = compute_file_hash(text);
+        assert_eq!(out.flatten(), format!("[src/a.rs#{tag}]\n3:foo();\n"));
+        let snap = env
+            .snapshots
+            .head(&snap_key(&d.path("src/a.rs")))
+            .expect("recorded");
+        assert_eq!(snap.seen_lines, Some([3].into()));
     }
 }

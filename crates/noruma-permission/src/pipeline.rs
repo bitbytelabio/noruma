@@ -122,7 +122,11 @@ pub struct Request {
 pub fn evaluate(req: &Request) -> Decision {
     let (name, mode) = (&req.tool_name, req.ctx.mode.as_str());
     // Stage 1: deny rules, then a tool's hard deny.
-    if match_rule(&req.ctx.disallowed, name) {
+    // Denying `Edit` denies every edit variant, so a model switch or AstEdit cannot bypass it.
+    let edit_variant = matches!(name.as_str(), "MultiEdit" | "apply_patch" | "AstEdit");
+    if match_rule(&req.ctx.disallowed, name)
+        || (edit_variant && match_rule(&req.ctx.disallowed, "Edit"))
+    {
         return denied(&format!("denied: tool '{name}' is disallowed by policy"));
     }
     if req.tool_decision.behavior == DENY {
@@ -136,7 +140,10 @@ pub fn evaluate(req: &Request) -> Decision {
         return denied("denied: plan mode permits read-only tools only");
     }
     // Stage 3: allow rules and mode-based auto-allows.
-    let edit_tool = matches!(name.as_str(), "Write" | "Edit" | "NotebookEdit");
+    let edit_tool = matches!(
+        name.as_str(),
+        "Write" | "Edit" | "MultiEdit" | "apply_patch" | "AstEdit" | "NotebookEdit"
+    );
     if match_rule(&req.ctx.allowed, name)
         || (mode == mode::ACCEPT_EDITS && edit_tool)
         || req.is_read_only
@@ -240,6 +247,26 @@ mod tests {
     }
 
     #[test]
+    fn denying_edit_denies_every_edit_variant() {
+        for t in ["Edit", "MultiEdit", "apply_patch", "AstEdit"] {
+            let mut r = req(t, false, mode::BYPASS);
+            r.ctx.disallowed = rules(&["Edit"]);
+            assert_eq!(
+                evaluate(&r),
+                denied(&format!("denied: tool '{t}' is disallowed by policy")),
+                "{t}"
+            );
+        }
+        let mut r = req("Edit", false, mode::BYPASS);
+        r.ctx.disallowed = rules(&["MultiEdit"]);
+        assert_eq!(
+            evaluate(&r),
+            allowed(),
+            "denying a variant leaves Edit alone"
+        );
+    }
+
+    #[test]
     fn plan_mode_denial_messages() {
         let mut r = req("Bash", false, mode::PLAN);
         r.tool_decision = allowed();
@@ -310,7 +337,14 @@ mod tests {
 
     #[test]
     fn accept_edits_only_edit_tools() {
-        for t in ["Write", "Edit", "NotebookEdit"] {
+        for t in [
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "apply_patch",
+            "AstEdit",
+            "NotebookEdit",
+        ] {
             assert_eq!(evaluate(&req(t, false, mode::ACCEPT_EDITS)), allowed());
         }
         assert_eq!(

@@ -2,6 +2,10 @@
 //! digests (added/replacement code only), and reconstructed source strings from both finalized
 //! and partial streaming JSON payloads.
 
+use std::sync::LazyLock;
+
+use noruma_tool::edit::apply_patch;
+use regex::Regex;
 use serde_json::Value;
 
 /// Isolated file-scoped digest extracted from a tool call (so `tool:edit(*.rs)` never triggers
@@ -54,6 +58,12 @@ pub fn inspect_tool_final(tool_name: &str, raw_json: &str) -> ToolInspection {
                 }
             }
         }
+        "apply_patch" => first_string(obj, &["input"])
+            .and_then(|p| project_apply_patch(&p))
+            .unwrap_or_default(),
+        "edit" if obj.get("input").is_some_and(Value::is_string) => first_string(obj, &["input"])
+            .and_then(|p| project_hashline(&p))
+            .unwrap_or_default(),
         "edit" => {
             let path = first_string(obj, &["file_path", "path"]);
             // Only inspect `new_string` / `newText` (or `edits[].new_string`) so removing an
@@ -92,11 +102,19 @@ pub fn inspect_tool_final(tool_name: &str, raw_json: &str) -> ToolInspection {
         }
         "bash" => {
             let cmd = first_string(obj, &["command"]);
-            ToolInspection {
+            let mut out = ToolInspection {
                 paths: extract_generic_paths(obj),
                 entries: Vec::new(),
-                combined_digest: cmd,
+                combined_digest: None,
+            };
+            if let Some(patch) = cmd.as_deref().and_then(bash_patch)
+                && let Some(proj) = project_apply_patch(&patch)
+            {
+                out.paths.extend(proj.paths);
+                out.entries = proj.entries;
             }
+            out.combined_digest = cmd;
+            out
         }
         _ => ToolInspection {
             paths: extract_generic_paths(obj),
@@ -114,6 +132,14 @@ pub fn inspect_tool_partial(tool_name: &str, partial_json: &str) -> ToolInspecti
         .or_else(|| extract_partial_json_string(partial_json, "path"));
 
     match lower.as_str() {
+        "apply_patch" => extract_partial_json_string(partial_json, "input")
+            .and_then(|p| project_apply_patch(&p))
+            .unwrap_or_default(),
+        "edit" if path.is_none() && partial_json.contains("\"input\"") => {
+            extract_partial_json_string(partial_json, "input")
+                .and_then(|p| project_hashline(&p))
+                .unwrap_or_default()
+        }
         "write" => {
             let content = extract_partial_json_string(partial_json, "content");
             match (path, content) {
@@ -196,11 +222,19 @@ pub fn inspect_tool_partial(tool_name: &str, partial_json: &str) -> ToolInspecti
         }
         "bash" => {
             let cmd = extract_partial_json_string(partial_json, "command");
-            ToolInspection {
+            let mut out = ToolInspection {
                 paths: path.into_iter().collect(),
                 entries: Vec::new(),
-                combined_digest: cmd,
+                combined_digest: None,
+            };
+            if let Some(patch) = cmd.as_deref().and_then(bash_patch)
+                && let Some(proj) = project_apply_patch(&patch)
+            {
+                out.paths.extend(proj.paths);
+                out.entries = proj.entries;
             }
+            out.combined_digest = cmd;
+            out
         }
         _ => ToolInspection {
             paths: path.into_iter().collect(),
@@ -208,6 +242,99 @@ pub fn inspect_tool_partial(tool_name: &str, partial_json: &str) -> ToolInspecti
             combined_digest: None,
         },
     }
+}
+
+/// The patch text of a shell `apply_patch` invocation.
+fn bash_patch(cmd: &str) -> Option<String> {
+    if !apply_patch::is_bash_apply_patch(cmd) {
+        return None;
+    }
+    apply_patch::extract_from_bash(cmd)
+}
+
+/// Collects per-file digests from added lines, in first-seen path order.
+#[derive(Default)]
+struct DigestBuilder {
+    paths: Vec<String>,
+    entries: Vec<FileDigest>,
+}
+
+impl DigestBuilder {
+    fn path(&mut self, p: &str) -> usize {
+        let p = p.trim();
+        if !self.paths.iter().any(|x| x == p) {
+            self.paths.push(p.to_owned());
+        }
+        match self.entries.iter().position(|e| e.path == p) {
+            Some(i) => i,
+            None => {
+                self.entries.push(FileDigest {
+                    path: p.to_owned(),
+                    digest: String::new(),
+                });
+                self.entries.len() - 1
+            }
+        }
+    }
+
+    fn add(&mut self, at: usize, line: &str) {
+        let d = &mut self.entries[at].digest;
+        if !d.is_empty() {
+            d.push('\n');
+        }
+        d.push_str(line);
+    }
+
+    fn finish(self) -> Option<ToolInspection> {
+        (!self.paths.is_empty()).then_some(ToolInspection {
+            paths: self.paths,
+            entries: self.entries,
+            combined_digest: None,
+        })
+    }
+}
+
+/// Added lines per file of a Codex `*** Begin Patch` envelope; a move attributes the rest of
+/// the update to its destination.
+fn project_apply_patch(patch: &str) -> Option<ToolInspection> {
+    let mut b = DigestBuilder::default();
+    let mut cur = None;
+    for line in patch.lines() {
+        if let Some(p) = line
+            .strip_prefix("*** Add File: ")
+            .or_else(|| line.strip_prefix("*** Update File: "))
+            .or_else(|| line.strip_prefix("*** Move to: "))
+        {
+            cur = Some(b.path(p));
+        } else if let Some(p) = line.strip_prefix("*** Delete File: ") {
+            b.path(p);
+            cur = None;
+        } else if line.starts_with("*** ") {
+            continue;
+        } else if let (Some(at), Some(added)) = (cur, line.strip_prefix('+')) {
+            b.add(at, added);
+        }
+    }
+    b.finish()
+}
+
+static HASHLINE_HEADER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\[(.+)#([0-9A-F]{4})\]$").expect("fixed pattern compiles"));
+
+/// `+` body rows per `[PATH#TAG]` section of a hashline patch; `MV` destinations count as paths.
+fn project_hashline(patch: &str) -> Option<ToolInspection> {
+    let mut b = DigestBuilder::default();
+    let mut cur = None;
+    for line in patch.lines() {
+        if let Some(c) = HASHLINE_HEADER.captures(line.trim_end()) {
+            cur = Some(b.path(&c[1]));
+        } else if let (Some(_), Some(dest)) = (cur, line.strip_prefix("MV ")) {
+            b.path(dest);
+        } else if let (Some(at), Some(added)) = (cur, line.strip_prefix('+')) {
+            b.add(at, added);
+        }
+    }
+    b.finish()
 }
 
 fn inspect_edits_array(top_path: Option<&str>, edits: &[Value]) -> ToolInspection {
@@ -374,6 +501,38 @@ fn decode_json_string(raw: &str, start_quote: usize) -> (String, usize, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_patch_projects_added_lines() {
+        let patch = "*** Begin Patch\n*** Update File: src/a.rs\n@@ fn a()\n-let x = s;\n+let x = Box::leak(s);\n*** End Patch";
+        let json = serde_json::json!({ "input": patch }).to_string();
+        let res = inspect_tool_final("apply_patch", &json);
+        assert_eq!(res.paths, ["src/a.rs"]);
+        assert_eq!(res.entries[0].path, "src/a.rs");
+        assert!(res.entries[0].digest.contains("Box::leak"));
+        assert!(!res.entries[0].digest.contains("let x = s;"));
+        let partial = &json[..json.len() - 20];
+        let res = inspect_tool_partial("apply_patch", partial);
+        assert!(res.entries[0].digest.contains("Box::leak"));
+        let cmd = format!("apply_patch <<'EOF'\n{patch}\nEOF");
+        let res = inspect_tool_final("Bash", &serde_json::json!({ "command": cmd }).to_string());
+        assert_eq!(res.entries[0].path, "src/a.rs");
+        assert!(
+            res.combined_digest
+                .is_some_and(|c| c.starts_with("apply_patch"))
+        );
+    }
+
+    #[test]
+    fn hashline_projects_body_rows() {
+        let json =
+            serde_json::json!({ "input": "[src/a.rs#1A2B]\nPUT 1.=1:\n+Box::leak(s)" }).to_string();
+        let res = inspect_tool_final("Edit", &json);
+        assert_eq!(res.paths, ["src/a.rs"]);
+        assert_eq!(res.entries[0].digest, "Box::leak(s)");
+        let res = inspect_tool_partial("Edit", &json[..json.len() - 2]);
+        assert_eq!(res.entries[0].path, "src/a.rs");
+    }
 
     #[test]
     fn edit_ignores_old_string_and_inspects_new_string() {

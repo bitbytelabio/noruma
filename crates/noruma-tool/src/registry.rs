@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use noruma_llm::types::ToolSchema;
 
+use super::edit::{EditEnv, EditSettings, edit_tools};
 use super::sys::{OsSys, Sys};
 use super::tool::Tool;
 
@@ -99,25 +100,27 @@ impl Registry {
     }
 }
 
-/// Default toolset: Read, Write, Edit, MultiEdit, LS, Glob, Grep, Bash, Sleep.
+/// Default toolset with default edit settings and no model: Read, Write, the hashline Edit,
+/// Glob, Grep, AstGrep, AstEdit, Bash, and sleep.
 pub fn default_tools() -> Vec<Tool> {
-    default_tools_with(Arc::new(OsSys))
+    default_tools_with(Arc::new(OsSys), EditEnv::new(EditSettings::default(), None))
 }
 
-/// [`default_tools`] using `sys` for Bash and Grep environment reads.
-pub fn default_tools_with(sys: Arc<dyn Sys>) -> Vec<Tool> {
-    use super::{bash, files, search, sleep};
-    vec![
-        files::new_read(),
-        files::new_write(),
-        files::new_edit(),
-        files::new_multi_edit(),
-        files::new_ls(),
+/// Default toolset with Bash reading process state from `sys` and the edit tools (plus the
+/// Read/Grep/Write hashline integration) driven by `env`.
+pub fn default_tools_with(sys: Arc<dyn Sys>, env: Arc<EditEnv>) -> Vec<Tool> {
+    use super::{ast, bash, files, search, sleep};
+    let mut tools = vec![files::new_read(&env), files::new_write(&env)];
+    tools.extend(edit_tools(&env));
+    tools.extend([
         search::new_glob(),
-        search::new_grep_with(Arc::clone(&sys)),
-        bash::new_bash_with(sys),
+        search::new_grep(&env),
+        ast::new_ast_grep(),
+        ast::new_ast_edit(&env),
+        bash::new_bash_with(sys, env),
         sleep::new_sleep(),
-    ]
+    ]);
+    tools
 }
 
 #[cfg(test)]
@@ -131,5 +134,20 @@ mod tests {
         let names: Vec<String> = r.schemas().into_iter().map(|s| s.name).collect();
         assert_eq!(names, ["Read", "Bash"]);
         assert!(r.get("Write").is_none());
+    }
+
+    #[test]
+    fn default_names() {
+        let names: Vec<String> = Registry::new(default_tools())
+            .schemas()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Read", "Write", "Edit", "Glob", "Grep", "AstGrep", "AstEdit", "Bash", "sleep"
+            ]
+        );
     }
 }

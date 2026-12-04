@@ -60,9 +60,10 @@ pub struct AgentDefinition {
 }
 
 /// Tools that never modify the workspace (normalized names).
-const READ_ONLY_TOOLS: [&str; 16] = [
+const READ_ONLY_TOOLS: [&str; 17] = [
     "read",
-    "ls",
+    "find",
+    "astgrep",
     "glob",
     "grep",
     "webfetch",
@@ -118,8 +119,9 @@ fn valid_name(n: &str) -> bool {
 }
 
 /// Canonical tool name for matching allowlists across harness spellings: lowercase without `_`
-/// or `-`, with omp/Claude Code aliases mapped to noruma names (`find` → `glob`, `task` →
-/// `agent`, `todo` → `todowrite`, `yield` → `submitresult`, `fetch` → `webfetch`).
+/// or `-`, with omp/Claude Code aliases mapped to noruma names (`task` → `agent`, `todo` →
+/// `todowrite`, `yield` → `submitresult`, `fetch` → `webfetch`), and every edit variant
+/// (`MultiEdit`, `apply_patch`) to `edit`.
 pub fn normalize_tool_name(name: &str) -> String {
     let n: String = name
         .chars()
@@ -127,7 +129,7 @@ pub fn normalize_tool_name(name: &str) -> String {
         .flat_map(char::to_lowercase)
         .collect();
     match n.as_str() {
-        "find" => "glob".into(),
+        "multiedit" | "applypatch" => "edit".into(),
         "task" => "agent".into(),
         "todo" => "todowrite".into(),
         "yield" => "submitresult".into(),
@@ -339,7 +341,9 @@ mod tests {
     #[test]
     fn normalizes_tool_names() {
         assert_eq!(normalize_tool_name("web_search"), "websearch");
-        assert_eq!(normalize_tool_name("find"), "glob");
+        assert_eq!(normalize_tool_name("find"), "find");
+        assert_eq!(normalize_tool_name("apply_patch"), "edit");
+        assert_eq!(normalize_tool_name("MultiEdit"), "edit");
         assert_eq!(normalize_tool_name("task"), "agent");
         assert_eq!(normalize_tool_name("Todo-Write"), "todowrite");
     }

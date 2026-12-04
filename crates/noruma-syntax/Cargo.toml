@@ -1,0 +1,16 @@
+[package]
+name = "noruma-syntax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Tree-sitter and ast-grep helpers for noruma's coding tools"
+
+[dependencies]
+ast-grep-core = "0.51.3"
+ast-grep-language = "0.51.3"
+tree-sitter = "0.27"
+
+[lints]
+workspace = true

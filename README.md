@@ -11,7 +11,6 @@ Agent Harness SDK + multi-account OAuth gateway for LLM subscriptions.
 [![CI](https://github.com/bitbytelabio/noruma/actions/workflows/ci.yml/badge.svg)](https://github.com/bitbytelabio/noruma/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust 1.97+](https://img.shields.io/badge/rust-1.97%2B-orange.svg)](https://www.rust-lang.org)
-![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)
 
 [Quick Start](#quick-start) · [Usage](docs/usage.md) · [Auth Gateway](#auth-gateway) · [Crates](#crates) · [Development](#development)
 
@@ -24,7 +23,7 @@ noruma is the engine every agent on the **RedTeam Platform** runs on. One `Sessi
 - **Built for long, hostile runs**: turn, time, context, and token budgets are enforced by the harness, not hoped for in the prompt.
 - **Gated by default**: every mutating tool call passes a permission pipeline (rules, modes, hooks, human approval) before it touches the box.
 - **Never rate-limited into silence**: the OAuth pool spreads load across subscription accounts and fails over on 429/401/403 mid-run.
-- **One static binary, no runtime**: pure Rust, `unsafe` forbidden, rustls, embeddable as a library or run as a gateway.
+- **One static binary, no runtime**: Rust with `unsafe` denied by default (each exception is a reviewed, documented opt-in), rustls, embeddable as a library or run as a gateway.
 
 ## The name
 
@@ -44,7 +43,7 @@ Every run in noruma works against one:
 - **Agent harness SDK**: a streaming tool-use loop that runs read-only tools in parallel and mutating tools in order, with permissions, hooks, MCP, plan mode, memory, skills, stream rules, and transcripts.
 - **One `Provider` trait**: Anthropic (API key and Claude Code OAuth), OpenAI Chat, OpenAI Responses, and OpenAI Codex.
 - **OAuth gateway**: many accounts behind one local Anthropic- and OpenAI-compatible endpoint, with session pinning and scoped client tokens.
-- **Pure Rust**: `unsafe_code = "forbid"`, rustls TLS, and SQLite or PostgreSQL storage via SQLx.
+- **Rust-first**: `unsafe_code = "deny"` workspace-wide with per-site `#[expect(unsafe_code)]` + `// SAFETY:` for FFI/integrations, rustls TLS, and SQLite or PostgreSQL storage via SQLx.
 
 ```mermaid
 flowchart LR
@@ -77,7 +76,8 @@ Depend on the `noruma` façade; it re-exports every crate below under a short na
 | `noruma-agentcore` | Stateful `Session` (`prompt`, `resume`) and one-shot `run` that wire all crates together. |
 | `noruma-harness` | Streaming query loop: parallel read-only tools, serial mutating tools, a `tool_result` for every `tool_use`, turn and time bounds, `Ctx` cancellation. |
 | `noruma-llm` | Vendor-neutral `Message` / `ContentBlock` / `StreamEvent` model, the `Provider` trait, and the Anthropic, OpenAI Chat, OpenAI Responses, and Codex adapters. |
-| `noruma-tool` | Fail-closed `Tool` contract, `Registry`, JSON Schema validation, file and shell tools (`Read`, `Write`, `Edit`, `MultiEdit`, `LS`, `Glob`, `Grep`, `Bash`), `WebFetch`, `WebSearch`, `TodoWrite`, `AskUserQuestion`, background tasks, deferred tools. |
+| `noruma-tool` | Fail-closed `Tool` contract, `Registry`, JSON Schema validation, file, search and shell tools (`Read`, `Write`, per-model `Edit` / `MultiEdit` / `apply_patch` variants with syntax auto-repair, `Glob`, `Grep`, `AstGrep`, `AstEdit`, `Find`, `Eval`, `Bash`), `WebFetch`, `WebSearch`, `TodoWrite`, `AskUserQuestion`, background tasks, deferred tools. |
+| `noruma-syntax` | Tree-sitter structure probes (block spans, parse checks) and ast-grep search/rewrite used by the edit and AST tools. |
 | `noruma-permission` | `allow` / `deny` / `ask` decisions, six permission modes, deny-first rule matching, four-stage `evaluate` pipeline. |
 
 **Extensions**

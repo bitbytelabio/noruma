@@ -13,6 +13,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::oneshot;
 
+use super::edit::apply_patch;
+use super::edit::{EditEnv, EditSettings};
 use super::helpers::capture;
 use super::input::{decode, decode_lenient};
 use super::process::{self, ProcessCommand};
@@ -42,11 +44,12 @@ const DISALLOWED_AUTO_BACKGROUND: [&str; 1] = ["sleep"];
 
 /// Runs a shell command with a timeout, optionally in the background.
 pub fn new_bash() -> Tool {
-    new_bash_with(Arc::new(OsSys))
+    new_bash_with(Arc::new(OsSys), EditEnv::new(EditSettings::default(), None))
 }
 
-/// [`new_bash`] reading environment and PATH from `sys`.
-pub fn new_bash_with(sys: Arc<dyn Sys>) -> Tool {
+/// [`new_bash`] reading environment and PATH from `sys`; `apply_patch` invocations are applied
+/// in-process through `env` instead of running a shell.
+pub fn new_bash_with(sys: Arc<dyn Sys>, env: Arc<EditEnv>) -> Tool {
     let mut props = map([
         ("command", prop("string", "The shell command to execute.")),
         (
@@ -80,7 +83,8 @@ pub fn new_bash_with(sys: Arc<dyn Sys>) -> Tool {
         permissions: bash_permissions(),
         run: run_fn(move |ctx, input, tc| {
             let sys = Arc::clone(&sys);
-            Box::pin(async move { run_bash(sys.as_ref(), ctx, input, tc).await })
+            let env = Arc::clone(&env);
+            Box::pin(async move { run_bash(sys.as_ref(), &env, ctx, input, tc).await })
         }),
         raw_input: false,
     })
@@ -119,6 +123,7 @@ struct BashIn {
 
 async fn run_bash(
     sys: &dyn Sys,
+    env: &EditEnv,
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
@@ -126,6 +131,11 @@ async fn run_bash(
     let r#in: BashIn = decode(input)?;
     if r#in.command.trim().is_empty() {
         return Ok(errorf("Error: command is required"));
+    }
+    if apply_patch::is_bash_apply_patch(&r#in.command)
+        && let Some(patch) = apply_patch::extract_from_bash(&r#in.command)
+    {
+        return Ok(apply_patch::run_patch(env, ctx, tc, &patch).await);
     }
     let timeout = if r#in.timeout_ms > 0 {
         Duration::from_millis(u64::try_from(r#in.timeout_ms).unwrap_or(600_000))
@@ -339,6 +349,21 @@ mod tests {
         assert!(deny("dd if=x of=/dev/sda"));
         assert!(!deny("rm -rf /tmp/x"));
         assert!(!deny("echo rm"));
+    }
+
+    #[tokio::test]
+    async fn heredoc_apply_patch_is_intercepted() {
+        let d = crate::edit::test_support::TestDir::new("bash-patch");
+        d.write("a.txt", "one\n");
+        let cmd = "apply_patch <<'EOF'\n*** Begin Patch\n*** Update File: a.txt\n-one\n+two\n*** End Patch\nEOF";
+        let out =
+            crate::edit::test_support::call(&new_bash(), &d, serde_json::json!({ "command": cmd }))
+                .await;
+        assert_eq!(
+            out.flatten(),
+            "Success. Updated the following files:\nM a.txt"
+        );
+        assert_eq!(d.read("a.txt"), "two\n");
     }
 
     #[test]

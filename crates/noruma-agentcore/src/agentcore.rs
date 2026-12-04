@@ -43,8 +43,11 @@ use noruma_subagent::{
 };
 use noruma_tool::ask::{AskUserFunc, new_ask_user_question};
 use noruma_tool::deferred::{UnlockSet, new_execute_extra_tool, new_search_extra_tools};
+use noruma_tool::edit::{EDIT_FAMILY, EditEnv, EditSettings, edit_tools};
+use noruma_tool::eval::{EvalOptions, new_eval};
+use noruma_tool::find::{FindOptions, new_find};
 use noruma_tool::http::CheckRedirect;
-use noruma_tool::registry::{Registry, default_tools};
+use noruma_tool::registry::{Registry, default_tools_with};
 use noruma_tool::sys::{OsSys, Sys};
 use noruma_tool::task::{Manager, background_tasks_disabled_with};
 use noruma_tool::task_tools::{
@@ -218,6 +221,13 @@ pub struct Options {
     /// Keeps only the tools whose normalized name (see [`normalize_tool_name`]) is listed. The
     /// subagent tools (`Agent`, `SendMessage`, `Wait`, `SubmitResult`) are added after it.
     pub tool_allowlist: Option<Vec<String>>,
+    /// Edit tool variant and behavior; `model_variants` keys match `Options.model`
+    /// case-insensitively. Applies to the default toolset only (`tools: None`).
+    pub edit: EditSettings,
+    /// Adds the Find tool (semantic search judged by a model).
+    pub find: Option<FindOptions>,
+    /// Adds the Eval tool (persistent Python kernel).
+    pub eval: Option<EvalOptions>,
 }
 
 /// `PlanOptions`: plan mode.
@@ -337,6 +347,10 @@ pub struct Session {
     model: Arc<Mutex<LiveModel>>,
     /// Model key last written to the transcript.
     recorded_model: String,
+    /// Edit settings and hashline state shared by the default file tools.
+    edit_env: Arc<EditEnv>,
+    /// Whether the session owns the edit tools (default toolset, edits not filtered out).
+    edit_managed: bool,
 }
 
 /// The stream [`Session::prompt`] returns: Go's `iter.Seq2[harness.Event, error]`.
@@ -373,7 +387,33 @@ impl Session {
             key: opts.model.clone(),
             switched: false,
         }));
-        let mut tools = opts.tools.clone().unwrap_or_else(default_tools);
+        let repair_provider = if opts.edit.auto_repair.enabled {
+            resolve_model_provider(&opts, &opts.edit.auto_repair.model, "edit.autoRepair.model")
+        } else {
+            None
+        };
+        let edit_env = EditEnv::new(opts.edit.clone(), repair_provider);
+        edit_env.select(&opts.model);
+        let host_tools = opts.tools.is_some();
+        let mut tools = opts
+            .tools
+            .clone()
+            .unwrap_or_else(|| default_tools_with(Arc::new(OsSys), Arc::clone(&edit_env)));
+        if let Some(f) = &opts.find {
+            match resolve_model_provider(&opts, &f.model, "find.model") {
+                Some(judge) => tools.push(new_find(judge, f.clone())),
+                None => warn(
+                    &opts,
+                    &format!(
+                        "find: no provider for judge model {:?}; Find disabled",
+                        f.model
+                    ),
+                ),
+            }
+        }
+        if let Some(e) = &opts.eval {
+            tools.push(new_eval(e.clone()));
+        }
         if opts.permission_mode.is_empty() {
             opts.permission_mode = mode::DEFAULT.to_owned();
         }
@@ -677,6 +717,7 @@ impl Session {
             let keep: HashSet<String> = list.iter().map(|n| normalize_tool_name(n)).collect();
             registry.retain(|n| keep.contains(&normalize_tool_name(n)));
         }
+        let edit_managed = !host_tools && EDIT_FAMILY.iter().any(|n| registry.get(n).is_some());
         let mut agent_tree = None;
         let mut inbox = link.as_ref().map(|l| Arc::clone(&l.inbox));
         if let Some(sa_opts) = &opts.subagents {
@@ -758,7 +799,7 @@ impl Session {
                 None => s.new_writer(&session_id, ""),
             })
         });
-        Session {
+        let session = Session {
             opts,
             registry,
             compactor,
@@ -787,6 +828,43 @@ impl Session {
             debug,
             model,
             recorded_model: String::new(),
+            edit_env,
+            edit_managed,
+        };
+        session.sync_edit_tools();
+        session
+    }
+
+    /// Installs the edit tools for the current model (default toolset only): the variant comes
+    /// from `Options.edit` matched against the live model key, or the inherited selector.
+    fn sync_edit_tools(&self) {
+        if !self.edit_managed {
+            return;
+        }
+        let live = self.model();
+        let sel = if live.is_empty() {
+            self.opts.edit.selector.as_str()
+        } else {
+            live.as_str()
+        };
+        self.edit_env.select(sel);
+        let want = edit_tools(&self.edit_env);
+        let installed = EDIT_FAMILY
+            .iter()
+            .filter(|n| self.registry.get(n).is_some())
+            .count();
+        let current = want.len() == installed
+            && want.iter().all(|t| {
+                self.registry
+                    .get(t.name())
+                    .is_some_and(|have| have.input_schema() == t.input_schema())
+            });
+        if current {
+            return;
+        }
+        self.registry.retain(|n| !EDIT_FAMILY.contains(&n));
+        for t in want {
+            self.registry.add(t);
         }
     }
 
@@ -921,9 +999,12 @@ impl Session {
         // An injected call_model would bypass the selected provider.
         self.opts.deps.call_model = None;
         self.opts.deps.call_model_sync = None;
-        let mut live = lock_model(&self.model);
-        key.clone_into(&mut live.key);
-        live.switched = true;
+        {
+            let mut live = lock_model(&self.model);
+            key.clone_into(&mut live.key);
+            live.switched = true;
+        }
+        self.sync_edit_tools();
         Ok(())
     }
 
@@ -1453,6 +1534,23 @@ impl Compactor for BuiltinCompactor {
     }
 }
 
+/// Provider for a `models` key, or the session provider for an empty or unknown key.
+fn resolve_model_provider(opts: &Options, key: &str, setting: &str) -> Option<Arc<dyn Provider>> {
+    if key.is_empty() {
+        return opts.provider.clone();
+    }
+    match opts.models.get(key) {
+        Some(e) => Some(Arc::clone(&e.provider)),
+        None => {
+            warn(
+                opts,
+                &format!("{setting} {key:?} not in models; using the session provider"),
+            );
+            opts.provider.clone()
+        }
+    }
+}
+
 /// Go's nil `llm.Provider` handed to `compaction.ProviderSummarizer` when `Options.Provider` is
 /// unset: the summary call dereferences it and crashes.
 struct NilProvider;
@@ -1640,6 +1738,51 @@ mod tests {
                 sc.name
             );
         }
+    }
+
+    fn tool_names(s: &Session) -> Vec<String> {
+        s.registry.schemas().into_iter().map(|t| t.name).collect()
+    }
+
+    fn edit_props(s: &Session) -> Vec<String> {
+        let edit = s.registry.get("Edit").expect("Edit registered");
+        edit.input_schema().expect("schema")["properties"]
+            .as_object()
+            .expect("properties object")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    // The edit tools follow the active model: claude → replace, codex → apply_patch, else hashline.
+    #[test]
+    fn edit_variant_follows_model() {
+        let entry = || ModelEntry {
+            provider: Arc::new(NilProvider),
+            prompt: Vec::new(),
+        };
+        let mut s = Session::new(Options {
+            models: HashMap::from([
+                ("anthropic/claude-x".to_owned(), entry()),
+                ("openai-codex/gpt-y".to_owned(), entry()),
+            ]),
+            model: "anthropic/claude-x".into(),
+            ..quiet()
+        });
+        let names = tool_names(&s);
+        assert!(names.iter().any(|n| n == "MultiEdit"), "{names:?}");
+        assert!(edit_props(&s).contains(&"old_string".to_owned()));
+        s.set_model("openai-codex/gpt-y").expect("known model");
+        let names = tool_names(&s);
+        assert!(names.iter().any(|n| n == "apply_patch"), "{names:?}");
+        assert!(
+            !names.iter().any(|n| n == "Edit" || n == "MultiEdit"),
+            "{names:?}"
+        );
+
+        let s = Session::new(quiet());
+        assert_eq!(edit_props(&s), ["input"]);
+        assert!(!tool_names(&s).iter().any(|n| n == "MultiEdit"));
     }
 
     // Background tasks: the manager and its four tools come with the session and go with Close.
