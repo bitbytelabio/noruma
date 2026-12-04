@@ -8,7 +8,7 @@
 //! template element, as in Go.
 //!
 //! Go's `Parse` recovers the parser's panics into its error (for example the 512 open elements
-//! limit), so [`parse`] returns [`ParseError`] with Go's error text in those cases.
+//! limit), so [`parse()`] returns [`ParseError`] with Go's error text in those cases.
 
 mod atom;
 mod consts;

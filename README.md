@@ -296,14 +296,6 @@ NORUMA_TEST_PG_DSN='postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode
   cargo test -p noruma-auth --test postgres
 ```
 
-CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs rustfmt, clippy, rustdoc, tests on Linux and macOS, the PostgreSQL suite, and façade feature combinations. Pushing a `v*` tag runs [`release.yml`](.github/workflows/release.yml), which builds `noruma-auth-gateway` for Linux x86_64/aarch64 and macOS aarch64 and attaches the archives to a GitHub release.
-
-The README banner is a [Remotion](https://www.remotion.dev) project in `docs/banner`:
-
-```sh
-cd docs/banner && bun install && bun run render
-```
-
 ## License
 
 Apache-2.0, see [LICENSE](LICENSE). Third-party attribution is in [NOTICE](NOTICE).

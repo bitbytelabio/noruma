@@ -127,7 +127,7 @@ impl fmt::Display for ContextMatchStrategy {
 }
 
 /// A line-index search result. `match_count > 1` marks an ambiguous match whose first
-/// [`MAX_RECORDED_MATCHES`] positions are in `match_indices`.
+/// `MAX_RECORDED_MATCHES` (5) positions are in `match_indices`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SearchResult<S> {
     pub index: Option<usize>,

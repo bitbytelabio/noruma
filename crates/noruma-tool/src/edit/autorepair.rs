@@ -138,7 +138,7 @@ pub struct RepairRegion {
     pub language: String,
 }
 
-/// Localizes the parse breakage of `prev → next` to at most [`MAX_REGION`] lines.
+/// Localizes the parse breakage of `prev → next` to at most `MAX_REGION` (150) lines.
 pub fn compute_repair_region(path: &Path, prev: &str, next: &str) -> Option<RepairRegion> {
     let a: Vec<&str> = prev.split('\n').collect();
     let b: Vec<&str> = next.split('\n').collect();

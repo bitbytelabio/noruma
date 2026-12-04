@@ -183,7 +183,10 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
         let mut tx = self.pool.begin().await.map_err(err)?;
         // Serialize appends per (schema, session_id, agent_id) so concurrent writers cannot
         // read the same `records` count and collide on the `(session_id, agent_id, seq)` PK.
-        let lock_key = format!("{}:{session_id}\0{agent_id}", self.schema);
+        // Length-prefixed so the key is unambiguous without a NUL separator: Postgres `text`
+        // rejects 0x00 (SQLSTATE 22021).
+        let (schema, len) = (&self.schema, session_id.len());
+        let lock_key = format!("{schema}:{len}:{session_id}:{agent_id}");
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(&lock_key)
             .execute(&mut *tx)
