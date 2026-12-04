@@ -329,16 +329,19 @@ pub async fn check(
         }
         let rel = display_path(tc, &w.path);
         let provider = env
-            .repair
-            .as_deref()
-            .filter(|_| env.settings().auto_repair.enabled);
+            .settings()
+            .auto_repair
+            .enabled
+            .then(|| env.repair_provider())
+            .flatten();
         let Some(provider) = provider else {
             notes.push(warning(&rel));
             continue;
         };
-        let fixed = repair_parse_regression(&w.path, before, after, |p| ask(provider, ctx, p))
-            .await
-            .map(|r| r.content);
+        let fixed =
+            repair_parse_regression(&w.path, before, after, |p| ask(provider.as_ref(), ctx, p))
+                .await
+                .map(|r| r.content);
         let Some(fixed) = fixed else {
             notes.push(warning(&rel));
             continue;

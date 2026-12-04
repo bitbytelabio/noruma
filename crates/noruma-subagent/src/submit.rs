@@ -54,9 +54,14 @@ impl SubmitSlot {
             .expect("no code panics while holding the submit slot lock")
     }
 
-    /// Removes and returns the submission.
+    /// Removes and returns the submission, resetting the retry counter when one was taken.
     pub fn take(&self) -> Option<Submitted> {
-        self.lock().submitted.take()
+        let mut st = self.lock();
+        let out = st.submitted.take();
+        if out.is_some() {
+            st.failed_attempts = 0;
+        }
+        out
     }
 
     /// Whether a submission is waiting.

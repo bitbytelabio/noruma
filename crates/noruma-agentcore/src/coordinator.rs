@@ -9,7 +9,9 @@ use futures::future::join_all;
 use noruma_llm::context::{Ctx, Error};
 use noruma_permission::pipeline::mode;
 use noruma_subagent::{AgentDefinition, Spawns, SubagentOptions};
+use noruma_tool::deferred::UnlockSet;
 use noruma_tool::registry::default_tools;
+use noruma_tool::todo::TodoStore;
 use tokio::sync::Semaphore;
 
 use super::agentcore::{Options, run};
@@ -138,9 +140,32 @@ pub async fn run_parallel(
     base.subagents = None;
     base.plan = None;
     base.ask_user = None;
+    base.autolearn = None;
+    base.token_budget = 0;
     base.session_id = String::new();
+    if base.compactor.is_some() {
+        base.compactor = None;
+        base.compaction = Some(base.compaction.unwrap_or_default());
+    }
+    base.ttsr = opts.ttsr.clone().map(|mut t| {
+        if let Some(mgr) = t.manager.take() {
+            if t.rules.is_none() {
+                t.rules = Some(mgr.rules());
+            }
+            t.settings = mgr.settings();
+        }
+        t.agent_name = WORKER_AGENT.into();
+        t
+    });
     let runs = tasks.into_iter().map(|task| {
-        let (o, permits) = (base.clone(), Arc::clone(&permits));
+        let mut o = base.clone();
+        o.todos = base.todos.as_ref().map(|_| TodoStore::new());
+        if let Some(u) = &base.unlock_set
+            && !base.deferred_tools.is_empty()
+        {
+            o.unlock_set = Some(UnlockSet::new(&u.list()));
+        }
+        let permits = Arc::clone(&permits);
         async move {
             let _permit = permits.acquire().await;
             let (output, err) = run(ctx, o, task.as_str()).await;

@@ -140,11 +140,13 @@ pub fn evaluate(req: &Request) -> Decision {
         return denied("denied: plan mode permits read-only tools only");
     }
     // Stage 3: allow rules and mode-based auto-allows.
+    let edit_allow_variant = matches!(name.as_str(), "MultiEdit" | "apply_patch");
     let edit_tool = matches!(
         name.as_str(),
         "Write" | "Edit" | "MultiEdit" | "apply_patch" | "AstEdit" | "NotebookEdit"
     );
     if match_rule(&req.ctx.allowed, name)
+        || (edit_allow_variant && match_rule(&req.ctx.allowed, "Edit"))
         || (mode == mode::ACCEPT_EDITS && edit_tool)
         || req.is_read_only
     {
@@ -264,6 +266,15 @@ mod tests {
             allowed(),
             "denying a variant leaves Edit alone"
         );
+    }
+
+    #[test]
+    fn allowing_edit_allows_edit_family_variants() {
+        for t in ["Edit", "MultiEdit", "apply_patch"] {
+            let mut r = req(t, false, mode::DEFAULT);
+            r.ctx.allowed = rules(&["Edit"]);
+            assert_eq!(evaluate(&r), allowed(), "{t}");
+        }
     }
 
     #[test]

@@ -31,7 +31,11 @@ impl ToolScopeFilter {
     fn matches_tool_name(&self, actual: &str) -> bool {
         let lower = actual.to_ascii_lowercase();
         self.tool_lower == lower
-            || (self.tool_lower == "edit" && matches!(lower.as_str(), "multiedit" | "multi_edit"))
+            || (self.tool_lower == "edit"
+                && matches!(
+                    lower.as_str(),
+                    "multiedit" | "multi_edit" | "apply_patch" | "astedit"
+                ))
     }
 
     fn matches(&self, actual_tool: &str, paths: &[String]) -> bool {
@@ -414,38 +418,7 @@ impl TtsrRunner for TtsrManager {
             }
             TtsrSource::Tool => {
                 let insp = inspect_tool_partial(ctx.tool_name, &buf);
-                if !insp.entries.is_empty() {
-                    let mut all_rules = Vec::new();
-                    let mut any_int = false;
-                    for entry in &insp.entries {
-                        if entry.digest.is_empty() {
-                            continue;
-                        }
-                        let sub_key = format!("{}#{}", ctx.stream_key, entry.path);
-                        let sub_ctx = TtsrCheckContext {
-                            stream_key: &sub_key,
-                            ..*ctx
-                        };
-                        if let Some(out) = evaluate_slice(
-                            &mut g,
-                            &entry.digest,
-                            &sub_ctx,
-                            std::slice::from_ref(&entry.path),
-                            false,
-                        ) {
-                            any_int |= out.interrupt;
-                            all_rules.extend(out.rules);
-                        }
-                    }
-                    finalize_outcome(&g.settings, ctx.source, any_int, all_rules)
-                } else if let Some(digest) = &insp.combined_digest {
-                    if digest.is_empty() {
-                        return None;
-                    }
-                    evaluate_slice(&mut g, digest, ctx, &insp.paths, false)
-                } else {
-                    evaluate_slice(&mut g, &buf, ctx, &insp.paths, false)
-                }
+                evaluate_tool_inspection(&mut g, &insp, &buf, ctx, false)
             }
         }
     }
@@ -465,38 +438,7 @@ impl TtsrRunner for TtsrManager {
             }
             TtsrSource::Tool => {
                 let insp = inspect_tool_final(ctx.tool_name, content);
-                if !insp.entries.is_empty() {
-                    let mut all_rules = Vec::new();
-                    let mut any_int = false;
-                    for entry in &insp.entries {
-                        if entry.digest.is_empty() {
-                            continue;
-                        }
-                        let sub_key = format!("{}#{}", ctx.stream_key, entry.path);
-                        let sub_ctx = TtsrCheckContext {
-                            stream_key: &sub_key,
-                            ..*ctx
-                        };
-                        if let Some(out) = evaluate_slice(
-                            &mut g,
-                            &entry.digest,
-                            &sub_ctx,
-                            std::slice::from_ref(&entry.path),
-                            true,
-                        ) {
-                            any_int |= out.interrupt;
-                            all_rules.extend(out.rules);
-                        }
-                    }
-                    finalize_outcome(&g.settings, ctx.source, any_int, all_rules)
-                } else if let Some(digest) = &insp.combined_digest {
-                    if digest.is_empty() {
-                        return None;
-                    }
-                    evaluate_slice(&mut g, digest, ctx, &insp.paths, true)
-                } else {
-                    evaluate_slice(&mut g, content, ctx, &insp.paths, true)
-                }
+                evaluate_tool_inspection(&mut g, &insp, content, ctx, true)
             }
         }
     }
@@ -579,6 +521,60 @@ fn source_label(source: TtsrSource) -> &'static str {
         TtsrSource::Text => "text",
         TtsrSource::Thinking => "thinking",
         TtsrSource::Tool => "tool",
+    }
+}
+
+fn evaluate_tool_inspection(
+    g: &mut State,
+    insp: &crate::inspector::ToolInspection,
+    raw_fallback: &str,
+    ctx: &TtsrCheckContext<'_>,
+    is_final: bool,
+) -> Option<TtsrMatchOutcome> {
+    if !insp.entries.is_empty() {
+        let mut all_rules = Vec::new();
+        let mut any_int = false;
+        for entry in &insp.entries {
+            // Allow empty digests on finalized per-file entries (e.g., deletion-only patches)
+            // so glob-shorthand rules matching `.*` still trigger on touched files, while
+            // content regexes naturally stay silent on empty text.
+            if entry.digest.is_empty() && !is_final {
+                continue;
+            }
+            let sub_key = format!("{}#{}", ctx.stream_key, entry.path);
+            let sub_ctx = TtsrCheckContext {
+                stream_key: &sub_key,
+                ..*ctx
+            };
+            if let Some(out) = evaluate_slice(
+                g,
+                &entry.digest,
+                &sub_ctx,
+                std::slice::from_ref(&entry.path),
+                is_final,
+            ) {
+                any_int |= out.interrupt;
+                all_rules.extend(out.rules);
+            }
+        }
+        // When both per-file entries and a combined digest are present (e.g., `Bash` wrapping
+        // `apply_patch`), also check `combined_digest` with empty paths so non-glob command rules
+        // still fire without breaking per-file glob isolation.
+        if let Some(digest) = &insp.combined_digest
+            && !digest.is_empty()
+            && let Some(out) = evaluate_slice(g, digest, ctx, &[], is_final)
+        {
+            any_int |= out.interrupt;
+            all_rules.extend(out.rules);
+        }
+        finalize_outcome(&g.settings, ctx.source, any_int, all_rules)
+    } else if let Some(digest) = &insp.combined_digest {
+        if digest.is_empty() {
+            return None;
+        }
+        evaluate_slice(g, digest, ctx, &insp.paths, is_final)
+    } else {
+        evaluate_slice(g, raw_fallback, ctx, &insp.paths, is_final)
     }
 }
 
@@ -912,6 +908,53 @@ mod tests {
             )
             .expect("glob shorthand matches Write on .rs");
         assert_eq!(hit.rule_names, vec!["rs-files"]);
+    }
+
+    #[test]
+    fn edit_scope_aliases_apply_patch_and_astedit_and_bash_patch_checks_command() {
+        let mgr = TtsrManager::new(Settings::default());
+        let mut r = Rule::ttsr("no-leak", r"\bBox::leak\b", "Avoid Box::leak.");
+        r.scope = Some(vec!["tool:edit(*.rs)".into()]);
+        assert!(mgr.add_rule(r));
+
+        let patch =
+            "*** Begin Patch\n*** Update File: src/a.rs\n+let x = Box::leak(s);\n*** End Patch";
+        let hit = mgr
+            .check_final(
+                &serde_json::json!({ "input": patch }).to_string(),
+                &ctx_tool("apply_patch", true),
+            )
+            .expect("apply_patch matches tool:edit(*.rs)");
+        assert_eq!(hit.rule_names, vec!["no-leak"]);
+
+        mgr.reset_session();
+        let ast_json = serde_json::json!({
+            "ops": [{"pat": "old($X)", "out": "Box::leak($X)"}],
+            "paths": ["src/a.rs"]
+        })
+        .to_string();
+        let hit = mgr
+            .check_final(&ast_json, &ctx_tool("AstEdit", true))
+            .expect("AstEdit matches tool:edit(*.rs)");
+        assert_eq!(hit.rule_names, vec!["no-leak"]);
+
+        // Bash wrapping apply_patch still triggers non-glob `tool:bash` rules on the shell command.
+        let bash_mgr = TtsrManager::new(Settings::default());
+        let mut br = Rule::ttsr(
+            "no-heredoc-eof",
+            "apply_patch <<",
+            "Use Edit tool directly.",
+        );
+        br.scope = Some(vec!["tool:bash".into()]);
+        assert!(bash_mgr.add_rule(br));
+        let cmd = format!("apply_patch <<'EOF'\n{patch}\nEOF");
+        let hit = bash_mgr
+            .check_final(
+                &serde_json::json!({ "command": cmd }).to_string(),
+                &ctx_tool("Bash", true),
+            )
+            .expect("Bash rule fires alongside apply_patch entries");
+        assert_eq!(hit.rule_names, vec!["no-heredoc-eof"]);
     }
 
     #[test]

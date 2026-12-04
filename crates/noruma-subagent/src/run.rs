@@ -10,7 +10,8 @@ use std::sync::Arc;
 use noruma_harness::Inbox;
 use noruma_harness::event::{
     REASON_ABORTED_STREAMING, REASON_ABORTED_TOOLS, REASON_BLOCKING_LIMIT, REASON_COMPLETED,
-    REASON_IMAGE_ERROR, REASON_MODEL_ERROR, REASON_PROMPT_TOO_LONG,
+    REASON_HOOK_STOPPED, REASON_IMAGE_ERROR, REASON_MAX_TURNS, REASON_MODEL_ERROR,
+    REASON_PROMPT_TOO_LONG, REASON_STOP_HOOK_PREVENTED, REASON_TIMEOUT,
 };
 use noruma_llm::context::Ctx;
 use noruma_llm::types::Usage;
@@ -150,8 +151,9 @@ fn early(id: &str, agent: &str, status: AgentStatus, reason: &str, text: String)
     }
 }
 
-/// Records a finished run: completes its background task first, so the agent is resumable only
-/// once its notification is queued, then updates the registry.
+/// Records a finished run: updates the registry before signalling the background task waiter,
+/// so a woken parent calling `SendMessage` sees the final status and session immediately instead
+/// of pushing into a stopped child's inbox.
 fn settle(
     tree: &AgentTree,
     ext: Option<ExternalTask>,
@@ -159,11 +161,11 @@ fn settle(
     outcome: &ChildOutcome,
     session: Option<Box<dyn ChildSession>>,
 ) {
+    tree.registry
+        .finish(&report.id, report.status, outcome, session);
     if let Some(ext) = ext {
         ext.finish(report.ok(), &report.summary());
     }
-    tree.registry
-        .finish(&report.id, report.status, outcome, session);
 }
 
 /// Runs a new agent to completion and records it in the registry.
@@ -392,6 +394,10 @@ fn classify(
             REASON_PROMPT_TOO_LONG,
             REASON_BLOCKING_LIMIT,
             REASON_IMAGE_ERROR,
+            REASON_MAX_TURNS,
+            REASON_TIMEOUT,
+            REASON_STOP_HOOK_PREVENTED,
+            REASON_HOOK_STOPPED,
         ]
         .contains(&o.reason.as_str())
         || matches!(submitted, Some(Submitted::Error(_)))
@@ -580,5 +586,37 @@ mod tests {
             set_status("# A\nstatus: running\n\nstatus: x\n", "failed"),
             "# A\nstatus: failed\n\nstatus: x\n"
         );
+    }
+
+    #[test]
+    fn classify_marks_unfinished_budget_and_hook_stops_failed() {
+        let ctx = Ctx::background();
+        for reason in [
+            REASON_MAX_TURNS,
+            REASON_TIMEOUT,
+            REASON_STOP_HOOK_PREVENTED,
+            REASON_HOOK_STOPPED,
+        ] {
+            let o = ChildOutcome {
+                reason: reason.into(),
+                ..ChildOutcome::default()
+            };
+            assert_eq!(
+                classify(&ctx, &o, None, true),
+                AgentStatus::Failed,
+                "{reason}"
+            );
+            assert_eq!(
+                classify(&ctx, &o, None, false),
+                AgentStatus::Failed,
+                "{reason}"
+            );
+        }
+        let ok = ChildOutcome {
+            reason: REASON_COMPLETED.into(),
+            ..ChildOutcome::default()
+        };
+        assert_eq!(classify(&ctx, &ok, None, true), AgentStatus::Done);
+        assert_eq!(classify(&ctx, &ok, None, false), AgentStatus::Idle);
     }
 }

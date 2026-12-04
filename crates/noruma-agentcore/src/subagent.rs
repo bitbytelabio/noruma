@@ -13,6 +13,7 @@ use noruma_subagent::{
     AgentTree, ChildFactory, ChildOutcome, ChildSession, ChildSpec, Spawns, SubmitSlot,
     ToolObserver, normalize_tool_name,
 };
+use noruma_tool::deferred::UnlockSet;
 use noruma_tool::sys::OsSys;
 use noruma_tool::todo::TodoStore;
 use noruma_transcript::transcript::session_id_from;
@@ -107,8 +108,11 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
         o.deps.call_model = None;
         o.deps.call_model_sync = None;
     }
-    // The edit variant follows the child's effective model, even when it is inherited.
-    key.clone_into(&mut o.edit.selector);
+    // The edit variant follows the child's effective model; preserve an inherited selector
+    // when nested subagents inherit without a model key of their own.
+    if !key.is_empty() {
+        key.clone_into(&mut o.edit.selector);
+    }
     // Only an explicit selection brings the model's prompt; an empty key keeps `o.provider`.
     o.model = if !spec.model.is_empty() && !def.disable_model_prompt {
         spec.model.clone()
@@ -143,11 +147,23 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
     o.skills_discovery = None;
     o.todos = base.todos.as_ref().map(|_| TodoStore::new());
     o.ttsr = base.ttsr.clone().map(|mut t| {
-        t.manager = None;
+        if let Some(mgr) = t.manager.take() {
+            if t.rules.is_none() {
+                t.rules = Some(mgr.rules());
+            }
+            t.settings = mgr.settings();
+        }
         t.agent_name.clone_from(&def.name);
         t
     });
-    o.unlock_set = None;
+    // Preserve deferred-tool gating: when the parent had both deferred tools and an explicit
+    // unlock set, give the child an isolated empty UnlockSet instead of `None` (which would
+    // auto-unlock every deferred tool in `Session::build`).
+    o.unlock_set = if !base.deferred_tools.is_empty() && base.unlock_set.is_some() {
+        Some(UnlockSet::new(&[] as &[&str]))
+    } else {
+        None
+    };
     o.token_budget = 0;
     if spec.max_turns > 0 {
         o.max_turns = spec.max_turns;
@@ -459,6 +475,34 @@ mod tests {
         let ttsr = o.ttsr.expect("ttsr options kept");
         assert!(ttsr.manager.is_none());
         assert_eq!(ttsr.agent_name, "scout");
+
+        // Pre-populated parent TtsrManager rules & settings carry over to the isolated child,
+        // and gated deferred tools stay locked (empty UnlockSet) instead of unlocking all.
+        let mgr = Arc::new(TtsrManager::new(TtsrSettings::default()));
+        assert!(mgr.add_rule(noruma_ttsr::Rule::ttsr("r1", "BAD", "No BAD")));
+        let gated = Options {
+            deferred_tools: vec!["mcp__a__op".into()],
+            unlock_set: Some(UnlockSet::new(&["mcp__a__op"])),
+            edit: noruma_tool::edit::EditSettings {
+                selector: "gpt-5.3-codex".into(),
+                ..Default::default()
+            },
+            ttsr: Some(TtsrOptions {
+                manager: Some(mgr),
+                ..TtsrOptions::default()
+            }),
+            ..Options::default()
+        };
+        let o = child_options(&factory(gated, true), &s, &t);
+        assert_eq!(
+            o.edit.selector, "gpt-5.3-codex",
+            "nested inheriting child preserves parent edit selector"
+        );
+        let child_unlock = o.unlock_set.expect("gated deferred tools keep UnlockSet");
+        assert!(child_unlock.list().is_empty());
+        let child_rules = o.ttsr.expect("ttsr").rules.expect("rules preserved");
+        assert_eq!(child_rules.len(), 1);
+        assert_eq!(child_rules[0].name, "r1");
 
         let o = child_options(&factory(Options::default(), true), &s, &t);
         assert!(o.todos.is_none());

@@ -19,7 +19,7 @@ pub struct EditEnv {
     /// Named clipboard registers persist across hashline calls.
     pub(crate) clipboard: Mutex<Clipboard>,
     /// Provider for syntax auto-repair; `None` downgrades repair to a warning.
-    pub(crate) repair: Option<Arc<dyn Provider>>,
+    repair: RwLock<Option<Arc<dyn Provider>>>,
 }
 
 impl EditEnv {
@@ -31,12 +31,37 @@ impl EditEnv {
             mode: RwLock::new(mode),
             snapshots: InMemorySnapshotStore::default(),
             clipboard: Mutex::new(Clipboard::default()),
-            repair,
+            repair: RwLock::new(repair),
         })
     }
 
     pub fn settings(&self) -> &EditSettings {
         &self.settings
+    }
+
+    /// Provider currently bound for syntax auto-repair.
+    pub fn repair_provider(&self) -> Option<Arc<dyn Provider>> {
+        self.repair
+            .read()
+            .expect("no code panics while holding the repair provider lock")
+            .clone()
+    }
+
+    /// Rebinds the provider used for syntax auto-repair (e.g., on `Session::set_model`).
+    pub fn set_repair_provider(&self, repair: Option<Arc<dyn Provider>>) {
+        *self
+            .repair
+            .write()
+            .expect("no code panics while holding the repair provider lock") = repair;
+    }
+
+    /// Clears per-session hashline snapshots and clipboard registers.
+    pub fn reset(&self) {
+        self.snapshots.clear();
+        *self
+            .clipboard
+            .lock()
+            .expect("no code panics while holding the clipboard lock") = Clipboard::default();
     }
 
     /// The edit variant currently installed.

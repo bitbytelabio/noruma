@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -56,6 +57,7 @@ struct Kernel {
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
     stderr: Arc<std::sync::Mutex<Vec<u8>>>,
+    live_pid: Arc<AtomicU32>,
     python: PathBuf,
     next_id: u64,
 }
@@ -74,16 +76,47 @@ impl Kernel {
 
 impl Drop for Kernel {
     fn drop(&mut self) {
+        self.live_pid.store(0, Ordering::Release);
         if let Some(pid) = self.child.id() {
             process::tree_kill(pid);
         }
     }
 }
 
+/// Lifecycle handle for the persistent Python kernel backing an `Eval` tool.
+#[derive(Clone)]
+pub struct EvalHandle {
+    kernel: Arc<Mutex<Option<Kernel>>>,
+    live_pid: Arc<AtomicU32>,
+}
+
+impl EvalHandle {
+    /// Terminates any running Python kernel process group immediately. Safe to call repeatedly.
+    pub fn shutdown(&self) {
+        let pid = self.live_pid.swap(0, Ordering::AcqRel);
+        if pid != 0 {
+            process::tree_kill(pid);
+        }
+        if let Ok(mut g) = self.kernel.try_lock() {
+            *g = None;
+        }
+    }
+}
+
 /// Runs Python in a persistent kernel.
 pub fn new_eval(opts: EvalOptions) -> Tool {
+    new_eval_with_handle(opts).0
+}
+
+/// Builds the `Eval` tool together with an [`EvalHandle`] for explicit session shutdown.
+pub fn new_eval_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
     let kernel: Arc<Mutex<Option<Kernel>>> = Arc::new(Mutex::new(None));
-    build(Spec {
+    let live_pid = Arc::new(AtomicU32::new(0));
+    let handle = EvalHandle {
+        kernel: Arc::clone(&kernel),
+        live_pid: Arc::clone(&live_pid),
+    };
+    let tool = build(Spec {
         name: "Eval".into(),
         description: "Run Python in a persistent kernel (state survives across calls). Top-level await works. The last expression's repr is returned. %pip install <pkgs> installs into the kernel's environment via uv; lines starting with ! run shell commands.".into(),
         prompt: String::new(),
@@ -117,11 +150,13 @@ pub fn new_eval(opts: EvalOptions) -> Tool {
         },
         run: run_fn(move |ctx, input, tc| {
             let kernel = Arc::clone(&kernel);
+            let live_pid = Arc::clone(&live_pid);
             let opts = opts.clone();
-            Box::pin(async move { run_eval(&opts, &kernel, ctx, input, tc).await })
+            Box::pin(async move { run_eval(&opts, &kernel, &live_pid, ctx, input, tc).await })
         }),
         raw_input: false,
-    })
+    });
+    (tool, handle)
 }
 
 #[derive(Deserialize, Default)]
@@ -326,7 +361,11 @@ async fn resolve_python(
     }
 }
 
-async fn spawn(python: PathBuf, tc: Option<&ToolContext>) -> Result<Kernel, String> {
+async fn spawn(
+    python: PathBuf,
+    live_pid: Arc<AtomicU32>,
+    tc: Option<&ToolContext>,
+) -> Result<Kernel, String> {
     let mut cmd = Command::new(&python);
     cmd.args(["-u", "-c", DRIVER])
         .current_dir(working_dir(tc))
@@ -344,6 +383,7 @@ async fn spawn(python: PathBuf, tc: Option<&ToolContext>) -> Result<Kernel, Stri
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("cannot start {}: {e}", python.display()))?;
+    live_pid.store(child.id().unwrap_or(0), Ordering::Release);
     let (Some(stdin), Some(stdout), Some(mut stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
@@ -369,6 +409,7 @@ async fn spawn(python: PathBuf, tc: Option<&ToolContext>) -> Result<Kernel, Stri
         stdin,
         stdout: BufReader::new(stdout).lines(),
         stderr: buf,
+        live_pid,
         python,
         next_id: 0,
     })
@@ -525,6 +566,7 @@ fn interrupt(k: &Kernel) {
 async fn run_eval(
     opts: &EvalOptions,
     kernel: &Mutex<Option<Kernel>>,
+    live_pid: &Arc<AtomicU32>,
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
@@ -556,7 +598,7 @@ async fn run_eval(
             Ok(p) => p,
             Err(e) => return Ok(errorf(e)),
         };
-        match spawn(python, tc).await {
+        match spawn(python, Arc::clone(live_pid), tc).await {
             Ok(k) => *guard = Some(k),
             Err(e) => return Ok(errorf(format!("Eval: {e}"))),
         }

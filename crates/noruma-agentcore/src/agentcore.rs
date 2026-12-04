@@ -44,7 +44,7 @@ use noruma_subagent::{
 use noruma_tool::ask::{AskUserFunc, new_ask_user_question};
 use noruma_tool::deferred::{UnlockSet, new_execute_extra_tool, new_search_extra_tools};
 use noruma_tool::edit::{EDIT_FAMILY, EditEnv, EditSettings, edit_tools};
-use noruma_tool::eval::{EvalOptions, new_eval};
+use noruma_tool::eval::{EvalHandle, EvalOptions, new_eval_with_handle};
 use noruma_tool::find::{FindOptions, new_find};
 use noruma_tool::http::CheckRedirect;
 use noruma_tool::registry::{Registry, default_tools_with};
@@ -342,6 +342,10 @@ pub struct Session {
     inbox: Option<Arc<Inbox>>,
     /// Owner of the Debug tool's adapter processes.
     debug: Option<Arc<DebugManager>>,
+    /// Owner of the Eval tool's persistent Python kernel.
+    eval_handle: Option<EvalHandle>,
+    /// True when the built-in compactor was created with a `NilProvider` fallback.
+    compactor_has_nil_provider: bool,
     /// Current model, shared with the subagent factory so an inheriting child follows a runtime
     /// switch.
     model: Arc<Mutex<LiveModel>>,
@@ -411,8 +415,11 @@ impl Session {
                 ),
             }
         }
+        let mut eval_handle = None;
         if let Some(e) = &opts.eval {
-            tools.push(new_eval(e.clone()));
+            let (tool, handle) = new_eval_with_handle(e.clone());
+            tools.push(tool);
+            eval_handle = Some(handle);
         }
         if opts.permission_mode.is_empty() {
             opts.permission_mode = mode::DEFAULT.to_owned();
@@ -441,6 +448,7 @@ impl Session {
             }
         });
         // Exactly one context manager: a host Compactor wins over the built-in Compaction.
+        let mut compactor_has_nil_provider = false;
         let compactor = match (&opts.compactor, opts.compaction) {
             (Some(c), cfg) => {
                 if cfg.is_some() {
@@ -453,23 +461,18 @@ impl Session {
                 Some(Arc::clone(c))
             }
             (None, Some(cfg)) => {
+                compactor_has_nil_provider = opts.provider.is_none();
                 let p = opts
                     .provider
                     .clone()
                     .unwrap_or_else(|| Arc::new(NilProvider));
-                let sum = provider_summarizer(p, opts.max_tokens, opts.non_streaming);
-                let mut c = Compaction::new(cfg, Some(sum));
-                if let Some(mb) = &memory_backend {
-                    let mb = Arc::clone(mb);
-                    let hook: PreCompactionContextFn = Arc::new(move |ctx, msgs| {
-                        let mb = Arc::clone(&mb);
-                        Box::pin(async move {
-                            mb.pre_compaction_context(ctx, msgs).await.ok().flatten()
-                        })
-                    });
-                    c = c.with_pre_compaction_context(hook);
-                }
-                Some(Arc::new(BuiltinCompactor::new(c)) as Arc<dyn Compactor>)
+                Some(build_builtin_compactor(
+                    cfg,
+                    p,
+                    opts.max_tokens,
+                    opts.non_streaming,
+                    memory_backend.as_ref(),
+                ))
             }
             (None, None) => None,
         };
@@ -826,6 +829,8 @@ impl Session {
             agent_tree,
             inbox,
             debug,
+            eval_handle,
+            compactor_has_nil_provider,
             model,
             recorded_model: String::new(),
             edit_env,
@@ -880,6 +885,9 @@ impl Session {
         if let Some(d) = &self.debug {
             d.shutdown();
         }
+        if let Some(ev) = &self.eval_handle {
+            ev.shutdown();
+        }
         if let Some(t) = self.tasks.take() {
             t.cleanup();
         }
@@ -924,6 +932,7 @@ impl Session {
     pub fn reset(&mut self) {
         self.messages = Vec::new();
         self.usage = Usage::default();
+        self.edit_env.reset();
         if let Some(mgr) = &self.ttsr_manager {
             mgr.reset_session();
         }
@@ -990,12 +999,14 @@ impl Session {
     }
 
     /// Switches to `key` of `Options.models` from the next prompt on: its provider and prompt
-    /// segments. The built-in compaction summarizer keeps the provider it was built with.
+    /// segments. The built-in compaction summarizer keeps the provider it was built with (unless
+    /// the session started with no provider).
     pub fn set_model(&mut self, key: &str) -> Result<(), Error> {
         let Some(e) = self.opts.models.get(key) else {
             return Err(errorf(format!("agentcore: unknown model {key:?}")));
         };
-        self.opts.provider = Some(Arc::clone(&e.provider));
+        let prov = Arc::clone(&e.provider);
+        self.opts.provider = Some(Arc::clone(&prov));
         // An injected call_model would bypass the selected provider.
         self.opts.deps.call_model = None;
         self.opts.deps.call_model_sync = None;
@@ -1003,6 +1014,33 @@ impl Session {
             let mut live = lock_model(&self.model);
             key.clone_into(&mut live.key);
             live.switched = true;
+        }
+        if self.opts.edit.auto_repair.enabled && self.opts.edit.auto_repair.model.is_empty() {
+            self.edit_env.set_repair_provider(Some(Arc::clone(&prov)));
+        }
+        if let Some(f) = &self.opts.find
+            && f.model.is_empty()
+        {
+            let allowed = self.opts.tool_allowlist.as_ref().is_none_or(|list| {
+                list.iter()
+                    .any(|n| normalize_tool_name(n) == normalize_tool_name("Find"))
+            });
+            if allowed {
+                self.registry.add(new_find(Arc::clone(&prov), f.clone()));
+            }
+        }
+        if self.compactor_has_nil_provider
+            && self.opts.compactor.is_none()
+            && let Some(cfg) = self.opts.compaction
+        {
+            self.compactor = Some(build_builtin_compactor(
+                cfg,
+                prov,
+                self.opts.max_tokens,
+                self.opts.non_streaming,
+                self.memory_backend.as_ref(),
+            ));
+            self.compactor_has_nil_provider = false;
         }
         self.sync_edit_tools();
         Ok(())
@@ -1532,6 +1570,26 @@ impl Compactor for BuiltinCompactor {
     fn is_overflow(&self, err: &(dyn StdError + 'static)) -> bool {
         noruma_compaction::compaction::is_overflow(Some(err))
     }
+}
+
+fn build_builtin_compactor(
+    cfg: Config,
+    provider: Arc<dyn Provider>,
+    max_tokens: i64,
+    non_streaming: bool,
+    memory_backend: Option<&Arc<dyn MemoryBackend>>,
+) -> Arc<dyn Compactor> {
+    let sum = provider_summarizer(provider, max_tokens, non_streaming);
+    let mut c = Compaction::new(cfg, Some(sum));
+    if let Some(mb) = memory_backend {
+        let mb = Arc::clone(mb);
+        let hook: PreCompactionContextFn = Arc::new(move |ctx, msgs| {
+            let mb = Arc::clone(&mb);
+            Box::pin(async move { mb.pre_compaction_context(ctx, msgs).await.ok().flatten() })
+        });
+        c = c.with_pre_compaction_context(hook);
+    }
+    Arc::new(BuiltinCompactor::new(c))
 }
 
 /// Provider for a `models` key, or the session provider for an empty or unknown key.

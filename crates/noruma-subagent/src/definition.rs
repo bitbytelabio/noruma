@@ -60,15 +60,14 @@ pub struct AgentDefinition {
 }
 
 /// Tools that never modify the workspace (normalized names).
-const READ_ONLY_TOOLS: [&str; 17] = [
+const READ_ONLY_TOOLS: [&str; 16] = [
     "read",
     "find",
     "astgrep",
     "glob",
     "grep",
-    "webfetch",
     "websearch",
-    "todowrite",
+    "sleep",
     "skill",
     "recallmemory",
     "readrule",

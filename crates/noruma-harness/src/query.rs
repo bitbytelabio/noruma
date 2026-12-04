@@ -876,7 +876,10 @@ impl Loop {
                         .asst
                         .blocks()
                         .iter()
-                        .filter(|b| b.r#type != BLOCK_TOOL_USE || emitted.contains(&b.id))
+                        .filter(|b| {
+                            (b.r#type != BLOCK_TOOL_USE || emitted.contains(&b.id))
+                                && !(b.r#type == BLOCK_THINKING && b.signature.trim().is_empty())
+                        })
                         .cloned()
                         .collect();
                     if !kept.is_empty() {
@@ -1154,6 +1157,7 @@ impl Loop {
                     REASON_MAX_TURNS
                 };
                 if self.begin_settlement(reason, &mut schemas) {
+                    sh.set_tool_ctx(self.ctx.clone());
                     self.last_continue = CONTINUE_NEXT_TURN.into();
                     continue;
                 }

@@ -100,6 +100,38 @@ pub fn inspect_tool_final(tool_name: &str, raw_json: &str) -> ToolInspection {
                 }
             }
         }
+        "astedit" => {
+            let paths = extract_generic_paths(obj);
+            let outs: Vec<String> = obj
+                .get("ops")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|op| op.as_object().and_then(|m| first_string(m, &["out"])))
+                .filter(|s| !s.is_empty())
+                .collect();
+            let digest = outs.join("\n");
+            if !paths.is_empty() {
+                let entries = paths
+                    .iter()
+                    .map(|p| FileDigest {
+                        path: p.clone(),
+                        digest: digest.clone(),
+                    })
+                    .collect();
+                ToolInspection {
+                    paths,
+                    entries,
+                    combined_digest: None,
+                }
+            } else {
+                ToolInspection {
+                    paths: Vec::new(),
+                    entries: Vec::new(),
+                    combined_digest: (!digest.is_empty()).then_some(digest),
+                }
+            }
+        }
         "bash" => {
             let cmd = first_string(obj, &["command"]);
             let mut out = ToolInspection {
@@ -220,6 +252,37 @@ pub fn inspect_tool_partial(tool_name: &str, partial_json: &str) -> ToolInspecti
                 },
             }
         }
+        "astedit" => {
+            let paths = extract_partial_json_string_array(partial_json, "paths");
+            let outs = extract_all_partial_json_strings(partial_json, "out");
+            let digest = outs.join("\n");
+            if !paths.is_empty() && !digest.is_empty() {
+                let entries = paths
+                    .iter()
+                    .map(|p| FileDigest {
+                        path: p.clone(),
+                        digest: digest.clone(),
+                    })
+                    .collect();
+                ToolInspection {
+                    paths,
+                    entries,
+                    combined_digest: None,
+                }
+            } else if !paths.is_empty() {
+                ToolInspection {
+                    paths,
+                    entries: Vec::new(),
+                    combined_digest: Some(String::new()),
+                }
+            } else {
+                ToolInspection {
+                    paths: Vec::new(),
+                    entries: Vec::new(),
+                    combined_digest: Some(digest),
+                }
+            }
+        }
         "bash" => {
             let cmd = extract_partial_json_string(partial_json, "command");
             let mut out = ToolInspection {
@@ -318,18 +381,44 @@ fn project_apply_patch(patch: &str) -> Option<ToolInspection> {
     b.finish()
 }
 
-static HASHLINE_HEADER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\[(.+)#([0-9A-F]{4})\]$").expect("fixed pattern compiles"));
+static HASHLINE_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\[(.+?)(?:#([0-9a-fA-F]{4}))?\]$").expect("fixed pattern compiles")
+});
 
-/// `+` body rows per `[PATH#TAG]` section of a hashline patch; `MV` destinations count as paths.
+fn parse_hashline_header(line: &str) -> Option<String> {
+    let trimmed = line.trim_end();
+    let c = HASHLINE_HEADER.captures(trimmed)?;
+    let raw = c[1].trim();
+    if raw.is_empty() || raw.contains(']') {
+        return None;
+    }
+    let unquoted = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(raw)
+        .trim();
+    (!unquoted.is_empty()).then(|| unquoted.to_owned())
+}
+
+/// `+` body rows per `[PATH#TAG]` (or tagless `[PATH]`) section of a hashline patch; `MV`
+/// destinations inherit and receive subsequent edits.
 fn project_hashline(patch: &str) -> Option<ToolInspection> {
     let mut b = DigestBuilder::default();
     let mut cur = None;
     for line in patch.lines() {
-        if let Some(c) = HASHLINE_HEADER.captures(line.trim_end()) {
-            cur = Some(b.path(&c[1]));
-        } else if let (Some(_), Some(dest)) = (cur, line.strip_prefix("MV ")) {
-            b.path(dest);
+        if let Some(path) = parse_hashline_header(line) {
+            cur = Some(b.path(&path));
+        } else if let (Some(src), Some(dest)) = (cur, line.strip_prefix("MV ")) {
+            let dest = dest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !dest.is_empty() {
+                let existing = b.entries[src].digest.clone();
+                let dst = b.path(dest);
+                if !existing.is_empty() {
+                    b.add(dst, &existing);
+                }
+                cur = Some(dst);
+            }
         } else if let (Some(at), Some(added)) = (cur, line.strip_prefix('+')) {
             b.add(at, added);
         }
@@ -460,6 +549,60 @@ fn extract_all_partial_json_strings(raw: &str, key: &str) -> Vec<String> {
     out
 }
 
+/// Extracts decoded string elements from a JSON string array under `key` in a partial buffer.
+fn extract_partial_json_string_array(raw: &str, key: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let (tok, next_i, closed) = decode_json_string(raw, i);
+        i = next_i;
+        if !closed {
+            break;
+        }
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b':' {
+            continue;
+        }
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if tok == key && j < bytes.len() && bytes[j] == b'[' {
+            j += 1;
+            while j < bytes.len() {
+                while j < bytes.len() && (bytes[j].is_ascii_whitespace() || bytes[j] == b',') {
+                    j += 1;
+                }
+                if j >= bytes.len() || bytes[j] == b']' {
+                    break;
+                }
+                if bytes[j] != b'"' {
+                    break;
+                }
+                let (val, val_next, elem_closed) = decode_json_string(raw, j);
+                j = val_next;
+                if elem_closed && !val.is_empty() && !out.iter().any(|x| x == &val) {
+                    out.push(val);
+                }
+                if !elem_closed {
+                    break;
+                }
+            }
+            i = j;
+        }
+    }
+    out
+}
+
 fn decode_json_string(raw: &str, start_quote: usize) -> (String, usize, bool) {
     let mut out = String::new();
     let mut chars = raw[start_quote + 1..].char_indices().peekable();
@@ -532,6 +675,29 @@ mod tests {
         assert_eq!(res.entries[0].digest, "Box::leak(s)");
         let res = inspect_tool_partial("Edit", &json[..json.len() - 2]);
         assert_eq!(res.entries[0].path, "src/a.rs");
+
+        // Lowercase tags, quoted paths, tagless creation headers, and MV destinations.
+        let json2 = serde_json::json!({
+            "input": "[\"src/a b.rs\"#1a2b]\n+let x = 1;\nMV src/moved.rs\n[src/new.rs]\n+Box::leak(s)"
+        })
+        .to_string();
+        let res2 = inspect_tool_final("Edit", &json2);
+        assert_eq!(res2.paths, ["src/a b.rs", "src/moved.rs", "src/new.rs"]);
+        assert!(res2.entries[1].digest.contains("let x = 1;"));
+        assert!(res2.entries[2].digest.contains("Box::leak(s)"));
+    }
+
+    #[test]
+    fn astedit_inspects_out_not_pat() {
+        let json = serde_json::json!({
+            "ops": [{"pat": "Box::leak($X)", "out": "Arc::from($X)"}],
+            "paths": ["src/a.rs"]
+        })
+        .to_string();
+        let res = inspect_tool_final("AstEdit", &json);
+        assert_eq!(res.paths, ["src/a.rs"]);
+        assert_eq!(res.entries[0].digest, "Arc::from($X)");
+        assert!(!res.entries[0].digest.contains("Box::leak"));
     }
 
     #[test]
