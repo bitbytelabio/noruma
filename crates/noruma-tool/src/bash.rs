@@ -96,17 +96,20 @@ struct CommandIn {
     command: String,
 }
 
+pub(crate) fn check_catastrophic(command: &str) -> Option<&'static str> {
+    if CATASTROPHIC_BASH.iter().any(|re| re.is_match(command)) {
+        Some("denied: command appears irreversibly destructive and is blocked by the safety floor")
+    } else {
+        None
+    }
+}
+
 pub(crate) fn bash_permissions() -> Option<PermissionsFn> {
     Some(Arc::new(
         |_: &Ctx, input: &RawValue, _: &PermissionContext| -> Decision {
             let r#in: CommandIn = decode_lenient(input);
-            if CATASTROPHIC_BASH
-                .iter()
-                .any(|re| re.is_match(&r#in.command))
-            {
-                return permission::denied(
-                    "denied: command appears irreversibly destructive and is blocked by the safety floor",
-                );
+            if let Some(msg) = check_catastrophic(&r#in.command) {
+                return permission::denied(msg);
             }
             permission::ask_user(&format!("run shell command: {}", r#in.command))
         },
@@ -241,7 +244,7 @@ async fn run_bash_sync(
         Some(tc) => (tc.working_dir.as_str(), tc.env.as_slice()),
         None => ("", &[][..]),
     };
-    let cmd = shell_command(sys, command, dir, env, false);
+    let cmd = shell_command(sys, command, dir, env, true);
     let (end, buf) = run_combined(sys, &cmd, &cctx).await;
     let buf_text = String::from_utf8_lossy(&buf);
     let mut out = capture(tc, &buf_text);
@@ -250,6 +253,10 @@ async fn run_bash_sync(
             "\n\n[command timed out after {}]",
             format_duration(timeout)
         ));
+        return errorf(out);
+    }
+    if let Some(e) = cctx.err() {
+        out.push_str(&format!("\n\n[command canceled: {e}]"));
         return errorf(out);
     }
     match end {
@@ -307,19 +314,32 @@ async fn run_combined(sys: &dyn Sys, cmd: &ProcessCommand, ctx: &Ctx) -> (SyncEn
     thread::spawn(move || {
         let _ = exit_tx.send(child.wait());
     });
+    let mut cancelled = false;
     let status = tokio::select! {
-        s = &mut exit_rx => s,
+        s = &mut exit_rx => s.ok(),
         () = ctx.done() => {
-            process::kill(pid);
-            exit_rx.await
+            cancelled = true;
+            process::tree_kill(pid);
+            tokio::time::timeout(Duration::from_millis(500), exit_rx)
+                .await
+                .ok()
+                .and_then(Result::ok)
         }
     };
-    let buf = out_rx.await.unwrap_or_default();
+    let buf = if cancelled {
+        tokio::time::timeout(Duration::from_millis(500), out_rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+    } else {
+        out_rx.await.unwrap_or_default()
+    };
     let end = match status {
-        Ok(Ok(s)) if s.success() => SyncEnd::Ok,
-        Ok(Ok(s)) => SyncEnd::Exit(s.code().map_or(-1, i64::from)),
-        Ok(Err(e)) => SyncEnd::Failed(e.to_string()),
-        Err(_) => SyncEnd::Failed("wait: no child".to_owned()),
+        Some(Ok(s)) if s.success() => SyncEnd::Ok,
+        Some(Ok(s)) => SyncEnd::Exit(s.code().map_or(-1, i64::from)),
+        Some(Err(e)) => SyncEnd::Failed(e.to_string()),
+        None => SyncEnd::Failed("wait: no child".to_owned()),
     };
     (end, buf)
 }

@@ -144,13 +144,6 @@ pub(crate) fn tree_kill(pid: u32) {
     }
 }
 
-/// Sends SIGKILL to a single process.
-pub(crate) fn kill(pid: u32) {
-    if let Some(p) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
-        let _ = kill_process(p, Signal::KILL);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

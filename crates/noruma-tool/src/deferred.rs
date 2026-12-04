@@ -5,8 +5,9 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, RwLock, Weak};
 
+use noruma_llm::context::Ctx;
 use noruma_llm::types::{RawJson, empty_raw_json};
-use noruma_permission::pipeline as permission;
+use noruma_permission::pipeline::{self as permission, Context as PermissionContext, Decision};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -115,16 +116,20 @@ pub fn new_search_extra_tools(reg: Weak<Registry>, deferred: &[String]) -> Tool 
         concurrent: None,
         permissions: Some(Arc::new(|_, _, _| permission::allowed())),
         run: run_fn(move |_, input, _| {
-            let (reg, set, ordered) = (live(&reg), Arc::clone(&deferred_set), Arc::clone(&ordered));
-            Box::pin(async move { Ok(search(&reg, &set, &ordered, input)) })
+            let (reg, set, ordered) = (
+                reg.upgrade(),
+                Arc::clone(&deferred_set),
+                Arc::clone(&ordered),
+            );
+            Box::pin(async move {
+                let Some(reg) = reg else {
+                    return Ok(errorf("Error: tool registry is no longer available"));
+                };
+                Ok(search(&reg, &set, &ordered, input))
+            })
         }),
         raw_input: false,
     })
-}
-
-fn live(reg: &Weak<Registry>) -> Arc<Registry> {
-    reg.upgrade()
-        .expect("the registry of a deferred-access tool outlives its calls")
 }
 
 fn search(
@@ -229,6 +234,10 @@ struct ExecuteIn {
 
 /// Always-loaded invoker of deferred tools.
 pub fn new_execute_extra_tool(reg: Weak<Registry>, unlock: Option<Arc<UnlockSet>>) -> Tool {
+    let reg_ro = reg.clone();
+    let unlock_ro = unlock.clone();
+    let reg_perm = reg.clone();
+    let unlock_perm = unlock.clone();
     build(Spec {
         name: EXECUTE_EXTRA_TOOL_NAME.into(),
         description: format!(
@@ -257,12 +266,74 @@ pub fn new_execute_extra_tool(reg: Weak<Registry>, unlock: Option<Arc<UnlockSet>
             ),
             ("required", any_strings(&["tool_name"])),
         ])),
-        read_only: None,
+        read_only: Some(Arc::new(move |input: &RawValue| {
+            let args: ExecuteIn = decode_lenient(input);
+            if args.tool_name.is_empty() {
+                return false;
+            }
+            let Some(reg) = reg_ro.upgrade() else {
+                return false;
+            };
+            let Some(t) = reg.get(&args.tool_name) else {
+                return false;
+            };
+            if let Some(u) = &unlock_ro
+                && !u.has(&args.tool_name)
+            {
+                return false;
+            }
+            let params = args
+                .params
+                .filter(|p| !p.get().trim().is_empty())
+                .unwrap_or_else(empty_raw_json);
+            t.is_read_only(&params)
+        })),
         concurrent: None,
-        permissions: Some(Arc::new(|_, _, _| permission::allowed())),
+        permissions: Some(Arc::new(
+            move |ctx: &Ctx, input: &RawValue, pc: &PermissionContext| -> Decision {
+                let args: ExecuteIn = decode_lenient(input);
+                if args.tool_name.is_empty() {
+                    return permission::denied("Error: tool_name is required");
+                }
+                let Some(reg) = reg_perm.upgrade() else {
+                    return permission::denied("Error: tool registry is no longer available");
+                };
+                let Some(t) = reg.get(&args.tool_name) else {
+                    return permission::denied(&format!("Error: unknown tool {}", args.tool_name));
+                };
+                if let Some(u) = &unlock_perm
+                    && !u.has(&args.tool_name)
+                {
+                    return permission::denied(&format!(
+                        "Error: tool {} is not unlocked in this session — load the skill that provides it first.",
+                        args.tool_name
+                    ));
+                }
+                let params = args
+                    .params
+                    .filter(|p| !p.get().trim().is_empty())
+                    .unwrap_or_else(empty_raw_json);
+                let inner_decision = t.check_permissions(ctx, &params, pc);
+                let ask_pass = inner_decision.clone();
+                // Evaluate the full inner tool policy (deny rules, mode, allow rules, tool check);
+                // if it requires interactive confirmation, return the target tool's ASK decision
+                // so the outer pipeline invokes the host approval callback.
+                permission::evaluate(&permission::Request {
+                    tool_name: t.name().to_owned(),
+                    input: Some(params.clone()),
+                    is_read_only: t.is_read_only(&params),
+                    tool_decision: inner_decision,
+                    ctx: pc.clone(),
+                    ask: Some(Arc::new(move |_, _, _| ask_pass.clone())),
+                })
+            },
+        )),
         run: run_fn(move |ctx, input, tc| {
-            let (reg, unlock) = (live(&reg), unlock.clone());
+            let (reg, unlock) = (reg.upgrade(), unlock.clone());
             Box::pin(async move {
+                let Some(reg) = reg else {
+                    return Ok(errorf("Error: tool registry is no longer available"));
+                };
                 let args: ExecuteIn = match serde_json::from_str(input.get()) {
                     Ok(a) => a,
                     Err(e) => return Ok(errorf(format!("Error: {e}"))),
@@ -290,6 +361,21 @@ pub fn new_execute_extra_tool(reg: Weak<Registry>, unlock: Option<Arc<UnlockSet>
                         "Error: invalid params for {}: {e}",
                         args.tool_name
                     )));
+                }
+                let pc = PermissionContext {
+                    working_dir: tc.map_or_else(String::new, |c| c.working_dir.clone()),
+                    ..PermissionContext::default()
+                };
+                let d = t.check_permissions(ctx, &params, &pc);
+                if d.behavior == permission::DENY {
+                    return Ok(errorf(if d.message.is_empty() {
+                        format!(
+                            "denied: tool {} blocked by permission policy",
+                            args.tool_name
+                        )
+                    } else {
+                        d.message
+                    }));
                 }
                 t.call(ctx, &params, tc).await
             })
@@ -461,5 +547,50 @@ mod tests {
         let open = new_execute_extra_tool(Arc::downgrade(&reg), None);
         let r = call(&open, r#"{"tool_name":"Other","params":{"a":1}}"#).await;
         assert_eq!(r.flatten(), r#"{"a":1}"#);
+    }
+
+    #[tokio::test]
+    async fn execute_delegates_permissions_and_handles_dropped_registry() {
+        let reg = Arc::new(Registry::new([
+            crate::bash::new_bash(),
+            tool("Other", "Not deferred", None),
+        ]));
+        let exec = new_execute_extra_tool(Arc::downgrade(&reg), None);
+        let ctx = Ctx::background();
+        let pc = PermissionContext {
+            mode: permission::mode::DEFAULT.into(),
+            ..PermissionContext::default()
+        };
+        // Catastrophic Bash command through ExecuteExtraTool is hard-denied.
+        let d = exec.check_permissions(
+            &ctx,
+            &raw(r#"{"tool_name":"Bash","params":{"command":"rm -rf /"}}"#),
+            &pc,
+        );
+        assert_eq!(d.behavior, permission::DENY);
+        // Normal Bash command asks for approval instead of auto-allowing.
+        let d = exec.check_permissions(
+            &ctx,
+            &raw(r#"{"tool_name":"Bash","params":{"command":"echo hi"}}"#),
+            &pc,
+        );
+        assert_eq!(d.behavior, permission::ASK);
+        // Disallowed rule for inner tool is enforced even in BYPASS mode.
+        let pc_disallowed = PermissionContext {
+            mode: permission::mode::BYPASS.into(),
+            disallowed: vec!["Other".into()],
+            ..PermissionContext::default()
+        };
+        let d = exec.check_permissions(&ctx, &raw(r#"{"tool_name":"Other"}"#), &pc_disallowed);
+        assert_eq!(d.behavior, permission::DENY);
+        // Dropping the registry returns an error instead of panicking.
+        drop(reg);
+        let r = call(&exec, r#"{"tool_name":"Other"}"#).await;
+        assert!(r.is_error);
+        assert!(
+            r.flatten().contains("no longer available"),
+            "{}",
+            r.flatten()
+        );
     }
 }

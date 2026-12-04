@@ -85,6 +85,8 @@ const RANGE_CHUNK: &str = r"L?\d+(?:(?:[-+]|\.\.)L?\d+|-|\.\.)?";
 static RANGE_LIST: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!("(?i)^{RANGE_CHUNK}(?:,{RANGE_CHUNK})*$")).expect("fixed pattern compiles")
 });
+static TAIL_SPEC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^-(\d+)$").expect("fixed pattern compiles"));
 static RANGE_PIECE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^L?(\d+)(?:(\.\.|[-+])(?:L?(\d+))?)?$").expect("fixed pattern compiles")
 });
@@ -100,10 +102,12 @@ struct LineRange {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct View {
     ranges: Vec<LineRange>,
+    /// Last `k` lines (`:-K` selector).
+    tail: Option<usize>,
     raw: bool,
 }
 
-fn parse_range_chunk(chunk: &str) -> Result<Option<LineRange>, String> {
+fn parse_range_chunk(chunk: &str, multi: bool) -> Result<Option<LineRange>, String> {
     let Some(c) = RANGE_PIECE.captures(chunk) else {
         return Ok(None);
     };
@@ -113,33 +117,45 @@ fn parse_range_chunk(chunk: &str) -> Result<Option<LineRange>, String> {
     if start < 1 {
         return Err("Line selector 0 is invalid; lines are 1-indexed. Use :1.".into());
     }
-    let rhs: Option<usize> = c.get(3).and_then(|m| m.as_str().parse().ok());
-    let end = match c.get(2).map(|m| m.as_str()) {
+    let rhs: Option<usize> = match c.get(3) {
+        Some(m) => Some(
+            m.as_str()
+                .parse()
+                .map_err(|_| format!("Invalid line number {}", m.as_str()))?,
+        ),
         None => None,
-        Some("+") => match rhs {
-            Some(k) if k >= 1 => Some(start + k - 1),
-            _ => {
-                return Err(format!(
-                    "Invalid range {start}+{}: count must be >= 1.",
-                    rhs.unwrap_or(0)
-                ));
-            }
-        },
-        Some(_) => match rhs {
-            Some(e) if e < start => {
-                return Err(format!("Invalid range {start}-{e}: end must be >= start."));
-            }
-            e => e,
-        },
     };
+    let end =
+        match c.get(2).map(|m| m.as_str()) {
+            None => multi.then_some(start),
+            Some("+") => match rhs {
+                Some(k) if k >= 1 => Some(start.checked_add(k - 1).ok_or_else(|| {
+                    format!("Invalid range {start}+{k}: line number out of range.")
+                })?),
+                _ => {
+                    return Err(format!(
+                        "Invalid range {start}+{}: count must be >= 1.",
+                        rhs.unwrap_or(0)
+                    ));
+                }
+            },
+            Some(_) => match rhs {
+                Some(e) if e < start => {
+                    return Err(format!("Invalid range {start}-{e}: end must be >= start."));
+                }
+                e => e,
+            },
+        };
     Ok(Some(LineRange { start, end }))
 }
 
 /// Sorted ranges with overlapping and adjacent ones merged; an open-ended range absorbs the rest.
 fn parse_line_ranges(sel: &str) -> Result<Option<Vec<LineRange>>, String> {
+    let chunks: Vec<&str> = sel.split(',').collect();
+    let multi = chunks.len() > 1;
     let mut parsed = Vec::new();
-    for chunk in sel.split(',') {
-        match parse_range_chunk(chunk)? {
+    for chunk in chunks {
+        match parse_range_chunk(chunk, multi)? {
             Some(r) => parsed.push(r),
             None => return Ok(None),
         }
@@ -150,7 +166,7 @@ fn parse_line_ranges(sel: &str) -> Result<Option<Vec<LineRange>>, String> {
         match merged.last_mut() {
             Some(last) => {
                 let Some(last_end) = last.end else { continue };
-                if cur.start <= last_end + 1 {
+                if cur.start <= last_end.saturating_add(1) {
                     if cur.end.is_none_or(|e| e > last_end) {
                         last.end = cur.end;
                     }
@@ -164,17 +180,30 @@ fn parse_line_ranges(sel: &str) -> Result<Option<Vec<LineRange>>, String> {
     Ok(Some(merged))
 }
 
+fn parse_tail(sel: &str) -> Result<Option<usize>, String> {
+    let Some(c) = TAIL_SPEC.captures(sel) else {
+        return Ok(None);
+    };
+    let k: usize = c[1]
+        .parse()
+        .map_err(|_| format!("Invalid tail count {}", &c[1]))?;
+    if k < 1 {
+        return Err("Invalid tail selector -0: count must be >= 1.".into());
+    }
+    Ok(Some(k))
+}
+
 fn is_raw(s: &str) -> bool {
     s.eq_ignore_ascii_case("raw")
 }
 
-/// Splits a trailing selector (`:N-M`, `:raw`, `:raw:N-M`, `:N-M:raw`) off `path`.
+/// Splits a trailing selector (`:N-M`, `:-K`, `:raw`, `:raw:N-M`, `:N-M:raw`) off `path`.
 fn split_selector(path: &str) -> Result<Option<(&str, View)>, String> {
     let Some(colon) = path.rfind(':').filter(|&c| c > 0) else {
         return Ok(None);
     };
     let candidate = &path[colon + 1..];
-    let is_range = |s: &str| RANGE_LIST.is_match(s);
+    let is_range = |s: &str| RANGE_LIST.is_match(s) || TAIL_SPEC.is_match(s);
     if !is_range(candidate) && !is_raw(candidate) {
         return Ok(None);
     }
@@ -192,11 +221,17 @@ fn split_selector(path: &str) -> Result<Option<(&str, View)>, String> {
             base = &base[..inner];
         }
     }
-    let ranges = match range {
-        Some(r) => parse_line_ranges(r)?.unwrap_or_default(),
-        None => Vec::new(),
+    let (ranges, tail) = match range {
+        Some(r) => {
+            if let Some(k) = parse_tail(r)? {
+                (Vec::new(), Some(k))
+            } else {
+                (parse_line_ranges(r)?.unwrap_or_default(), None)
+            }
+        }
+        None => (Vec::new(), None),
     };
-    Ok(Some((base, View { ranges, raw })))
+    Ok(Some((base, View { ranges, tail, raw })))
 }
 
 /// What the path names after selector and container resolution.
@@ -271,6 +306,7 @@ fn list_dir(
     shown: &str,
     dir: &Path,
     window: Option<(usize, Option<usize>)>,
+    tail: Option<usize>,
 ) -> ToolResult {
     let (mut entries, err) = sys::read_dir(dir);
     if let Some(e) = err {
@@ -296,17 +332,18 @@ fn list_dir(
     if entries.len() > MAX_DIR_ENTRIES {
         rows.push(format!("… {} more", entries.len() - MAX_DIR_ENTRIES));
     }
+    let total = rows.len();
+    let window = tail.map(|k| (total.saturating_sub(k), Some(k))).or(window);
     let Some((start, limit)) = window else {
         return text(capture(tc, &(rows.join("\n") + "\n")));
     };
-    let total = rows.len();
     if start >= total {
         return text(format!(
             "Line {} is beyond end of listing ({total} lines total). Use :1 to read from the start, or :{total} to read the last line.",
             start + 1
         ));
     }
-    let end = limit.map_or(total, |l| (start + l).min(total));
+    let end = limit.map_or(total, |l| start.saturating_add(l).min(total));
     let mut out = rows[start..end].join("\n");
     if end < total {
         out.push_str(&format!(
@@ -401,12 +438,23 @@ const RANGE_LEADING_CONTEXT_LINES: usize = 1;
 const RANGE_TRAILING_CONTEXT_LINES: usize = 3;
 
 /// The requested ranges: the selector's, else one built from `offset`/`limit`.
-fn requested_ranges(view: &View, r#in: &ReadIn) -> Vec<LineRange> {
+fn requested_ranges(view: &View, r#in: &ReadIn, total_lines: usize) -> Vec<LineRange> {
+    if let Some(k) = view.tail {
+        let start = total_lines
+            .saturating_sub(k)
+            .saturating_add(1)
+            .min(total_lines.max(1));
+        return vec![LineRange {
+            start,
+            end: Some(total_lines),
+        }];
+    }
     if !view.ranges.is_empty() {
         return view.ranges.clone();
     }
     let start = usize::try_from(r#in.offset.max(1)).unwrap_or(1);
-    let end = (r#in.limit > 0).then(|| start + usize::try_from(r#in.limit).unwrap_or(0) - 1);
+    let end = (r#in.limit > 0)
+        .then(|| start.saturating_add(usize::try_from(r#in.limit).unwrap_or(0).saturating_sub(1)));
     vec![LineRange { start, end }]
 }
 
@@ -434,7 +482,7 @@ fn render_text(
         }
         return text("(file is empty)");
     }
-    let ranges = requested_ranges(view, r#in);
+    let ranges = requested_ranges(view, r#in, n);
     let default_limit = usize::try_from(DEFAULT_LIMIT).unwrap_or(2000);
     let mut picked: Vec<usize> = Vec::new();
     let mut notices = Vec::new();
@@ -461,16 +509,16 @@ fn render_text(
             continue;
         }
         // Raw reads never pad: without line numbers padding is indistinguishable from content.
-        let lead = if view.raw || r.start <= 1 {
+        let lead = if view.raw || view.tail.is_some() || r.start <= 1 {
             0
         } else {
             RANGE_LEADING_CONTEXT_LINES
         };
         let first = r.start - 1 - lead;
         let last = match r.end {
-            Some(e) if view.raw => e.min(n),
-            Some(e) => (e + RANGE_TRAILING_CONTEXT_LINES).min(n),
-            None => (r.start - 1 + default_limit).min(n),
+            Some(e) if view.raw || view.tail.is_some() => e.min(n),
+            Some(e) => e.saturating_add(RANGE_TRAILING_CONTEXT_LINES).min(n),
+            None => (r.start - 1).saturating_add(default_limit).min(n),
         };
         if ri == ranges.len() - 1 && last < n && !view.raw {
             footer = Some(format!(
@@ -577,7 +625,9 @@ async fn render_bytes(
             Err(e) => errorf(e),
         };
     }
-    let kind = snap_path.and_then(|p| docs::container_kind(p, &data));
+    let kind = snap_path
+        .and_then(|p| docs::container_kind(p, &data))
+        .or_else(|| docs::container_kind(Path::new(shown), &data));
     if kind == Some(docs::Container::Zip)
         && let Some(docx) = docs::docx_text(&data)
     {
@@ -676,8 +726,22 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
             };
             return match docs::container_kind(&container, &head) {
                 Some(docs::Container::Sqlite) => {
-                    let limit = if r#in.limit <= 0 { 100 } else { r#in.limit };
-                    match docs::sqlite_rows(&container, &member, r#in.offset.max(0), limit).await {
+                    let (sql_offset, sql_limit) = if let Some(r) = view.ranges.first() {
+                        let off = i64::try_from(r.start.saturating_sub(1)).unwrap_or(i64::MAX);
+                        let lim = r
+                            .end
+                            .map(|e| {
+                                i64::try_from(e.saturating_sub(r.start).saturating_add(1))
+                                    .unwrap_or(100)
+                            })
+                            .unwrap_or(if r#in.limit <= 0 { 100 } else { r#in.limit });
+                        (off, lim)
+                    } else {
+                        let off = if r#in.offset > 0 { r#in.offset - 1 } else { 0 };
+                        let lim = if r#in.limit <= 0 { 100 } else { r#in.limit };
+                        (off, lim)
+                    };
+                    match docs::sqlite_rows(&container, &member, sql_offset, sql_limit).await {
                         Ok(t) => text(capture(tc, &t)),
                         Err(e) => errorf(format!("Error reading {shown}: {e}")),
                     }
@@ -713,7 +777,12 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
         let window = view
             .ranges
             .first()
-            .map(|r| (r.start - 1, r.end.map(|e| e + 1 - r.start)))
+            .map(|r| {
+                (
+                    r.start - 1,
+                    r.end.map(|e| e.saturating_sub(r.start).saturating_add(1)),
+                )
+            })
             .or_else(|| {
                 (r#in.offset > 0 || r#in.limit > 0).then(|| {
                     (
@@ -722,7 +791,23 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
                     )
                 })
             });
-        return list_dir(tc, shown, &path, window);
+        return list_dir(tc, shown, &path, window, view.tail);
+    }
+    if let Ok(head) = docs::head_bytes(&path, 16) {
+        if head.starts_with(b"SQLite format 3\0") {
+            return match docs::sqlite_tables(&path).await {
+                Ok(t) => text(capture(tc, &t)),
+                Err(e) => errorf(format!("Error reading {shown}: {e}")),
+            };
+        }
+        if image_mime(&head).is_some()
+            && usize::try_from(info.size).is_ok_and(|sz| sz > MAX_IMAGE_BYTES)
+        {
+            return errorf(format!(
+                "image too large ({}); resize it first",
+                human_size(u64::try_from(info.size).unwrap_or(0))
+            ));
+        }
     }
     let data = match sys::read_file(&path) {
         Ok(d) => d,
@@ -733,12 +818,6 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
             ));
         }
     };
-    if data.starts_with(b"SQLite format 3\0") {
-        return match docs::sqlite_tables(&path).await {
-            Ok(t) => text(capture(tc, &t)),
-            Err(e) => errorf(format!("Error reading {shown}: {e}")),
-        };
-    }
     render_bytes(env, tc, shown, Some(&path), data, &view, r#in).await
 }
 
@@ -916,6 +995,20 @@ mod tests {
             split_selector("a.rs:5+0"),
             Err("Invalid range 5+0: count must be >= 1.".into())
         );
+        let (_, v) = split_selector("a.rs:2,5")
+            .expect("valid")
+            .expect("selector");
+        assert_eq!(
+            v.ranges,
+            [r(2, Some(2)), r(5, Some(5))],
+            "comma-separated bare numbers are single lines"
+        );
+        let (p, v) = split_selector("a.rs:-5:raw")
+            .expect("valid")
+            .expect("selector");
+        assert_eq!((p, v.raw, v.tail), ("a.rs", true, Some(5)));
+        assert!(split_selector("a.rs:1-99999999999999999999999999").is_err());
+        assert!(split_selector("a.rs:-0").is_err());
     }
 
     #[tokio::test]
@@ -1119,6 +1212,28 @@ mod tests {
         )
         .await;
         assert_eq!(out.flatten(), "id\tname\n1\tann\n2\tNULL\n");
+        let out = call(
+            &new_read(&env),
+            &d,
+            serde_json::json!({"file_path":"t.db:users","offset":2,"limit":1}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "id\tname\n2\tNULL\n");
+        let out = call(
+            &new_read(&env),
+            &d,
+            serde_json::json!({"file_path":"t.db:users:2-2"}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "id\tname\n2\tNULL\n");
+        d.write("tail.txt", "a\nb\nc\nd\ne\n");
+        let out = call(
+            &new_read(&env),
+            &d,
+            serde_json::json!({"file_path":"tail.txt:raw:-2"}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "d\ne\n");
     }
 
     #[tokio::test]

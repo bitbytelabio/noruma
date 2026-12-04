@@ -354,18 +354,18 @@ fn parse_answers(reply: &str, n: usize) -> Vec<Option<f64>> {
         answers: Vec<Answer>,
     }
     let mut out = vec![None; n];
-    let Some(start) = reply.find('{') else {
-        return out;
-    };
-    let mut it = serde_json::Deserializer::from_str(&reply[start..]).into_iter::<Answers>();
-    if let Some(Ok(a)) = it.next() {
-        for ans in a.answers {
-            if let Ok(i) = usize::try_from(ans.id)
-                && i < n
-                && (0.0..=1.0).contains(&ans.p)
-            {
-                out[i] = Some(ans.p);
+    for (start, _) in reply.match_indices('{') {
+        let mut it = serde_json::Deserializer::from_str(&reply[start..]).into_iter::<Answers>();
+        if let Some(Ok(a)) = it.next() {
+            for ans in a.answers {
+                if let Ok(i) = usize::try_from(ans.id)
+                    && i < n
+                    && (0.0..=1.0).contains(&ans.p)
+                {
+                    out[i] = Some(ans.p);
+                }
             }
+            return out;
         }
     }
     out
@@ -495,7 +495,7 @@ async fn run_find(
     let mut counts: Vec<Vec<usize>> = Vec::new();
     for f in files {
         let rel = display_path(tc, &f.path);
-        if !not_secret(&f.path) || (!single_file && !eligible(&f.rel)) {
+        if !not_secret(Path::new(&f.rel)) || (!single_file && !eligible(&f.rel)) {
             continue;
         }
         let Some(content) = read_text(&f.path) else {
@@ -999,6 +999,13 @@ mod tests {
                 2
             ),
             [None, Some(0.5)]
+        );
+        assert_eq!(
+            parse_answers(
+                "Note: {foo} is mentioned, so: {\"answers\":[{\"id\":0,\"p\":0.8}]}",
+                1
+            ),
+            [Some(0.8)]
         );
     }
 }

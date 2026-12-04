@@ -24,6 +24,8 @@ fn open() -> Result<(OwnedFd, OwnedFd), String> {
     let ptmx = Path::new("/dev/ptmx");
     let master =
         openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).map_err(|e| io_text("open", ptmx, e))?;
+    rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC)
+        .map_err(|e| io_text("fcntl", ptmx, e))?;
     grantpt(&master).map_err(|e| io_text("ioctl", ptmx, e))?;
     unlockpt(&master).map_err(|e| io_text("ioctl", ptmx, e))?;
     let name = ptsname(&master, Vec::new()).map_err(|e| io_text("ioctl", ptmx, e))?;
@@ -44,9 +46,11 @@ pub(crate) fn start_pty(
     cols: i64,
 ) -> Result<(File, Child), String> {
     let (master, slave) = open()?;
+    let rows = rows.clamp(1, 500) as u16;
+    let cols = cols.clamp(1, 500) as u16;
     let ws = Winsize {
-        ws_row: (rows & 0xffff) as u16,
-        ws_col: (cols & 0xffff) as u16,
+        ws_row: rows,
+        ws_col: cols,
         ws_xpixel: 0,
         ws_ypixel: 0,
     };

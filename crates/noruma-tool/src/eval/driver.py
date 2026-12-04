@@ -11,7 +11,7 @@ import traceback
 
 # Protocol replies go to a private copy of fd 1; stray fd-1 writes (C extensions,
 # subprocesses) land on stderr, which the host drains separately.
-proto = os.fdopen(os.dup(1), "w", buffering=1)
+proto_fd = os.dup(1)
 os.dup2(2, 1)
 
 FLAGS = ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
@@ -58,12 +58,15 @@ def format_error(e):
 
 
 def reply(resp):
-    line = json.dumps(resp) + "\n"
-    while True:
+    data = (json.dumps(resp) + "\n").encode("utf-8")
+    view = memoryview(data)
+    written = 0
+    while written < len(data):
         try:
-            proto.write(line)
-            proto.flush()
-            return
+            n = os.write(proto_fd, view[written:])
+            if n <= 0:
+                return
+            written += n
         except KeyboardInterrupt:
             continue
 

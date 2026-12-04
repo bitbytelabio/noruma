@@ -93,7 +93,13 @@ pub(crate) fn search_base(path: &str) -> &str {
     let mut end = 0;
     for seg in path.split('/') {
         if has_glob_chars(seg) {
-            return if end == 0 { "." } else { &path[..end - 1] };
+            return if end == 0 {
+                "."
+            } else if end == 1 {
+                "/"
+            } else {
+                &path[..end - 1]
+            };
         }
         end += seg.len() + 1;
     }
@@ -212,11 +218,18 @@ impl PathSpec {
 /// characters wins when it exists), other entries are files or directories. No targets means
 /// the working directory.
 pub(crate) fn parse_paths(tc: Option<&ToolContext>, spec: &str) -> PathSpec {
-    let mut out = PathSpec::default();
     if spec.trim().is_empty() {
         return PathSpec::root(default_root(tc));
     }
     let entries = expand_delimited_path_entries(tc, &to_path_list(spec));
+    parse_path_entries(tc, &entries)
+}
+
+/// Parses an already-separated list of path entries (preserving literal semicolons/commas in
+/// each entry when it resolves on disk).
+pub(crate) fn parse_path_entries(tc: Option<&ToolContext>, raw_entries: &[String]) -> PathSpec {
+    let mut out = PathSpec::default();
+    let entries = expand_delimited_path_entries(tc, raw_entries);
     for entry in entries {
         if let Some(ex) = entry.strip_prefix('!') {
             out.excludes.push(ex.trim().to_owned());
@@ -351,15 +364,18 @@ pub(crate) fn walk_files(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let rel = rel_of(&wd, root);
             let filtered_out = opts.filter_named_files
-                && (!extra_includes.iter().all(|inc| inc.is_match(&name))
+                && (!extra_includes
+                    .iter()
+                    .all(|inc| inc.is_match(&name) || inc.is_match(&rel))
                     || excludes
                         .as_ref()
-                        .is_some_and(|ex| ex.is_match(&name) || ex.is_match(rel_of(&wd, root))));
+                        .is_some_and(|ex| ex.is_match(&name) || ex.is_match(&rel)));
             if !filtered_out && seen.insert(root.clone()) {
                 out.push(Found {
                     path: root.clone(),
-                    rel: rel_of(&wd, root),
+                    rel,
                 });
             }
             continue;
@@ -586,5 +602,26 @@ mod tests {
             spec.missing_note().as_deref(),
             Some("Skipped missing paths: missing.txt")
         );
+        assert_eq!(search_base("/*.rs"), "/");
+        assert_eq!(search_base("src/*.rs"), "src");
+        assert_eq!(search_base("*.rs"), ".");
+
+        // Path-scoped include globs match explicit named files when filter_named_files=true.
+        let inc = glob_set(&["packages/*.txt".into()], false)
+            .expect("glob")
+            .expect("set");
+        let single = parse_paths(Some(&tc), "packages/b.txt");
+        let found = walk_files(
+            Some(&tc),
+            &single,
+            WalkOpts {
+                filter_named_files: true,
+                ..WalkOpts::default()
+            },
+            std::slice::from_ref(&inc),
+        )
+        .expect("walk");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].rel, "packages/b.txt");
     }
 }

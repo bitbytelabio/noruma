@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 
 use super::helpers::capture;
 use super::input::decode;
+use super::process;
 use super::schema::{Value, any_strings, map, prop, s};
 use super::sys::{self, OsSys};
 use super::tool::{Spec, Tool, ToolContext, ToolResult, build, errorf, run_fn};
@@ -23,6 +24,7 @@ use super::tool::{Spec, Tool, ToolContext, ToolResult, build, errorf, run_fn};
 const DRIVER: &str = include_str!("driver.py");
 const MAX_TIMEOUT: Duration = Duration::from_secs(600);
 const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
+const MAX_STDERR_BYTES: usize = 64 * 1024;
 const MARKER: &str = ".noruma-eval";
 
 /// Eval configuration.
@@ -53,19 +55,28 @@ struct Kernel {
     child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
-    stderr: Arc<std::sync::Mutex<String>>,
+    stderr: Arc<std::sync::Mutex<Vec<u8>>>,
     python: PathBuf,
     next_id: u64,
 }
 
 impl Kernel {
     fn take_stderr(&self) -> String {
-        std::mem::take(
+        let bytes = std::mem::take(
             &mut *self
                 .stderr
                 .lock()
                 .expect("no code panics holding the stderr lock"),
-        )
+        );
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        if let Some(pid) = self.child.id() {
+            process::tree_kill(pid);
+        }
     }
 }
 
@@ -148,12 +159,31 @@ fn uv_path() -> Option<PathBuf> {
     sys::look_path(&OsSys, "uv").ok()
 }
 
-async fn run_cmd(cmd: &mut Command) -> Result<String, String> {
-    let out = cmd
-        .stdin(Stdio::null())
-        .output()
-        .await
-        .map_err(|e| format!("cannot run {cmd:?}: {e}"))?;
+async fn run_cmd(ctx: &Ctx, cmd: &mut Command) -> Result<String, String> {
+    if let Some(e) = ctx.err() {
+        return Err(e.to_string());
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot run {:?}: {e}", cmd.as_std()))?;
+    let pid = child.id();
+    let out = tokio::select! {
+        r = child.wait_with_output() => r.map_err(|e| format!("cannot run {:?}: {e}", cmd.as_std()))?,
+        () = ctx.done() => {
+            if let Some(pid) = pid {
+                process::tree_kill(pid);
+            }
+            return Err(ctx
+                .err()
+                .map_or_else(|| "context canceled".to_owned(), |e| e.to_string()));
+        }
+    };
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     if out.status.success() {
@@ -180,8 +210,11 @@ impl Drop for LockFile {
 /// A lock older than this was left by a process that died mid-creation.
 const STALE_LOCK: Duration = Duration::from_secs(600);
 
-async fn lock(path: PathBuf) -> Result<LockFile, String> {
+async fn lock(ctx: &Ctx, path: PathBuf) -> Result<LockFile, String> {
     for _ in 0..600 {
+        if let Some(e) = ctx.err() {
+            return Err(e.to_string());
+        }
         match std::fs::File::create_new(&path) {
             Ok(_) => return Ok(LockFile(path)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -194,7 +227,14 @@ async fn lock(path: PathBuf) -> Result<LockFile, String> {
                     let _ = std::fs::remove_file(&path);
                     continue;
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                    () = ctx.done() => {
+                        return Err(ctx
+                            .err()
+                            .map_or_else(|| "context canceled".to_owned(), |e| e.to_string()));
+                    }
+                }
             }
             Err(e) => return Err(sys::path_error("create", &path, &e)),
         }
@@ -202,7 +242,7 @@ async fn lock(path: PathBuf) -> Result<LockFile, String> {
     Err(format!("timed out waiting for {}", path.display()))
 }
 
-async fn managed_venv(opts: &EvalOptions) -> Result<PathBuf, String> {
+async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> Result<PathBuf, String> {
     let Some(uv) = uv_path() else {
         return Err(
             "Eval needs uv on PATH (https://docs.astral.sh/uv/) or a project virtualenv (.venv)"
@@ -216,7 +256,7 @@ async fn managed_venv(opts: &EvalOptions) -> Result<PathBuf, String> {
             .join("eval")
             .join("venv")
     } else {
-        opts.venv_dir.clone()
+        sys::clean(&opts.venv_dir)
     };
     let python = venv_python(&dir);
     let want = opts.packages.join("\n");
@@ -231,11 +271,12 @@ async fn managed_venv(opts: &EvalOptions) -> Result<PathBuf, String> {
     }
     let mut lock_path = dir.clone().into_os_string();
     lock_path.push(".lock");
-    let _guard = lock(PathBuf::from(lock_path)).await?;
+    let _guard = lock(ctx, PathBuf::from(lock_path)).await?;
     if ready(&dir) {
         return Ok(python);
     }
     run_cmd(
+        ctx,
         Command::new(&uv)
             .args(["venv", "--quiet", "--clear", "--python", ">=3.10"])
             .arg(&dir),
@@ -243,6 +284,7 @@ async fn managed_venv(opts: &EvalOptions) -> Result<PathBuf, String> {
     .await?;
     if !opts.packages.is_empty() {
         run_cmd(
+            ctx,
             Command::new(&uv)
                 .args(["pip", "install", "--quiet", "--python"])
                 .arg(&python)
@@ -273,10 +315,14 @@ fn local_python(
     candidates.into_iter().flatten().find(|p| p.exists())
 }
 
-async fn resolve_python(opts: &EvalOptions, tc: Option<&ToolContext>) -> Result<PathBuf, String> {
+async fn resolve_python(
+    ctx: &Ctx,
+    opts: &EvalOptions,
+    tc: Option<&ToolContext>,
+) -> Result<PathBuf, String> {
     match local_python(opts, tc, None) {
         Some(p) => Ok(p),
-        None => managed_venv(opts).await,
+        None => managed_venv(ctx, opts).await,
     }
 }
 
@@ -288,6 +334,8 @@ async fn spawn(python: PathBuf, tc: Option<&ToolContext>) -> Result<Kernel, Stri
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     for kv in tc.map(|tc| tc.env.as_slice()).unwrap_or_default() {
         if let Some((k, v)) = kv.split_once('=') {
             cmd.env(k, v);
@@ -301,7 +349,7 @@ async fn spawn(python: PathBuf, tc: Option<&ToolContext>) -> Result<Kernel, Stri
     else {
         return Err("kernel pipes unavailable".into());
     };
-    let buf = Arc::new(std::sync::Mutex::new(String::new()));
+    let buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let sink = Arc::clone(&buf);
     tokio::spawn(async move {
         let mut chunk = [0u8; 4096];
@@ -309,9 +357,11 @@ async fn spawn(python: PathBuf, tc: Option<&ToolContext>) -> Result<Kernel, Stri
             if n == 0 {
                 break;
             }
-            sink.lock()
-                .expect("no code panics holding the stderr lock")
-                .push_str(&String::from_utf8_lossy(&chunk[..n]));
+            let mut g = sink.lock().expect("no code panics holding the stderr lock");
+            let room = MAX_STDERR_BYTES.saturating_sub(g.len());
+            if room > 0 {
+                g.extend_from_slice(&chunk[..n.min(room)]);
+            }
         }
     });
     Ok(Kernel {
@@ -327,30 +377,86 @@ async fn spawn(python: PathBuf, tc: Option<&ToolContext>) -> Result<Kernel, Stri
 static PIP_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*%pip\s+install\s+(.+)$").expect("fixed pattern compiles"));
 static SHELL_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\s*)!(.+)$").expect("fixed pattern compiles"));
+    LazyLock::new(|| Regex::new(r"^(\s*)!([^=].*)$").expect("fixed pattern compiles"));
+
+/// Advances Python string-literal state across one physical line so triple-quoted multiline
+/// string bodies are not mistaken for `%pip` or `!shell` magics.
+fn update_triple_quote_state(line: &str, mut in_triple: Option<u8>) -> Option<u8> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    let mut in_single: Option<u8> = None;
+    while i < b.len() {
+        if let Some(q) = in_triple {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < b.len() && b[i] == q && b[i + 1] == q && b[i + 2] == q {
+                in_triple = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = in_single {
+            if b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == q {
+                in_single = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b[i] {
+            b'#' => break,
+            q @ (b'\'' | b'"') => {
+                if i + 2 < b.len() && b[i + 1] == q && b[i + 2] == q {
+                    in_triple = Some(q);
+                    i += 3;
+                } else {
+                    in_single = Some(q);
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    in_triple
+}
 
 /// Splits `%pip install` lines out of a cell and rewrites `!cmd` lines to shell calls.
 fn preprocess(code: &str) -> (String, Vec<String>) {
     let mut pip = Vec::new();
     let mut out = Vec::new();
+    let mut in_triple: Option<u8> = None;
     for line in code.split('\n') {
+        if in_triple.is_some() {
+            in_triple = update_triple_quote_state(line, in_triple);
+            out.push(line.to_owned());
+            continue;
+        }
         if let Some(c) = PIP_LINE.captures(line) {
             pip.push(c[1].trim().to_owned());
         } else if let Some(c) = SHELL_LINE.captures(line) {
             let cmd = serde_json::to_string(&c[2]).unwrap_or_default();
             out.push(format!("{}__noruma_sh({cmd})", &c[1]));
         } else {
+            in_triple = update_triple_quote_state(line, in_triple);
             out.push(line.to_owned());
         }
     }
     (out.join("\n"), pip)
 }
 
-async fn pip_install(python: &Path, args: &str) -> Result<String, String> {
+async fn pip_install(ctx: &Ctx, python: &Path, args: &str) -> Result<String, String> {
     let args: Vec<&str> = args.split_whitespace().collect();
     match uv_path() {
         Some(uv) => {
             run_cmd(
+                ctx,
                 Command::new(uv)
                     .args(["pip", "install", "--quiet", "--python"])
                     .arg(python)
@@ -360,6 +466,7 @@ async fn pip_install(python: &Path, args: &str) -> Result<String, String> {
         }
         None => {
             run_cmd(
+                ctx,
                 Command::new(python)
                     .args(["-m", "pip", "install", "--quiet"])
                     .args(&args),
@@ -409,6 +516,7 @@ fn interrupt(k: &Kernel) {
         .id()
         .and_then(|p| i32::try_from(p).ok())
         .and_then(rustix::process::Pid::from_raw)
+        && rustix::process::kill_process_group(pid, rustix::process::Signal::INT).is_err()
     {
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::INT);
     }
@@ -417,22 +525,34 @@ fn interrupt(k: &Kernel) {
 async fn run_eval(
     opts: &EvalOptions,
     kernel: &Mutex<Option<Kernel>>,
-    _ctx: &Ctx,
+    ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
 ) -> Result<ToolResult, Error> {
+    if let Some(e) = ctx.err() {
+        return Ok(errorf(format!("Eval canceled: {e}")));
+    }
     let r#in: EvalIn = decode(input)?;
     let timeout = if r#in.timeout > 0 {
         Duration::from_secs(u64::try_from(r#in.timeout).unwrap_or(600)).min(MAX_TIMEOUT)
     } else {
         opts.default_timeout
     };
-    let mut guard = kernel.lock().await;
+    let mut guard = tokio::select! {
+        g = kernel.lock() => g,
+        () = ctx.done() => {
+            return Ok(errorf(format!(
+                "Eval canceled: {}",
+                ctx.err()
+                    .map_or_else(|| "context canceled".to_owned(), |e| e.to_string())
+            )));
+        }
+    };
     if r#in.reset {
         *guard = None;
     }
     if guard.is_none() {
-        let python = match resolve_python(opts, tc).await {
+        let python = match resolve_python(ctx, opts, tc).await {
             Ok(p) => p,
             Err(e) => return Ok(errorf(e)),
         };
@@ -447,7 +567,7 @@ async fn run_eval(
     let (code, pip) = preprocess(&r#in.code);
     let mut out = String::new();
     for args in pip {
-        match pip_install(&k.python, &args).await {
+        match pip_install(ctx, &k.python, &args).await {
             Ok(text) => out.push_str(&text),
             Err(e) => return Ok(errorf(format!("{out}%pip install {args} failed: {e}"))),
         }
@@ -463,18 +583,47 @@ async fn run_eval(
             "Eval: kernel exited ({e}); restarting on the next call\n{stderr}"
         )));
     }
-    let outcome = match tokio::time::timeout(timeout, read_reply(k, id)).await {
-        Ok(o) => o,
-        Err(_) => {
+    enum WaitResult {
+        Done(Outcome),
+        TimedOut,
+        Canceled,
+    }
+    let wait = tokio::select! {
+        o = read_reply(k, id) => WaitResult::Done(o),
+        () = tokio::time::sleep(timeout) => WaitResult::TimedOut,
+        () = ctx.done() => WaitResult::Canceled,
+    };
+    let outcome = match wait {
+        WaitResult::Done(o) => o,
+        WaitResult::Canceled => {
             interrupt(k);
-            match tokio::time::timeout(INTERRUPT_GRACE, read_reply(k, id)).await {
-                Ok(o) => o,
-                Err(_) => {
+            let _ = k.child.start_kill();
+            *guard = None;
+            return Ok(errorf(format!(
+                "Eval canceled: {}",
+                ctx.err()
+                    .map_or_else(|| "context canceled".to_owned(), |e| e.to_string())
+            )));
+        }
+        WaitResult::TimedOut => {
+            interrupt(k);
+            tokio::select! {
+                o = read_reply(k, id) => o,
+                () = tokio::time::sleep(INTERRUPT_GRACE) => {
                     let _ = k.child.start_kill();
                     *guard = None;
                     return Ok(errorf(format!(
                         "Eval timed out after {}s; kernel restarted, state lost",
                         timeout.as_secs()
+                    )));
+                }
+                () = ctx.done() => {
+                    let _ = k.child.start_kill();
+                    *guard = None;
+                    return Ok(errorf(format!(
+                        "Eval canceled: {}",
+                        ctx.err()
+                            .map_or_else(|| "context canceled".to_owned(), |e| e.to_string())
                     )));
                 }
             }
@@ -544,6 +693,13 @@ mod tests {
         let (code, pip) = preprocess("%pip install six  \nx = 1\n  !echo \"hi\"\n");
         assert_eq!(pip, ["six"]);
         assert_eq!(code, "x = 1\n  __noruma_sh(\"echo \\\"hi\\\"\")\n");
+
+        // Triple-quoted strings and `!=` must not be rewritten as magics.
+        let src =
+            "s = \"\"\"\n!not_shell\n%pip install nope\n\"\"\"\nif (\n  x\n  != 1\n):\n  pass\n";
+        let (code, pip) = preprocess(src);
+        assert!(pip.is_empty(), "{pip:?}");
+        assert_eq!(code, src);
     }
 
     #[tokio::test]

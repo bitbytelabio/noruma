@@ -38,7 +38,7 @@ noruma-llm.workspace = true
 noruma-permission.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-rustix = { workspace = true, features = ["fs", "process", "pty", "termios", "stdio"] }
+rustix = { workspace = true, features = ["fs", "process", "pty", "termios", "stdio", "event"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

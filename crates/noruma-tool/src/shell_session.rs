@@ -3,13 +3,15 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read as _, Write as _};
+use std::io::{PipeReader, PipeWriter, Read as _, Write as _};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use noruma_llm::context::Ctx;
 use regex::bytes::Regex;
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::io::Errno;
 use tokio::sync::{Notify, watch};
 
 use super::process;
@@ -28,9 +30,11 @@ const SESS_DEF_IDLE_MS: u128 = 30 * 60 * 1000;
 const SESS_REREAD_MS: u128 = 5 * 60 * 1000;
 const SESS_DEF_ROWS: i64 = 24;
 const SESS_DEF_COLS: i64 = 80;
+const SESS_MAX_DIM: i64 = 500;
 pub(crate) const SESS_DEF_READ_LINE: i64 = 200;
 pub(crate) const SESS_DEF_READ_BYTE: i64 = 8192;
 pub(crate) const SESS_WAIT_CAP_MS: i64 = 120_000;
+const SESS_WAIT_CAP: Duration = Duration::from_millis(SESS_WAIT_CAP_MS as u64);
 
 /// Returns true if `AGENT_CORE_DISABLE_INTERACTIVE_SHELL` is enabled.
 pub fn interactive_shell_disabled() -> bool {
@@ -65,6 +69,7 @@ pub(crate) struct PtySession {
     pub(crate) prompt: Option<Regex>,
     pid: u32,
     ptmx: Arc<File>,
+    wake_tx: Mutex<Option<PipeWriter>>,
     mu: Mutex<SessState>,
     notify: Notify,
     done: watch::Receiver<bool>,
@@ -143,7 +148,7 @@ impl PtySession {
             }
             st.last_out = Instant::now();
         }
-        self.notify.notify_one();
+        self.notify.notify_waiters();
     }
 
     pub(crate) fn tail(&self, n: usize) -> Vec<u8> {
@@ -152,6 +157,22 @@ impl PtySession {
             return st.buf.clone();
         }
         st.buf[st.buf.len() - n..].to_vec()
+    }
+
+    fn tail_since(&self, since: i64, max: usize) -> Vec<u8> {
+        let st = lock(&self.mu);
+        if since >= st.total {
+            return Vec::new();
+        }
+        let start = st.total - i64::try_from(st.buf.len()).unwrap_or(0);
+        let from = since.max(start);
+        let off = usize::try_from(from - start).unwrap_or(0);
+        let seg = &st.buf[off.min(st.buf.len())..];
+        if max > 0 && seg.len() > max {
+            seg[seg.len() - max..].to_vec()
+        } else {
+            seg.to_vec()
+        }
     }
 
     pub(crate) fn read_since(
@@ -267,15 +288,20 @@ impl PtySession {
             .map_err(|e| format!("write /dev/ptmx: {e}"))
     }
 
+    #[expect(clippy::too_many_arguments, reason = "session completion wait options")]
     pub(crate) async fn wait_complete(
         &self,
         ctx: &Ctx,
+        since: i64,
         quiet: Duration,
         grace: Duration,
         timeout: Duration,
         prompt: Option<&Regex>,
         sentinel: &[u8],
     ) -> &'static str {
+        let quiet = quiet.min(SESS_WAIT_CAP);
+        let grace = grace.min(SESS_WAIT_CAP);
+        let timeout = timeout.min(SESS_WAIT_CAP);
         let dl = tokio::time::sleep(timeout);
         tokio::pin!(dl);
         let first = if grace > quiet { grace } else { quiet };
@@ -283,17 +309,31 @@ impl PtySession {
         tokio::pin!(qt);
         let mut done = self.done.clone();
         loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let tail = self.tail_since(since, 4096);
+            if !tail.is_empty() {
+                if prompt.is_some_and(|p| p.is_match(&tail)) {
+                    return "prompt";
+                }
+                if !sentinel.is_empty() && bytes_contains(&tail, sentinel) {
+                    return "sentinel";
+                }
+            }
             tokio::select! {
                 _ = done.wait_for(|d| *d) => return "exited",
                 () = ctx.done() => return "timeout",
                 () = &mut dl => return "timeout",
-                () = self.notify.notified() => {
-                    let tail = self.tail(4096);
-                    if prompt.is_some_and(|p| p.is_match(&tail)) {
-                        return "prompt";
-                    }
-                    if !sentinel.is_empty() && bytes_contains(&tail, sentinel) {
-                        return "sentinel";
+                () = &mut notified => {
+                    let tail = self.tail_since(since, 4096);
+                    if !tail.is_empty() {
+                        if prompt.is_some_and(|p| p.is_match(&tail)) {
+                            return "prompt";
+                        }
+                        if !sentinel.is_empty() && bytes_contains(&tail, sentinel) {
+                            return "sentinel";
+                        }
                     }
                     qt.as_mut().reset(tokio::time::Instant::now() + quiet);
                 }
@@ -305,6 +345,9 @@ impl PtySession {
     pub(crate) fn kill(&self) {
         lock(&self.mu).state = "closed".to_owned();
         process::tree_kill(self.pid);
+        // Closing the wake pipe interrupts `read_loop`'s poll immediately even if a grandchild
+        // kept the PTY slave open, allowing `read_loop` to close ptmx and reap the child.
+        drop(lock(&self.wake_tx).take());
     }
 
     pub(crate) async fn exited(&self) {
@@ -414,14 +457,23 @@ impl Manager {
             return Err("interactive shell (PTY) is not supported on this platform".to_owned());
         }
         self.reap_sessions();
-        let rows = if rows <= 0 { SESS_DEF_ROWS } else { rows };
-        let cols = if cols <= 0 { SESS_DEF_COLS } else { cols };
+        let rows = if rows <= 0 {
+            SESS_DEF_ROWS
+        } else {
+            rows.clamp(1, SESS_MAX_DIM)
+        };
+        let cols = if cols <= 0 {
+            SESS_DEF_COLS
+        } else {
+            cols.clamp(1, SESS_MAX_DIM)
+        };
         let sys = self.inner.sys.as_ref();
         let mut cmd = shell_command(sys, command, work_dir, env, false);
         cmd.sys_attr = true;
         if let Some(e) = self.inner.root.err() {
             return Err(e.to_string());
         }
+        let (wake_rx, wake_tx) = std::io::pipe().map_err(|e| format!("create wake pipe: {e}"))?;
         let (ptmx, child) = start_pty(sys, &cmd, rows, cols)?;
         let id = {
             let mut t = lock(&self.inner.sessions.mu);
@@ -438,6 +490,7 @@ impl Manager {
             prompt,
             pid: child.id(),
             ptmx: Arc::new(ptmx),
+            wake_tx: Mutex::new(Some(wake_tx)),
             mu: Mutex::new(SessState {
                 buf: Vec::new(),
                 total: 0,
@@ -455,7 +508,7 @@ impl Manager {
             .sessions
             .insert(id, Arc::clone(&s));
         let reader = Arc::clone(&s);
-        thread::spawn(move || read_loop(&reader, child, &done_tx));
+        thread::spawn(move || read_loop(&reader, wake_rx, child, &done_tx));
         Ok(s)
     }
 
@@ -469,6 +522,7 @@ impl Manager {
         let by = s
             .wait_complete(
                 &self.inner.root,
+                0,
                 quiet,
                 grace,
                 timeout,
@@ -496,6 +550,7 @@ impl Manager {
             output_path: String::new(),
             summary,
         });
+        self.inner.changed.notify_waiters();
     }
 
     pub(crate) async fn monitor_waiter(&self, s: Arc<PtySession>, pats: Vec<Regex>) {
@@ -536,12 +591,35 @@ impl Manager {
     }
 }
 
-fn read_loop(s: &Arc<PtySession>, mut child: std::process::Child, done: &watch::Sender<bool>) {
+fn read_loop(
+    s: &Arc<PtySession>,
+    wake_rx: PipeReader,
+    mut child: std::process::Child,
+    done: &watch::Sender<bool>,
+) {
     let mut b = vec![0u8; 32 * 1024];
     loop {
-        match (&*s.ptmx).read(&mut b) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => s.append(&b[..n]),
+        let mut fds = [
+            PollFd::new(&*s.ptmx, PollFlags::IN),
+            PollFd::new(&wake_rx, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
+            Ok(_) => {}
+        }
+        let wake_revents = fds[1].revents();
+        if wake_revents
+            .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
+        {
+            break;
+        }
+        let ptmx_revents = fds[0].revents();
+        if ptmx_revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
+            match (&*s.ptmx).read(&mut b) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => s.append(&b[..n]),
+            }
         }
     }
     let status = child.wait();

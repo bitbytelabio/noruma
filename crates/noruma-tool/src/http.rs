@@ -47,11 +47,28 @@ impl FetchResponse {
 
     /// Reads up to `limit` bytes from the response body.
     pub async fn read_limited(&mut self, limit: usize) -> BodyRead {
+        self.read_limited_ctx(&Ctx::background(), limit).await
+    }
+
+    /// Reads up to `limit` bytes from the response body, aborting promptly when `ctx` ends.
+    pub async fn read_limited_ctx(&mut self, ctx: &Ctx, limit: usize) -> BodyRead {
+        if let Some(e) = ctx.err() {
+            return (Vec::new(), Some(e.to_string()));
+        }
         match &mut self.body {
             Body::Reqwest(resp) => {
                 let mut out = Vec::new();
                 loop {
-                    match resp.chunk().await {
+                    let next = tokio::select! {
+                        c = resp.chunk() => c,
+                        () = ctx.done() => {
+                            let msg = ctx
+                                .err()
+                                .map_or_else(|| "context canceled".to_owned(), |e| e.to_string());
+                            return (out, Some(msg));
+                        }
+                    };
+                    match next {
                         Ok(Some(b)) => {
                             let rem = limit.saturating_sub(out.len());
                             if b.len() >= rem {
@@ -256,5 +273,14 @@ mod tests {
                 .as_deref(),
             Some("boom")
         );
+    }
+
+    #[tokio::test]
+    async fn read_limited_ctx_respects_cancelled_context() {
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        cancel.cancel();
+        let (bytes, err) = mem(b"hello", None).read_limited_ctx(&ctx, 10).await;
+        assert!(bytes.is_empty());
+        assert!(err.is_some());
     }
 }

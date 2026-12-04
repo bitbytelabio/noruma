@@ -164,7 +164,12 @@ impl Provider {
         if resp.status_code != 200 {
             return Err(format!("DuckDuckGo returned HTTP {}", resp.status_code).into());
         }
-        let (body, _) = resp.read_limited(MAX_FETCH_BYTES).await;
+        let (body, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
+        if ctx.err().is_some() {
+            return Err(read_err
+                .unwrap_or_else(|| "context canceled".to_owned())
+                .into());
+        }
         let doc = html::parse(&body)
             .map_err(|e| SearchError(format!("could not parse DuckDuckGo response: {e}")))?;
         Ok(parse_ddgs(&doc, limit))
@@ -193,7 +198,12 @@ impl Provider {
         if resp.status_code != 200 {
             return Err(format!("Brave Search returned HTTP {}", resp.status_code).into());
         }
-        let (body, _) = resp.read_limited(MAX_FETCH_BYTES).await;
+        let (body, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
+        if ctx.err().is_some() {
+            return Err(read_err
+                .unwrap_or_else(|| "context canceled".to_owned())
+                .into());
+        }
         let payload: BravePayload = serde_json::from_slice(&body)
             .map_err(|e| SearchError(format!("could not parse Brave Search response: {e}")))?;
         Ok(collect(
@@ -230,7 +240,12 @@ impl Provider {
         if resp.status_code != 200 {
             return Err(format!("Tavily Search returned HTTP {}", resp.status_code).into());
         }
-        let (raw, _) = resp.read_limited(MAX_FETCH_BYTES).await;
+        let (raw, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
+        if ctx.err().is_some() {
+            return Err(read_err
+                .unwrap_or_else(|| "context canceled".to_owned())
+                .into());
+        }
         let payload: TavilyPayload = serde_json::from_slice(&raw)
             .map_err(|e| SearchError(format!("could not parse Tavily Search response: {e}")))?;
         Ok(collect(
@@ -288,7 +303,12 @@ impl Provider {
         if resp.status_code != 200 {
             return Err(format!("Keenable Search returned HTTP {}", resp.status_code).into());
         }
-        let (raw, _) = resp.read_limited(MAX_FETCH_BYTES).await;
+        let (raw, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
+        if ctx.err().is_some() {
+            return Err(read_err
+                .unwrap_or_else(|| "context canceled".to_owned())
+                .into());
+        }
         let payload: KeenablePayload = serde_json::from_slice(&raw)
             .map_err(|e| SearchError(format!("could not parse Keenable Search response: {e}")))?;
         Ok(collect(
@@ -321,13 +341,18 @@ impl Provider {
             return Err("DeepSeek Search rate limited (HTTP 429)".to_owned().into());
         }
         if resp.status_code != 200 {
-            let (raw, _) = resp.read_limited(4096).await;
+            let (raw, _) = resp.read_limited_ctx(ctx, 4096).await;
             let msg = serde_json::from_slice::<DeepSeekErrorBody>(&raw)
                 .map(|b| b.error.message)
                 .unwrap_or_default();
             return Err(http_error("DeepSeek Search", resp.status_code, &msg));
         }
-        let (raw, _) = resp.read_limited(MAX_FETCH_BYTES).await;
+        let (raw, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
+        if ctx.err().is_some() {
+            return Err(read_err
+                .unwrap_or_else(|| "context canceled".to_owned())
+                .into());
+        }
         let payload: DeepSeekPayload = serde_json::from_slice(&raw)
             .map_err(|e| SearchError(format!("could not parse DeepSeek Search response: {e}")))?;
         Ok(collect(
@@ -369,13 +394,18 @@ impl Provider {
             return Err("Exa Search rate limited (HTTP 429)".to_owned().into());
         }
         if resp.status_code != 200 {
-            let (raw, _) = resp.read_limited(4096).await;
+            let (raw, _) = resp.read_limited_ctx(ctx, 4096).await;
             let msg = serde_json::from_slice::<ExaErrorBody>(&raw)
                 .map(|b| b.error)
                 .unwrap_or_default();
             return Err(http_error("Exa Search", resp.status_code, &msg));
         }
-        let (raw, _) = resp.read_limited(MAX_FETCH_BYTES).await;
+        let (raw, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
+        if ctx.err().is_some() {
+            return Err(read_err
+                .unwrap_or_else(|| "context canceled".to_owned())
+                .into());
+        }
         let payload: ExaPayload = serde_json::from_slice(&raw)
             .map_err(|e| SearchError(format!("could not parse Exa Search response: {e}")))?;
         Ok(collect(

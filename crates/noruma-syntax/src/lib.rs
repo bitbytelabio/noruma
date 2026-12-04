@@ -96,10 +96,15 @@ fn for_each_descendant<'t>(root: Node<'t>, mut f: impl FnMut(Node<'t>)) {
     }
 }
 
+/// Whether `text` parses cleanly in `lang` without syntax error nodes.
+pub fn parses_cleanly_lang(lang: SupportLang, text: &str) -> bool {
+    parse(lang, text).is_some_and(|t| !t.root_node().has_error())
+}
+
 /// `None` when the language is unknown; otherwise whether the text parses without errors.
 pub fn parses_cleanly(path: &Path, text: &str) -> Option<bool> {
     let lang = lang_for_path(path)?;
-    Some(parse(lang, text).is_some_and(|t| !t.root_node().has_error()))
+    Some(parses_cleanly_lang(lang, text))
 }
 
 fn line_text(text: &str, line: usize) -> Option<&str> {

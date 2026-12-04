@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
+use super::bash::check_catastrophic;
 use super::input::decode_lenient;
 use super::schema::{Schema, any_strings, map, prop, s};
 use super::shell_session::{
@@ -19,7 +20,8 @@ use super::shell_session::{
 use super::sys::{OsSys, Sys};
 use super::task::Manager;
 use super::tool::{
-    RunFn, Spec, Tool, ToolContext, ToolResult, build, constant, errorf, run_fn, text,
+    PermissionsFn, RunFn, Spec, Tool, ToolContext, ToolResult, build, constant, errorf, run_fn,
+    text,
 };
 
 /// Returns the five interactive-shell tools.
@@ -38,7 +40,14 @@ pub fn shell_session_tools_with(sys: Arc<dyn Sys>) -> Vec<Tool> {
     ]
 }
 
-fn sess_tool(name: &str, desc: &str, schema: Schema, read_only: bool, run: RunFn) -> Tool {
+fn sess_tool(
+    name: &str,
+    desc: &str,
+    schema: Schema,
+    read_only: bool,
+    permissions: Option<PermissionsFn>,
+    run: RunFn,
+) -> Tool {
     build(Spec {
         name: name.into(),
         description: desc.into(),
@@ -46,7 +55,7 @@ fn sess_tool(name: &str, desc: &str, schema: Schema, read_only: bool, run: RunFn
         schema: Some(schema),
         read_only: constant(read_only),
         concurrent: constant(false),
-        permissions: Some(Arc::new(|_, _, _| permission::allowed())),
+        permissions,
         run,
         raw_input: false,
     })
@@ -102,7 +111,7 @@ fn sess_manager<'a>(
 }
 
 fn ms(v: i64, def: i64) -> Duration {
-    let v = if v <= 0 { def } else { v };
+    let v = if v <= 0 { def } else { v }.min(SESS_WAIT_CAP_MS);
     Duration::from_millis(u64::try_from(v).unwrap_or(0))
 }
 
@@ -170,6 +179,13 @@ pub fn new_shell_open_with(sys: Arc<dyn Sys>) -> Tool {
         OPEN_DESC,
         schema,
         false,
+        Some(Arc::new(|_, input: &RawValue, _| {
+            let a: OpenIn = decode_lenient(input);
+            if let Some(msg) = check_catastrophic(&a.command) {
+                return permission::denied(msg);
+            }
+            permission::ask_user(&format!("open interactive shell: {}", a.command))
+        })),
         run_fn(move |ctx, input, tc| {
             let sys = Arc::clone(&sys);
             Box::pin(async move { Ok(shell_open(sys.as_ref(), ctx, input, tc).await) })
@@ -235,12 +251,20 @@ async fn shell_open(
     match mode.as_str() {
         "interactive" => {
             let by = sess
-                .wait_complete(ctx, quiet, grace, ms(0, SESS_WAIT_CAP_MS), pr.as_ref(), b"")
+                .wait_complete(
+                    ctx,
+                    0,
+                    quiet,
+                    grace,
+                    ms(0, SESS_WAIT_CAP_MS),
+                    pr.as_ref(),
+                    b"",
+                )
                 .await;
             let (out, cur, _) = sess.read_since(0, 0, SESS_DEF_READ_BYTE * 4, false);
             json_result(&json!({
                 "session_id": sess.id,
-                "state": "running",
+                "state": sess.state(),
                 "done_by": by,
                 "output": String::from_utf8_lossy(&out),
                 "cursor": cur,
@@ -347,6 +371,17 @@ pub fn new_shell_send_with(sys: Arc<dyn Sys>) -> Tool {
         "Send input to an interactive session: text/submit/keys/hex/paste can be combined and are sent in the order they appear (see each field for its meaning). wait=true (default) waits for the command to complete and returns the incremental output.",
         schema,
         false,
+        Some(Arc::new(|_, input: &RawValue, _| {
+            let a: SendIn = decode_lenient(input);
+            if let Some(msg) = check_catastrophic(&a.text).or_else(|| check_catastrophic(&a.paste))
+            {
+                return permission::denied(msg);
+            }
+            permission::ask_user(&format!(
+                "send input to interactive shell session {}",
+                a.session_id
+            ))
+        })),
         run_fn(move |ctx, input, tc| {
             let sys = Arc::clone(&sys);
             Box::pin(async move { Ok(shell_send(sys.as_ref(), ctx, input, tc).await) })
@@ -374,6 +409,14 @@ async fn shell_send(
             fmt_exit(sess.exit())
         ));
     }
+    let override_pr = if a.prompt_regex.is_empty() {
+        None
+    } else {
+        match Regex::new(&a.prompt_regex) {
+            Ok(re) => Some(re),
+            Err(e) => return errorf(format!("invalid prompt_regex: {e}")),
+        }
+    };
     let before = sess.total();
     let mut payload: Vec<u8> = Vec::new();
     payload.extend_from_slice(a.text.as_bytes());
@@ -406,15 +449,11 @@ async fn shell_send(
             "running": sess.running(),
         }));
     }
-    let override_pr = if a.prompt_regex.is_empty() {
-        None
-    } else {
-        Regex::new(&a.prompt_regex).ok()
-    };
     let pr = override_pr.as_ref().or(sess.prompt.as_ref());
     let by = sess
         .wait_complete(
             ctx,
+            before,
             ms(a.quiet_ms, SESS_DEF_QUIET_MS),
             Duration::ZERO,
             ms(a.timeout_ms, SESS_WAIT_CAP_MS),
@@ -481,6 +520,7 @@ pub fn new_shell_read_with(sys: Arc<dyn Sys>) -> Tool {
         "Read an interactive session's output (sends no input). view=stream (default): the incremental raw stream (preferred for streaming output; continues from the last read, drain returns everything); view=screen: a full-screen vt snapshot (suited to full-screen programs such as vim/htop).",
         schema,
         true,
+        Some(Arc::new(|_, _, _| permission::allowed())),
         run_fn(move |_, input, tc| {
             let sys = Arc::clone(&sys);
             Box::pin(async move { Ok(shell_read(sys.as_ref(), input, tc)) })
@@ -509,12 +549,12 @@ fn shell_read(sys: &dyn Sys, input: &RawValue, tc: Option<&ToolContext>) -> Tool
         }));
     }
     let from = a.since_cursor.unwrap_or_else(|| sess.read_cursor());
-    let max_lines = if a.max_lines == 0 {
+    let max_lines = if a.max_lines <= 0 {
         SESS_DEF_READ_LINE
     } else {
         a.max_lines
     };
-    let max_bytes = if a.max_bytes == 0 {
+    let max_bytes = if a.max_bytes <= 0 {
         SESS_DEF_READ_BYTE
     } else {
         a.max_bytes
@@ -555,6 +595,7 @@ pub fn new_shell_close_with(sys: Arc<dyn Sys>) -> Tool {
             &["session_id"],
         ),
         false,
+        Some(Arc::new(|_, _, _| permission::allowed())),
         run_fn(move |_, input, tc| {
             let sys = Arc::clone(&sys);
             Box::pin(async move { Ok(shell_close(sys.as_ref(), input, tc)) })
@@ -590,6 +631,7 @@ pub fn new_shell_list_with(sys: Arc<dyn Sys>) -> Tool {
         "List all current interactive sessions and their status.",
         obj(map([]), &[]),
         true,
+        Some(Arc::new(|_, _, _| permission::allowed())),
         run_fn(move |_, _, tc| {
             let sys = Arc::clone(&sys);
             Box::pin(async move { Ok(shell_list(sys.as_ref(), tc)) })
@@ -793,5 +835,41 @@ mod tests {
         assert_eq!(ms(0, 8000), Duration::from_secs(8));
         assert_eq!(ms(-5, 8000), Duration::from_secs(8));
         assert_eq!(ms(250, 8000), Duration::from_millis(250));
+        assert_eq!(
+            ms(i64::MAX, 8000),
+            Duration::from_millis(SESS_WAIT_CAP_MS as u64)
+        );
+    }
+
+    #[test]
+    fn shell_open_and_send_require_permissions_and_block_catastrophic() {
+        let tools = shell_session_tools_with(sys("perm", false));
+        let (open, send) = (&tools[0], &tools[1]);
+        let ctx = Ctx::background();
+        let pc = permission::Context::default();
+        assert_eq!(
+            open.check_permissions(&ctx, &raw(r#"{"command":"python3"}"#), &pc)
+                .behavior,
+            permission::ASK
+        );
+        assert_eq!(
+            open.check_permissions(&ctx, &raw(r#"{"command":"rm -rf /"}"#), &pc)
+                .behavior,
+            permission::DENY
+        );
+        assert_eq!(
+            send.check_permissions(&ctx, &raw(r#"{"session_id":"sh_1","text":"ls"}"#), &pc)
+                .behavior,
+            permission::ASK
+        );
+        assert_eq!(
+            send.check_permissions(
+                &ctx,
+                &raw(r#"{"session_id":"sh_1","text":"rm -rf /"}"#),
+                &pc
+            )
+            .behavior,
+            permission::DENY
+        );
     }
 }

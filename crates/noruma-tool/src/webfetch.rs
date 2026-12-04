@@ -51,6 +51,7 @@ pub fn new_web_fetch(cfg: WebFetchConfig) -> Tool {
 pub fn new_web_fetch_with(cfg: WebFetchConfig, transport: Option<Transport>) -> Tool {
     let client = new_fetch_client(&cfg, transport.as_ref(), false);
     let direct = new_direct_client(&cfg, transport.as_ref());
+    let reject_ip_literals = cfg.resolver.is_some();
     build(Spec {
         name: "WebFetch".into(),
         description: "Fetches an HTTP(S) HTML page, documentation page, or API response and returns it as Markdown. Do not use this tool for static assets, including JavaScript, CSS, source maps, images, fonts, audio, or video—even if their URLs are found in a fetched page or explicitly requested. Fetch the owning page instead. Set `extract=true` to list comments, scripts, stylesheets, endpoints, forms, links, and meta tags. Listed asset URLs are for inspection only and must not be fetched. Large responses may be truncated. This makes an external network request.".into(),
@@ -83,7 +84,9 @@ pub fn new_web_fetch_with(cfg: WebFetchConfig, transport: Option<Transport>) -> 
         })),
         run: run_fn(move |ctx, input, _| {
             let (client, direct) = (client.clone(), direct.clone());
-            Box::pin(async move { web_fetch(&client, direct.as_ref(), ctx, input).await })
+            Box::pin(async move {
+                web_fetch(&client, direct.as_ref(), reject_ip_literals, ctx, input).await
+            })
         }),
         raw_input: false,
     })
@@ -95,6 +98,18 @@ struct UrlIn {
     url: String,
 }
 
+fn failing_client(reason: String) -> FetchClient {
+    let reason = Arc::new(reason);
+    FetchClient::from_transport(Arc::new(move |_| {
+        let msg = (*reason).clone();
+        Box::pin(async move { Err(msg) })
+    }))
+}
+
+fn is_ip_literal(u: &Url) -> bool {
+    matches!(u.host(), Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)))
+}
+
 pub(crate) fn new_fetch_client(
     cfg: &WebFetchConfig,
     transport: Option<&Transport>,
@@ -103,25 +118,53 @@ pub(crate) fn new_fetch_client(
     if let Some(t) = transport {
         return FetchClient::from_transport(Arc::clone(t));
     }
+    // When a custom DNS resolver enforces egress/SSRF policy, reqwest bypasses it for IP
+    // literals; reject IP-literal redirect targets here (and initial URLs in `web_fetch`).
+    let check_redirect: Option<CheckRedirect> = if cfg.resolver.is_some() {
+        let inner = cfg.check_redirect.clone();
+        Some(Arc::new(move |next: &Url, prev: &[Url]| {
+            if is_ip_literal(next) {
+                return Err("IP literal URLs are not allowed with a custom DNS resolver".to_owned());
+            }
+            if let Some(f) = &inner {
+                f(next, prev)?;
+            }
+            Ok(())
+        }))
+    } else {
+        cfg.check_redirect.clone()
+    };
     let mut builder = reqwest::Client::builder()
-        .redirect(redirect_policy(cfg.check_redirect.clone()))
-        .connect_timeout(Duration::from_secs(30));
+        .redirect(redirect_policy(check_redirect))
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(0);
 
     if force_no_proxy {
         builder = builder.no_proxy();
     } else if !cfg.proxy.is_empty() {
         builder = builder.no_proxy();
-        if let Ok(p) = reqwest::Proxy::all(&cfg.proxy) {
-            builder = builder.proxy(p);
+        match reqwest::Proxy::all(&cfg.proxy) {
+            Ok(p) => builder = builder.proxy(p),
+            Err(e) => return failing_client(format!("invalid proxy URL {:?}: {e}", cfg.proxy)),
         }
     }
 
     if cfg.insecure_tls {
         builder = builder.danger_accept_invalid_certs(true);
-    } else if !cfg.ca_cert.is_empty()
-        && let Ok(pem) = sys::read_file(Path::new(&cfg.ca_cert))
-        && let Ok(cert) = reqwest::Certificate::from_pem(&pem)
-    {
+    } else if !cfg.ca_cert.is_empty() {
+        let pem = match sys::read_file(Path::new(&cfg.ca_cert)) {
+            Ok(b) => b,
+            Err(e) => {
+                return failing_client(format!("cannot read CA cert {:?}: {e}", cfg.ca_cert));
+            }
+        };
+        let cert = match reqwest::Certificate::from_pem(&pem) {
+            Ok(c) => c,
+            Err(e) => {
+                return failing_client(format!("invalid CA cert {:?}: {e}", cfg.ca_cert));
+            }
+        };
         builder = builder.add_root_certificate(cert);
     }
 
@@ -129,8 +172,10 @@ pub(crate) fn new_fetch_client(
         builder = builder.dns_resolver(Arc::clone(resolver));
     }
 
-    let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
-    FetchClient::new(client)
+    match builder.build() {
+        Ok(client) => FetchClient::new(client),
+        Err(e) => failing_client(format!("cannot build HTTP client: {e}")),
+    }
 }
 
 fn new_direct_client(cfg: &WebFetchConfig, transport: Option<&Transport>) -> Option<FetchClient> {
@@ -210,6 +255,7 @@ struct FetchIn {
 async fn web_fetch(
     client: &FetchClient,
     direct: Option<&FetchClient>,
+    reject_ip_literals: bool,
     ctx: &Ctx,
     input: &RawValue,
 ) -> Result<ToolResult, Error> {
@@ -226,6 +272,9 @@ async fn web_fetch(
     let (cctx, _cancel) = ctx.with_timeout(Duration::from_secs(30));
     let new_req = || -> Result<reqwest::Request, String> {
         let u = Url::parse(&r#in.url).map_err(|e| e.to_string())?;
+        if reject_ip_literals && is_ip_literal(&u) {
+            return Err("IP literal URLs are not allowed with a custom DNS resolver".to_owned());
+        }
         let mut req = reqwest::Request::new(Method::GET, u);
         req.headers_mut().insert(
             reqwest::header::USER_AGENT,
@@ -248,7 +297,13 @@ async fn web_fetch(
         Ok(r) => r,
         Err(e) => return Ok(errorf(format!("Error fetching URL: {e}"))),
     };
-    let (body, _) = resp.read_limited(MAX_FETCH_BYTES).await;
+    let (body, read_err) = resp.read_limited_ctx(&cctx, MAX_FETCH_BYTES).await;
+    if cctx.err().is_some() {
+        let msg = read_err
+            .or_else(|| cctx.err().map(|e| e.to_string()))
+            .unwrap_or_else(|| "context canceled".to_owned());
+        return Ok(errorf(format!("Error fetching URL: {msg}")));
+    }
     let code = resp.status_code;
     let reason = StatusCode::from_u16(code)
         .ok()
@@ -673,5 +728,49 @@ mod tests {
         ] {
             assert!(recon.contains(want), "{want} in {recon}");
         }
+    }
+
+    #[tokio::test]
+    async fn invalid_proxy_fails_closed() {
+        let cfg = WebFetchConfig {
+            proxy: "://bad proxy url".into(),
+            disable_direct_retry: true,
+            ..WebFetchConfig::default()
+        };
+        let tool = new_web_fetch(cfg);
+        let input = RawValue::from_string(r#"{"url":"https://example.com/"}"#.to_owned()).unwrap();
+        let res = tool.call(&Ctx::background(), &input, None).await.unwrap();
+        assert!(res.is_error);
+        assert!(
+            res.flatten().contains("invalid proxy URL"),
+            "{}",
+            res.flatten()
+        );
+    }
+
+    #[tokio::test]
+    async fn ip_literal_rejected_with_custom_resolver() {
+        struct DenyAll;
+        impl reqwest::dns::Resolve for DenyAll {
+            fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                Box::pin(async {
+                    Err(Box::new(std::io::Error::other("blocked"))
+                        as Box<dyn std::error::Error + Send + Sync>)
+                })
+            }
+        }
+        let cfg = WebFetchConfig {
+            resolver: Some(Arc::new(DenyAll)),
+            ..WebFetchConfig::default()
+        };
+        let tool = new_web_fetch(cfg);
+        let input = RawValue::from_string(r#"{"url":"http://127.0.0.1/"}"#.to_owned()).unwrap();
+        let res = tool.call(&Ctx::background(), &input, None).await.unwrap();
+        assert!(res.is_error);
+        assert!(
+            res.flatten().contains("IP literal URLs are not allowed"),
+            "{}",
+            res.flatten()
+        );
     }
 }

@@ -289,7 +289,7 @@ pub(crate) struct Inner {
     root_cancel: CancelFn,
     pub(crate) sessions: Sessions,
     /// Signalled whenever a task changes state or a notification is queued.
-    changed: Notify,
+    pub(crate) changed: Notify,
 }
 
 /// Background task and interactive PTY session manager for one session.

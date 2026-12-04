@@ -32,6 +32,12 @@ pub(crate) fn container_kind(path: &Path, head: &[u8]) -> Option<Container> {
 
 /// Largest decompressed archive member or DOCX body Read will inflate.
 pub(crate) const MAX_EXPANDED_BYTES: u64 = 32 * 1024 * 1024;
+/// Largest decompressed gzip stream Read will scan when inspecting a `.tar.gz`/`.tgz`.
+#[cfg(feature = "doc-readers")]
+const MAX_GZIP_STREAM_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum number of archive entries listed by `list`.
+#[cfg(feature = "doc-readers")]
+const MAX_ARCHIVE_ENTRIES: usize = 10_000;
 /// Budget for PDF extraction and SQLite queries.
 pub(crate) const DOC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -54,7 +60,9 @@ fn read_capped(r: &mut dyn std::io::Read, what: &str) -> Result<Vec<u8>, String>
 mod imp {
     use std::io::Cursor;
 
-    use super::{Container, DOC_TIMEOUT, Path, read_capped};
+    use super::{
+        Container, DOC_TIMEOUT, MAX_ARCHIVE_ENTRIES, MAX_GZIP_STREAM_BYTES, Path, read_capped,
+    };
 
     fn zip_archive(data: &[u8]) -> Result<zip::ZipArchive<Cursor<&[u8]>>, String> {
         zip::ZipArchive::new(Cursor::new(data)).map_err(|e| format!("invalid zip: {e}"))
@@ -66,7 +74,9 @@ mod imp {
         match kind {
             Container::Zip => {
                 let mut z = zip_archive(data)?;
-                for i in 0..z.len() {
+                let total = z.len();
+                let limit = total.min(MAX_ARCHIVE_ENTRIES);
+                for i in 0..limit {
                     let f = z.by_index(i).map_err(|e| e.to_string())?;
                     let name = f
                         .name()
@@ -74,12 +84,27 @@ mod imp {
                         .unwrap_or_else(|_| "?".into());
                     out.push_str(&format!("{}\t{name}\n", f.size()));
                 }
+                if total > limit {
+                    out.push_str(&format!("… ({} more entries)\n", total - limit));
+                }
             }
             Container::Tar | Container::TarGz => {
+                let mut count = 0usize;
+                let mut truncated = false;
                 for_each_tar(kind, data, |name, size, _| {
+                    if count >= MAX_ARCHIVE_ENTRIES {
+                        truncated = true;
+                        return Ok(true);
+                    }
                     out.push_str(&format!("{size}\t{name}\n"));
+                    count += 1;
                     Ok(false)
                 })?;
+                if truncated {
+                    out.push_str(&format!(
+                        "… (truncated after {MAX_ARCHIVE_ENTRIES} entries)\n"
+                    ));
+                }
             }
             Container::Sqlite => return Err("not an archive".into()),
         }
@@ -91,8 +116,11 @@ mod imp {
         data: &[u8],
         mut f: impl FnMut(&str, u64, &mut dyn std::io::Read) -> Result<bool, String>,
     ) -> Result<(), String> {
+        use std::io::Read as _;
         let reader: Box<dyn std::io::Read + '_> = match kind {
-            Container::TarGz => Box::new(flate2::read::GzDecoder::new(data)),
+            Container::TarGz => {
+                Box::new(flate2::read::GzDecoder::new(data).take(MAX_GZIP_STREAM_BYTES))
+            }
             _ => Box::new(data),
         };
         let mut ar = tar::Archive::new(reader);
@@ -189,13 +217,22 @@ mod imp {
         Ok(out.trim_end_matches('\n').to_owned())
     }
 
-    /// Text of a PDF. Extraction runs on a blocking thread, which also contains a panic from
-    /// malformed input to that thread.
+    /// Text of a PDF. Extraction runs on a blocking thread with a hard timeout, which also
+    /// contains a panic from malformed input to that thread.
     pub(crate) async fn pdf_text(data: Vec<u8>) -> Result<String, String> {
-        match tokio::task::spawn_blocking(move || pdf_extract::extract_text_from_mem(&data)).await {
-            Ok(Ok(t)) => Ok(t),
-            Ok(Err(e)) => Err(format!("PDF text extraction failed: {e}")),
-            Err(_) => Err("PDF text extraction failed: malformed PDF".into()),
+        match tokio::time::timeout(
+            DOC_TIMEOUT,
+            tokio::task::spawn_blocking(move || pdf_extract::extract_text_from_mem(&data)),
+        )
+        .await
+        {
+            Ok(Ok(Ok(t))) => Ok(t),
+            Ok(Ok(Err(e))) => Err(format!("PDF text extraction failed: {e}")),
+            Ok(Err(_)) => Err("PDF text extraction failed: malformed PDF".into()),
+            Err(_) => Err(format!(
+                "PDF text extraction timed out after {}s",
+                DOC_TIMEOUT.as_secs()
+            )),
         }
     }
 

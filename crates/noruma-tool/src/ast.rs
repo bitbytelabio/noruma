@@ -19,7 +19,7 @@ use super::schema::{Value, any_strings, map, prop, s};
 use super::tool::{
     Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, errorf, run_fn, text,
 };
-use super::walk::{WalkOpts, parse_paths, walk_files};
+use super::walk::{WalkOpts, parse_path_entries, parse_paths, walk_files};
 
 const PAGE: usize = 50;
 /// Parse issues listed before the rest are summarized (omp `PARSE_ERRORS_LIMIT`).
@@ -130,7 +130,7 @@ fn run_ast_grep(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult
         let Some(src) = read_source(&f.path) else {
             continue;
         };
-        if noruma_syntax::parses_cleanly(&f.path, &src) == Some(false) {
+        if !noruma_syntax::parses_cleanly_lang(lang, &src) {
             parse_issues.push(format!(
                 "{}: parse error (syntax tree contains error nodes)",
                 display_path(tc, &f.path)
@@ -290,7 +290,7 @@ async fn run_ast_edit(
             template: o.out,
         })
         .collect();
-    let spec = parse_paths(tc, &r#in.paths.join(";"));
+    let spec = parse_path_entries(tc, &r#in.paths);
     let files = match walk_files(tc, &spec, WalkOpts::default(), &[]) {
         Ok(f) => f,
         Err(e) => return Ok(errorf(format!("Error: {e}"))),
