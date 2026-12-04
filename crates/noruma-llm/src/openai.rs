@@ -10,24 +10,24 @@ use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::anthropic::{TypeOnly, body_msg};
-use super::context::{BoxStream, Ctx, Error, errorf, wrap};
-use super::credentials::ResolvedKey;
-use super::provider::{Completion, Core, Provider, join_system};
-use super::responses_common::image_source_to_url;
-use super::retry::{BuiltRequest, backoff_sleep, do_stream};
-use super::sse::SseScanner;
-use super::types::{
-    BLOCK_IMAGE, BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT, BLOCK_TOOL_USE, CompletionRequest,
-    ContentBlock, FORMAT_OPENAI, JsonObject, MAX_TOKENS_FIELD_COMPLETION, Message, ROLE_ASSISTANT,
-    ROLE_USER, StreamEvent, ToolChoice, Usage, de_null_default, raw_json_or_empty, se, text_block,
+use crate::anthropic::{TypeOnly, body_msg};
+use crate::context::{BoxStream, Ctx};
+use crate::credentials::ResolvedKey;
+use crate::error::{LlmError, Result};
+use crate::provider::{Completion, Core, Provider, join_system};
+use crate::responses_common::image_source_to_url;
+use crate::retry::{BuiltRequest, backoff_sleep, do_stream};
+use crate::sse::SseScanner;
+use crate::types::{
+    CompletionRequest, ContentBlock, JsonObject, MaxTokensField, Message, ProviderFormat, Role,
+    StreamEvent, ToolChoice, Usage, de_null_default, raw_json_or_empty,
 };
 
 pub(crate) struct OpenAiProvider(Arc<Core>);
 
 impl OpenAiProvider {
-    pub(crate) fn new(core: Core) -> OpenAiProvider {
-        OpenAiProvider(Arc::new(core))
+    pub(crate) fn new(core: Core) -> Self {
+        Self(Arc::new(core))
     }
 }
 
@@ -60,8 +60,8 @@ struct OaToolCall {
     id: String,
     #[serde(deserialize_with = "de_null_default")]
     r#type: String,
-    #[serde(skip_serializing_if = "is_zero", deserialize_with = "de_null_default")]
-    index: i64,
+    #[serde(skip_serializing_if = "is_zero_usize", deserialize_with = "de_null_default")]
+    index: usize,
     #[serde(deserialize_with = "de_null_default")]
     function: OaFunction,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -85,7 +85,8 @@ struct OaGoogleExtra {
     thought_signature: String,
 }
 
-fn is_zero(n: &i64) -> bool {
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero_usize(n: &usize) -> bool {
     *n == 0
 }
 
@@ -116,10 +117,10 @@ struct OaReq<'a> {
     tools: Vec<OaTool<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<Value>,
-    #[serde(skip_serializing_if = "is_zero")]
-    max_tokens: i64,
-    #[serde(skip_serializing_if = "is_zero")]
-    max_completion_tokens: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -154,34 +155,41 @@ fn to_openai_messages(system: String, msgs: &[Message]) -> Vec<OaMessage> {
         });
     }
     for m in msgs {
-        if m.role == ROLE_ASSISTANT {
+        if m.role.is_assistant() {
             let mut om = OaMessage {
                 role: "assistant",
                 ..Default::default()
             };
             let mut content = String::new();
             for b in m.blocks() {
-                match b.r#type.as_str() {
-                    BLOCK_TEXT => content.push_str(&b.text),
-                    BLOCK_THINKING => om.reasoning_content.push_str(&b.thinking),
-                    BLOCK_TOOL_USE => {
-                        let args = b.input.as_deref().map_or("", |r| r.get());
+                match b {
+                    ContentBlock::Text { text } => content.push_str(text),
+                    ContentBlock::Thinking { thinking, .. } => {
+                        om.reasoning_content.push_str(thinking);
+                    }
+                    ContentBlock::ToolUse {
+                        id,
+                        name,
+                        input,
+                        thought_signature,
+                    } => {
+                        let args = input.as_deref().map_or("", |r| r.get());
                         om.tool_calls.push(OaToolCall {
-                            id: b.id.clone(),
+                            id: id.clone(),
                             r#type: "function".into(),
                             index: 0,
                             function: OaFunction {
-                                name: b.name.clone(),
+                                name: name.clone(),
                                 arguments: if args.is_empty() {
                                     "{}".into()
                                 } else {
                                     args.to_owned()
                                 },
                             },
-                            extra_content: (!b.thought_signature.is_empty()).then(|| {
+                            extra_content: (!thought_signature.is_empty()).then(|| {
                                 OaExtraContent {
                                     google: Some(OaGoogleExtra {
-                                        thought_signature: b.thought_signature.clone(),
+                                        thought_signature: thought_signature.clone(),
                                     }),
                                 }
                             }),
@@ -196,26 +204,24 @@ fn to_openai_messages(system: String, msgs: &[Message]) -> Vec<OaMessage> {
                 om.content = Some(Value::String("…".into()));
             }
             out.push(om);
-        } else if m.role == ROLE_USER {
+        } else if m.role.is_user() {
             let mut text = String::new();
             let mut parts: Vec<Value> = Vec::new();
             let mut has_image = false;
             let mut deferred_tool_images: Vec<Value> = Vec::new();
             for b in m.blocks() {
-                match b.r#type.as_str() {
-                    BLOCK_TEXT => {
+                match b {
+                    ContentBlock::Text { text: t } => {
                         if has_image {
-                            if !b.text.is_empty() {
-                                parts.push(json!({ "type": "text", "text": b.text }));
+                            if !t.is_empty() {
+                                parts.push(json!({ "type": "text", "text": t }));
                             }
                         } else {
-                            text.push_str(&b.text);
+                            text.push_str(t);
                         }
                     }
-                    BLOCK_IMAGE => {
-                        if let Some(src) = &b.source
-                            && let Some(url) = image_source_to_url(src)
-                        {
+                    ContentBlock::Image { source } => {
+                        if let Some(url) = image_source_to_url(source) {
                             if !has_image {
                                 has_image = true;
                                 if !text.is_empty() {
@@ -231,16 +237,18 @@ fn to_openai_messages(system: String, msgs: &[Message]) -> Vec<OaMessage> {
                             }));
                         }
                     }
-                    BLOCK_TOOL_RESULT => {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } => {
                         let mut tr_text = String::new();
                         let mut tr_has_image = false;
-                        for child in &b.content {
-                            match child.r#type.as_str() {
-                                BLOCK_TEXT => tr_text.push_str(&child.text),
-                                BLOCK_IMAGE => {
-                                    if let Some(src) = &child.source
-                                        && let Some(url) = image_source_to_url(src)
-                                    {
+                        for child in content {
+                            match child {
+                                ContentBlock::Text { text: t } => tr_text.push_str(t),
+                                ContentBlock::Image { source } => {
+                                    if let Some(url) = image_source_to_url(source) {
                                         tr_has_image = true;
                                         deferred_tool_images.push(json!({
                                             "type": "image_url",
@@ -256,7 +264,7 @@ fn to_openai_messages(system: String, msgs: &[Message]) -> Vec<OaMessage> {
                         }
                         out.push(OaMessage {
                             role: "tool",
-                            tool_call_id: b.tool_use_id.clone(),
+                            tool_call_id: tool_use_id.clone(),
                             content: Some(Value::String(tr_text)),
                             ..Default::default()
                         });
@@ -329,37 +337,42 @@ fn sanitize_openai_messages(mut msgs: Vec<OaMessage>, thinking: bool) -> Vec<OaM
 }
 
 pub(crate) fn flatten_text(blocks: &[ContentBlock]) -> String {
-    blocks
+    let cap: usize = blocks
         .iter()
-        .filter(|b| b.r#type == BLOCK_TEXT)
-        .map(|b| b.text.as_str())
-        .collect()
+        .filter_map(ContentBlock::as_text)
+        .map(str::len)
+        .sum();
+    let mut out = String::with_capacity(cap);
+    for t in blocks.iter().filter_map(ContentBlock::as_text) {
+        out.push_str(t);
+    }
+    out
 }
 
-fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Bytes, Error> {
-    let thinking_type = if req.thinking.is_empty() {
-        core.cfg.thinking_type.as_str()
-    } else if req.thinking == "disabled" && core.cfg.thinking_type.is_empty() {
-        // Standard OpenAI Chat Completions rejects an unknown top-level `thinking` field.
-        // Only emit `thinking: {"type":"disabled"}` when the provider explicitly configures
-        // a `thinking_type` dialect (e.g. DeepSeek / GLM / Kimi).
+fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Bytes> {
+    let req_thinking = req.thinking.as_deref().unwrap_or("");
+    let cfg_thinking = core.cfg.thinking_type_str();
+    let thinking_type = if req_thinking.is_empty() {
+        cfg_thinking
+    } else if req_thinking == "disabled" && cfg_thinking.is_empty() {
         ""
     } else {
-        req.thinking.as_str()
+        req_thinking
     };
-    let effort = if req.thinking == "disabled" || thinking_type == "disabled" {
+    let effort = if req_thinking == "disabled" || thinking_type == "disabled" {
         ""
-    } else if req.reasoning_effort.is_empty() {
-        core.cfg.reasoning_effort.as_str()
     } else {
-        req.reasoning_effort.as_str()
+        req.reasoning_effort
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| core.cfg.reasoning_effort_str())
     };
     let thinking = (!thinking_type.is_empty() && thinking_type != "disabled") || !effort.is_empty();
     let msgs = sanitize_openai_messages(
         to_openai_messages(join_system(&req.system), &req.messages),
         thinking,
     );
-    let completion = core.cfg.max_tokens_field == MAX_TOKENS_FIELD_COMPLETION;
+    let completion_cap = core.cfg.max_tokens_field == MaxTokensField::MaxCompletionTokens;
     let tools: Vec<OaTool<'_>> = req
         .tools
         .iter()
@@ -381,8 +394,8 @@ fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Byte
         messages: msgs,
         tools,
         tool_choice,
-        max_tokens: if completion { 0 } else { req.max_tokens },
-        max_completion_tokens: if completion { req.max_tokens } else { 0 },
+        max_tokens: (!completion_cap).then_some(req.max_tokens).flatten(),
+        max_completion_tokens: completion_cap.then_some(req.max_tokens).flatten(),
         temperature: req.temperature,
         top_p: req.top_p,
         stop: &req.stop,
@@ -395,9 +408,7 @@ fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Byte
             include_usage: true,
         }),
     };
-    serde_json::to_vec(&body)
-        .map(Bytes::from)
-        .map_err(|e| Box::new(e) as Error)
+    Ok(Bytes::from(serde_json::to_vec(&body)?))
 }
 
 fn is_empty_response_retryable(stop_reason: &str) -> bool {
@@ -424,8 +435,9 @@ impl Provider for OpenAiProvider {
                 Ok(b) => b,
                 Err(e) => { yield Err(e); return; }
             };
-            let url = format!("{}/chat/completions", core.cfg.base_url.trim_end_matches('/'));
-            let mut attempt: i64 = 0;
+            let url = format!("{}/chat/completions", core.cfg.base_url_str().trim_end_matches('/'));
+            let session_id = req.session_id.as_deref().unwrap_or("");
+            let mut attempt: u32 = 0;
             loop {
                 let build = |key: &ResolvedKey| Ok(BuiltRequest {
                     url: url.clone(),
@@ -433,7 +445,7 @@ impl Provider for OpenAiProvider {
                     body: body.clone(),
                     sent_cc_version: None,
                 });
-                let (resp, _) = match do_stream(&ctx, &core, FORMAT_OPENAI, &req.session_id, build, "openai").await {
+                let (resp, _) = match do_stream(&ctx, &core, ProviderFormat::OpenAi, session_id, build, "openai").await {
                     Ok(r) => r,
                     Err(e) => { yield Err(e); return; }
                 };
@@ -474,16 +486,19 @@ impl Provider for OpenAiProvider {
                     }
                 }
                 drop(scan);
-                if !emitted && is_empty_response_retryable(&stop_reason) && attempt < core.cfg.empty_retries() {
+                if !emitted && is_empty_response_retryable(&stop_reason) && attempt < core.cfg.resolved_empty_retries() {
                     if !backoff_sleep(&ctx, core.cfg.empty_retry_delay(attempt)).await {
-                        yield Err(ctx.err_boxed());
+                        yield Err(ctx.into_error());
                         return;
                     }
                     attempt += 1;
                     continue;
                 }
-                yield Ok(StreamEvent { stop_reason, usage, ..StreamEvent::of(se::MESSAGE_DELTA) });
-                yield Ok(StreamEvent::of(se::MESSAGE_STOP));
+                yield Ok(StreamEvent::MessageDelta {
+                    stop_reason: (!stop_reason.is_empty()).then_some(stop_reason),
+                    usage,
+                });
+                yield Ok(StreamEvent::MessageStop);
                 return;
             }
         })
@@ -493,15 +508,16 @@ impl Provider for OpenAiProvider {
         &'a self,
         ctx: &'a Ctx,
         req: CompletionRequest,
-    ) -> BoxFuture<'a, Result<Completion, Error>> {
+    ) -> BoxFuture<'a, Result<Completion>> {
         Box::pin(async move {
             let core = &self.0;
             let body = build_body(core, &req, false)?;
             let url = format!(
                 "{}/chat/completions",
-                core.cfg.base_url.trim_end_matches('/')
+                core.cfg.base_url_str().trim_end_matches('/')
             );
-            let mut attempt: i64 = 0;
+            let session_id = req.session_id.as_deref().unwrap_or("");
+            let mut attempt: u32 = 0;
             loop {
                 let build = |key: &ResolvedKey| {
                     Ok(BuiltRequest {
@@ -512,19 +528,17 @@ impl Provider for OpenAiProvider {
                     })
                 };
                 let (mut resp, _) =
-                    do_stream(ctx, core, FORMAT_OPENAI, &req.session_id, build, "openai").await?;
-                let (raw, err) = resp.read_all().await;
+                    do_stream(ctx, core, ProviderFormat::OpenAi, session_id, build, "openai")
+                        .await?;
+                let raw = resp.read_all().await?;
                 drop(resp);
-                if let Some(e) = err {
-                    return Err(e);
-                }
                 let c = parse_response(&raw)?;
                 if c.message.blocks().is_empty()
                     && is_empty_response_retryable(&c.stop_reason)
-                    && attempt < core.cfg.empty_retries()
+                    && attempt < core.cfg.resolved_empty_retries()
                 {
                     if !backoff_sleep(ctx, core.cfg.empty_retry_delay(attempt)).await {
-                        return Err(ctx.err_boxed());
+                        return Err(ctx.into_error());
                     }
                     attempt += 1;
                     continue;
@@ -573,14 +587,14 @@ struct ChunkChoice {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct PromptDetails {
-    cached_tokens: i64,
+    cached_tokens: u64,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct OaUsage {
-    prompt_tokens: i64,
-    completion_tokens: i64,
+    prompt_tokens: u64,
+    completion_tokens: u64,
     #[serde(deserialize_with = "de_null_default")]
     prompt_tokens_details: PromptDetails,
 }
@@ -640,51 +654,40 @@ fn thought_signature(tc: &OaToolCall) -> &str {
         .map_or("", |g| g.thought_signature.as_str())
 }
 
-fn parse_response(raw: &[u8]) -> Result<Completion, Error> {
+fn parse_response(raw: &[u8]) -> Result<Completion> {
     let r: OaResponse = serde_json::from_slice(raw).map_err(|e| {
-        wrap(
-            body_msg(format!("openai: decode response: {e} (body: "), raw),
-            Box::new(e),
-        )
+        let msg = body_msg(&format!("openai: decode response: {e} (body: "), raw);
+        LlmError::Json(e).with_context(msg)
     })?;
     if let Some(e) = r.error {
-        return Err(errorf(format!("openai: {}", e.format())));
+        return Err(LlmError::provider("openai", e.format()));
     }
     let usage = r.usage.as_ref().map(OaUsage::norm).unwrap_or_default();
     let Some(ch) = r.choices.into_iter().next() else {
-        let msg = body_msg("openai: empty response (no choices; body: ".to_owned(), raw);
-        return Err(errorf(msg));
+        let msg = body_msg("openai: empty response (no choices; body: ", raw);
+        return Err(LlmError::message(msg));
     };
     let m = ch.message;
     let mut blocks = Vec::new();
     let think = pick_reasoning([&m.reasoning_content, &m.reasoning, &m.reasoning_text]);
     if !think.is_empty() {
-        blocks.push(ContentBlock {
-            r#type: BLOCK_THINKING.into(),
-            thinking: think.to_owned(),
-            ..Default::default()
-        });
+        blocks.push(ContentBlock::thinking(think, ""));
     }
     if !m.content.is_empty() {
-        blocks.push(text_block(m.content));
+        blocks.push(ContentBlock::text(m.content));
     } else if !m.refusal.is_empty() {
-        blocks.push(text_block(m.refusal));
+        blocks.push(ContentBlock::text(m.refusal));
     }
     for tc in &m.tool_calls {
-        blocks.push(ContentBlock {
-            r#type: BLOCK_TOOL_USE.into(),
+        blocks.push(ContentBlock::ToolUse {
             id: tc.id.clone(),
             name: tc.function.name.clone(),
             input: Some(raw_json_or_empty(&tc.function.arguments)),
             thought_signature: thought_signature(tc).to_owned(),
-            ..Default::default()
         });
     }
     Ok(Completion {
-        message: Message {
-            role: ROLE_ASSISTANT.into(),
-            content: (!blocks.is_empty()).then_some(blocks),
-        },
+        message: Message::new(Role::Assistant, blocks),
         stop_reason: map_finish(&ch.finish_reason),
         usage,
     })
@@ -705,7 +708,7 @@ struct ParsedFrame {
     usage: Option<Usage>,
 }
 
-fn parse_frame(data: &str, started: &mut HashMap<i64, bool>) -> Result<ParsedFrame, Error> {
+fn parse_frame(data: &str, started: &mut HashMap<usize, bool>) -> Result<ParsedFrame> {
     let mut out = ParsedFrame {
         events: Vec::new(),
         stop_reason: String::new(),
@@ -715,7 +718,7 @@ fn parse_frame(data: &str, started: &mut HashMap<i64, bool>) -> Result<ParsedFra
         return Ok(out);
     };
     if let Some(err) = f.error {
-        return Err(errorf(format!("openai: {}", err.format())));
+        return Err(LlmError::provider("openai", err.format()));
     }
     out.usage = f.usage.as_ref().map(OaUsage::norm);
     let Some(ch) = f.choices.into_iter().next() else {
@@ -724,40 +727,36 @@ fn parse_frame(data: &str, started: &mut HashMap<i64, bool>) -> Result<ParsedFra
     let d = ch.delta;
     let think = pick_reasoning([&d.reasoning_content, &d.reasoning, &d.reasoning_text]);
     if !think.is_empty() {
-        out.events
-            .push(StreamEvent::text(se::THINKING_DELTA, think));
+        out.events.push(StreamEvent::ThinkingDelta(think.to_owned()));
     }
     if !d.content.is_empty() {
-        out.events
-            .push(StreamEvent::text(se::TEXT_DELTA, d.content));
+        out.events.push(StreamEvent::TextDelta(d.content));
     }
     if !d.refusal.is_empty() {
-        out.events
-            .push(StreamEvent::text(se::TEXT_DELTA, d.refusal));
+        out.events.push(StreamEvent::TextDelta(d.refusal));
     }
     for tc in &d.tool_calls {
         if !started.get(&tc.index).copied().unwrap_or(false)
             && (!tc.id.is_empty() || !tc.function.name.is_empty())
         {
             started.insert(tc.index, true);
-            out.events.push(StreamEvent {
-                tool_id: tc.id.clone(),
-                tool_name: tc.function.name.clone(),
-                tool_index: tc.index,
-                ..StreamEvent::of(se::TOOL_USE_START)
+            out.events.push(StreamEvent::ToolUseStart {
+                index: tc.index,
+                id: tc.id.clone(),
+                name: tc.function.name.clone(),
             });
         }
         if !tc.function.arguments.is_empty() {
-            out.events.push(StreamEvent {
-                tool_index: tc.index,
-                ..StreamEvent::text(se::TOOL_INPUT_JSON, tc.function.arguments.clone())
+            out.events.push(StreamEvent::ToolInputJson {
+                index: tc.index,
+                partial_json: tc.function.arguments.clone(),
             });
         }
         let sig = thought_signature(tc);
         if !sig.is_empty() {
-            out.events.push(StreamEvent {
-                tool_index: tc.index,
-                ..StreamEvent::text(se::TOOL_USE_SIGNATURE, sig)
+            out.events.push(StreamEvent::ToolUseSignature {
+                index: tc.index,
+                signature: sig.to_owned(),
             });
         }
     }
@@ -780,24 +779,23 @@ fn map_finish(r: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{tool_result_text, user_text};
 
     fn tool_use(id: &str) -> ContentBlock {
-        ContentBlock {
-            r#type: BLOCK_TOOL_USE.into(),
-            id: id.into(),
-            name: "Bash".into(),
-            input: Some(raw_json_or_empty("{\"command\":\"ls\"}")),
-            ..Default::default()
-        }
+        ContentBlock::tool_use(id, "Bash", Some(raw_json_or_empty("{\"command\":\"ls\"}")))
     }
 
     #[test]
     fn threads_tool_results() {
         let msgs = vec![
-            user_text("hi"),
-            Message::new(ROLE_ASSISTANT, vec![text_block("calling"), tool_use("c1")]),
-            Message::new(ROLE_USER, vec![tool_result_text("c1", "file.txt", false)]),
+            Message::user_text("hi"),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::text("calling"), tool_use("c1")],
+            ),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::tool_result_text("c1", "file.txt", false)],
+            ),
         ];
         let oa = to_openai_messages("sys".into(), &msgs);
         let roles: Vec<&str> = oa.iter().map(|m| m.role).collect();
@@ -808,12 +806,12 @@ mod tests {
     #[test]
     fn sanitize_drops_unanswered_and_fills_reasoning() {
         let msgs = vec![
-            Message::new(ROLE_ASSISTANT, vec![tool_use("a"), tool_use("b")]),
+            Message::new(Role::Assistant, vec![tool_use("a"), tool_use("b")]),
             Message::new(
-                ROLE_USER,
+                Role::User,
                 vec![
-                    tool_result_text("a", "ok", false),
-                    tool_result_text("zz", "orphan", false),
+                    ContentBlock::tool_result_text("a", "ok", false),
+                    ContentBlock::tool_result_text("zz", "orphan", false),
                 ],
             ),
         ];
@@ -851,23 +849,18 @@ mod tests {
 
     #[test]
     fn parallel_tool_results_with_image_keep_tool_run_contiguous() {
-        let img = crate::types::image_block(json!({
+        let img = ContentBlock::image(json!({
             "type": "base64",
             "media_type": "image/png",
             "data": "QQ=="
         }));
         let msgs = vec![
-            Message::new(ROLE_ASSISTANT, vec![tool_use("c1"), tool_use("c2")]),
+            Message::new(Role::Assistant, vec![tool_use("c1"), tool_use("c2")]),
             Message::new(
-                ROLE_USER,
+                Role::User,
                 vec![
-                    ContentBlock {
-                        r#type: BLOCK_TOOL_RESULT.into(),
-                        tool_use_id: "c1".into(),
-                        content: vec![img],
-                        ..Default::default()
-                    },
-                    tool_result_text("c2", "ok", false),
+                    ContentBlock::tool_result("c1", vec![img], false),
+                    ContentBlock::tool_result_text("c2", "ok", false),
                 ],
             ),
         ];

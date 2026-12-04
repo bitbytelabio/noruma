@@ -1,16 +1,17 @@
-//! Shared execution context, error chain, streaming, and HTTP client primitives.
+//! Lock-free execution context, streaming types, and HTTP client primitives.
 //!
 //! Every `noruma-*` crate builds on these types:
-//! - [`Ctx`]: cancellation, deadline, and immutable typed values.
-//! - [`Error`]: boxed error with `source()` chain; [`errorf`], [`wrap`], [`find_in_chain`].
+//! - [`Ctx`]: lock-free cancellation (`CancellationToken` + `AtomicU8`), optional deadline,
+//!   typed session/transcript metadata, and lazy host extensions.
 //! - [`RoundTripper`], [`HttpClient`], [`Request`], [`Response`]: HTTP client abstraction.
 //! - [`BoxStream`]: pull stream whose terminal error is yielded as the last item.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::error::Error as StdError;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -23,281 +24,334 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-/// A boxed error carrying a `source()` chain for [`find_in_chain`].
-pub type Error = Box<dyn StdError + Send + Sync + 'static>;
+pub use crate::error::{CtxError, HttpStatusError, LlmError, Result, UrlError};
 
 /// A pinned, boxed pull stream. A terminal error is yielded as the last item; nothing runs until
 /// the consumer polls, and dropping the stream cancels it.
-pub type BoxStream<T> = futures::stream::BoxStream<'static, Result<T, Error>>;
-
-/// A plain error message with no cause.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MessageError(pub String);
-
-impl fmt::Display for MessageError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl StdError for MessageError {}
-
-/// An upstream HTTP error response carrying its status code, headers, and trimmed body.
-#[derive(Debug, Clone)]
-pub struct HttpStatusError {
-    pub status: u16,
-    pub body: String,
-    pub headers: HeaderMap,
-    pub message: String,
-}
-
-impl fmt::Display for HttpStatusError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl StdError for HttpStatusError {}
-
-/// An error with a formatted message wrapping a source error.
-#[derive(Debug)]
-pub struct Wrapped {
-    msg: String,
-    source: Error,
-}
-
-impl fmt::Display for Wrapped {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.msg)
-    }
-}
-
-impl StdError for Wrapped {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        Some(self.source.as_ref())
-    }
-}
-
-/// Builds a [`MessageError`] boxed as [`Error`].
-pub fn errorf(msg: impl Into<String>) -> Error {
-    Box::new(MessageError(msg.into()))
-}
-
-/// Wraps `source` with the pre-formatted message `msg`.
-pub fn wrap(msg: impl Into<String>, source: Error) -> Error {
-    Box::new(Wrapped {
-        msg: msg.into(),
-        source,
-    })
-}
-
-/// Walks the `source()` chain of `err`, returning the first error of type `T`.
-pub fn find_in_chain<'a, T: StdError + 'static>(
-    err: &'a (dyn StdError + 'static),
-) -> Option<&'a T> {
-    let mut cur: Option<&(dyn StdError + 'static)> = Some(err);
-    while let Some(e) = cur {
-        if let Some(t) = e.downcast_ref::<T>() {
-            return Some(t);
-        }
-        cur = e.source();
-    }
-    None
-}
+pub type BoxStream<T, E = LlmError> = futures::stream::BoxStream<'static, std::result::Result<T, E>>;
 
 // ---------------------------------------------------------------- context
 
-/// Reason a [`Ctx`] ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CtxError {
-    /// Cancelled via [`CancelFn::cancel`].
-    Canceled,
-    /// Passed its deadline.
-    DeadlineExceeded,
-}
+const REASON_ACTIVE: u8 = 0;
+const REASON_CANCELED: u8 = 1;
+const REASON_DEADLINE: u8 = 2;
 
-impl fmt::Display for CtxError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            CtxError::Canceled => "context canceled",
-            CtxError::DeadlineExceeded => "context deadline exceeded",
-        })
+#[inline]
+const fn decode_reason(raw: u8) -> Option<CtxError> {
+    match raw {
+        REASON_CANCELED => Some(CtxError::Canceled),
+        REASON_DEADLINE => Some(CtxError::DeadlineExceeded),
+        _ => None,
     }
 }
 
-impl StdError for CtxError {}
+#[inline]
+const fn encode_reason(r: CtxError) -> u8 {
+    match r {
+        CtxError::Canceled => REASON_CANCELED,
+        CtxError::DeadlineExceeded => REASON_DEADLINE,
+    }
+}
 
-type Values = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
+type Extensions = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
 
-/// Cancellation signal, optional deadline, and immutable values keyed by type.
-/// Cloning is cheap; derived contexts see parent cancellation, never the reverse.
+struct CtxInner {
+    token: CancellationToken,
+    reason: AtomicU8,
+    deadline: Option<Instant>,
+    parent: Option<Arc<CtxInner>>,
+    session_id: Option<Arc<str>>,
+    transcript_path: Option<Arc<Path>>,
+    extensions: Option<Arc<Extensions>>,
+}
+
+impl CtxInner {
+    #[inline]
+    fn set_reason(&self, r: CtxError) {
+        let _ = self.reason.compare_exchange(
+            REASON_ACTIVE,
+            encode_reason(r),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    fn err(&self) -> Option<CtxError> {
+        // Ultra-fast path: uncancelled token and no deadline => guaranteed active.
+        if !self.token.is_cancelled() && self.deadline.is_none() {
+            return None;
+        }
+        if let Some(own) = decode_reason(self.reason.load(Ordering::Acquire)) {
+            return Some(own);
+        }
+        let mut cur = self.parent.as_deref();
+        while let Some(p) = cur {
+            if let Some(e) = decode_reason(p.reason.load(Ordering::Acquire)) {
+                return Some(e);
+            }
+            if let Some(d) = p.deadline
+                && Instant::now() >= d
+            {
+                p.set_reason(CtxError::DeadlineExceeded);
+                p.token.cancel();
+                return Some(CtxError::DeadlineExceeded);
+            }
+            cur = p.parent.as_deref();
+        }
+        if let Some(d) = self.deadline
+            && Instant::now() >= d
+        {
+            self.set_reason(CtxError::DeadlineExceeded);
+            self.token.cancel();
+            return Some(CtxError::DeadlineExceeded);
+        }
+        if self.token.is_cancelled() {
+            return Some(CtxError::Canceled);
+        }
+        None
+    }
+}
+
+/// Lock-free execution context carrying cancellation, optional deadline, and session metadata.
+///
+/// Cloning is an $O(1)$ [`Arc`] refcount increment; derived contexts observe parent cancellation,
+/// never the reverse.
 #[derive(Clone)]
 pub struct Ctx {
-    token: CancellationToken,
-    reason: Arc<Mutex<Option<CtxError>>>,
-    deadline: Option<Instant>,
-    values: Arc<Values>,
-    parent: Option<Box<Ctx>>,
+    inner: Arc<CtxInner>,
 }
 
 impl Default for Ctx {
     fn default() -> Self {
-        Ctx::background()
+        Self::background()
     }
 }
 
 impl fmt::Debug for Ctx {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ctx")
-            .field("deadline", &self.deadline)
+            .field("deadline", &self.inner.deadline)
+            .field("session_id", &self.inner.session_id)
             .field("err", &self.err())
             .finish_non_exhaustive()
     }
 }
 
 /// Cancels the [`Ctx`] returned alongside it.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CancelFn {
-    token: CancellationToken,
-    reason: Arc<Mutex<Option<CtxError>>>,
+    inner: Arc<CtxInner>,
 }
 
-impl CancelFn {
-    /// Cancels with [`CtxError::Canceled`]; later calls do nothing.
-    pub fn cancel(&self) {
-        set_reason(&self.reason, CtxError::Canceled);
-        self.token.cancel();
+impl fmt::Debug for CancelFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelFn")
+            .field("cancelled", &self.inner.token.is_cancelled())
+            .finish()
     }
 }
 
-fn set_reason(reason: &Mutex<Option<CtxError>>, r: CtxError) {
-    let mut g = reason
-        .lock()
-        .expect("ctx reason lock: no code panics while holding it");
-    if g.is_none() {
-        *g = Some(r);
+impl CancelFn {
+    /// Cancels with [`CtxError::Canceled`]; later calls are no-ops.
+    pub fn cancel(&self) {
+        self.inner.set_reason(CtxError::Canceled);
+        self.inner.token.cancel();
     }
 }
 
 impl Ctx {
-    /// Root context with no deadline or values.
-    pub fn background() -> Ctx {
-        Ctx {
-            token: CancellationToken::new(),
-            reason: Arc::new(Mutex::new(None)),
-            deadline: None,
-            values: Arc::new(HashMap::new()),
-            parent: None,
+    /// Root context with no deadline or metadata.
+    #[must_use]
+    pub fn background() -> Self {
+        Self {
+            inner: Arc::new(CtxInner {
+                token: CancellationToken::new(),
+                reason: AtomicU8::new(REASON_ACTIVE),
+                deadline: None,
+                parent: None,
+                session_id: None,
+                transcript_path: None,
+                extensions: None,
+            }),
         }
     }
 
-    fn child(&self, deadline: Option<Instant>) -> Ctx {
-        Ctx {
-            token: self.token.child_token(),
-            reason: Arc::new(Mutex::new(None)),
-            deadline,
-            values: Arc::clone(&self.values),
-            parent: Some(Box::new(self.clone())),
+    fn child(&self, deadline: Option<Instant>) -> Self {
+        Self {
+            inner: Arc::new(CtxInner {
+                token: self.inner.token.child_token(),
+                reason: AtomicU8::new(REASON_ACTIVE),
+                deadline,
+                parent: Some(Arc::clone(&self.inner)),
+                session_id: self.inner.session_id.clone(),
+                transcript_path: self.inner.transcript_path.clone(),
+                extensions: self.inner.extensions.clone(),
+            }),
         }
     }
 
     /// Derives a child context cancelled by the returned [`CancelFn`].
-    pub fn with_cancel(&self) -> (Ctx, CancelFn) {
-        let c = self.child(self.deadline);
+    #[must_use]
+    pub fn with_cancel(&self) -> (Self, CancelFn) {
+        let c = self.child(self.inner.deadline);
         let f = CancelFn {
-            token: c.token.clone(),
-            reason: Arc::clone(&c.reason),
+            inner: Arc::clone(&c.inner),
         };
         (c, f)
     }
 
     /// Derives a child context expiring at the earlier of `deadline` and the parent's deadline.
-    pub fn with_deadline(&self, deadline: Instant) -> (Ctx, CancelFn) {
-        let d = match self.deadline {
+    #[must_use]
+    pub fn with_deadline(&self, deadline: Instant) -> (Self, CancelFn) {
+        let d = match self.inner.deadline {
             Some(p) if p < deadline => p,
             _ => deadline,
         };
         let c = self.child(Some(d));
         let f = CancelFn {
-            token: c.token.clone(),
-            reason: Arc::clone(&c.reason),
+            inner: Arc::clone(&c.inner),
         };
         (c, f)
     }
 
     /// Derives a child context expiring after `d`.
-    pub fn with_timeout(&self, d: Duration) -> (Ctx, CancelFn) {
+    #[must_use]
+    pub fn with_timeout(&self, d: Duration) -> (Self, CancelFn) {
         self.with_deadline(Instant::now() + d)
     }
 
-    /// Attaches an immutable value keyed by its type.
-    pub fn with_value<T: Any + Send + Sync>(&self, v: T) -> Ctx {
-        let mut values = (*self.values).clone();
-        values.insert(TypeId::of::<T>(), Arc::new(v));
-        let mut c = self.clone();
-        c.values = Arc::new(values);
-        c
+    /// Attaches a session identifier to a derived context.
+    #[must_use]
+    pub fn with_session_id(&self, session_id: impl Into<Arc<str>>) -> Self {
+        Self {
+            inner: Arc::new(CtxInner {
+                token: self.inner.token.clone(),
+                reason: AtomicU8::new(self.inner.reason.load(Ordering::Acquire)),
+                deadline: self.inner.deadline,
+                parent: Some(Arc::clone(&self.inner)),
+                session_id: Some(session_id.into()),
+                transcript_path: self.inner.transcript_path.clone(),
+                extensions: self.inner.extensions.clone(),
+            }),
+        }
     }
 
-    /// Looks up a value stored under type `T`.
-    pub fn value<T: Any + Send + Sync>(&self) -> Option<&T> {
-        self.values
+    /// Session identifier attached to this context, if any.
+    #[must_use]
+    pub fn session_id(&self) -> Option<&str> {
+        self.inner.session_id.as_deref()
+    }
+
+    /// Attaches a transcript file path to a derived context.
+    #[must_use]
+    pub fn with_transcript_path(&self, path: impl Into<Arc<Path>>) -> Self {
+        Self {
+            inner: Arc::new(CtxInner {
+                token: self.inner.token.clone(),
+                reason: AtomicU8::new(self.inner.reason.load(Ordering::Acquire)),
+                deadline: self.inner.deadline,
+                parent: Some(Arc::clone(&self.inner)),
+                session_id: self.inner.session_id.clone(),
+                transcript_path: Some(path.into()),
+                extensions: self.inner.extensions.clone(),
+            }),
+        }
+    }
+
+    /// Transcript file path attached to this context, if any.
+    #[must_use]
+    pub fn transcript_path(&self) -> Option<&Path> {
+        self.inner.transcript_path.as_deref()
+    }
+
+    /// Attaches an immutable host-defined extension value keyed by its type.
+    #[must_use]
+    pub fn with_extension<T: Any + Send + Sync>(&self, v: T) -> Self {
+        let mut map = self
+            .inner
+            .extensions
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        map.insert(TypeId::of::<T>(), Arc::new(v));
+        Self {
+            inner: Arc::new(CtxInner {
+                token: self.inner.token.clone(),
+                reason: AtomicU8::new(self.inner.reason.load(Ordering::Acquire)),
+                deadline: self.inner.deadline,
+                parent: Some(Arc::clone(&self.inner)),
+                session_id: self.inner.session_id.clone(),
+                transcript_path: self.inner.transcript_path.clone(),
+                extensions: Some(Arc::new(map)),
+            }),
+        }
+    }
+
+    /// Looks up a host extension stored under type `T`.
+    #[must_use]
+    pub fn extension<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.inner
+            .extensions
+            .as_ref()?
             .get(&TypeId::of::<T>())
             .and_then(|v| v.downcast_ref::<T>())
     }
 
+    /// Underlying cancellation token for integration with `tokio_util`.
+    #[must_use]
+    pub fn cancellation_token(&self) -> &CancellationToken {
+        &self.inner.token
+    }
+
     /// Deadline, if any.
+    #[must_use]
     pub fn deadline(&self) -> Option<Instant> {
-        self.deadline
+        self.inner.deadline
     }
 
     /// Why the context is done, or `None` while active.
+    #[inline]
+    #[must_use]
     pub fn err(&self) -> Option<CtxError> {
-        let own = *self
-            .reason
-            .lock()
-            .expect("ctx reason lock: no code panics while holding it");
-        if own.is_some() {
-            return own;
+        self.inner.err()
+    }
+
+    /// Returns `Ok(())` while active or `Err(CtxError)` once done.
+    #[inline]
+    pub fn check(&self) -> std::result::Result<(), CtxError> {
+        match self.err() {
+            None => Ok(()),
+            Some(e) => Err(e),
         }
-        if let Some(p) = &self.parent
-            && let Some(e) = p.err()
-        {
-            return Some(e);
-        }
-        if let Some(d) = self.deadline
-            && Instant::now() >= d
-        {
-            set_reason(&self.reason, CtxError::DeadlineExceeded);
-            self.token.cancel();
-            return Some(CtxError::DeadlineExceeded);
-        }
-        None
     }
 
     /// Completes once the context is cancelled or past its deadline.
     pub async fn done(&self) {
-        match self.deadline {
+        match self.inner.deadline {
             Some(d) => {
                 tokio::select! {
-                    () = self.token.cancelled() => {}
-                    () = tokio::time::sleep_until(d) => {}
+                    () = self.inner.token.cancelled() => {}
+                    () = tokio::time::sleep_until(d) => {
+                        self.inner.set_reason(CtxError::DeadlineExceeded);
+                        self.inner.token.cancel();
+                    }
                 }
             }
-            None => self.token.cancelled().await,
+            None => self.inner.token.cancelled().await,
         }
     }
 
-    /// `self.err()` boxed as [`Error`]; defaults to [`CtxError::Canceled`].
-    pub fn err_boxed(&self) -> Error {
-        Box::new(self.err().unwrap_or(CtxError::Canceled))
+    /// Returns the cancellation reason as an [`LlmError`], defaulting to [`CtxError::Canceled`].
+    #[must_use]
+    pub fn into_error(&self) -> LlmError {
+        LlmError::Ctx(self.err().unwrap_or(CtxError::Canceled))
     }
 }
 
 // ---------------------------------------------------------------- HTTP client side
 
 /// A streaming response body. Dropping it closes the stream.
-pub type Body = futures::stream::BoxStream<'static, Result<Bytes, Error>>;
+pub type Body = futures::stream::BoxStream<'static, Result<Bytes>>;
 
 /// Outgoing HTTP request.
 #[derive(Clone, Debug)]
@@ -314,14 +368,14 @@ pub struct Request {
 
 impl Request {
     /// Builds a request after validating the HTTP method and parsing `raw_url`.
-    pub fn new(method: &str, raw_url: &str, body: Bytes) -> Result<Request, Error> {
+    pub fn new(method: &str, raw_url: &str, body: Bytes) -> Result<Self> {
         if !valid_method(method) {
-            return Err(errorf(format!("http: invalid method {method:?}")));
+            return Err(LlmError::InvalidMethod(method.to_owned()));
         }
-        let u = Url::parse(raw_url).map_err(|e| Box::new(e) as Error)?;
-        Ok(Request {
+        let url = Url::parse(raw_url)?;
+        Ok(Self {
             method: method.to_owned(),
-            url: u,
+            url,
             header: HeaderMap::new(),
             body,
         })
@@ -354,50 +408,29 @@ impl fmt::Debug for Response {
 }
 
 impl Response {
-    /// Reads the whole response body; returns bytes read plus the first stream error, if any.
-    pub async fn read_all(&mut self) -> (Vec<u8>, Option<Error>) {
+    /// Reads the entire response body into a byte vector.
+    pub async fn read_all(&mut self) -> Result<Vec<u8>> {
         let mut out = Vec::new();
         while let Some(chunk) = self.body.next().await {
-            match chunk {
-                Ok(b) => out.extend_from_slice(&b),
-                Err(e) => return (out, Some(e)),
-            }
+            out.extend_from_slice(&chunk?);
         }
-        (out, None)
+        Ok(out)
+    }
+
+    /// Reads as much of the response body as possible, returning partial bytes alongside any error.
+    pub async fn read_all_lossy(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(Ok(chunk)) = self.body.next().await {
+            out.extend_from_slice(&chunk);
+        }
+        out
     }
 }
 
 /// Single HTTP round-trip transport seam.
 pub trait RoundTripper: Send + Sync {
     /// Executes one request.
-    fn round_trip<'a>(
-        &'a self,
-        ctx: &'a Ctx,
-        req: Request,
-    ) -> BoxFuture<'a, Result<Response, Error>>;
-}
-
-/// Transport error attributed to a method and redacted URL.
-#[derive(Debug)]
-pub struct UrlError {
-    /// Method operation (e.g. `Post`).
-    pub op: String,
-    /// URL with any password replaced by `***`.
-    pub url: String,
-    /// Underlying transport error.
-    pub err: Error,
-}
-
-impl fmt::Display for UrlError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {:?}: {}", self.op, self.url, self.err)
-    }
-}
-
-impl StdError for UrlError {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        Some(self.err.as_ref())
-    }
+    fn round_trip<'a>(&'a self, ctx: &'a Ctx, req: Request) -> BoxFuture<'a, Result<Response>>;
 }
 
 /// HTTP client wrapping a [`RoundTripper`].
@@ -414,13 +447,14 @@ impl fmt::Debug for HttpClient {
 
 impl HttpClient {
     /// Wraps `transport`.
-    pub fn new(transport: Arc<dyn RoundTripper>) -> HttpClient {
-        HttpClient { transport }
+    #[must_use]
+    pub fn new(transport: Arc<dyn RoundTripper>) -> Self {
+        Self { transport }
     }
 
     /// Executes `req`, populating Basic auth from URL userinfo if `Authorization` is unset and
     /// wrapping transport errors in [`UrlError`].
-    pub async fn do_request(&self, ctx: &Ctx, mut req: Request) -> Result<Response, Error> {
+    pub async fn do_request(&self, ctx: &Ctx, mut req: Request) -> Result<Response> {
         if (!req.url.username().is_empty() || req.url.password().is_some())
             && !req.header.contains_key(AUTHORIZATION)
         {
@@ -439,10 +473,13 @@ impl HttpClient {
         }
         let op = url_error_op(&req.method);
         let url = strip_password(&req.url);
-        self.transport
-            .round_trip(ctx, req)
-            .await
-            .map_err(|err| Box::new(UrlError { op, url, err }) as Error)
+        self.transport.round_trip(ctx, req).await.map_err(|err| {
+            LlmError::Url(Box::new(UrlError {
+                op,
+                url,
+                source: Box::new(err),
+            }))
+        })
     }
 }
 
@@ -477,20 +514,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ctx_values_and_cancel() {
+    fn ctx_metadata_extensions_and_cancel() {
         #[derive(Debug, PartialEq)]
         struct Sid(&'static str);
+
         let bg = Ctx::background();
-        let v = bg.with_value(Sid("s1"));
-        assert_eq!(v.value::<Sid>(), Some(&Sid("s1")));
-        assert!(bg.value::<Sid>().is_none());
+        let v = bg
+            .with_session_id("sess-1")
+            .with_transcript_path(Path::new("/tmp/t.jsonl"))
+            .with_extension(Sid("s1"));
+        assert_eq!(v.session_id(), Some("sess-1"));
+        assert_eq!(v.transcript_path(), Some(Path::new("/tmp/t.jsonl")));
+        assert_eq!(v.extension::<Sid>(), Some(&Sid("s1")));
+        assert!(bg.extension::<Sid>().is_none());
+
         let (c, cancel) = v.with_cancel();
         assert_eq!(c.err(), None);
+        assert!(c.check().is_ok());
         cancel.cancel();
         assert_eq!(c.err(), Some(CtxError::Canceled));
         assert_eq!(v.err(), None, "parent is not cancelled by its child");
-        assert_eq!(c.value::<Sid>(), Some(&Sid("s1")));
-        assert_eq!(c.err_boxed().to_string(), "context canceled");
+        assert_eq!(c.session_id(), Some("sess-1"));
+        assert_eq!(c.extension::<Sid>(), Some(&Sid("s1")));
+        assert_eq!(c.into_error().to_string(), "context canceled");
     }
 
     #[test]
@@ -502,25 +548,22 @@ mod tests {
         assert_eq!(c.err(), Some(CtxError::Canceled));
         let (d, _dc) = Ctx::background().with_deadline(Instant::now());
         assert_eq!(d.err(), Some(CtxError::DeadlineExceeded));
-        assert_eq!(d.err_boxed().to_string(), "context deadline exceeded");
+        assert_eq!(d.into_error().to_string(), "context deadline exceeded");
     }
 
     #[test]
-    fn errors_chain() {
-        let inner = errorf("boom");
-        let e = wrap("anthropic: decode response: boom", inner);
+    fn typed_error_chain() {
+        let inner = LlmError::message("boom");
+        let e = inner.with_context("anthropic: decode response: boom");
         assert_eq!(e.to_string(), "anthropic: decode response: boom");
-        assert_eq!(
-            find_in_chain::<MessageError>(e.as_ref()),
-            Some(&MessageError("boom".into()))
-        );
-        let u = UrlError {
+        let u = LlmError::Url(Box::new(UrlError {
             op: url_error_op("POST"),
             url: "http://x/v1".into(),
-            err: Box::new(CtxError::Canceled),
-        };
+            source: Box::new(LlmError::Ctx(CtxError::Canceled)),
+        }));
         assert_eq!(u.to_string(), "Post \"http://x/v1\": context canceled");
-        assert!(find_in_chain::<CtxError>(&u).is_some());
+        assert_eq!(u.as_ctx_error(), Some(CtxError::Canceled));
+        assert!(u.is_canceled());
     }
 
     #[test]
@@ -529,7 +572,13 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(r.url.to_string(), "http://u:p@h/v1/messages");
         assert_eq!(strip_password(&r.url), "http://u:***@h/v1/messages");
-        assert!(Request::new("P OST", "http://h", Bytes::new()).is_err());
-        assert!(Request::new("POST", "://bad", Bytes::new()).is_err());
+        assert!(matches!(
+            Request::new("P OST", "http://h", Bytes::new()),
+            Err(LlmError::InvalidMethod(_))
+        ));
+        assert!(matches!(
+            Request::new("POST", "://bad", Bytes::new()),
+            Err(LlmError::InvalidUrl(_))
+        ));
     }
 }

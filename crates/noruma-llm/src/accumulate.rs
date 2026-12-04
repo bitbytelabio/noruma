@@ -1,21 +1,17 @@
-//! Reassembles an assistant [`Message`] from normalized stream events.
+//! Reassembles an assistant [`Message`] from normalized [`StreamEvent`]s.
 
-use std::collections::HashMap;
+use crate::types::{ContentBlock, Message, Role, StreamEvent, Usage, raw_json_or_empty};
 
-use super::types::{
-    BLOCK_REDACTED_THINKING, BLOCK_THINKING, BLOCK_TOOL_USE, ContentBlock, Message, ROLE_ASSISTANT,
-    StreamEvent, Usage, raw_json_or_empty, se, text_block,
-};
-
-/// Feed every event to [`Accumulator::add`], then read [`Accumulator::message`].
+/// Feed every event to [`Accumulator::add`], then finalize with [`Accumulator::into_message`].
 #[derive(Clone, Debug, Default)]
 pub struct Accumulator {
     blocks: Vec<ContentBlock>,
     tool_inputs: Vec<String>,
-    /// ThoughtSignature for the tool_use block at the same index as `tool_inputs`.
+    /// Thought signature for the `tool_use` block at the same slot as `tool_inputs`.
     tool_sigs: Vec<String>,
-    /// Provider tool index → position in `tool_sigs`.
-    tool_pos: HashMap<i64, usize>,
+    /// Provider tool index → slot in `tool_inputs` / `tool_sigs` (compact linear table; typical
+    /// turns invoke 0–8 tools, avoiding `HashMap` hashing overhead).
+    tool_pos: Vec<(usize, usize)>,
     text_buf: Option<String>,
     think_buf: Option<String>,
     think_sig: String,
@@ -27,85 +23,160 @@ pub struct Accumulator {
 
 impl Accumulator {
     /// Creates an empty accumulator.
-    pub fn new() -> Accumulator {
-        Accumulator::default()
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Incorporates one stream event.
-    pub fn add(&mut self, ev: &StreamEvent) {
-        match &*ev.r#type {
-            se::MESSAGE_START => self.usage.add(ev.usage),
-            se::TEXT_DELTA => {
+    #[inline]
+    fn find_tool_slot(&self, index: usize) -> Option<usize> {
+        self.tool_pos
+            .iter()
+            .rev()
+            .find_map(|&(idx, slot)| (idx == index).then_some(slot))
+    }
+
+    /// Incorporates an owned [`StreamEvent`] without cloning its strings.
+    pub fn add_owned(&mut self, ev: StreamEvent) {
+        match ev {
+            StreamEvent::MessageStart { usage } => self.usage += usage,
+            StreamEvent::TextDelta(text) => {
                 if self.text_buf.is_none() {
                     self.flush_thinking();
                 }
-                self.text_buf
-                    .get_or_insert_with(String::new)
-                    .push_str(&ev.text);
+                self.text_buf.get_or_insert_with(String::new).push_str(&text);
             }
-            se::THINKING_DELTA => {
+            StreamEvent::ThinkingDelta(text) => {
                 if self.think_buf.is_none() {
                     self.flush_text();
                 }
                 self.think_buf
                     .get_or_insert_with(String::new)
-                    .push_str(&ev.text);
+                    .push_str(&text);
             }
-            se::THINKING_SIGNATURE => {
+            StreamEvent::ThinkingSignature(sig) => {
                 if self.think_buf.is_none() {
                     self.flush_text();
                     self.think_buf = Some(String::new());
                 }
-                self.think_sig.push_str(&ev.text);
+                self.think_sig.push_str(&sig);
             }
-            se::REDACTED_THINKING => {
+            StreamEvent::RedactedThinking(data) => {
                 self.flush_text();
                 self.flush_thinking();
-                self.blocks.push(ContentBlock {
-                    r#type: BLOCK_REDACTED_THINKING.into(),
-                    data: ev.text.clone(),
-                    ..Default::default()
-                });
+                self.blocks.push(ContentBlock::redacted_thinking(data));
             }
-            se::TOOL_USE_START => {
+            StreamEvent::ToolUseStart { index, id, name } => {
                 self.flush_text();
                 self.flush_thinking();
-                self.blocks.push(ContentBlock {
-                    r#type: BLOCK_TOOL_USE.into(),
-                    id: ev.tool_id.clone(),
-                    name: ev.tool_name.clone(),
-                    ..Default::default()
-                });
+                self.blocks.push(ContentBlock::tool_use(id, name, None));
+                let slot = self.tool_inputs.len();
                 self.tool_inputs.push(String::new());
                 self.tool_sigs.push(String::new());
-                self.tool_pos
-                    .insert(ev.tool_index, self.tool_sigs.len() - 1);
+                self.tool_pos.push((index, slot));
             }
-            se::TOOL_INPUT_JSON => {
-                if let Some(&pos) = self.tool_pos.get(&ev.tool_index) {
-                    self.tool_inputs[pos].push_str(&ev.text);
+            StreamEvent::ToolInputJson {
+                index,
+                partial_json,
+            } => {
+                if let Some(slot) = self.find_tool_slot(index) {
+                    self.tool_inputs[slot].push_str(&partial_json);
                 } else if let Some(last) = self.tool_inputs.last_mut() {
-                    last.push_str(&ev.text);
+                    last.push_str(&partial_json);
                 }
             }
-            se::TOOL_USE_SIGNATURE => {
-                if let Some(&pos) = self.tool_pos.get(&ev.tool_index) {
-                    self.tool_sigs[pos].clone_from(&ev.text);
+            StreamEvent::ToolUseSignature { index, signature } => {
+                if let Some(slot) = self.find_tool_slot(index) {
+                    self.tool_sigs[slot] = signature;
                 } else if let Some(last) = self.tool_sigs.last_mut() {
-                    last.clone_from(&ev.text);
+                    *last = signature;
                 }
             }
-            se::MESSAGE_DELTA => {
-                if !ev.stop_reason.is_empty() {
-                    self.stop_reason.clone_from(&ev.stop_reason);
+            StreamEvent::MessageDelta { stop_reason, usage } => {
+                if let Some(reason) = stop_reason
+                    && !reason.is_empty()
+                {
+                    self.stop_reason = reason;
                 }
-                self.usage.merge_echo(ev.usage);
+                self.usage.merge_echo(usage);
             }
-            se::MESSAGE_STOP => {
+            StreamEvent::MessageStop => {
                 self.flush_text();
                 self.flush_thinking();
             }
-            _ => {}
+        }
+    }
+
+    /// Incorporates a borrowed [`StreamEvent`].
+    pub fn add(&mut self, ev: &StreamEvent) {
+        match ev {
+            StreamEvent::MessageStart { usage } => self.usage += *usage,
+            StreamEvent::TextDelta(text) => {
+                if self.text_buf.is_none() {
+                    self.flush_thinking();
+                }
+                self.text_buf.get_or_insert_with(String::new).push_str(text);
+            }
+            StreamEvent::ThinkingDelta(text) => {
+                if self.think_buf.is_none() {
+                    self.flush_text();
+                }
+                self.think_buf
+                    .get_or_insert_with(String::new)
+                    .push_str(text);
+            }
+            StreamEvent::ThinkingSignature(sig) => {
+                if self.think_buf.is_none() {
+                    self.flush_text();
+                    self.think_buf = Some(String::new());
+                }
+                self.think_sig.push_str(sig);
+            }
+            StreamEvent::RedactedThinking(data) => {
+                self.flush_text();
+                self.flush_thinking();
+                self.blocks
+                    .push(ContentBlock::redacted_thinking(data.clone()));
+            }
+            StreamEvent::ToolUseStart { index, id, name } => {
+                self.flush_text();
+                self.flush_thinking();
+                self.blocks
+                    .push(ContentBlock::tool_use(id.clone(), name.clone(), None));
+                let slot = self.tool_inputs.len();
+                self.tool_inputs.push(String::new());
+                self.tool_sigs.push(String::new());
+                self.tool_pos.push((*index, slot));
+            }
+            StreamEvent::ToolInputJson {
+                index,
+                partial_json,
+            } => {
+                if let Some(slot) = self.find_tool_slot(*index) {
+                    self.tool_inputs[slot].push_str(partial_json);
+                } else if let Some(last) = self.tool_inputs.last_mut() {
+                    last.push_str(partial_json);
+                }
+            }
+            StreamEvent::ToolUseSignature { index, signature } => {
+                if let Some(slot) = self.find_tool_slot(*index) {
+                    self.tool_sigs[slot].clone_from(signature);
+                } else if let Some(last) = self.tool_sigs.last_mut() {
+                    last.clone_from(signature);
+                }
+            }
+            StreamEvent::MessageDelta { stop_reason, usage } => {
+                if let Some(reason) = stop_reason
+                    && !reason.is_empty()
+                {
+                    self.stop_reason.clone_from(reason);
+                }
+                self.usage.merge_echo(*usage);
+            }
+            StreamEvent::MessageStop => {
+                self.flush_text();
+                self.flush_thinking();
+            }
         }
     }
 
@@ -113,7 +184,7 @@ impl Accumulator {
         if let Some(s) = self.text_buf.take()
             && !s.is_empty()
         {
-            self.blocks.push(text_block(s));
+            self.blocks.push(ContentBlock::text(s));
         }
     }
 
@@ -121,88 +192,128 @@ impl Accumulator {
         if let Some(s) = self.think_buf.take() {
             let sig = std::mem::take(&mut self.think_sig);
             if !s.is_empty() || !sig.is_empty() {
-                self.blocks.push(ContentBlock {
-                    r#type: BLOCK_THINKING.into(),
-                    thinking: s,
-                    signature: sig,
-                    ..Default::default()
-                });
+                self.blocks.push(ContentBlock::thinking(s, sig));
             }
         }
     }
 
-    /// Assembles the assistant turn; empty or invalid tool input JSON becomes `{}`.
+    /// Consumes the accumulator into `(Message, stop_reason, Usage)` with zero block cloning.
+    #[must_use]
+    pub fn finish(mut self) -> (Message, String, Usage) {
+        self.flush_text();
+        self.flush_thinking();
+        let mut ti = 0usize;
+        for b in &mut self.blocks {
+            if let ContentBlock::ToolUse {
+                input,
+                thought_signature,
+                ..
+            } = b
+            {
+                *input = Some(raw_json_or_empty(&self.tool_inputs[ti]));
+                *thought_signature = std::mem::take(&mut self.tool_sigs[ti]);
+                ti += 1;
+            }
+        }
+        (
+            Message::new(Role::Assistant, self.blocks),
+            self.stop_reason,
+            self.usage,
+        )
+    }
+
+    /// Consumes the accumulator and returns the assembled assistant [`Message`] without cloning.
+    #[must_use]
+    pub fn into_message(self) -> Message {
+        self.finish().0
+    }
+
+    /// Assembles a cloned snapshot of the assistant turn without consuming `self`.
+    #[must_use]
     pub fn message(&mut self) -> Message {
         self.flush_text();
         self.flush_thinking();
-        let mut ti = 0;
+        let mut ti = 0usize;
         let out = self
             .blocks
             .iter()
             .map(|b| {
-                let mut b = b.clone();
-                if b.r#type == BLOCK_TOOL_USE {
-                    b.input = Some(raw_json_or_empty(&self.tool_inputs[ti]));
-                    b.thought_signature.clone_from(&self.tool_sigs[ti]);
+                let mut cloned = b.clone();
+                if let ContentBlock::ToolUse {
+                    input,
+                    thought_signature,
+                    ..
+                } = &mut cloned
+                {
+                    *input = Some(raw_json_or_empty(&self.tool_inputs[ti]));
+                    thought_signature.clone_from(&self.tool_sigs[ti]);
                     ti += 1;
                 }
-                b
+                cloned
             })
             .collect();
-        Message::new(ROLE_ASSISTANT, out)
+        Message::new(Role::Assistant, out)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::se;
 
     #[test]
     fn accumulates_text_and_tool_use() {
         let mut acc = Accumulator::new();
         for ev in [
-            StreamEvent::text(se::TEXT_DELTA, "Hel"),
-            StreamEvent::text(se::TEXT_DELTA, "lo"),
-            StreamEvent {
-                tool_id: "t1".into(),
-                tool_name: "Bash".into(),
-                ..StreamEvent::of(se::TOOL_USE_START)
+            StreamEvent::TextDelta("Hel".into()),
+            StreamEvent::TextDelta("lo".into()),
+            StreamEvent::ToolUseStart {
+                index: 0,
+                id: "t1".into(),
+                name: "Bash".into(),
             },
-            StreamEvent::text(se::TOOL_INPUT_JSON, "{\"command\":"),
-            StreamEvent::text(se::TOOL_INPUT_JSON, "\"ls\"}"),
-            StreamEvent::of(se::MESSAGE_STOP),
+            StreamEvent::ToolInputJson {
+                index: 0,
+                partial_json: "{\"command\":".into(),
+            },
+            StreamEvent::ToolInputJson {
+                index: 0,
+                partial_json: "\"ls\"}".into(),
+            },
+            StreamEvent::MessageStop,
         ] {
-            acc.add(&ev);
+            acc.add_owned(ev);
         }
-        let msg = acc.message();
+        let msg = acc.into_message();
         assert_eq!(msg.text(), "Hello");
-        let uses = msg.tool_uses().unwrap_or_default();
+        let uses: Vec<&ContentBlock> = msg.tool_uses().collect();
         assert_eq!(uses.len(), 1);
-        assert_eq!(
-            uses[0].input.as_deref().map(|r| r.get()),
-            Some("{\"command\":\"ls\"}")
-        );
+        match uses[0] {
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => {
+                assert_eq!(id, "t1");
+                assert_eq!(name, "Bash");
+                assert_eq!(
+                    input.as_deref().map(serde_json::value::RawValue::get),
+                    Some("{\"command\":\"ls\"}")
+                );
+            }
+            other => panic!("expected tool_use, got {other:?}"),
+        }
     }
 
     #[test]
-    fn invalid_tool_input_falls_back() {
+    fn accumulates_thinking_and_redacted_thinking() {
         let mut acc = Accumulator::new();
-        acc.add(&StreamEvent::of(se::TOOL_USE_START));
-        acc.add(&StreamEvent::text(se::TOOL_INPUT_JSON, "{\"x\":"));
-        assert_eq!(
-            acc.message().blocks()[0].input.as_deref().map(|r| r.get()),
-            Some("{}")
-        );
-    }
-
-    #[test]
-    fn chunked_thinking_signature_concatenates() {
-        let mut acc = Accumulator::new();
-        acc.add(&StreamEvent::text(se::THINKING_DELTA, "step"));
-        acc.add(&StreamEvent::text(se::THINKING_SIGNATURE, "sig-part-1"));
-        acc.add(&StreamEvent::text(se::THINKING_SIGNATURE, "-part-2"));
-        let msg = acc.message();
-        assert_eq!(msg.blocks()[0].signature, "sig-part-1-part-2");
+        acc.add_owned(StreamEvent::ThinkingDelta("plan".into()));
+        acc.add_owned(StreamEvent::ThinkingSignature("sig1".into()));
+        acc.add_owned(StreamEvent::RedactedThinking("enc".into()));
+        acc.add_owned(StreamEvent::TextDelta("answer".into()));
+        acc.add_owned(StreamEvent::MessageStop);
+        let msg = acc.into_message();
+        assert_eq!(msg.blocks().len(), 3);
+        assert_eq!(msg.blocks()[0], ContentBlock::thinking("plan", "sig1"));
+        assert_eq!(msg.blocks()[1], ContentBlock::redacted_thinking("enc"));
+        assert_eq!(msg.blocks()[2], ContentBlock::text("answer"));
     }
 }

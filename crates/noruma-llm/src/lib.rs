@@ -5,6 +5,7 @@ pub mod anthropic;
 pub mod boundary;
 pub mod context;
 pub mod credentials;
+pub mod error;
 pub mod openai;
 pub mod openai_codex;
 pub mod openai_responses;
@@ -18,15 +19,17 @@ pub mod ttsrmsg;
 pub mod types;
 
 pub use accumulate::Accumulator;
-pub use boundary::{BLOCK_COMPACT_BOUNDARY, BoundaryMeta};
-pub use context::{Ctx, Error, HttpStatusError};
+pub use boundary::BoundaryMeta;
+pub use context::Ctx;
 pub use credentials::{
     CredentialResolver, KeyAttempt, ResolvedKey, is_anthropic_oauth_token, noruma_home,
 };
-pub use provider::{Completion, Config, ModelEntry, Provider, new_provider};
-pub use ratelimit::{RateLimit, rate_limited};
+pub use error::{CtxError, HttpStatusError, LlmError, Result, UrlError};
+pub use provider::{
+    Completion, ModelEntry, Provider, ProviderConfig, RetryPolicy,
+};
+pub use ratelimit::RateLimit;
 pub use types::{
-    BLOCK_IMAGE, CompletionRequest, ContentBlock, FORMAT_ANTHROPIC, FORMAT_OPENAI,
-    FORMAT_OPENAI_CODEX, FORMAT_OPENAI_RESPONSES, JsonObject, Message, RawJson, StreamEvent,
-    ToolChoice, ToolSchema, Usage,
+    CompletionRequest, ContentBlock, JsonObject, MaxTokensField, Message, ProviderFormat, RawJson,
+    Role, StreamEvent, ToolChoice, ToolSchema, Usage,
 };

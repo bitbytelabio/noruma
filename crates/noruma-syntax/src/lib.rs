@@ -10,17 +10,32 @@ use tree_sitter::{Node, Parser, Tree};
 
 pub mod search;
 
+/// Errors returned by structural search and rewrite operations.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SyntaxError {
+    /// Failed to compile an ast-grep pattern for the target language.
+    #[error("invalid pattern {pattern:?}: {message}")]
+    InvalidPattern { pattern: String, message: String },
+    /// Structural rewrite produced invalid UTF-8 bytes.
+    #[error("rewrite produced invalid UTF-8: {0}")]
+    InvalidUtf8(#[from] std::string::FromUtf8Error),
+}
+
 /// Language inferred from a path's extension.
+#[must_use]
 pub fn lang_for_path(path: &Path) -> Option<SupportLang> {
     SupportLang::from_path(path)
 }
 
 /// Language by name or alias (`rust`, `rs`, `ts`, `py`...), case-insensitive.
+#[must_use]
 pub fn lang_by_name(name: &str) -> Option<SupportLang> {
     name.trim().parse().ok()
 }
 
 /// Lowercase language name for prompts (e.g. `rust`), when the path maps to one.
+#[must_use]
 pub fn language_name(path: &Path) -> Option<String> {
     lang_for_path(path).map(|l| l.to_string().to_ascii_lowercase())
 }
@@ -97,11 +112,13 @@ fn for_each_descendant<'t>(root: Node<'t>, mut f: impl FnMut(Node<'t>)) {
 }
 
 /// Whether `text` parses cleanly in `lang` without syntax error nodes.
+#[must_use]
 pub fn parses_cleanly_lang(lang: SupportLang, text: &str) -> bool {
     parse(lang, text).is_some_and(|t| !t.root_node().has_error())
 }
 
 /// `None` when the language is unknown; otherwise whether the text parses without errors.
+#[must_use]
 pub fn parses_cleanly(path: &Path, text: &str) -> Option<bool> {
     let lang = lang_for_path(path)?;
     Some(parses_cleanly_lang(lang, text))
@@ -118,6 +135,7 @@ fn line_text(text: &str, line: usize) -> Option<&str> {
 /// nodes beginning on the line come first, then every enclosing construct.
 /// `None` when the language is unknown, the line is out of range or blank, or the
 /// source fails to parse entirely.
+#[must_use]
 pub fn node_chain_at(path: &Path, text: &str, line: usize) -> Option<Vec<NodeSpan>> {
     if line_text(text, line)?.trim().is_empty() {
         return None;
@@ -149,6 +167,7 @@ pub fn node_chain_at(path: &Path, text: &str, line: usize) -> Option<Vec<NodeSpa
 /// Lines outside the window (union of `ranges`) that close or open a multi-line
 /// named node crossing it. `None` when the language is unknown or the source has
 /// a syntax error. Sorted and unique.
+#[must_use]
 pub fn enclosing_block_boundaries(
     path: &Path,
     text: &str,
@@ -183,6 +202,7 @@ pub fn enclosing_block_boundaries(
 /// The outermost named, non-root node beginning on `line`. `None` when the
 /// language is unknown, the line is out of range or blank, no node begins there,
 /// or the resolved subtree contains a syntax error.
+#[must_use]
 pub fn block_at(path: &Path, text: &str, line: usize) -> Option<NodeSpan> {
     if line_text(text, line)?.trim().is_empty() {
         return None;

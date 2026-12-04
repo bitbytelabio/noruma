@@ -8,10 +8,12 @@ use bytes::Bytes;
 use chrono::DateTime;
 use http::HeaderMap;
 
-use super::anthropic::adopt_required_claude_code_version;
-use super::context::{Ctx, Error, HttpStatusError, Request, Response, errorf, sleep};
-use super::credentials::{KeyAttempt, ResolvedKey, is_anthropic_oauth_token};
-use super::provider::Core;
+use crate::anthropic::adopt_required_claude_code_version;
+use crate::context::{Ctx, Request, Response, sleep};
+use crate::credentials::{KeyAttempt, ResolvedKey, is_anthropic_oauth_token};
+use crate::error::{HttpStatusError, LlmError, Result};
+use crate::provider::{Core, ProviderConfig};
+use crate::types::ProviderFormat;
 
 const MAX_CREDENTIAL_ATTEMPTS: usize = 8;
 
@@ -23,29 +25,25 @@ pub(crate) struct BuiltRequest {
     pub sent_cc_version: Option<String>,
 }
 
-/// Executes a POST request until a 2xx response arrives, handling:
-/// - Credential resolution, refresh (`last_chance = false`), and rotation (`last_chance = true`)
-///   on HTTP 401/403/429 or 400 containing `usage_limit` / `rate_limit` (never reusing a tried
-///   token; up to 8 attempts total).
-/// - Claude Code version adoption (`claude_code_version_too_old`) once per version.
-/// - Transient retries on transport errors and 408/429/500/502/503/504 when not rotating keys.
-/// - `observe_headers` callback on every 2xx response.
+/// Executes a POST request until a 2xx response arrives, handling credential resolution,
+/// in-place refresh, account rotation, Claude Code version adoption, and transient backoff retries.
 pub(crate) async fn do_stream<F>(
     ctx: &Ctx,
     core: &Core,
-    provider_name: &str,
+    provider_format: ProviderFormat,
     session_id: &str,
     build_req: F,
     err_prefix: &str,
-) -> Result<(Response, ResolvedKey), Error>
+) -> Result<(Response, ResolvedKey)>
 where
-    F: Fn(&ResolvedKey) -> Result<BuiltRequest, Error> + Send + Sync,
+    F: Fn(&ResolvedKey) -> Result<BuiltRequest> + Send + Sync,
 {
     let (cfg, client) = (&core.cfg, &core.client);
     if let Some(l) = &core.limiter {
         l.wait(ctx).await?;
     }
 
+    let provider_name = provider_format.as_str();
     let creds = cfg.credentials.as_ref();
     let mut key = match creds {
         Some(resolver) => resolver
@@ -57,21 +55,27 @@ where
                 KeyAttempt::Initial,
             )
             .await?
-            .ok_or_else(|| errorf(format!("{err_prefix}: no credentials available")))?,
-        None => ResolvedKey {
-            token: cfg.api_key.clone(),
-            credential_id: None,
-            account_id: None,
-            oauth: is_anthropic_oauth_token(&cfg.api_key),
-        },
+            .ok_or_else(|| LlmError::NoCredentials {
+                provider: err_prefix.to_owned(),
+            })?,
+        None => {
+            let token = cfg.api_key_str().to_owned();
+            let oauth = is_anthropic_oauth_token(&token);
+            ResolvedKey {
+                token,
+                credential_id: None,
+                account_id: None,
+                oauth,
+            }
+        }
     };
 
     let mut tried_tokens: HashSet<String> = HashSet::new();
     let mut refreshed_creds: HashSet<String> = HashSet::new();
     let mut adopted_version_retried = false;
     let mut cred_attempts: usize = 1;
-    let mut transient_attempt: i64 = 0;
-    let max_retries = cfg.retries();
+    let mut transient_attempt: u32 = 0;
+    let max_retries = cfg.resolved_retries();
 
     loop {
         let built = build_req(&key)?;
@@ -89,10 +93,9 @@ where
             Ok(mut resp) => {
                 let status = resp.status;
                 let headers = resp.header.clone();
-                let (data, _) = resp.read_all().await;
+                let data = resp.read_all_lossy().await;
                 let body_text = String::from_utf8_lossy(&data).trim().to_owned();
 
-                // Claude Code version adoption: retry once when server names a newer required version.
                 if !adopted_version_retried
                     && let Some(sent_ver) = &built.sent_cc_version
                     && adopt_required_claude_code_version(&body_text, sent_ver)
@@ -101,12 +104,12 @@ where
                     continue;
                 }
 
-                let err: Error = Box::new(HttpStatusError {
+                let err = LlmError::HttpStatus(Box::new(HttpStatusError {
                     status,
                     body: body_text.clone(),
                     headers: headers.clone(),
                     message: format!("{err_prefix}: status {status}: {body_text}"),
-                });
+                }));
 
                 if let Some(resolver) = creds
                     && is_credential_failure(status, &body_text)
@@ -116,8 +119,6 @@ where
                         return Err(err);
                     }
 
-                    // Step 1: try in-place refresh at most once per credential, and only for auth
-                    // rejections (401 or revoked/expired bearer 403), never on 429/usage limits.
                     let cred_key = key
                         .credential_id
                         .map_or_else(|| key.token.clone(), |id| format!("id:{id}"));
@@ -142,7 +143,7 @@ where
                             )
                             .await;
                         if ctx.err().is_some() {
-                            return Err(ctx.err_boxed());
+                            return Err(ctx.into_error());
                         }
                         if let Ok(Some(next)) = refreshed
                             && !tried_tokens.contains(&next.token)
@@ -153,7 +154,6 @@ where
                         }
                     }
 
-                    // Step 2: rotate to another account until None or attempt cap.
                     let rotated = resolver
                         .resolve(
                             ctx,
@@ -171,7 +171,7 @@ where
                         )
                         .await;
                     if ctx.err().is_some() {
-                        return Err(ctx.err_boxed());
+                        return Err(ctx.into_error());
                     }
                     if let Ok(Some(next)) = rotated
                         && !tried_tokens.contains(&next.token)
@@ -181,15 +181,13 @@ where
                         continue;
                     }
 
-                    // Pool exhausted or single-account 429: fall through to transient backoff
-                    // retry (honoring Retry-After / x-should-retry) instead of failing immediately.
                     if status == 429
                         && should_retry_header(&headers)
                         && transient_attempt < max_retries
                     {
                         let delay = retry_delay_with_headers(cfg, &headers, transient_attempt);
                         if !backoff_sleep(ctx, delay).await {
-                            return Err(ctx.err_boxed());
+                            return Err(ctx.into_error());
                         }
                         transient_attempt += 1;
                         cred_attempts += 1;
@@ -205,7 +203,7 @@ where
                 {
                     let delay = retry_delay_with_headers(cfg, &headers, transient_attempt);
                     if !backoff_sleep(ctx, delay).await {
-                        return Err(ctx.err_boxed());
+                        return Err(ctx.into_error());
                     }
                     transient_attempt += 1;
                     continue;
@@ -216,7 +214,7 @@ where
             Err(e) => {
                 if transient_attempt < max_retries && ctx.err().is_none() {
                     if !backoff_sleep(ctx, cfg.retry_delay(transient_attempt)).await {
-                        return Err(ctx.err_boxed());
+                        return Err(ctx.into_error());
                     }
                     transient_attempt += 1;
                     continue;
@@ -227,21 +225,33 @@ where
     }
 }
 
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return n.is_empty();
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 fn is_credential_failure(status: u16, body: &str) -> bool {
     if matches!(status, 401 | 402 | 403 | 429) {
         return true;
     }
     if status == 400 {
-        let lower = body.to_lowercase();
-        return lower.contains("usage_limit")
-            || lower.contains("usage limit")
-            || lower.contains("rate_limit")
-            || lower.contains("rate limit")
-            || lower.contains("quota")
-            || lower.contains("limit_reached")
-            || lower.contains("out of credits")
-            || lower.contains("spending limit")
-            || lower.contains("resource_exhausted");
+        return [
+            "usage_limit",
+            "usage limit",
+            "rate_limit",
+            "rate limit",
+            "quota",
+            "limit_reached",
+            "out of credits",
+            "spending limit",
+            "resource_exhausted",
+        ]
+        .iter()
+        .any(|needle| contains_ascii_ci(body, needle));
     }
     false
 }
@@ -251,12 +261,15 @@ fn should_try_refresh(status: u16, body: &str) -> bool {
         return true;
     }
     if status == 403 {
-        let lower = body.to_lowercase();
-        return lower.contains("revoked")
-            || lower.contains("token_expired")
-            || lower.contains("invalid_token")
-            || lower.contains("invalidated oauth token")
-            || lower.contains("oauth token has been revoked");
+        return [
+            "revoked",
+            "token_expired",
+            "invalid_token",
+            "invalidated oauth token",
+            "oauth token has been revoked",
+        ]
+        .iter()
+        .any(|needle| contains_ascii_ci(body, needle));
     }
     false
 }
@@ -308,29 +321,24 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     None
 }
 
-fn jitter_duration(base: Duration, attempt: i64) -> Duration {
+fn jitter_duration(base: Duration, attempt: u32) -> Duration {
     let base_ms = base.as_millis() as u64;
     if base_ms == 0 {
         return Duration::ZERO;
     }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
+        .map(|d| u64::from(d.subsec_nanos()))
         .unwrap_or(0);
-    // ±20% jitter in [0.80, 1.20].
     let spread = (base_ms / 5).max(1);
     let mix = nanos
-        .wrapping_mul(6364136223846793005)
-        .wrapping_add(attempt as u64);
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(u64::from(attempt));
     let offset = mix % (spread * 2 + 1);
     Duration::from_millis(base_ms.saturating_sub(spread).saturating_add(offset))
 }
 
-fn retry_delay_with_headers(
-    cfg: &super::provider::Config,
-    headers: &HeaderMap,
-    attempt: i64,
-) -> Duration {
+fn retry_delay_with_headers(cfg: &ProviderConfig, headers: &HeaderMap, attempt: u32) -> Duration {
     if let Some(d) = parse_retry_after(headers) {
         return d;
     }
@@ -341,11 +349,8 @@ fn retry_delay_with_headers(
 }
 
 /// Exponential backoff: 0.5s, 1s, 2s, … capped at 8s.
-pub(crate) fn exp_backoff(attempt: i64) -> Duration {
-    if attempt < 0 {
-        return Duration::ZERO;
-    }
-    let shift = u32::try_from(attempt).unwrap_or(u32::MAX).min(10);
+pub(crate) fn exp_backoff(attempt: u32) -> Duration {
+    let shift = attempt.min(10);
     let ms = 500u64.saturating_mul(1u64 << shift).min(8_000);
     Duration::from_millis(ms)
 }
@@ -372,7 +377,7 @@ mod tests {
     use super::*;
     use crate::context::{HttpClient, Response, RoundTripper};
     use crate::credentials::CredentialResolver;
-    use crate::provider::Config;
+    use crate::provider::{ProviderConfig, RetryPolicy};
 
     #[test]
     fn backoff_ladder() {
@@ -430,7 +435,6 @@ mod tests {
 
     #[tokio::test]
     async fn backoff_edges() {
-        assert_eq!(exp_backoff(-1), Duration::ZERO);
         assert!(backoff_sleep(&Ctx::background(), Duration::ZERO).await);
         let (ctx, cancel) = Ctx::background().with_cancel();
         cancel.cancel();
@@ -445,11 +449,7 @@ mod tests {
     }
 
     impl RoundTripper for Scripted {
-        fn round_trip<'a>(
-            &'a self,
-            _ctx: &'a Ctx,
-            req: Request,
-        ) -> BoxFuture<'a, Result<Response, Error>> {
+        fn round_trip<'a>(&'a self, _ctx: &'a Ctx, req: Request) -> BoxFuture<'a, Result<Response>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             let tok = req
                 .header
@@ -473,7 +473,7 @@ mod tests {
 
     struct TestResolver {
         initial: ResolvedKey,
-        refreshed: Mutex<Option<Result<Option<ResolvedKey>, String>>>,
+        refreshed: Mutex<Option<std::result::Result<Option<ResolvedKey>, String>>>,
         rotations: Mutex<Vec<ResolvedKey>>,
         refresh_calls: AtomicUsize,
         rotate_calls: AtomicUsize,
@@ -487,7 +487,7 @@ mod tests {
             _model: &'a str,
             _session_id: &'a str,
             attempt: KeyAttempt<'a>,
-        ) -> BoxFuture<'a, Result<Option<ResolvedKey>, Error>> {
+        ) -> BoxFuture<'a, Result<Option<ResolvedKey>>> {
             let res = match attempt {
                 KeyAttempt::Initial => Ok(Some(self.initial.clone())),
                 KeyAttempt::AfterFailure {
@@ -496,7 +496,7 @@ mod tests {
                     self.refresh_calls.fetch_add(1, Ordering::SeqCst);
                     match self.refreshed.lock().unwrap().take() {
                         Some(Ok(v)) => Ok(v),
-                        Some(Err(e)) => Err(errorf(e)),
+                        Some(Err(e)) => Err(LlmError::message(e)),
                         None => Ok(None),
                     }
                 }
@@ -533,7 +533,8 @@ mod tests {
         }
     }
 
-    fn build_fn(k: &ResolvedKey) -> Result<BuiltRequest, Error> {
+    #[allow(clippy::unnecessary_wraps)]
+    fn build_fn(k: &ResolvedKey) -> Result<BuiltRequest> {
         let mut h = HeaderMap::new();
         h.insert(
             http::header::AUTHORIZATION,
@@ -563,10 +564,10 @@ mod tests {
             rotate_calls: AtomicUsize::new(0),
         });
         let core = Core {
-            cfg: Config {
+            cfg: ProviderConfig {
                 credentials: Some(resolver.clone()),
-                max_retries: 3, // default retries must NOT extend past 8 credential attempts
-                ..Config::default()
+                retries: RetryPolicy::Count(3),
+                ..ProviderConfig::default()
             },
             client: HttpClient::new(transport.clone()),
             limiter: None,
@@ -574,14 +575,14 @@ mod tests {
         let err = do_stream(
             &Ctx::background(),
             &core,
-            "anthropic",
+            ProviderFormat::Anthropic,
             "s1",
             build_fn,
             "anthropic",
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("status 429"));
+        assert_eq!(err.as_http_status().map(|h| h.status), Some(429));
         assert_eq!(resolver.refresh_calls.load(Ordering::SeqCst), 0);
         assert_eq!(transport.calls.load(Ordering::SeqCst), 8);
     }
@@ -605,9 +606,9 @@ mod tests {
             rotate_calls: AtomicUsize::new(0),
         });
         let core = Core {
-            cfg: Config {
+            cfg: ProviderConfig {
                 credentials: Some(resolver.clone()),
-                ..Config::default()
+                ..ProviderConfig::default()
             },
             client: HttpClient::new(transport.clone()),
             limiter: None,
@@ -615,7 +616,7 @@ mod tests {
         let (_resp, used) = do_stream(
             &Ctx::background(),
             &core,
-            "anthropic",
+            ProviderFormat::Anthropic,
             "s1",
             build_fn,
             "anthropic",
@@ -623,7 +624,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(used.token, "tok-c");
-        // Refresh was attempted once per failing credential (tok-a and tok-b).
         assert_eq!(resolver.refresh_calls.load(Ordering::SeqCst), 2);
         assert_eq!(resolver.rotate_calls.load(Ordering::SeqCst), 2);
     }
@@ -643,11 +643,11 @@ mod tests {
             rotate_calls: AtomicUsize::new(0),
         });
         let core = Core {
-            cfg: Config {
+            cfg: ProviderConfig {
                 credentials: Some(resolver.clone()),
-                max_retries: 2,
+                retries: RetryPolicy::Count(2),
                 retry_interval: Some(Duration::from_millis(1)),
-                ..Config::default()
+                ..ProviderConfig::default()
             },
             client: HttpClient::new(transport.clone()),
             limiter: None,
@@ -655,7 +655,7 @@ mod tests {
         let (_resp, used) = do_stream(
             &Ctx::background(),
             &core,
-            "anthropic",
+            ProviderFormat::Anthropic,
             "s1",
             build_fn,
             "anthropic",

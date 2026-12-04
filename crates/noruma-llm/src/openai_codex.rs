@@ -11,16 +11,17 @@ use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue,
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::accumulate::Accumulator;
-use super::context::{BoxStream, Ctx, Error};
-use super::credentials::ResolvedKey;
-use super::provider::{Completion, Core, Provider};
-use super::responses_common::{
+use crate::accumulate::Accumulator;
+use crate::context::{BoxStream, Ctx};
+use crate::credentials::ResolvedKey;
+use crate::error::Result;
+use crate::provider::{Completion, Core, Provider};
+use crate::responses_common::{
     InputItem, OrTool, ResponsesStreamState, encode_responses_tool_choice, to_responses_input,
 };
-use super::retry::{BuiltRequest, do_stream};
-use super::sse::SseScanner;
-use super::types::{CompletionRequest, FORMAT_OPENAI_CODEX, StreamEvent, se};
+use crate::retry::{BuiltRequest, do_stream};
+use crate::sse::SseScanner;
+use crate::types::{CompletionRequest, ProviderFormat, StreamEvent};
 
 /// Default ChatGPT backend-api base URL for Codex.
 pub const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
@@ -35,8 +36,8 @@ const CODEX_CALL_ID_MAX_LEN: usize = 64;
 pub(crate) struct OpenAiCodexProvider(Arc<Core>);
 
 impl OpenAiCodexProvider {
-    pub(crate) fn new(core: Core) -> OpenAiCodexProvider {
-        OpenAiCodexProvider(Arc::new(core))
+    pub(crate) fn new(core: Core) -> Self {
+        Self(Arc::new(core))
     }
 }
 
@@ -57,6 +58,7 @@ fn decode_jwt_payload(token: &str) -> Option<Value> {
 }
 
 /// Extracts `https://api.openai.com/auth.chatgpt_account_id` from a JWT access token.
+#[must_use]
 pub fn codex_account_id_from_jwt(token: &str) -> Option<String> {
     let payload = decode_jwt_payload(token)?;
     payload
@@ -118,17 +120,18 @@ struct CodexReq<'a> {
     prompt_cache_key: &'a str,
 }
 
-fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes, Error> {
-    let effort = if req.reasoning_effort.is_empty() {
-        core.cfg.reasoning_effort.as_str()
-    } else {
-        req.reasoning_effort.as_str()
-    };
+fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes> {
+    let effort = req
+        .reasoning_effort
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| core.cfg.reasoning_effort_str());
 
     let non_empty_sys: Vec<&str> = req
         .system
         .iter()
-        .map(|s| s.trim())
+        .map(String::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
     let instructions = non_empty_sys
@@ -176,16 +179,16 @@ fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes, Error> {
         input,
         tools,
         tool_choice,
-        reasoning: (req.thinking != "disabled" && !effort.is_empty()).then_some(CodexReasoning {
-            effort,
-            summary: (effort != "none").then_some("auto"),
-        }),
+        reasoning: (req.thinking.as_deref() != Some("disabled") && !effort.is_empty()).then_some(
+            CodexReasoning {
+                effort,
+                summary: (effort != "none").then_some("auto"),
+            },
+        ),
         include: &["reasoning.encrypted_content"],
-        prompt_cache_key: &req.session_id,
+        prompt_cache_key: req.session_id.as_deref().unwrap_or(""),
     };
-    serde_json::to_vec(&body)
-        .map(Bytes::from)
-        .map_err(|e| Box::new(e) as Error)
+    Ok(Bytes::from(serde_json::to_vec(&body)?))
 }
 
 fn insert_hdr(h: &mut HeaderMap, name: HeaderName, val: &str) {
@@ -197,9 +200,8 @@ fn insert_hdr(h: &mut HeaderMap, name: HeaderName, val: &str) {
 fn build_headers(core: &Core, req: &CompletionRequest, key: &ResolvedKey) -> HeaderMap {
     let mut h = HeaderMap::new();
     for (k, v) in &req.extra_headers {
-        let lower = k.as_str().to_ascii_lowercase();
         if matches!(
-            lower.as_str(),
+            k.as_str(),
             "authorization"
                 | "x-api-key"
                 | "content-type"
@@ -253,27 +255,11 @@ fn build_headers(core: &Core, req: &CompletionRequest, key: &ResolvedKey) -> Hea
         USER_AGENT,
         &format!("noruma/{}", env!("CARGO_PKG_VERSION")),
     );
-    if !req.session_id.is_empty() {
-        insert_hdr(
-            &mut h,
-            HeaderName::from_static("session-id"),
-            &req.session_id,
-        );
-        insert_hdr(
-            &mut h,
-            HeaderName::from_static("session_id"),
-            &req.session_id,
-        );
-        insert_hdr(
-            &mut h,
-            HeaderName::from_static("conversation_id"),
-            &req.session_id,
-        );
-        insert_hdr(
-            &mut h,
-            HeaderName::from_static("x-client-request-id"),
-            &req.session_id,
-        );
+    if let Some(sid) = req.session_id.as_deref().filter(|s| !s.is_empty()) {
+        insert_hdr(&mut h, HeaderName::from_static("session-id"), sid);
+        insert_hdr(&mut h, HeaderName::from_static("session_id"), sid);
+        insert_hdr(&mut h, HeaderName::from_static("conversation_id"), sid);
+        insert_hdr(&mut h, HeaderName::from_static("x-client-request-id"), sid);
     }
     insert_hdr(
         &mut h,
@@ -291,7 +277,8 @@ impl Provider for OpenAiCodexProvider {
                 Ok(b) => b,
                 Err(e) => { yield Err(e); return; }
             };
-            let url = resolve_codex_url(&core.cfg.base_url);
+            let url = resolve_codex_url(core.cfg.base_url_str());
+            let session_id = req.session_id.as_deref().unwrap_or("");
             let build = |key: &ResolvedKey| Ok(BuiltRequest {
                 url: url.clone(),
                 headers: build_headers(&core, &req, key),
@@ -301,8 +288,8 @@ impl Provider for OpenAiCodexProvider {
             let (resp, _) = match do_stream(
                 &ctx,
                 &core,
-                FORMAT_OPENAI_CODEX,
-                &req.session_id,
+                ProviderFormat::OpenAiCodex,
+                session_id,
                 build,
                 "openai-codex",
             )
@@ -327,7 +314,7 @@ impl Provider for OpenAiCodexProvider {
                     Ok(events) => {
                         let mut stopped = false;
                         for ev in events {
-                            if ev.r#type == se::MESSAGE_STOP {
+                            if ev.is_stop() {
                                 stopped = true;
                             }
                             yield Ok(ev);
@@ -345,18 +332,18 @@ impl Provider for OpenAiCodexProvider {
         &'a self,
         ctx: &'a Ctx,
         req: CompletionRequest,
-    ) -> BoxFuture<'a, Result<Completion, Error>> {
+    ) -> BoxFuture<'a, Result<Completion>> {
         Box::pin(async move {
             let mut s = self.stream(ctx, req);
             let mut acc = Accumulator::new();
             while let Some(item) = s.next().await {
-                let ev = item?;
-                acc.add(&ev);
+                acc.add_owned(item?);
             }
+            let (message, stop_reason, usage) = acc.finish();
             Ok(Completion {
-                message: acc.message(),
-                stop_reason: acc.stop_reason,
-                usage: acc.usage,
+                message,
+                stop_reason,
+                usage,
             })
         })
     }
@@ -368,8 +355,8 @@ mod tests {
 
     use super::*;
     use crate::context::{HttpClient, Request, Response, RoundTripper};
-    use crate::provider::{Config, new_provider};
-    use crate::types::{ToolChoice, ToolSchema, user_text};
+    use crate::provider::ProviderConfig;
+    use crate::types::{ContentBlock, Message, ToolChoice, ToolSchema};
 
     struct CaptureTransport {
         seen: Arc<Mutex<Vec<Request>>>,
@@ -377,11 +364,7 @@ mod tests {
     }
 
     impl RoundTripper for CaptureTransport {
-        fn round_trip<'a>(
-            &'a self,
-            _ctx: &'a Ctx,
-            req: Request,
-        ) -> BoxFuture<'a, Result<Response, Error>> {
+        fn round_trip<'a>(&'a self, _ctx: &'a Ctx, req: Request) -> BoxFuture<'a, Result<Response>> {
             self.seen.lock().unwrap().push(req);
             let body = self.body.clone();
             let stream = futures::stream::once(async move { Ok(Bytes::from(body)) }).boxed();
@@ -418,13 +401,14 @@ mod tests {
             seen: Arc::clone(&seen),
             body: sse.as_bytes().to_vec(),
         });
-        let p = new_provider(Config {
-            format: FORMAT_OPENAI_CODEX.into(),
-            api_key: fake_jwt("acct_xyz"),
+        let p = ProviderConfig {
+            format: ProviderFormat::OpenAiCodex,
+            api_key: Some(fake_jwt("acct_xyz")),
             model: "gpt-5.1-codex".into(),
             http_client: Some(HttpClient::new(transport)),
-            ..Config::default()
-        })
+            ..ProviderConfig::default()
+        }
+        .build()
         .unwrap();
 
         let mut extra = HeaderMap::new();
@@ -438,19 +422,19 @@ mod tests {
                 &Ctx::background(),
                 CompletionRequest {
                     system: vec!["Primary instructions".into(), "Developer note".into()],
-                    messages: vec![user_text("hello")],
+                    messages: vec![Message::user_text("hello")],
                     tools: vec![ToolSchema {
                         name: "Read".into(),
                         description: "read file".into(),
                         ..Default::default()
                     }],
                     tool_choice: Some(ToolChoice::Auto),
-                    max_tokens: 1024,
+                    max_tokens: Some(1024),
                     temperature: Some(0.7),
                     top_p: Some(0.9),
                     top_k: Some(40),
-                    reasoning_effort: "medium".into(),
-                    session_id: "sid-1".into(),
+                    reasoning_effort: Some("medium".into()),
+                    session_id: Some("sid-1".into()),
                     extra_headers: extra,
                     ..Default::default()
                 },
@@ -458,9 +442,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(comp.stop_reason, "tool_use");
-        let uses = comp.message.tool_uses().unwrap();
+        let uses: Vec<&ContentBlock> = comp.message.tool_uses().collect();
         assert_eq!(uses.len(), 1);
-        assert_eq!(uses[0].name, "Read");
+        assert!(matches!(uses[0], ContentBlock::ToolUse { name, .. } if name == "Read"));
 
         let sent = seen.lock().unwrap();
         let req = &sent[0];
@@ -572,12 +556,12 @@ mod tests {
 
     fn core() -> Core {
         Core {
-            cfg: Config {
+            cfg: ProviderConfig {
                 model: "gpt-x".into(),
-                reasoning_effort: "low".into(),
-                ..Config::default()
+                reasoning_effort: Some("low".into()),
+                ..ProviderConfig::default()
             },
-            client: crate::provider::default_http_client("").unwrap(),
+            client: crate::provider::default_http_client(None).unwrap(),
             limiter: None,
         }
     }
@@ -609,7 +593,6 @@ mod tests {
                 .as_deref(),
             Some("eu")
         );
-        // Authoritative data residency takes precedence over compute residency.
         assert_eq!(
             codex_residency_from_jwt(&auth_jwt(
                 r#"{"chatgpt_compute_residency":"eu","chatgpt_data_residency":"us"}"#
@@ -621,7 +604,6 @@ mod tests {
             codex_residency_from_jwt(&auth_jwt(r#"{"chatgpt_data_residency":"us"}"#)).as_deref(),
             Some("us")
         );
-        // Empty/null compute residency does not shadow valid data residency.
         assert_eq!(
             codex_residency_from_jwt(&auth_jwt(
                 r#"{"chatgpt_compute_residency":"","chatgpt_data_residency":"us"}"#
@@ -636,7 +618,6 @@ mod tests {
             .as_deref(),
             Some("us")
         );
-        // "no_constraint" is filtered out instead of sent on the wire (which causes HTTP 404).
         assert_eq!(
             codex_residency_from_jwt(&auth_jwt(
                 r#"{"chatgpt_data_residency":"no_constraint","chatgpt_compute_residency":"NO_CONSTRAINT"}"#
@@ -697,19 +678,18 @@ mod tests {
         assert_eq!(b["input"][0]["role"], "developer");
         assert_eq!(b["input"][0]["content"][0]["text"], "B");
         assert_eq!(b["include"], json!(["reasoning.encrypted_content"]));
-        // Request effort "" falls back to the configured effort.
         assert_eq!(b["reasoning"], json!({"effort":"low","summary":"auto"}));
         assert!(b.get("prompt_cache_key").is_none());
 
         let b = body(&CompletionRequest {
-            thinking: "disabled".into(),
-            reasoning_effort: "high".into(),
+            thinking: Some("disabled".into()),
+            reasoning_effort: Some("high".into()),
             ..Default::default()
         });
         assert!(b.get("reasoning").is_none());
 
         let b = body(&CompletionRequest {
-            reasoning_effort: "none".into(),
+            reasoning_effort: Some("none".into()),
             ..Default::default()
         });
         assert_eq!(b["reasoning"], json!({"effort":"none"}));

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use ast_grep_core::Pattern;
 use ast_grep_core::tree_sitter::LanguageExt as _;
 
-use crate::SupportLang;
+use crate::{SupportLang, SyntaxError};
 
 /// One pattern match. `path` is empty here; callers fill it in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,12 +19,15 @@ pub struct AstMatch {
     pub text: String,
 }
 
-fn compile(lang: SupportLang, pattern: &str) -> Result<Pattern, String> {
-    Pattern::try_new(pattern, lang).map_err(|e| format!("invalid pattern {pattern:?}: {e}"))
+fn compile(lang: SupportLang, pattern: &str) -> Result<Pattern, SyntaxError> {
+    Pattern::try_new(pattern, lang).map_err(|e| SyntaxError::InvalidPattern {
+        pattern: pattern.to_owned(),
+        message: e.to_string(),
+    })
 }
 
 /// Every match of `pattern` in `src`, in document order.
-pub fn find_all(lang: SupportLang, src: &str, pattern: &str) -> Result<Vec<AstMatch>, String> {
+pub fn find_all(lang: SupportLang, src: &str, pattern: &str) -> Result<Vec<AstMatch>, SyntaxError> {
     let pat = compile(lang, pattern)?;
     let root = lang.ast_grep(src);
     Ok(root
@@ -53,7 +56,11 @@ pub struct Rewrite {
 }
 
 /// Applies `ops` in order; returns the new text and the replacement count.
-pub fn rewrite(lang: SupportLang, src: &str, ops: &[Rewrite]) -> Result<(String, usize), String> {
+pub fn rewrite(
+    lang: SupportLang,
+    src: &str,
+    ops: &[Rewrite],
+) -> Result<(String, usize), SyntaxError> {
     let mut text = src.to_owned();
     let mut total = 0;
     for op in ops {
@@ -69,8 +76,7 @@ pub fn rewrite(lang: SupportLang, src: &str, ops: &[Rewrite]) -> Result<(String,
         for e in edits {
             bytes.splice(e.position..e.position + e.deleted_length, e.inserted_text);
         }
-        text =
-            String::from_utf8(bytes).map_err(|e| format!("rewrite produced invalid UTF-8: {e}"))?;
+        text = String::from_utf8(bytes)?;
     }
     Ok((text, total))
 }

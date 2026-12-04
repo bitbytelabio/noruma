@@ -18,9 +18,10 @@ base64 = "0.23"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 clap = { version = "4", features = ["derive"] }
+criterion = { version = "0.5", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
 dashmap = "6"
-dirs = "6"
-fastembed = "5"
+dirs = "7"
+fastembed = "7"
 flate2 = "1"
 futures = "0.3.34"
 getrandom = "0.4"
@@ -31,20 +32,24 @@ grep-searcher = "0.1.18"
 http = "1"
 ignore = "0.4.35"
 lru = "0.19"
+memchr = "2"
+parking_lot = "0.12"
 pdf-extract = "0.12.1"
 quick-xml = "0.42.0"
 regex = "1.13"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "system-proxy", "stream", "socks", "gzip", "json", "form"] }
+rustc-hash = "2"
 rustix = "1.1.6"
 rustls = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 serde_norway = "0.9"
-sha2 = "0.10"
+sha2 = "0.11"
 similar = "3.2.1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs"] }
 subtle = "2"
 tar = "0.4.46"
+thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "process", "signal", "fs"] }
 tokio-rustls = "0.26"
 tokio-util = "0.7.20"
@@ -88,7 +93,18 @@ trivial_numeric_casts = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
 undocumented_unsafe_blocks = "warn"
+cloned_instead_of_copied = "warn"
+explicit_iter_loop = "warn"
+implicit_clone = "warn"
+inefficient_to_string = "warn"
+manual_string_new = "warn"
+needless_pass_by_value = "warn"
+redundant_closure_for_method_calls = "warn"
+trivially_copy_pass_by_ref = "warn"
+unnecessary_wraps = "warn"
 
 [profile.release]
 lto = true
+codegen-units = 1

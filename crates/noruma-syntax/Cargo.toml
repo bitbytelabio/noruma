@@ -10,6 +10,7 @@ description = "Tree-sitter and ast-grep helpers for noruma's coding tools"
 [dependencies]
 ast-grep-core.workspace = true
 ast-grep-language.workspace = true
+thiserror.workspace = true
 tree-sitter.workspace = true
 
 [lints]

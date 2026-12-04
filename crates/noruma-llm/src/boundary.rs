@@ -5,10 +5,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use super::types::{BLOCK_TOOL_RESULT, BLOCK_TOOL_USE, ContentBlock, Message, ROLE_USER};
-
-/// Content-block type for compact boundaries.
-pub const BLOCK_COMPACT_BOUNDARY: &str = "compact_boundary";
+use crate::types::{ContentBlock, Message, Role};
 
 /// Payload of a compact boundary.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,10 +15,10 @@ pub struct BoundaryMeta {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub trigger: String,
     /// Token count just before compaction.
-    pub pre_tokens: i64,
+    pub pre_tokens: u64,
     /// How many messages the summary condensed.
     #[serde(skip_serializing_if = "is_zero")]
-    pub messages_summarized: i64,
+    pub messages_summarized: usize,
     /// Skills re-injected after this boundary.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub active_skills: Vec<String>,
@@ -30,70 +27,65 @@ pub struct BoundaryMeta {
     pub active_rules: Vec<String>,
 }
 
-fn is_zero(n: &i64) -> bool {
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
 /// Builds a user message holding only the marker block.
+#[must_use]
 pub fn boundary_message(meta: &BoundaryMeta) -> Message {
     let payload = serde_json::to_string(meta)
         .ok()
         .and_then(|s| RawValue::from_string(s).ok());
-    Message::new(
-        ROLE_USER,
-        vec![ContentBlock {
-            r#type: BLOCK_COMPACT_BOUNDARY.into(),
-            input: payload,
-            ..Default::default()
-        }],
-    )
+    Message::new(Role::User, vec![ContentBlock::CompactBoundary { input: payload }])
 }
 
 /// Parses boundary metadata from the object form or legacy bare integer pre-token count.
-pub fn parse_boundary_meta(m: &Message) -> (BoundaryMeta, bool) {
-    if !is_boundary_marker(m) {
-        return (BoundaryMeta::default(), false);
-    }
-    let Some(raw) = m.blocks()[0].input.as_deref().map(RawValue::get) else {
-        return (BoundaryMeta::default(), true);
+/// Returns `None` when `m` is not a compact boundary marker.
+#[must_use]
+pub fn parse_boundary_meta(m: &Message) -> Option<BoundaryMeta> {
+    let [ContentBlock::CompactBoundary { input }] = m.blocks() else {
+        return None;
+    };
+    let Some(raw) = input.as_deref().map(RawValue::get) else {
+        return Some(BoundaryMeta::default());
     };
     if let Ok(meta) = serde_json::from_str::<BoundaryMeta>(raw) {
-        return (meta, true);
+        return Some(meta);
     }
-    if let Ok(pre) = serde_json::from_str::<i64>(raw) {
-        return (
-            BoundaryMeta {
-                pre_tokens: pre,
-                ..Default::default()
-            },
-            true,
-        );
+    if let Ok(pre) = serde_json::from_str::<u64>(raw) {
+        return Some(BoundaryMeta {
+            pre_tokens: pre,
+            ..Default::default()
+        });
     }
-    (BoundaryMeta::default(), true)
+    Some(BoundaryMeta::default())
 }
 
-/// Returns true when `m` is a single-block compact boundary marker.
+/// Returns `true` when `m` is a single-block compact boundary marker.
+#[must_use]
 pub fn is_boundary_marker(m: &Message) -> bool {
-    let b = m.blocks();
-    b.len() == 1 && b[0].r#type == BLOCK_COMPACT_BOUNDARY
+    matches!(m.blocks(), [ContentBlock::CompactBoundary { .. }])
 }
 
-/// Index of the last boundary marker, or `-1` when there is none.
-pub fn last_boundary_index(msgs: &[Message]) -> i64 {
-    msgs.iter()
-        .rposition(is_boundary_marker)
-        .map_or(-1, |i| i64::try_from(i).unwrap_or(i64::MAX))
+/// Index of the last boundary marker, or `None` when there is none.
+#[must_use]
+pub fn last_boundary_index(msgs: &[Message]) -> Option<usize> {
+    msgs.iter().rposition(is_boundary_marker)
 }
 
 /// Slice starting at the last boundary marker (inclusive), or all messages if none.
+#[must_use]
 pub fn messages_after_boundary(msgs: &[Message]) -> &[Message] {
-    match msgs.iter().rposition(is_boundary_marker) {
+    match last_boundary_index(msgs) {
         Some(i) => &msgs[i..],
         None => msgs,
     }
 }
 
 /// Working message slice with boundary markers removed and unpaired tool blocks dropped.
+#[must_use]
 pub fn messages_for_api(msgs: &[Message]) -> Vec<Message> {
     let out: Vec<Message> = messages_after_boundary(msgs)
         .iter()
@@ -104,14 +96,19 @@ pub fn messages_for_api(msgs: &[Message]) -> Vec<Message> {
 }
 
 /// Drops `tool_use` without a matching `tool_result` and vice versa, then drops empty messages.
+#[must_use]
 pub fn pair_tool_blocks(msgs: &[Message]) -> Vec<Message> {
     let mut use_ids = HashSet::new();
     let mut res_ids = HashSet::new();
     for b in msgs.iter().flat_map(Message::blocks) {
-        if b.r#type == BLOCK_TOOL_USE {
-            use_ids.insert(b.id.as_str());
-        } else if b.r#type == BLOCK_TOOL_RESULT {
-            res_ids.insert(b.tool_use_id.as_str());
+        match b {
+            ContentBlock::ToolUse { id, .. } => {
+                use_ids.insert(id.as_str());
+            }
+            ContentBlock::ToolResult { tool_use_id, .. } => {
+                res_ids.insert(tool_use_id.as_str());
+            }
+            _ => {}
         }
     }
     msgs.iter()
@@ -119,10 +116,12 @@ pub fn pair_tool_blocks(msgs: &[Message]) -> Vec<Message> {
             let kept: Vec<ContentBlock> = m
                 .blocks()
                 .iter()
-                .filter(|b| {
-                    !(b.r#type == BLOCK_TOOL_USE && !res_ids.contains(b.id.as_str())
-                        || b.r#type == BLOCK_TOOL_RESULT
-                            && !use_ids.contains(b.tool_use_id.as_str()))
+                .filter(|b| match b {
+                    ContentBlock::ToolUse { id, .. } => res_ids.contains(id.as_str()),
+                    ContentBlock::ToolResult { tool_use_id, .. } => {
+                        use_ids.contains(tool_use_id.as_str())
+                    }
+                    _ => true,
                 })
                 .cloned()
                 .collect();
@@ -134,7 +133,6 @@ pub fn pair_tool_blocks(msgs: &[Message]) -> Vec<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ROLE_ASSISTANT, text_block, tool_result_text, user_text};
 
     #[test]
     fn meta_round_trip_and_legacy() {
@@ -144,34 +142,40 @@ mod tests {
             ..Default::default()
         };
         let m = boundary_message(&meta);
-        assert_eq!(
-            m.blocks()[0].input.as_deref().map(RawValue::get),
-            Some(r#"{"trigger":"auto","pre_tokens":9}"#)
+        assert!(matches!(
+            &m.blocks()[0],
+            ContentBlock::CompactBoundary { input: Some(raw) }
+                if raw.get() == r#"{"trigger":"auto","pre_tokens":9}"#
+        ));
+        assert_eq!(parse_boundary_meta(&m), Some(meta));
+
+        let legacy = Message::new(
+            Role::User,
+            vec![ContentBlock::CompactBoundary {
+                input: RawValue::from_string("42".into()).ok(),
+            }],
         );
-        assert_eq!(parse_boundary_meta(&m), (meta, true));
-        let mut legacy = m.clone();
-        if let Some(c) = legacy.content.as_mut() {
-            c[0].input = RawValue::from_string("42".into()).ok();
-        }
-        assert_eq!(parse_boundary_meta(&legacy).0.pre_tokens, 42);
-        assert!(!parse_boundary_meta(&user_text("x")).1);
+        assert_eq!(parse_boundary_meta(&legacy).map(|b| b.pre_tokens), Some(42));
+        assert_eq!(parse_boundary_meta(&Message::user_text("x")), None);
     }
 
     #[test]
     fn for_api_drops_markers_and_orphans() {
-        let tu = ContentBlock {
-            r#type: BLOCK_TOOL_USE.into(),
-            id: "c1".into(),
-            ..Default::default()
-        };
+        let tu = ContentBlock::tool_use("c1", "", None);
         let msgs = vec![
-            user_text("old"),
+            Message::user_text("old"),
             boundary_message(&BoundaryMeta::default()),
-            Message::new(ROLE_USER, vec![tool_result_text("gone", "x", false)]),
-            Message::new(ROLE_ASSISTANT, vec![text_block("a"), tu]),
-            Message::new(ROLE_USER, vec![tool_result_text("c1", "ok", false)]),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::tool_result_text("gone", "x", false)],
+            ),
+            Message::new(Role::Assistant, vec![ContentBlock::text("a"), tu]),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::tool_result_text("c1", "ok", false)],
+            ),
         ];
-        assert_eq!(last_boundary_index(&msgs), 1);
+        assert_eq!(last_boundary_index(&msgs), Some(1));
         let api = messages_for_api(&msgs);
         assert_eq!(
             api.len(),

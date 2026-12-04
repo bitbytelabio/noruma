@@ -1,14 +1,20 @@
-//! Server-Sent Events scanner: lines end at `\n`, trailing `\r`/`\n` trimmed, `data:` strips one
-//! leading space, other fields ignored, partial last line at EOF discarded.
+//! High-throughput Server-Sent Events scanner backed by [`BytesMut`] and [`memchr`].
+//!
+//! Lines end at `\n`, trailing `\r`/`\n` trimmed, `data:` strips one leading space, other fields
+//! ignored, and a partial last line at EOF is discarded.
 
+use bytes::BytesMut;
 use futures::StreamExt as _;
 
-use super::context::{Body, Error};
+use crate::context::Body;
+use crate::error::Result;
 
 /// Streaming SSE frame scanner over a response body.
 pub struct SseScanner {
     body: Body,
-    buf: Vec<u8>,
+    buf: BytesMut,
+    event_buf: Vec<u8>,
+    data_buf: Vec<u8>,
     eof: bool,
 }
 
@@ -23,23 +29,52 @@ pub struct Frame {
 
 impl SseScanner {
     /// Creates a scanner over `body`.
-    pub fn new(body: Body) -> SseScanner {
-        SseScanner {
+    #[must_use]
+    pub fn new(body: Body) -> Self {
+        Self {
             body,
-            buf: Vec::new(),
+            buf: BytesMut::with_capacity(8192),
+            event_buf: Vec::with_capacity(64),
+            data_buf: Vec::with_capacity(1024),
             eof: false,
         }
     }
 
-    async fn read_line(&mut self) -> Result<Option<Vec<u8>>, Error> {
+    /// Reads the next frame, or `Ok(None)` at EOF.
+    pub async fn next(&mut self) -> Result<Option<Frame>> {
+        self.event_buf.clear();
+        self.data_buf.clear();
         loop {
-            if let Some(i) = self.buf.iter().position(|&c| c == b'\n') {
-                let rest = self.buf.split_off(i + 1);
-                return Ok(Some(std::mem::replace(&mut self.buf, rest)));
+            if let Some(nl) = memchr::memchr(b'\n', &self.buf) {
+                let raw_line = self.buf.split_to(nl + 1);
+                let mut line = &raw_line[..nl];
+                while let Some(&b'\r' | &b'\n') = line.last() {
+                    line = &line[..line.len() - 1];
+                }
+                if line.is_empty() {
+                    if !self.data_buf.is_empty() || !self.event_buf.is_empty() {
+                        return Ok(Some(self.finish_frame()));
+                    }
+                    continue;
+                }
+                if let Some(v) = line.strip_prefix(b"event:") {
+                    self.event_buf.clear();
+                    self.event_buf.extend_from_slice(v);
+                } else if let Some(d) = line.strip_prefix(b"data:") {
+                    let payload = d.strip_prefix(b" ").unwrap_or(d);
+                    self.data_buf.extend_from_slice(payload);
+                    self.data_buf.push(b'\n');
+                }
+                continue;
             }
+
             if self.eof {
+                if !self.data_buf.is_empty() || !self.event_buf.is_empty() {
+                    return Ok(Some(self.finish_frame()));
+                }
                 return Ok(None);
             }
+
             match self.body.next().await {
                 Some(Ok(chunk)) => self.buf.extend_from_slice(&chunk),
                 Some(Err(e)) => return Err(e),
@@ -48,54 +83,42 @@ impl SseScanner {
         }
     }
 
-    /// Reads the next frame, or `Ok(None)` at EOF.
-    pub async fn next(&mut self) -> Result<Option<Frame>, Error> {
-        let mut event = Vec::new();
-        let mut buf = Vec::new();
-        loop {
-            let Some(mut line) = self.read_line().await? else {
-                if !buf.is_empty() || !event.is_empty() {
-                    return Ok(Some(finish(event, buf)));
-                }
-                return Ok(None);
-            };
-            while matches!(line.last(), Some(b'\r' | b'\n')) {
-                line.pop();
-            }
-            if line.is_empty() {
-                if !buf.is_empty() || !event.is_empty() {
-                    return Ok(Some(finish(event, buf)));
-                }
-                continue;
-            }
-            if let Some(v) = line.strip_prefix(b"event:") {
-                event = v.to_vec();
-            } else if let Some(d) = line.strip_prefix(b"data:") {
-                buf.extend_from_slice(d.strip_prefix(b" ").unwrap_or(d));
-                buf.push(b'\n');
-            }
+    fn finish_frame(&mut self) -> Frame {
+        while self.data_buf.last() == Some(&b'\n') {
+            self.data_buf.pop();
         }
-    }
-}
-
-fn finish(event: Vec<u8>, mut data: Vec<u8>) -> Frame {
-    while data.last() == Some(&b'\n') {
-        data.pop();
-    }
-    Frame {
-        event: String::from_utf8_lossy(&event).trim().to_owned(),
-        data: String::from_utf8_lossy(&data).into_owned(),
+        let event = if self.event_buf.is_empty() {
+            String::new()
+        } else {
+            match std::str::from_utf8(&self.event_buf) {
+                Ok(s) => s.trim().to_owned(),
+                Err(_) => String::from_utf8_lossy(&self.event_buf).trim().to_owned(),
+            }
+        };
+        let data = if self.data_buf.is_empty() {
+            String::new()
+        } else {
+            match std::str::from_utf8(&self.data_buf) {
+                Ok(s) => s.to_owned(),
+                Err(_) => String::from_utf8_lossy(&self.data_buf).into_owned(),
+            }
+        };
+        self.event_buf.clear();
+        self.data_buf.clear();
+        Frame { event, data }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use bytes::Bytes;
     use futures::stream;
 
+    use super::*;
+    use crate::error::LlmError;
+
     fn body(parts: &[&'static str]) -> Body {
-        let chunks: Vec<Result<Bytes, Error>> = parts
+        let chunks: Vec<Result<Bytes>> = parts
             .iter()
             .map(|p| Ok(Bytes::from_static(p.as_bytes())))
             .collect();
@@ -128,8 +151,7 @@ mod tests {
     }
 
     fn body_bytes(parts: &[&'static [u8]]) -> Body {
-        let chunks: Vec<Result<Bytes, Error>> =
-            parts.iter().map(|p| Ok(Bytes::from_static(p))).collect();
+        let chunks: Vec<Result<Bytes>> = parts.iter().map(|p| Ok(Bytes::from_static(p))).collect();
         stream::iter(chunks).boxed()
     }
 
@@ -175,12 +197,12 @@ mod tests {
 
     #[tokio::test]
     async fn stream_error_propagates() {
-        let chunks: Vec<Result<Bytes, Error>> = vec![
+        let chunks: Vec<Result<Bytes>> = vec![
             Ok(Bytes::from_static(b"data: a\n")),
-            Err(crate::context::errorf("boom")),
+            Err(LlmError::message("boom")),
         ];
         let mut s = SseScanner::new(stream::iter(chunks).boxed());
         let err = s.next().await.unwrap_err();
-        assert!(err.to_string().contains("boom"), "{err}");
+        assert_eq!(err.to_string(), "boom");
     }
 }

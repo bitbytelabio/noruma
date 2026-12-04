@@ -9,31 +9,28 @@ use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::anthropic::{Effort, body_msg};
-use super::context::{BoxStream, Ctx, Error, errorf, wrap};
-use super::credentials::ResolvedKey;
-use super::provider::{Completion, Core, Provider, join_system};
-use super::responses_common::{
+use crate::anthropic::{Effort, body_msg};
+use crate::context::{BoxStream, Ctx};
+use crate::credentials::ResolvedKey;
+use crate::error::{LlmError, Result};
+use crate::provider::{Completion, Core, Provider, join_system};
+use crate::responses_common::{
     ErrMsg, InputItem, OrTool, OrUsage, Reason, ResponsesStreamState, encode_responses_tool_choice,
     to_responses_input,
 };
-use super::retry::{BuiltRequest, do_stream};
-use super::sse::SseScanner;
-use super::types::{
-    BLOCK_THINKING, BLOCK_TOOL_USE, CompletionRequest, ContentBlock, FORMAT_OPENAI_RESPONSES,
-    Message, ROLE_ASSISTANT, StreamEvent, de_null_default, raw_json_or_empty, se, text_block,
+use crate::retry::{BuiltRequest, do_stream};
+use crate::sse::SseScanner;
+use crate::types::{
+    CompletionRequest, ContentBlock, Message, ProviderFormat, Role, StreamEvent, de_null_default,
+    raw_json_or_empty,
 };
 
 pub(crate) struct OpenAiResponsesProvider(Arc<Core>);
 
 impl OpenAiResponsesProvider {
-    pub(crate) fn new(core: Core) -> OpenAiResponsesProvider {
-        OpenAiResponsesProvider(Arc::new(core))
+    pub(crate) fn new(core: Core) -> Self {
+        Self(Arc::new(core))
     }
-}
-
-fn is_zero(n: &i64) -> bool {
-    *n == 0
 }
 
 #[derive(Serialize)]
@@ -46,8 +43,8 @@ struct OrReq<'a> {
     tools: Vec<OrTool<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<Value>,
-    #[serde(skip_serializing_if = "is_zero")]
-    max_output_tokens: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<Effort<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -60,12 +57,12 @@ struct OrReq<'a> {
     store: bool,
 }
 
-fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Bytes, Error> {
-    let effort = if req.reasoning_effort.is_empty() {
-        core.cfg.reasoning_effort.as_str()
-    } else {
-        req.reasoning_effort.as_str()
-    };
+fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Bytes> {
+    let effort = req
+        .reasoning_effort
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| core.cfg.reasoning_effort_str());
     let tools: Vec<OrTool<'_>> = req
         .tools
         .iter()
@@ -88,16 +85,15 @@ fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Byte
         tools,
         tool_choice,
         max_output_tokens: req.max_tokens,
-        reasoning: (req.thinking != "disabled" && !effort.is_empty()).then_some(Effort { effort }),
+        reasoning: (req.thinking.as_deref() != Some("disabled") && !effort.is_empty())
+            .then_some(Effort { effort }),
         temperature: req.temperature,
         top_p: req.top_p,
-        prompt_cache_key: &req.session_id,
+        prompt_cache_key: req.session_id.as_deref().unwrap_or(""),
         stream,
         store: false,
     };
-    serde_json::to_vec(&body)
-        .map(Bytes::from)
-        .map_err(|e| Box::new(e) as Error)
+    Ok(Bytes::from(serde_json::to_vec(&body)?))
 }
 
 fn build_headers(req: &CompletionRequest, key: &ResolvedKey, accept: &str) -> HeaderMap {
@@ -120,7 +116,8 @@ impl Provider for OpenAiResponsesProvider {
                 Ok(b) => b,
                 Err(e) => { yield Err(e); return; }
             };
-            let url = format!("{}/responses", core.cfg.base_url.trim_end_matches('/'));
+            let url = format!("{}/responses", core.cfg.base_url_str().trim_end_matches('/'));
+            let session_id = req.session_id.as_deref().unwrap_or("");
             let build = |key: &ResolvedKey| Ok(BuiltRequest {
                 url: url.clone(),
                 headers: build_headers(&req, key, "text/event-stream"),
@@ -130,8 +127,8 @@ impl Provider for OpenAiResponsesProvider {
             let (resp, _) = match do_stream(
                 &ctx,
                 &core,
-                FORMAT_OPENAI_RESPONSES,
-                &req.session_id,
+                ProviderFormat::OpenAiResponses,
+                session_id,
                 build,
                 "openai-responses",
             )
@@ -156,7 +153,7 @@ impl Provider for OpenAiResponsesProvider {
                     Ok(events) => {
                         let mut stopped = false;
                         for ev in events {
-                            if ev.r#type == se::MESSAGE_STOP {
+                            if ev.is_stop() {
                                 stopped = true;
                             }
                             yield Ok(ev);
@@ -174,11 +171,15 @@ impl Provider for OpenAiResponsesProvider {
         &'a self,
         ctx: &'a Ctx,
         req: CompletionRequest,
-    ) -> BoxFuture<'a, Result<Completion, Error>> {
+    ) -> BoxFuture<'a, Result<Completion>> {
         Box::pin(async move {
             let core = &self.0;
             let body = build_body(core, &req, false)?;
-            let url = format!("{}/responses", core.cfg.base_url.trim_end_matches('/'));
+            let url = format!(
+                "{}/responses",
+                core.cfg.base_url_str().trim_end_matches('/')
+            );
+            let session_id = req.session_id.as_deref().unwrap_or("");
             let build = |key: &ResolvedKey| {
                 Ok(BuiltRequest {
                     url: url.clone(),
@@ -190,16 +191,13 @@ impl Provider for OpenAiResponsesProvider {
             let (mut resp, _) = do_stream(
                 ctx,
                 core,
-                FORMAT_OPENAI_RESPONSES,
-                &req.session_id,
+                ProviderFormat::OpenAiResponses,
+                session_id,
                 build,
                 "openai-responses",
             )
             .await?;
-            let (raw, err) = resp.read_all().await;
-            if let Some(e) = err {
-                return Err(e);
-            }
+            let raw = resp.read_all().await?;
             parse_response(&raw)
         })
     }
@@ -243,18 +241,16 @@ struct OrResponse {
     error: Option<ErrMsg>,
 }
 
-fn parse_response(raw: &[u8]) -> Result<Completion, Error> {
+fn parse_response(raw: &[u8]) -> Result<Completion> {
     let r: OrResponse = serde_json::from_slice(raw).map_err(|e| {
-        wrap(
-            body_msg(
-                format!("openai-responses: decode response: {e} (body: "),
-                raw,
-            ),
-            Box::new(e),
-        )
+        let msg = body_msg(
+            &format!("openai-responses: decode response: {e} (body: "),
+            raw,
+        );
+        LlmError::Json(e).with_context(msg)
     })?;
     if let Some(e) = r.error {
-        return Err(errorf(format!("openai-responses: {}", e.message)));
+        return Err(LlmError::provider("openai-responses", e.message));
     }
     let usage = r.usage.as_ref().map(OrUsage::norm).unwrap_or_default();
     let mut blocks = Vec::new();
@@ -266,11 +262,13 @@ fn parse_response(raw: &[u8]) -> Result<Completion, Error> {
                     item.content
                         .into_iter()
                         .filter_map(|c| match c.r#type.as_str() {
-                            "output_text" if !c.text.is_empty() => Some(text_block(c.text)),
-                            "refusal" if !c.refusal.is_empty() => Some(text_block(c.refusal)),
+                            "output_text" if !c.text.is_empty() => Some(ContentBlock::text(c.text)),
+                            "refusal" if !c.refusal.is_empty() => {
+                                Some(ContentBlock::text(c.refusal))
+                            }
                             _ => None,
                         }),
-                )
+                );
             }
             "reasoning" => {
                 let mut think: String = item.summary.iter().map(|s| s.text.as_str()).collect();
@@ -281,21 +279,15 @@ fn parse_response(raw: &[u8]) -> Result<Completion, Error> {
                         .map(|c| c.text.as_str()),
                 );
                 if !think.is_empty() {
-                    blocks.push(ContentBlock {
-                        r#type: BLOCK_THINKING.into(),
-                        thinking: think,
-                        ..Default::default()
-                    });
+                    blocks.push(ContentBlock::thinking(think, ""));
                 }
             }
             "function_call" => {
-                blocks.push(ContentBlock {
-                    r#type: BLOCK_TOOL_USE.into(),
-                    id: item.call_id,
-                    name: item.name,
-                    input: Some(raw_json_or_empty(&item.arguments)),
-                    ..Default::default()
-                });
+                blocks.push(ContentBlock::tool_use(
+                    item.call_id,
+                    item.name,
+                    Some(raw_json_or_empty(&item.arguments)),
+                ));
                 has_tool_call = true;
             }
             _ => {}
@@ -312,11 +304,8 @@ fn parse_response(raw: &[u8]) -> Result<Completion, Error> {
         stop = "max_tokens";
     }
     Ok(Completion {
-        message: Message {
-            role: ROLE_ASSISTANT.into(),
-            content: (!blocks.is_empty()).then_some(blocks),
-        },
-        stop_reason: stop.into(),
+        message: Message::new(Role::Assistant, blocks),
+        stop_reason: stop.to_owned(),
         usage,
     })
 }
@@ -324,30 +313,24 @@ fn parse_response(raw: &[u8]) -> Result<Completion, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ROLE_USER, tool_result_text, user_text};
+    use crate::provider::ProviderConfig;
 
     #[test]
     fn input_items_keep_block_order() {
         let msgs = vec![
-            user_text("hi"),
+            Message::user_text("hi"),
             Message::new(
-                ROLE_ASSISTANT,
+                Role::Assistant,
                 vec![
-                    ContentBlock {
-                        r#type: BLOCK_THINKING.into(),
-                        thinking: "dropped".into(),
-                        ..Default::default()
-                    },
-                    text_block("calling"),
-                    ContentBlock {
-                        r#type: BLOCK_TOOL_USE.into(),
-                        id: "c1".into(),
-                        name: "Bash".into(),
-                        ..Default::default()
-                    },
+                    ContentBlock::thinking("dropped", ""),
+                    ContentBlock::text("calling"),
+                    ContentBlock::tool_use("c1", "Bash", None),
                 ],
             ),
-            Message::new(ROLE_USER, vec![tool_result_text("c1", "file.txt", false)]),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::tool_result_text("c1", "file.txt", false)],
+            ),
         ];
         let items = to_responses_input(&msgs, None, false);
         let kinds: Vec<(&str, &str)> = items.iter().map(|i| (i.r#type, i.role.as_str())).collect();
@@ -367,40 +350,41 @@ mod tests {
     #[test]
     fn frames() {
         let mut state = ResponsesStreamState::default();
-        let ev = state.parse_frame(
-            "",
-            r#"{"type":"response.output_text.delta","delta":"x"}"#,
-            "openai-responses",
-        );
-        assert_eq!(
-            ev.ok().and_then(|v| v.into_iter().next()).map(|e| e.text),
-            Some("x".into())
-        );
-        let ev = state.parse_frame(
-            "response.incomplete",
-            r#"{"response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
-            "openai-responses",
-        );
-        assert_eq!(
-            ev.ok()
-                .and_then(|v| v.into_iter().next())
-                .map(|e| e.stop_reason),
-            Some("max_tokens".into())
-        );
+        let ev = state
+            .parse_frame(
+                "",
+                r#"{"type":"response.output_text.delta","delta":"x"}"#,
+                "openai-responses",
+            )
+            .unwrap();
+        assert_eq!(ev, vec![StreamEvent::TextDelta("x".into())]);
+        let ev = state
+            .parse_frame(
+                "response.incomplete",
+                r#"{"response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#,
+                "openai-responses",
+            )
+            .unwrap();
+        assert!(matches!(
+            &ev[0],
+            StreamEvent::MessageDelta {
+                stop_reason: Some(r),
+                ..
+            } if r == "max_tokens"
+        ));
         let e = state
             .parse_frame("error", "{}", "openai-responses")
-            .err()
-            .map(|e| e.to_string());
-        assert_eq!(e.as_deref(), Some("openai-responses: stream error"));
+            .unwrap_err();
+        assert_eq!(e.to_string(), "openai-responses: stream error");
     }
 
     fn core() -> Core {
         Core {
-            cfg: crate::provider::Config {
+            cfg: ProviderConfig {
                 model: "m".into(),
                 ..Default::default()
             },
-            client: crate::provider::default_http_client("").unwrap(),
+            client: crate::provider::default_http_client(None).unwrap(),
             limiter: None,
         }
     }
@@ -412,15 +396,16 @@ mod tests {
     #[test]
     fn parse_response_edges() {
         let c = parse(r#"{"output":null}"#);
-        assert!(c.message.content.is_none());
+        assert!(c.message.content.is_empty());
         assert_eq!(c.stop_reason, "end_turn");
 
         let call = r#"{"type":"function_call","call_id":"c","name":"n","arguments":"{\"a\":1}"}"#;
         let c = parse(&format!(r#"{{"output":[{call}]}}"#));
-        let blocks = c.message.content.unwrap();
-        assert_eq!(blocks[0].r#type, BLOCK_TOOL_USE);
-        assert_eq!((blocks[0].id.as_str(), blocks[0].name.as_str()), ("c", "n"));
-        assert_eq!(blocks[0].input.as_ref().unwrap().get(), r#"{"a":1}"#);
+        assert!(matches!(
+            &c.message.content[0],
+            ContentBlock::ToolUse { id, name, input: Some(raw), .. }
+                if id == "c" && name == "n" && raw.get() == r#"{"a":1}"#
+        ));
         assert_eq!(c.stop_reason, "tool_use");
 
         let c = parse(&format!(
@@ -431,27 +416,23 @@ mod tests {
         let c = parse(
             r#"{"output":[{"type":"reasoning","summary":[{"text":"a"},{"text":"b"}],"content":[{"type":"reasoning_text","text":"c"},{"type":"other","text":"z"}]}]}"#,
         );
-        let blocks = c.message.content.unwrap();
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].r#type, BLOCK_THINKING);
-        assert_eq!(blocks[0].thinking, "abc");
+        assert_eq!(c.message.content.len(), 1);
+        assert_eq!(c.message.content[0].as_thinking(), Some("abc"));
 
         let c = parse(
             r#"{"output":[{"type":"message","content":[{"type":"output_text","text":""},{"type":"refusal","text":"r"},{"type":"output_text","text":"ok"}]}]}"#,
         );
-        let blocks = c.message.content.unwrap();
-        assert_eq!(blocks.len(), 1);
-        assert_eq!(blocks[0].text, "ok");
+        assert_eq!(c.message.content.len(), 1);
+        assert_eq!(c.message.content[0].as_text(), Some("ok"));
         assert_eq!(c.stop_reason, "end_turn");
 
         assert_eq!(
             parse_response(br#"{"error":{"message":"bad"}}"#)
-                .err()
-                .map(|e| e.to_string())
-                .as_deref(),
-            Some("openai-responses: bad")
+                .unwrap_err()
+                .to_string(),
+            "openai-responses: bad"
         );
-        let err = parse_response(b"{").err().unwrap().to_string();
+        let err = parse_response(b"{").unwrap_err().to_string();
         assert!(
             err.starts_with("openai-responses: decode response:"),
             "{err}"
@@ -461,8 +442,8 @@ mod tests {
     #[test]
     fn build_body_omissions() {
         let req = CompletionRequest {
-            thinking: "disabled".into(),
-            reasoning_effort: "high".into(),
+            thinking: Some("disabled".into()),
+            reasoning_effort: Some("high".into()),
             ..Default::default()
         };
         for stream in [true, false] {
@@ -475,9 +456,9 @@ mod tests {
             assert_eq!(b["store"], false);
         }
         let req = CompletionRequest {
-            max_tokens: 9,
+            max_tokens: Some(9),
             system: vec!["S".into()],
-            reasoning_effort: "high".into(),
+            reasoning_effort: Some("high".into()),
             ..Default::default()
         };
         let b: Value = serde_json::from_slice(&build_body(&core(), &req, true).unwrap()).unwrap();

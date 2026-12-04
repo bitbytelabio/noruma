@@ -20,8 +20,13 @@ serde_norway.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 futures.workspace = true
 tokio.workspace = true
+
+[[bench]]
+name = "ttsr_hotpaths"
+harness = false
 
 [lints]
 workspace = true

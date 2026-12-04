@@ -3,13 +3,14 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 use http::HeaderMap;
 use sha2::{Digest as _, Sha256};
 
-use super::context::{BoxFuture, Ctx, Error};
+use crate::context::{BoxFuture, Ctx};
+use crate::error::{LlmError, Result};
 
 /// A resolved credential ready to authenticate one provider request.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -30,7 +31,7 @@ pub enum KeyAttempt<'a> {
     Initial,
     /// Retry after a credential/quota failure (`last_chance = false` requests refresh; `true` requests rotation).
     AfterFailure {
-        error: &'a Error,
+        error: &'a LlmError,
         status: Option<u16>,
         headers: &'a HeaderMap,
         failed_token: &'a str,
@@ -48,17 +49,19 @@ pub trait CredentialResolver: Send + Sync {
         model: &'a str,
         session_id: &'a str,
         attempt: KeyAttempt<'a>,
-    ) -> BoxFuture<'a, Result<Option<ResolvedKey>, Error>>;
+    ) -> BoxFuture<'a, Result<Option<ResolvedKey>>>;
 
     fn observe_headers(&self, provider: &str, credential_id: Option<i64>, headers: &HeaderMap);
 }
 
-/// Returns true if `token` is an Anthropic OAuth access token (`sk-ant-oat…`).
+/// Returns `true` if `token` is an Anthropic OAuth access token (`sk-ant-oat…`).
+#[must_use]
 pub fn is_anthropic_oauth_token(token: &str) -> bool {
     token.contains("sk-ant-oat")
 }
 
 /// Returns `$NORUMA_HOME` if set and non-empty, else `~/.noruma`.
+#[must_use]
 pub fn noruma_home() -> PathBuf {
     if let Ok(v) = std::env::var("NORUMA_HOME")
         && !v.trim().is_empty()
@@ -71,6 +74,7 @@ pub fn noruma_home() -> PathBuf {
 }
 
 /// Returns a persistent UUID stored at `$NORUMA_HOME/install-id`, creating it on first use.
+#[must_use]
 pub fn install_id() -> String {
     static CACHE: LazyLock<Mutex<HashMap<PathBuf, String>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -80,14 +84,14 @@ pub fn install_id() -> String {
     {
         return id.clone();
     }
-    let id = load_or_create_install_id(home.clone());
+    let id = load_or_create_install_id(&home);
     if let Ok(mut g) = CACHE.lock() {
         g.insert(home, id.clone());
     }
     id
 }
 
-fn load_or_create_install_id(home: PathBuf) -> String {
+fn load_or_create_install_id(home: &Path) -> String {
     let path = home.join("install-id");
     if let Ok(raw) = fs::read_to_string(&path) {
         let trimmed = raw.trim();
@@ -99,7 +103,7 @@ fn load_or_create_install_id(home: PathBuf) -> String {
     let _ = fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&home);
+        .create(home);
     if let Ok(mut f) = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -171,11 +175,11 @@ mod tests {
     #[test]
     fn install_id_created_then_stable() {
         let home = tmp_home();
-        let id = load_or_create_install_id(home.clone());
+        let id = load_or_create_install_id(&home);
         assert_uuid(&id);
         let path = home.join("install-id");
         assert_eq!(fs::read_to_string(&path).unwrap(), id);
-        assert_eq!(load_or_create_install_id(home.clone()), id);
+        assert_eq!(load_or_create_install_id(&home), id);
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert_eq!(fs::metadata(&home).unwrap().mode() & 0o777, 0o700);
         fs::remove_dir_all(&home).unwrap();
@@ -186,7 +190,7 @@ mod tests {
         let home = tmp_home();
         fs::create_dir_all(&home).unwrap();
         fs::write(home.join("install-id"), "  abc\n").unwrap();
-        assert_eq!(load_or_create_install_id(home.clone()), "abc");
+        assert_eq!(load_or_create_install_id(&home), "abc");
         fs::remove_dir_all(&home).unwrap();
     }
 
@@ -196,7 +200,7 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let path = home.join("install-id");
         fs::write(&path, "  \n").unwrap();
-        assert_uuid(&load_or_create_install_id(home.clone()));
+        assert_uuid(&load_or_create_install_id(&home));
         assert_eq!(fs::read_to_string(&path).unwrap(), "  \n");
         fs::remove_dir_all(&home).unwrap();
     }

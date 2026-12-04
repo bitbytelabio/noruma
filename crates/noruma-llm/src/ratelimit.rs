@@ -7,24 +7,39 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use tokio::time::Instant;
 
-use super::context::{BoxStream, Ctx, Error};
-use super::provider::{Completion, Provider};
-use super::types::{CompletionRequest, StreamEvent};
+use crate::context::{BoxStream, Ctx};
+use crate::error::Result;
+use crate::provider::{Completion, Provider};
+use crate::types::{CompletionRequest, StreamEvent};
 
 /// Called once per acquired request with how long it waited.
 pub type OnWait = Arc<dyn Fn(Duration) + Send + Sync>;
 
-/// Per-second and/or per-minute request limits; zero means unlimited.
+/// Per-second and/or per-minute request limits; zero or `None` means unlimited.
 #[derive(Clone, Default)]
 pub struct RateLimit {
-    /// Max requests per second (0 = unlimited).
+    /// Max requests per second (0.0 = unlimited).
     pub per_second: f64,
-    /// Max requests per minute (0 = unlimited).
+    /// Max requests per minute (0.0 = unlimited).
     pub per_minute: f64,
-    /// Per-second bucket capacity; 0 = `per_second`.
+    /// Per-second bucket capacity; 0.0 defaults to `per_second`.
     pub burst: f64,
     /// Observability hook.
     pub on_wait: Option<OnWait>,
+}
+
+impl RateLimit {
+    /// Wraps `provider` with a shared [`RateLimiter`]; returns `provider` unchanged when unlimited.
+    #[must_use]
+    pub fn wrap(&self, provider: Arc<dyn Provider>) -> Arc<dyn Provider> {
+        match RateLimiter::new(self) {
+            None => provider,
+            Some(l) => Arc::new(RateLimitedProvider {
+                p: provider,
+                l: Arc::new(l),
+            }),
+        }
+    }
 }
 
 impl fmt::Debug for RateLimit {
@@ -47,7 +62,8 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     /// Returns `None` when `rl` imposes no limit.
-    pub fn new(rl: &RateLimit) -> Option<RateLimiter> {
+    #[must_use]
+    pub fn new(rl: &RateLimit) -> Option<Self> {
         if rl.per_second <= 0.0 && rl.per_minute <= 0.0 {
             return None;
         }
@@ -60,7 +76,7 @@ impl RateLimiter {
             Bucket::new(rl.per_second, burst)
         });
         let min = (rl.per_minute > 0.0).then(|| Bucket::new(rl.per_minute / 60.0, rl.per_minute));
-        Some(RateLimiter {
+        Some(Self {
             sec,
             min,
             on_wait: rl.on_wait.clone(),
@@ -68,7 +84,7 @@ impl RateLimiter {
     }
 
     /// Blocks until both windows permit one request or `ctx` ends.
-    pub async fn wait(&self, ctx: &Ctx) -> Result<(), Error> {
+    pub async fn wait(&self, ctx: &Ctx) -> Result<()> {
         let mut d = Duration::ZERO;
         if let Some(b) = &self.sec {
             d = b.reserve();
@@ -81,8 +97,8 @@ impl RateLimiter {
             return Ok(());
         }
         tokio::select! {
-            () = ctx.done() => Err(ctx.err_boxed()),
-            () = super::context::sleep(d) => {
+            () = ctx.done() => Err(ctx.into_error()),
+            () = crate::context::sleep(d) => {
                 self.report(d);
                 Ok(())
             }
@@ -103,8 +119,8 @@ struct Bucket {
 }
 
 impl Bucket {
-    fn new(rate: f64, burst: f64) -> Bucket {
-        Bucket {
+    fn new(rate: f64, burst: f64) -> Self {
+        Self {
             rate,
             burst,
             state: Mutex::new((burst, Instant::now())),
@@ -128,14 +144,6 @@ impl Bucket {
             return Duration::ZERO;
         }
         Duration::from_secs_f64((-*tokens / self.rate).max(0.0))
-    }
-}
-
-/// Wraps `p` with a shared [`RateLimit`]; returns `p` unchanged when `rl` is unlimited.
-pub fn rate_limited(p: Arc<dyn Provider>, rl: &RateLimit) -> Arc<dyn Provider> {
-    match RateLimiter::new(rl) {
-        None => p,
-        Some(l) => Arc::new(RateLimitedProvider { p, l: Arc::new(l) }),
     }
 }
 
@@ -163,7 +171,7 @@ impl Provider for RateLimitedProvider {
         &'a self,
         ctx: &'a Ctx,
         req: CompletionRequest,
-    ) -> BoxFuture<'a, Result<Completion, Error>> {
+    ) -> BoxFuture<'a, Result<Completion>> {
         Box::pin(async move {
             self.l.wait(ctx).await?;
             self.p.complete(ctx, req).await
@@ -195,7 +203,7 @@ mod tests {
             per_second: 1000.0,
             burst: 1.0,
             on_wait: Some(Arc::new(move |d: Duration| {
-                s2.lock().expect("test lock").push(d)
+                s2.lock().expect("test lock").push(d);
             })),
             ..Default::default()
         };
@@ -217,7 +225,8 @@ mod tests {
             slow.wait(&c).await.is_ok(),
             "first token is free even when cancelled"
         );
-        let err = slow.wait(&c).await.err().map(|e| e.to_string());
-        assert_eq!(err.as_deref(), Some("context canceled"));
+        let err = slow.wait(&c).await.unwrap_err();
+        assert!(err.is_canceled());
+        assert_eq!(err.to_string(), "context canceled");
     }
 }

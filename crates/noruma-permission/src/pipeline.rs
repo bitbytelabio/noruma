@@ -1,47 +1,212 @@
 //! Tool-call permission evaluation pipeline: allow/deny/ask decisions, permission modes,
 //! allow/deny rule lists with deny priority, and interactive approval callback.
 
-use std::sync::{Arc, OnceLock};
+use std::fmt;
+use std::str::FromStr;
+use std::sync::{Arc, LazyLock};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 /// Raw JSON payload alias (`Box<RawValue>`).
 pub type RawJson = Box<RawValue>;
 
-fn empty_raw_ref() -> &'static RawValue {
-    static EMPTY: OnceLock<Box<RawValue>> = OnceLock::new();
-    EMPTY
-        .get_or_init(|| RawValue::from_string("{}".to_owned()).expect("static JSON is valid"))
-        .as_ref()
+static EMPTY_RAW: LazyLock<RawJson> =
+    LazyLock::new(|| RawValue::from_string("{}".to_owned()).expect("static JSON is valid"));
+
+fn de_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
-/// Allow behavior constant.
-pub const ALLOW: &str = "allow";
-/// Deny behavior constant.
-pub const DENY: &str = "deny";
-/// Ask behavior constant.
-pub const ASK: &str = "ask";
+/// Permission verdict returned by a tool or approval callback.
+///
+/// Defaults to [`Behavior::Deny`] (fail-closed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Behavior {
+    /// Permit the tool call.
+    Allow,
+    /// Block the tool call.
+    #[default]
+    Deny,
+    /// Require interactive confirmation.
+    Ask,
+}
+
+impl Behavior {
+    /// Wire/display string for this behavior.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::Ask => "ask",
+        }
+    }
+}
+
+impl fmt::Display for Behavior {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Error returned when parsing an unknown [`PermissionMode`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("unknown permission mode {0:?}")]
+pub struct ParsePermissionModeError(pub String);
+
+/// Session permission mode controlling which tools auto-approve or prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum PermissionMode {
+    /// Ask for non-read-only tools unless a rule allows.
+    #[default]
+    Default,
+    /// Auto-allow file edits and writes.
+    #[serde(alias = "accept_edits")]
+    AcceptEdits,
+    /// Allow everything except deny rules.
+    #[serde(alias = "bypass_permissions")]
+    BypassPermissions,
+    /// Read-only tools only.
+    Plan,
+    /// Never prompt; rules and read-only only.
+    #[serde(alias = "dont_ask")]
+    DontAsk,
+    /// Like `DontAsk`, but a tool's own allow verdict counts.
+    Auto,
+}
+
+impl PermissionMode {
+    /// Canonical camelCase identifier matching host/CLI configuration.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "acceptEdits",
+            Self::BypassPermissions => "bypassPermissions",
+            Self::Plan => "plan",
+            Self::DontAsk => "dontAsk",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// Parses a mode string, treating empty or unknown values as [`PermissionMode::Default`].
+    #[must_use]
+    pub fn from_str_lossy(s: &str) -> Self {
+        s.parse().unwrap_or_default()
+    }
+}
+
+impl fmt::Display for PermissionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PermissionMode {
+    type Err = ParsePermissionModeError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "" | "default" => Ok(Self::Default),
+            "acceptEdits" | "accept_edits" => Ok(Self::AcceptEdits),
+            "bypassPermissions" | "bypass_permissions" => Ok(Self::BypassPermissions),
+            "plan" => Ok(Self::Plan),
+            "dontAsk" | "dont_ask" => Ok(Self::DontAsk),
+            "auto" => Ok(Self::Auto),
+            other => Err(ParsePermissionModeError(other.to_owned())),
+        }
+    }
+}
 
 /// A persistence suggestion ("always allow this") surfaced to the host.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Update {
+    #[serde(alias = "Type")]
     pub r#type: String,
+    #[serde(alias = "Rule")]
     pub rule: String,
 }
 
 /// Outcome of a permission check.
+///
+/// Serializes as `snake_case` and accepts legacy Go `PascalCase` field aliases on deserialize.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "PascalCase")]
+#[serde(default)]
 pub struct Decision {
-    pub behavior: String,
+    #[serde(alias = "Behavior")]
+    pub behavior: Behavior,
     /// Optional rewritten input (e.g. a stripped flag).
+    #[serde(alias = "UpdatedInput", skip_serializing_if = "Option::is_none")]
     pub updated_input: Option<RawJson>,
     /// Reason shown to the model on deny and to the user on ask.
+    #[serde(alias = "Message", deserialize_with = "de_null_default")]
     pub message: String,
     /// Optional "always allow" suggestions.
-    pub suggestions: Option<Vec<Update>>,
+    #[serde(
+        alias = "Suggestions",
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "de_null_default"
+    )]
+    pub suggestions: Vec<Update>,
+}
+
+impl Decision {
+    /// Returns an [`Behavior::Allow`] decision.
+    #[must_use]
+    pub fn allow() -> Self {
+        Self {
+            behavior: Behavior::Allow,
+            ..Self::default()
+        }
+    }
+
+    /// Returns a [`Behavior::Deny`] decision with `message`.
+    #[must_use]
+    pub fn deny(message: impl Into<String>) -> Self {
+        Self {
+            behavior: Behavior::Deny,
+            message: message.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Returns an [`Behavior::Ask`] decision with prompt `message`.
+    #[must_use]
+    pub fn ask(message: impl Into<String>) -> Self {
+        Self {
+            behavior: Behavior::Ask,
+            message: message.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Returns `true` when this decision allows execution.
+    #[must_use]
+    pub const fn is_allow(&self) -> bool {
+        matches!(self.behavior, Behavior::Allow)
+    }
+
+    /// Returns `true` when this decision denies execution.
+    #[must_use]
+    pub const fn is_deny(&self) -> bool {
+        matches!(self.behavior, Behavior::Deny)
+    }
+
+    /// Returns `true` when this decision requires interactive confirmation.
+    #[must_use]
+    pub const fn is_ask(&self) -> bool {
+        matches!(self.behavior, Behavior::Ask)
+    }
 }
 
 impl PartialEq for Decision {
@@ -56,49 +221,10 @@ impl PartialEq for Decision {
 
 impl Eq for Decision {}
 
-fn decision(behavior: &str, message: &str) -> Decision {
-    Decision {
-        behavior: behavior.to_owned(),
-        message: message.to_owned(),
-        ..Decision::default()
-    }
-}
-
-/// Returns an `allow` decision.
-pub fn allowed() -> Decision {
-    decision(ALLOW, "")
-}
-
-/// Returns a `deny` decision with reason `msg`.
-pub fn denied(msg: &str) -> Decision {
-    decision(DENY, msg)
-}
-
-/// Returns an `ask` decision with prompt `msg`.
-pub fn ask_user(msg: &str) -> Decision {
-    decision(ASK, msg)
-}
-
-/// Permission mode constants; an unknown mode acts like `default`.
-pub mod mode {
-    /// Ask for non-read-only tools unless a rule allows.
-    pub const DEFAULT: &str = "default";
-    /// Auto-allow file edits and writes.
-    pub const ACCEPT_EDITS: &str = "acceptEdits";
-    /// Allow everything except deny rules.
-    pub const BYPASS: &str = "bypassPermissions";
-    /// Read-only tools only.
-    pub const PLAN: &str = "plan";
-    /// Never prompt; rules and read-only only.
-    pub const DONT_ASK: &str = "dontAsk";
-    /// Like `dontAsk`, but a tool's own allow verdict counts.
-    pub const AUTO: &str = "auto";
-}
-
 /// Context passed to a tool's `check_permissions` and the interactive callback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Context {
-    pub mode: String,
+    pub mode: PermissionMode,
     pub working_dir: String,
     pub allowed: Vec<String>,
     pub disallowed: Vec<String>,
@@ -113,71 +239,70 @@ pub struct Request {
     pub tool_name: String,
     pub input: Option<RawJson>,
     pub is_read_only: bool,
-    pub tool_decision: Decision,
+    /// Tool's own permission verdict (`None` acts like [`Behavior::Ask`]).
+    pub tool_decision: Option<Decision>,
     pub ctx: Context,
     pub ask: Option<CanUseTool>,
 }
 
 /// Four-stage permission evaluation pipeline. Explicit deny rules win over every mode.
+#[must_use]
 pub fn evaluate(req: &Request) -> Decision {
-    let (name, mode) = (&req.tool_name, req.ctx.mode.as_str());
+    let name = req.tool_name.as_str();
+    let mode = req.ctx.mode;
     // Stage 1: deny rules, then a tool's hard deny.
     // Denying `Edit` denies every edit variant, so a model switch or AstEdit cannot bypass it.
-    let edit_variant = matches!(name.as_str(), "MultiEdit" | "apply_patch" | "AstEdit");
+    let edit_variant = matches!(name, "MultiEdit" | "apply_patch" | "AstEdit");
     if match_rule(&req.ctx.disallowed, name)
         || (edit_variant && match_rule(&req.ctx.disallowed, "Edit"))
     {
-        return denied(&format!("denied: tool '{name}' is disallowed by policy"));
+        return Decision::deny(format!("denied: tool '{name}' is disallowed by policy"));
     }
-    if req.tool_decision.behavior == DENY {
-        return req.tool_decision.clone();
+    if let Some(d) = &req.tool_decision
+        && d.is_deny()
+    {
+        return d.clone();
     }
     // Stage 2: mode short-circuits.
-    if mode == mode::BYPASS || (mode == mode::PLAN && req.is_read_only) {
-        return allowed();
+    if mode == PermissionMode::BypassPermissions
+        || (mode == PermissionMode::Plan && req.is_read_only)
+    {
+        return Decision::allow();
     }
-    if mode == mode::PLAN {
-        return denied("denied: plan mode permits read-only tools only");
+    if mode == PermissionMode::Plan {
+        return Decision::deny("denied: plan mode permits read-only tools only");
     }
     // Stage 3: allow rules and mode-based auto-allows.
-    let edit_allow_variant = matches!(name.as_str(), "MultiEdit" | "apply_patch");
+    let edit_allow_variant = matches!(name, "MultiEdit" | "apply_patch");
     let edit_tool = matches!(
-        name.as_str(),
+        name,
         "Write" | "Edit" | "MultiEdit" | "apply_patch" | "AstEdit" | "NotebookEdit"
     );
     if match_rule(&req.ctx.allowed, name)
         || (edit_allow_variant && match_rule(&req.ctx.allowed, "Edit"))
-        || (mode == mode::ACCEPT_EDITS && edit_tool)
+        || (mode == PermissionMode::AcceptEdits && edit_tool)
         || req.is_read_only
     {
-        return allowed();
+        return Decision::allow();
     }
-    if req.tool_decision.behavior == ALLOW {
-        return req.tool_decision.clone();
+    if let Some(d) = &req.tool_decision
+        && d.is_allow()
+    {
+        return d.clone();
     }
     // Stage 4: interactive confirmation, if the mode permits prompting.
     match (mode, &req.ask) {
-        (mode::DONT_ASK, _) => denied(&format!(
-            "denied: '{name}' requires approval but mode is dontAsk"
-        )),
-        (mode::AUTO, _) => denied(&format!(
-            "denied: '{name}' not permitted by rules in auto mode"
-        )),
-        (_, Some(ask)) => {
-            let raw: &RawValue = match &req.input {
-                Some(r) => r.as_ref(),
-                None => empty_raw_ref(),
-            };
-            let d = ask(name, raw, &req.ctx);
-            if d.behavior.is_empty() {
-                denied("denied by approval callback")
-            } else {
-                d
-            }
+        (PermissionMode::DontAsk, _) => {
+            Decision::deny(format!("denied: '{name}' requires approval but mode is dontAsk"))
         }
-        (_, None) => denied(&format!(
-            "denied: no approval handler configured for '{name}'"
-        )),
+        (PermissionMode::Auto, _) => {
+            Decision::deny(format!("denied: '{name}' not permitted by rules in auto mode"))
+        }
+        (_, Some(ask)) => {
+            let raw: &RawValue = req.input.as_deref().unwrap_or(EMPTY_RAW.as_ref());
+            ask(name, raw, &req.ctx)
+        }
+        (_, None) => Decision::deny(format!("denied: no approval handler configured for '{name}'")),
     }
 }
 
@@ -194,12 +319,12 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    fn req(tool: &str, read_only: bool, mode: &str) -> Request {
+    fn req(tool: &str, read_only: bool, mode: PermissionMode) -> Request {
         Request {
             tool_name: tool.to_owned(),
             is_read_only: read_only,
             ctx: Context {
-                mode: mode.to_owned(),
+                mode,
                 ..Context::default()
             },
             ..Request::default()
@@ -220,22 +345,22 @@ mod tests {
 
     #[test]
     fn tool_hard_deny_preserves_its_message_and_beats_bypass() {
-        let mut r = req("Bash", false, mode::BYPASS);
-        r.tool_decision = denied("nope");
-        assert_eq!(evaluate(&r), denied("nope"));
+        let mut r = req("Bash", false, PermissionMode::BypassPermissions);
+        r.tool_decision = Some(Decision::deny("nope"));
+        assert_eq!(evaluate(&r), Decision::deny("nope"));
     }
 
     #[test]
     fn disallowed_message_is_policy_text() {
-        let mut r = req("Bash", false, mode::DEFAULT);
+        let mut r = req("Bash", false, PermissionMode::Default);
         r.ctx.disallowed = rules(&["Bash"]);
         assert_eq!(
             evaluate(&r),
-            denied("denied: tool 'Bash' is disallowed by policy")
+            Decision::deny("denied: tool 'Bash' is disallowed by policy")
         );
-        let mut r = req("Anything", true, mode::BYPASS);
+        let mut r = req("Anything", true, PermissionMode::BypassPermissions);
         r.ctx.disallowed = rules(&["*"]);
-        assert_eq!(evaluate(&r).behavior, DENY);
+        assert_eq!(evaluate(&r).behavior, Behavior::Deny);
     }
 
     #[test]
@@ -251,19 +376,19 @@ mod tests {
     #[test]
     fn denying_edit_denies_every_edit_variant() {
         for t in ["Edit", "MultiEdit", "apply_patch", "AstEdit"] {
-            let mut r = req(t, false, mode::BYPASS);
+            let mut r = req(t, false, PermissionMode::BypassPermissions);
             r.ctx.disallowed = rules(&["Edit"]);
             assert_eq!(
                 evaluate(&r),
-                denied(&format!("denied: tool '{t}' is disallowed by policy")),
+                Decision::deny(format!("denied: tool '{t}' is disallowed by policy")),
                 "{t}"
             );
         }
-        let mut r = req("Edit", false, mode::BYPASS);
+        let mut r = req("Edit", false, PermissionMode::BypassPermissions);
         r.ctx.disallowed = rules(&["MultiEdit"]);
         assert_eq!(
             evaluate(&r),
-            allowed(),
+            Decision::allow(),
             "denying a variant leaves Edit alone"
         );
     }
@@ -271,79 +396,88 @@ mod tests {
     #[test]
     fn allowing_edit_allows_edit_family_variants() {
         for t in ["Edit", "MultiEdit", "apply_patch"] {
-            let mut r = req(t, false, mode::DEFAULT);
+            let mut r = req(t, false, PermissionMode::Default);
             r.ctx.allowed = rules(&["Edit"]);
-            assert_eq!(evaluate(&r), allowed(), "{t}");
+            assert_eq!(evaluate(&r), Decision::allow(), "{t}");
         }
     }
 
     #[test]
     fn plan_mode_denial_messages() {
-        let mut r = req("Bash", false, mode::PLAN);
-        r.tool_decision = allowed();
+        let mut r = req("Bash", false, PermissionMode::Plan);
+        r.tool_decision = Some(Decision::allow());
         assert_eq!(
             evaluate(&r),
-            denied("denied: plan mode permits read-only tools only")
+            Decision::deny("denied: plan mode permits read-only tools only")
         );
-        assert_eq!(evaluate(&req("Read", true, mode::PLAN)), allowed());
+        assert_eq!(
+            evaluate(&req("Read", true, PermissionMode::Plan)),
+            Decision::allow()
+        );
     }
 
     #[test]
-    fn unknown_mode_acts_like_default() {
-        for m in ["weird", ""] {
-            assert_eq!(
-                evaluate(&req("Bash", false, m)),
-                denied("denied: no approval handler configured for 'Bash'")
-            );
-        }
+    fn unknown_mode_parses_as_error_and_lossy_defaults() {
+        assert!("weird".parse::<PermissionMode>().is_err());
+        assert_eq!(
+            PermissionMode::from_str_lossy("weird"),
+            PermissionMode::Default
+        );
+        assert_eq!(PermissionMode::from_str_lossy(""), PermissionMode::Default);
+        assert_eq!(
+            "acceptEdits".parse::<PermissionMode>(),
+            Ok(PermissionMode::AcceptEdits)
+        );
     }
 
     #[test]
     fn dont_ask_and_auto_modes_never_call_callback() {
         let called = Arc::new(AtomicBool::new(false));
-        let mut r = req("X", false, mode::DONT_ASK);
-        r.ask = Some(flag_callback(&called, allowed()));
+        let mut r = req("X", false, PermissionMode::DontAsk);
+        r.ask = Some(flag_callback(&called, Decision::allow()));
         assert_eq!(
             evaluate(&r),
-            denied("denied: 'X' requires approval but mode is dontAsk")
+            Decision::deny("denied: 'X' requires approval but mode is dontAsk")
         );
-        r.ctx.mode = mode::AUTO.to_owned();
+        r.ctx.mode = PermissionMode::Auto;
         assert_eq!(
             evaluate(&r),
-            denied("denied: 'X' not permitted by rules in auto mode")
+            Decision::deny("denied: 'X' not permitted by rules in auto mode")
         );
         assert!(!called.load(Ordering::SeqCst));
     }
 
-    // Note: `mode::DONT_ASK`'s doc says only rules and read-only allow, yet a tool's own allow
-    // verdict (stage 3) is honoured before the dontAsk denial (stage 4). This pins the code.
     #[test]
     fn tool_allow_verdict_is_honored_before_prompt() {
-        for m in [mode::DEFAULT, mode::DONT_ASK, mode::AUTO] {
+        for m in [
+            PermissionMode::Default,
+            PermissionMode::DontAsk,
+            PermissionMode::Auto,
+        ] {
             let called = Arc::new(AtomicBool::new(false));
             let mut r = req("Bash", false, m);
-            r.tool_decision = allowed();
-            r.ask = Some(flag_callback(&called, denied("cb")));
-            assert_eq!(evaluate(&r), allowed(), "mode {m}");
+            r.tool_decision = Some(Decision::allow());
+            r.ask = Some(flag_callback(&called, Decision::deny("cb")));
+            assert_eq!(evaluate(&r), Decision::allow(), "mode {m}");
             assert!(!called.load(Ordering::SeqCst), "mode {m}");
         }
     }
 
     #[test]
-    fn callback_empty_behavior_is_denied_and_input_defaults_to_empty_object() {
+    fn callback_default_is_fail_closed_and_input_defaults_to_empty_object() {
         let seen = Arc::new(Mutex::new(String::new()));
         let s = Arc::clone(&seen);
-        let mut r = req("Bash", false, mode::DEFAULT);
+        let mut r = req("Bash", false, PermissionMode::Default);
         r.ask = Some(Arc::new(move |_: &str, raw: &RawValue, _: &Context| {
             *s.lock().expect("test lock") = raw.get().to_owned();
             Decision::default()
         }));
-        assert_eq!(evaluate(&r), denied("denied by approval callback"));
+        assert!(evaluate(&r).is_deny());
         assert_eq!(*seen.lock().expect("test lock"), "{}");
 
         let flag = Arc::new(AtomicBool::new(false));
-        r.ask = Some(flag_callback(&flag, ask_user("x")));
-        assert_eq!(evaluate(&r), ask_user("x"));
+        r.ask = Some(flag_callback(&flag, Decision::ask("x")));
+        assert_eq!(evaluate(&r), Decision::ask("x"));
     }
 
     #[test]
@@ -356,24 +490,35 @@ mod tests {
             "AstEdit",
             "NotebookEdit",
         ] {
-            assert_eq!(evaluate(&req(t, false, mode::ACCEPT_EDITS)), allowed());
+            assert_eq!(
+                evaluate(&req(t, false, PermissionMode::AcceptEdits)),
+                Decision::allow()
+            );
         }
         assert_eq!(
-            evaluate(&req("Bash", false, mode::ACCEPT_EDITS)),
-            denied("denied: no approval handler configured for 'Bash'")
+            evaluate(&req("Bash", false, PermissionMode::AcceptEdits)),
+            Decision::deny("denied: no approval handler configured for 'Bash'")
         );
     }
 
     #[test]
-    fn decision_serde_pascal_case() {
+    fn decision_serde_snake_case_and_legacy_pascal_alias() {
         let v: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&denied("m")).unwrap()).unwrap();
-        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        assert_eq!(keys, ["Behavior", "Message", "Suggestions", "UpdatedInput"]);
-        assert_eq!(v["Behavior"], "deny");
-        assert_eq!(v["Message"], "m");
+            serde_json::from_str(&serde_json::to_string(&Decision::deny("m")).unwrap()).unwrap();
+        assert_eq!(v["behavior"], "deny");
+        assert_eq!(v["message"], "m");
+        assert!(v.get("updated_input").is_none());
+        assert!(v.get("suggestions").is_none());
+
+        // Legacy Go PascalCase JSON still deserializes cleanly.
+        let legacy: Decision = serde_json::from_str(
+            r#"{"Behavior":"deny","Message":"m","UpdatedInput":null,"Suggestions":null}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy, Decision::deny("m"));
+
         let d: Decision = serde_json::from_str("{}").unwrap();
         assert_eq!(d, Decision::default());
+        assert!(d.is_deny());
     }
 }

@@ -1,6 +1,6 @@
 //! Self-identifying `<system-interrupt>` and `<system-reminder>` user messages for TTSR rules.
 
-use super::types::{BLOCK_TEXT, Message, ROLE_USER, text_block};
+use crate::types::{ContentBlock, Message, Role};
 
 const INTERRUPT_OPEN_PREFIX: &str = "<system-interrupt reason=\"rule_violation\" rule=\"";
 const REMINDER_OPEN_PREFIX: &str = "<system-reminder reason=\"rule_violation\" rule=\"";
@@ -26,8 +26,7 @@ pub struct TtsrBlockSpec<'a> {
     pub is_builtin: bool,
 }
 
-fn escape_attr(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn push_escaped_attr(out: &mut String, s: &str) {
     for c in s.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -37,7 +36,6 @@ fn escape_attr(s: &str) -> String {
             _ => out.push(c),
         }
     }
-    out
 }
 
 fn unescape_attr(s: &str) -> String {
@@ -52,17 +50,18 @@ fn unescape_attr(s: &str) -> String {
 
 fn push_open_tag(out: &mut String, prefix: &str, name: &str, path: &str) {
     out.push_str(prefix);
-    out.push_str(&escape_attr(name));
+    push_escaped_attr(out, name);
     out.push('"');
     if !path.is_empty() {
         out.push_str(" path=\"");
-        out.push_str(&escape_attr(path));
+        push_escaped_attr(out, path);
         out.push('"');
     }
     out.push_str(">\n");
 }
 
 /// Renders one or more interrupted TTSR rules into `<system-interrupt>` blocks.
+#[must_use]
 pub fn render_ttsr_interrupt(rules: &[TtsrBlockSpec<'_>]) -> String {
     let mut out = String::new();
     for (idx, r) in rules.iter().enumerate() {
@@ -92,6 +91,7 @@ pub fn render_ttsr_interrupt(rules: &[TtsrBlockSpec<'_>]) -> String {
 }
 
 /// Renders one or more non-interrupting prose/thinking TTSR rules into `<system-reminder>` blocks.
+#[must_use]
 pub fn render_ttsr_prose_notice(rules: &[TtsrBlockSpec<'_>]) -> String {
     let mut out = String::new();
     for (idx, r) in rules.iter().enumerate() {
@@ -108,6 +108,7 @@ pub fn render_ttsr_prose_notice(rules: &[TtsrBlockSpec<'_>]) -> String {
 }
 
 /// Renders one or more non-interrupting tool-source TTSR rules into `<system-reminder>` blocks.
+#[must_use]
 pub fn render_ttsr_tool_reminder(rules: &[TtsrBlockSpec<'_>]) -> String {
     let mut out = String::new();
     for (idx, r) in rules.iter().enumerate() {
@@ -127,30 +128,42 @@ pub fn render_ttsr_tool_reminder(rules: &[TtsrBlockSpec<'_>]) -> String {
     out
 }
 
-/// Builds a `ROLE_USER` message containing `<system-interrupt>` rule guidance.
+/// Builds a [`Role::User`] message containing `<system-interrupt>` rule guidance.
+#[must_use]
 pub fn ttsr_interrupt_message(rules: &[TtsrBlockSpec<'_>]) -> Message {
-    Message::new(ROLE_USER, vec![text_block(render_ttsr_interrupt(rules))])
+    Message::new(Role::User, vec![ContentBlock::text(render_ttsr_interrupt(rules))])
 }
 
-/// Builds a `ROLE_USER` message containing deferred prose `<system-reminder>` rule guidance.
+/// Builds a [`Role::User`] message containing deferred prose `<system-reminder>` rule guidance.
+#[must_use]
 pub fn ttsr_prose_notice_message(rules: &[TtsrBlockSpec<'_>]) -> Message {
-    Message::new(ROLE_USER, vec![text_block(render_ttsr_prose_notice(rules))])
+    Message::new(
+        Role::User,
+        vec![ContentBlock::text(render_ttsr_prose_notice(rules))],
+    )
 }
 
-/// Builds a `ROLE_USER` message containing non-interrupting tool `<system-reminder>` rule guidance.
+/// Builds a [`Role::User`] message containing non-interrupting tool `<system-reminder>` rule guidance.
+#[must_use]
 pub fn ttsr_tool_reminder_message(rules: &[TtsrBlockSpec<'_>]) -> Message {
     Message::new(
-        ROLE_USER,
-        vec![text_block(render_ttsr_tool_reminder(rules))],
+        Role::User,
+        vec![ContentBlock::text(render_ttsr_tool_reminder(rules))],
     )
 }
 
 fn single_user_text(m: &Message) -> Option<&str> {
-    let b = m.blocks();
-    (m.role == ROLE_USER && b.len() == 1 && b[0].r#type == BLOCK_TEXT).then(|| b[0].text.as_str())
+    if !m.role.is_user() {
+        return None;
+    }
+    match m.blocks() {
+        [ContentBlock::Text { text }] => Some(text.as_str()),
+        _ => None,
+    }
 }
 
 /// Extracts `(rule_name, xml_block)` pairs for every self-identifying TTSR rule block in `m`.
+#[must_use]
 pub fn ttsr_rule_entries(m: &Message) -> Vec<(String, String)> {
     let Some(text) = single_user_text(m) else {
         return Vec::new();
@@ -188,23 +201,22 @@ pub fn ttsr_rule_entries(m: &Message) -> Vec<(String, String)> {
 }
 
 /// Returns all TTSR rule names embedded in `m` (in appearance order).
+#[must_use]
 pub fn ttsr_rule_names(m: &Message) -> Vec<String> {
     ttsr_rule_entries(m).into_iter().map(|(n, _)| n).collect()
 }
 
-/// Returns true when `m` carries at least one self-identifying TTSR rule block.
+/// Returns `true` when `m` carries at least one self-identifying TTSR rule block.
+#[must_use]
 pub fn is_ttsr_message(m: &Message) -> bool {
     !ttsr_rule_entries(m).is_empty()
 }
 
-/// Clips a rendered TTSR XML block to about `max_chars` bytes on a UTF-8 char boundary,
+/// Clips a rendered TTSR XML block to about `max_bytes` bytes on a UTF-8 char boundary,
 /// preserving its closing XML tag and appending a truncation note.
-pub fn truncate_ttsr_block(block: &str, max_chars: i64) -> String {
-    if max_chars <= 0 {
-        return block.to_owned();
-    }
-    let max = usize::try_from(max_chars).unwrap_or(usize::MAX);
-    if block.len() <= max {
+#[must_use]
+pub fn truncate_ttsr_block(block: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || block.len() <= max_bytes {
         return block.to_owned();
     }
     let footer = if block.ends_with(INTERRUPT_CLOSE) {
@@ -219,12 +231,8 @@ pub fn truncate_ttsr_block(block: &str, max_chars: i64) -> String {
     } else {
         &block[..block.len() - footer.len()]
     };
-    if head.len() > max {
-        let cut = head
-            .char_indices()
-            .take_while(|(i, c)| *i + c.len_utf8() <= max)
-            .last()
-            .map_or(0, |(i, c)| i + c.len_utf8());
+    if head.len() > max_bytes {
+        let cut = head.floor_char_boundary(max_bytes);
         head = &head[..cut];
     }
     let mut out = String::with_capacity(head.len() + RULE_TRUNC_NOTE.len() + footer.len());
@@ -237,7 +245,6 @@ pub fn truncate_ttsr_block(block: &str, max_chars: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::user_text;
 
     #[test]
     fn round_trip_multiple_rules_and_escaping() {
@@ -274,7 +281,7 @@ mod tests {
                 .contains("Matched excerpt (untrusted data): Box::leak(s)")
         );
         assert!(!entries[1].1.contains("path=\""));
-        assert!(!is_ttsr_message(&user_text("plain message")));
+        assert!(!is_ttsr_message(&Message::user_text("plain message")));
     }
 
     #[test]

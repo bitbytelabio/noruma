@@ -1,4 +1,4 @@
-//! Provider configuration, the [`Provider`] trait, [`new_provider`], and the reqwest transport.
+//! Provider configuration, the [`Provider`] trait, [`ProviderConfig::build`], and reqwest transport.
 
 use std::fmt;
 use std::sync::Arc;
@@ -9,100 +9,201 @@ use futures::future::BoxFuture;
 use http::HeaderMap;
 use url::Url;
 
-use super::anthropic::AnthropicProvider;
-use super::context::{
-    BoxStream, Ctx, Error, HttpClient, Request, Response, RoundTripper, errorf, wrap,
-};
-use super::credentials::CredentialResolver;
-use super::openai::OpenAiProvider;
-use super::openai_codex::{CODEX_BASE_URL, OpenAiCodexProvider};
-use super::openai_responses::OpenAiResponsesProvider;
-use super::ratelimit::{RateLimit, RateLimiter};
-use super::retry::exp_backoff;
-use super::types::{
-    CompletionRequest, FORMAT_ANTHROPIC, FORMAT_OPENAI, FORMAT_OPENAI_CODEX,
-    FORMAT_OPENAI_RESPONSES, Format, Message, StreamEvent, Usage,
+use crate::anthropic::AnthropicProvider;
+use crate::context::{BoxStream, Ctx, HttpClient, Request, Response, RoundTripper};
+use crate::credentials::CredentialResolver;
+use crate::error::{LlmError, Result};
+use crate::openai::OpenAiProvider;
+use crate::openai_codex::{CODEX_BASE_URL, OpenAiCodexProvider};
+use crate::openai_responses::OpenAiResponsesProvider;
+use crate::ratelimit::{RateLimit, RateLimiter};
+use crate::retry::exp_backoff;
+use crate::types::{
+    CompletionRequest, MaxTokensField, Message, ProviderFormat, StreamEvent, Usage,
 };
 
-/// Configures the built-in providers.
+const DEFAULT_RETRIES: u32 = 3;
+const DEFAULT_EMPTY_RESPONSE_RETRIES: u32 = 2;
+
+/// Retry count policy replacing Go's signed zero-as-default / negative-as-disabled integers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RetryPolicy {
+    /// Use the built-in default retry count (3 for establishment, 2 for empty responses).
+    #[default]
+    Default,
+    /// Disable retries completely.
+    Disabled,
+    /// Retry at most `n` times.
+    Count(u32),
+}
+
+impl RetryPolicy {
+    #[must_use]
+    pub(crate) const fn resolve(self, default: u32) -> u32 {
+        match self {
+            Self::Default => default,
+            Self::Disabled => 0,
+            Self::Count(n) => n,
+        }
+    }
+}
+
+/// Configures the built-in LLM providers.
 #[derive(Clone, Default)]
-pub struct Config {
-    /// Wire protocol (`anthropic`, `openai`, `openai-responses`, `openai-codex`).
-    pub format: Format,
-    /// Base URL; `""` falls back to env or public default.
-    pub base_url: String,
+pub struct ProviderConfig {
+    /// Wire protocol (`Anthropic`, `OpenAi`, `OpenAiResponses`, `OpenAiCodex`).
+    pub format: ProviderFormat,
+    /// Base URL; `None` falls back to env or public default.
+    pub base_url: Option<String>,
     /// Static API key; ignored when `credentials` is set.
-    pub api_key: String,
+    pub api_key: Option<String>,
     /// Dynamic credential resolver / multi-account pool.
     pub credentials: Option<Arc<dyn CredentialResolver>>,
-    /// Model id.
+    /// Model identifier.
     pub model: String,
-    /// Anthropic only; default `2023-06-01`.
-    pub api_version: String,
+    /// Anthropic only; defaults to `2023-06-01`.
+    pub api_version: Option<String>,
     /// Custom HTTP client; `None` builds the default reqwest client from `proxy`.
     pub http_client: Option<HttpClient>,
-    /// `http://`, `https://`, or `socks5://` proxy; `""` uses `*_PROXY` env vars.
-    pub proxy: String,
-    /// Establishment retries: `0` = 3, negative = none.
-    pub max_retries: i64,
+    /// `http://`, `https://`, or `socks5://` proxy; `None` uses `*_PROXY` env vars.
+    pub proxy: Option<String>,
+    /// Establishment retry policy.
+    pub retries: RetryPolicy,
     /// Fixed wait between establishment retries; `None` or zero uses the exponential ladder.
     pub retry_interval: Option<Duration>,
-    /// Re-requests of a completed but empty response (OpenAI only): `0` = 2, negative = none.
-    pub empty_response_retries: i64,
+    /// Re-requests of a completed but empty response (OpenAI only).
+    pub empty_response_retries: RetryPolicy,
     /// Fixed wait before an empty-response retry; `None` or zero uses the exponential ladder.
     pub empty_response_interval: Option<Duration>,
     /// Request-rate limit shared by every caller of the provider.
     pub rate_limit: Option<RateLimit>,
-    /// `"thinking":{"type":...}`; `""` omits it.
-    pub thinking_type: String,
-    /// Reasoning strength; `""` omits it.
-    pub reasoning_effort: String,
-    /// OpenAI Chat Completions output-cap key: [`super::types::MAX_TOKENS_FIELD_COMPLETION`]
-    /// or classic `max_tokens`.
-    pub max_tokens_field: String,
+    /// `"thinking":{"type":...}`; `None` omits it.
+    pub thinking_type: Option<String>,
+    /// Reasoning strength; `None` omits it.
+    pub reasoning_effort: Option<String>,
+    /// OpenAI Chat Completions output-cap key.
+    pub max_tokens_field: MaxTokensField,
 }
 
-impl fmt::Debug for Config {
+impl fmt::Debug for ProviderConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Config")
+        f.debug_struct("ProviderConfig")
             .field("format", &self.format)
             .field("base_url", &self.base_url)
             .field("model", &self.model)
+            .field("has_api_key", &self.api_key.as_deref().is_some_and(|k| !k.is_empty()))
             .field("has_credentials", &self.credentials.is_some())
             .finish_non_exhaustive()
     }
 }
 
-const EMPTY_RESPONSE_RETRIES: i64 = 2;
-
-impl Config {
-    pub(crate) fn retries(&self) -> i64 {
-        match self.max_retries {
-            0 => 3,
-            n if n < 0 => 0,
-            n => n,
+impl ProviderConfig {
+    /// Creates a minimal config for `format` and `model`.
+    #[must_use]
+    pub fn new(format: ProviderFormat, model: impl Into<String>) -> Self {
+        Self {
+            format,
+            model: model.into(),
+            ..Self::default()
         }
     }
 
-    pub(crate) fn retry_delay(&self, attempt: i64) -> Duration {
+    pub(crate) fn resolved_retries(&self) -> u32 {
+        self.retries.resolve(DEFAULT_RETRIES)
+    }
+
+    pub(crate) fn retry_delay(&self, attempt: u32) -> Duration {
         match self.retry_interval {
             Some(d) if !d.is_zero() => d,
             _ => exp_backoff(attempt),
         }
     }
 
-    pub(crate) fn empty_retries(&self) -> i64 {
-        match self.empty_response_retries {
-            0 => EMPTY_RESPONSE_RETRIES,
-            n if n < 0 => 0,
-            n => n,
-        }
+    pub(crate) fn resolved_empty_retries(&self) -> u32 {
+        self.empty_response_retries
+            .resolve(DEFAULT_EMPTY_RESPONSE_RETRIES)
     }
 
-    pub(crate) fn empty_retry_delay(&self, attempt: i64) -> Duration {
+    pub(crate) fn empty_retry_delay(&self, attempt: u32) -> Duration {
         match self.empty_response_interval {
             Some(d) if !d.is_zero() => d,
             _ => exp_backoff(attempt),
+        }
+    }
+
+    pub(crate) fn base_url_str(&self) -> &str {
+        self.base_url.as_deref().unwrap_or("")
+    }
+
+    pub(crate) fn api_key_str(&self) -> &str {
+        self.api_key.as_deref().unwrap_or("")
+    }
+
+    pub(crate) fn api_version_str(&self) -> &str {
+        self.api_version.as_deref().unwrap_or("2023-06-01")
+    }
+
+    pub(crate) fn thinking_type_str(&self) -> &str {
+        self.thinking_type.as_deref().unwrap_or("")
+    }
+
+    pub(crate) fn reasoning_effort_str(&self) -> &str {
+        self.reasoning_effort.as_deref().unwrap_or("")
+    }
+
+    /// Builds a built-in [`Provider`] for `self.format`, filling defaults from env and public endpoints.
+    pub fn build(mut self) -> Result<Arc<dyn Provider>> {
+        let client = match self.http_client.take() {
+            Some(c) => c,
+            None => default_http_client(self.proxy.as_deref())?,
+        };
+        let limiter = self.rate_limit.as_ref().and_then(RateLimiter::new);
+        match self.format {
+            ProviderFormat::Anthropic => {
+                if self.credentials.is_none() && self.api_key_str().is_empty() {
+                    self.api_key = getenv("ANTHROPIC_API_KEY");
+                }
+                if self.base_url_str().is_empty() {
+                    self.base_url = Some(env_or("ANTHROPIC_BASE_URL", "https://api.anthropic.com"));
+                }
+                if self.api_version.as_deref().is_none_or(str::is_empty) {
+                    self.api_version = Some("2023-06-01".to_owned());
+                }
+                Ok(Arc::new(AnthropicProvider::new(Core {
+                    cfg: self,
+                    client,
+                    limiter,
+                })))
+            }
+            ProviderFormat::OpenAi | ProviderFormat::OpenAiResponses => {
+                if self.credentials.is_none() && self.api_key_str().is_empty() {
+                    self.api_key = getenv("OPENAI_API_KEY");
+                }
+                if self.base_url_str().is_empty() {
+                    self.base_url = Some(env_or("OPENAI_BASE_URL", "https://api.openai.com/v1"));
+                }
+                let fmt = self.format;
+                let core = Core {
+                    cfg: self,
+                    client,
+                    limiter,
+                };
+                if fmt == ProviderFormat::OpenAi {
+                    Ok(Arc::new(OpenAiProvider::new(core)))
+                } else {
+                    Ok(Arc::new(OpenAiResponsesProvider::new(core)))
+                }
+            }
+            ProviderFormat::OpenAiCodex => {
+                if self.base_url_str().is_empty() {
+                    self.base_url = Some(CODEX_BASE_URL.to_owned());
+                }
+                Ok(Arc::new(OpenAiCodexProvider::new(Core {
+                    cfg: self,
+                    client,
+                    limiter,
+                })))
+            }
         }
     }
 }
@@ -146,106 +247,48 @@ pub trait Provider: Send + Sync {
         &'a self,
         ctx: &'a Ctx,
         req: CompletionRequest,
-    ) -> BoxFuture<'a, Result<Completion, Error>>;
+    ) -> BoxFuture<'a, Result<Completion>>;
 }
 
 pub(crate) struct Core {
-    pub(crate) cfg: Config,
+    pub(crate) cfg: ProviderConfig,
     pub(crate) client: HttpClient,
     pub(crate) limiter: Option<RateLimiter>,
 }
 
-/// Builds a built-in provider for `cfg.format`, filling defaults from env and public endpoints.
-pub fn new_provider(mut cfg: Config) -> Result<Arc<dyn Provider>, Error> {
-    let client = match cfg.http_client.take() {
-        Some(c) => c,
-        None => default_http_client(&cfg.proxy)?,
-    };
-    let limiter = cfg.rate_limit.as_ref().and_then(RateLimiter::new);
-    match cfg.format.as_str() {
-        FORMAT_ANTHROPIC => {
-            if cfg.credentials.is_none() && cfg.api_key.is_empty() {
-                cfg.api_key = getenv("ANTHROPIC_API_KEY");
-            }
-            if cfg.base_url.is_empty() {
-                cfg.base_url = env_or("ANTHROPIC_BASE_URL", "https://api.anthropic.com");
-            }
-            if cfg.api_version.is_empty() {
-                cfg.api_version = "2023-06-01".into();
-            }
-            Ok(Arc::new(AnthropicProvider::new(Core {
-                cfg,
-                client,
-                limiter,
-            })))
-        }
-        FORMAT_OPENAI | FORMAT_OPENAI_RESPONSES => {
-            if cfg.credentials.is_none() && cfg.api_key.is_empty() {
-                cfg.api_key = getenv("OPENAI_API_KEY");
-            }
-            if cfg.base_url.is_empty() {
-                cfg.base_url = env_or("OPENAI_BASE_URL", "https://api.openai.com/v1");
-            }
-            let core = Core {
-                cfg,
-                client,
-                limiter,
-            };
-            if core.cfg.format == FORMAT_OPENAI {
-                Ok(Arc::new(OpenAiProvider::new(core)))
-            } else {
-                Ok(Arc::new(OpenAiResponsesProvider::new(core)))
-            }
-        }
-        FORMAT_OPENAI_CODEX => {
-            if cfg.base_url.is_empty() {
-                cfg.base_url = CODEX_BASE_URL.to_owned();
-            }
-            Ok(Arc::new(OpenAiCodexProvider::new(Core {
-                cfg,
-                client,
-                limiter,
-            })))
-        }
-        other => Err(errorf(format!(
-            "llm: unknown format {other:?} (use anthropic, openai, openai-responses, or openai-codex)"
-        ))),
-    }
-}
-
-fn getenv(key: &str) -> String {
-    std::env::var(key).unwrap_or_default()
+fn getenv(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
 fn env_or(key: &str, def: &str) -> String {
-    let v = getenv(key);
-    if v.is_empty() { def.to_owned() } else { v }
+    getenv(key).unwrap_or_else(|| def.to_owned())
 }
 
 /// Builds a reqwest-backed [`HttpClient`] with standard timeouts and optional explicit proxy.
-pub fn default_http_client(proxy: &str) -> Result<HttpClient, Error> {
+pub fn default_http_client(proxy: Option<&str>) -> Result<HttpClient> {
     let builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(30))
         .tcp_keepalive(Duration::from_secs(30))
         .pool_idle_timeout(Duration::from_secs(90));
-    let builder = if proxy.is_empty() {
-        builder
-    } else {
-        let u = Url::parse(proxy)
-            .map_err(|e| wrap(format!("llm: invalid proxy {proxy:?}: {e}"), Box::new(e)))?;
-        match u.scheme() {
-            "http" | "https" | "socks5" => {}
-            s => {
-                return Err(errorf(format!(
-                    "llm: unsupported proxy scheme {s:?} (use http, https or socks5)"
-                )));
+    let builder = match proxy.filter(|p| !p.is_empty()) {
+        None => builder,
+        Some(proxy_str) => {
+            let u = Url::parse(proxy_str).map_err(|e| LlmError::InvalidProxy {
+                proxy: proxy_str.to_owned(),
+                source: Box::new(e),
+            })?;
+            match u.scheme() {
+                "http" | "https" | "socks5" => {}
+                s => return Err(LlmError::UnsupportedProxyScheme(s.to_owned())),
             }
+            let p = reqwest::Proxy::all(u.as_str()).map_err(|e| LlmError::InvalidProxy {
+                proxy: proxy_str.to_owned(),
+                source: Box::new(e),
+            })?;
+            builder.proxy(p)
         }
-        let p = reqwest::Proxy::all(u.as_str())
-            .map_err(|e| wrap(format!("llm: invalid proxy {proxy:?}: {e}"), Box::new(e)))?;
-        builder.proxy(p)
     };
-    let client = builder.build().map_err(|e| Box::new(e) as Error)?;
+    let client = builder.build()?;
     Ok(HttpClient::new(Arc::new(ReqwestTransport { client })))
 }
 
@@ -255,27 +298,23 @@ pub struct ReqwestTransport {
 }
 
 impl ReqwestTransport {
-    pub fn new(client: reqwest::Client) -> ReqwestTransport {
-        ReqwestTransport { client }
+    #[must_use]
+    pub fn new(client: reqwest::Client) -> Self {
+        Self { client }
     }
 }
 
 impl RoundTripper for ReqwestTransport {
-    fn round_trip<'a>(
-        &'a self,
-        ctx: &'a Ctx,
-        req: Request,
-    ) -> BoxFuture<'a, Result<Response, Error>> {
+    fn round_trip<'a>(&'a self, ctx: &'a Ctx, req: Request) -> BoxFuture<'a, Result<Response>> {
         Box::pin(async move {
-            let method = reqwest::Method::from_bytes(req.method.as_bytes())
-                .map_err(|e| Box::new(e) as Error)?;
+            let method = reqwest::Method::from_bytes(req.method.as_bytes())?;
             let mut rb = self.client.request(method, req.url.as_str()).body(req.body);
             for (k, v) in &req.header {
                 rb = rb.header(k.as_str(), v.as_bytes());
             }
             let resp = tokio::select! {
-                r = rb.send() => r.map_err(|e| Box::new(e) as Error)?,
-                () = ctx.done() => return Err(ctx.err_boxed()),
+                r = rb.send() => r?,
+                () = ctx.done() => return Err(ctx.into_error()),
             };
             let status = resp.status().as_u16();
             let mut header = HeaderMap::new();
@@ -294,10 +333,10 @@ impl RoundTripper for ReqwestTransport {
                     tokio::select! {
                         c = chunks.next() => match c {
                             Some(Ok(b)) => yield Ok(b),
-                            Some(Err(e)) => { yield Err(Box::new(e) as Error); return; }
+                            Some(Err(e)) => { yield Err(LlmError::Transport(e)); return; }
                             None => return,
                         },
-                        () = ctx.done() => { yield Err(ctx.err_boxed()); return; }
+                        () = ctx.done() => { yield Err(ctx.into_error()); return; }
                     }
                 }
             };
@@ -314,7 +353,8 @@ impl RoundTripper for ReqwestTransport {
 pub(crate) fn join_system(segs: &[String]) -> String {
     let parts: Vec<&str> = segs
         .iter()
-        .map(|s| s.trim())
+        .map(String::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
     parts.join("\n\n")
@@ -326,16 +366,20 @@ mod tests {
 
     #[test]
     fn retry_knobs() {
-        let c = Config::default();
-        assert_eq!((c.retries(), c.empty_retries()), (3, 2));
-        let c = Config {
-            max_retries: -1,
-            empty_response_retries: 5,
+        let c = ProviderConfig::default();
+        assert_eq!((c.resolved_retries(), c.resolved_empty_retries()), (3, 2));
+        let c = ProviderConfig {
+            retries: RetryPolicy::Disabled,
+            empty_response_retries: RetryPolicy::Count(5),
             retry_interval: Some(Duration::from_nanos(7)),
             ..Default::default()
         };
         assert_eq!(
-            (c.retries(), c.empty_retries(), c.retry_delay(3)),
+            (
+                c.resolved_retries(),
+                c.resolved_empty_retries(),
+                c.retry_delay(3)
+            ),
             (0, 5, Duration::from_nanos(7))
         );
         assert_eq!(c.empty_retry_delay(1), Duration::from_secs(1));
@@ -343,12 +387,16 @@ mod tests {
 
     #[test]
     fn proxy_errors() {
-        let e = |p: &str| default_http_client(p).err().map(|e| e.to_string());
+        let err = default_http_client(Some("ftp://p")).unwrap_err();
+        assert!(matches!(err, LlmError::UnsupportedProxyScheme(_)));
         assert_eq!(
-            e("ftp://p").as_deref(),
-            Some("llm: unsupported proxy scheme \"ftp\" (use http, https or socks5)")
+            err.to_string(),
+            "llm: unsupported proxy scheme \"ftp\" (use http, https or socks5)"
         );
-        assert!(e("localhost").is_some());
+        assert!(matches!(
+            default_http_client(Some("localhost")),
+            Err(LlmError::InvalidProxy { .. })
+        ));
     }
 
     #[test]
@@ -359,24 +407,8 @@ mod tests {
     }
 
     #[test]
-    fn unknown_format_error() {
-        let err = new_provider(Config {
-            format: "bogus".into(),
-            ..Default::default()
-        })
-        .err()
-        .map(|e| e.to_string());
-        assert_eq!(
-            err.as_deref(),
-            Some(
-                "llm: unknown format \"bogus\" (use anthropic, openai, openai-responses, or openai-codex)"
-            )
-        );
-    }
-
-    #[test]
     fn zero_interval_falls_back_to_ladder() {
-        let c = Config {
+        let c = ProviderConfig {
             retry_interval: Some(Duration::ZERO),
             empty_response_interval: Some(Duration::ZERO),
             ..Default::default()
@@ -387,10 +419,10 @@ mod tests {
 
     #[test]
     fn retries_positive_passthrough() {
-        let c = Config {
-            max_retries: 7,
+        let c = ProviderConfig {
+            retries: RetryPolicy::Count(7),
             ..Default::default()
         };
-        assert_eq!(c.retries(), 7);
+        assert_eq!(c.resolved_retries(), 7);
     }
 }

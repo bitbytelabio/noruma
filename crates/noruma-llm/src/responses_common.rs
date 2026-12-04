@@ -5,12 +5,11 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::context::{Error, errorf};
-use super::credentials::sha256_hex;
-use super::openai::flatten_text;
-use super::types::{
-    BLOCK_IMAGE, BLOCK_TEXT, BLOCK_TOOL_RESULT, BLOCK_TOOL_USE, ContentBlock, JsonObject, Message,
-    StreamEvent, ToolChoice, Usage, de_null_default, se,
+use crate::credentials::sha256_hex;
+use crate::error::{LlmError, Result};
+use crate::openai::flatten_text;
+use crate::types::{
+    ContentBlock, JsonObject, Message, Role, StreamEvent, ToolChoice, Usage, de_null_default,
 };
 
 #[derive(Serialize)]
@@ -117,21 +116,19 @@ pub(crate) fn sanitize_call_id(id: &str, max_len: Option<usize>) -> String {
 
 fn encode_tool_result_output(blocks: &[ContentBlock]) -> Value {
     let has_image = blocks.iter().any(|b| {
-        b.r#type == BLOCK_IMAGE && b.source.as_ref().and_then(image_source_to_url).is_some()
+        matches!(b, ContentBlock::Image { source } if image_source_to_url(source).is_some())
     });
     if !has_image {
         return Value::String(flatten_text(blocks));
     }
     let mut parts = Vec::new();
     for b in blocks {
-        match b.r#type.as_str() {
-            BLOCK_TEXT if !b.text.is_empty() => {
-                parts.push(json!({ "type": "input_text", "text": b.text }));
+        match b {
+            ContentBlock::Text { text } if !text.is_empty() => {
+                parts.push(json!({ "type": "input_text", "text": text }));
             }
-            BLOCK_IMAGE => {
-                if let Some(src) = &b.source
-                    && let Some(url) = image_source_to_url(src)
-                {
+            ContentBlock::Image { source } => {
+                if let Some(url) = image_source_to_url(source) {
                     parts.push(json!({ "type": "input_image", "image_url": url }));
                 }
             }
@@ -145,8 +142,8 @@ fn encode_tool_result_output(blocks: &[ContentBlock]) -> Value {
     }
 }
 
-fn text_part(role: &str, text: String) -> Value {
-    if role == "assistant" {
+fn text_part(role: &Role, text: &str) -> Value {
+    if role.is_assistant() {
         json!({ "type": "output_text", "text": text, "annotations": [] })
     } else {
         json!({ "type": "input_text", "text": text })
@@ -154,11 +151,6 @@ fn text_part(role: &str, text: String) -> Value {
 }
 
 /// Converts provider-neutral messages into Responses API input items.
-///
-/// - When `call_id_max_len` is `Some(64)` (Codex), call IDs are sanitized and bounded with a
-///   collision-resistant hash suffix.
-/// - When `structured_messages` is `true` (Codex), message items always carry `"type": "message"`
-///   and an array `content` of `{type: "input_text"|"output_text", text}` parts.
 pub(crate) fn to_responses_input(
     msgs: &[Message],
     call_id_max_len: Option<usize>,
@@ -176,12 +168,13 @@ pub(crate) fn to_responses_input(
                      out: &mut Vec<InputItem>| {
             if *use_parts {
                 if !text.is_empty() {
-                    parts.push(text_part(&m.role, std::mem::take(text)));
+                    parts.push(text_part(&m.role, text));
+                    text.clear();
                 }
                 if !parts.is_empty() {
                     out.push(InputItem {
                         r#type: if structured_messages { "message" } else { "" },
-                        role: m.role.clone(),
+                        role: m.role.as_str().to_owned(),
                         content: Some(Value::Array(std::mem::take(parts))),
                         ..Default::default()
                     });
@@ -189,7 +182,7 @@ pub(crate) fn to_responses_input(
                 *use_parts = structured_messages;
             } else if !text.is_empty() {
                 out.push(InputItem {
-                    role: m.role.clone(),
+                    role: m.role.as_str().to_owned(),
                     content: Some(Value::String(std::mem::take(text))),
                     ..Default::default()
                 });
@@ -197,24 +190,23 @@ pub(crate) fn to_responses_input(
         };
 
         for b in m.blocks() {
-            match b.r#type.as_str() {
-                BLOCK_TEXT => {
+            match b {
+                ContentBlock::Text { text: t } => {
                     if use_parts {
-                        if !b.text.is_empty() {
-                            parts.push(text_part(&m.role, b.text.clone()));
+                        if !t.is_empty() {
+                            parts.push(text_part(&m.role, t));
                         }
                     } else {
-                        text.push_str(&b.text);
+                        text.push_str(t);
                     }
                 }
-                BLOCK_IMAGE => {
-                    if let Some(src) = &b.source
-                        && let Some(url) = image_source_to_url(src)
-                    {
+                ContentBlock::Image { source } => {
+                    if let Some(url) = image_source_to_url(source) {
                         if !use_parts {
                             use_parts = true;
                             if !text.is_empty() {
-                                parts.push(text_part(&m.role, std::mem::take(&mut text)));
+                                parts.push(text_part(&m.role, &text));
+                                text.clear();
                             }
                         }
                         parts.push(json!({
@@ -223,13 +215,15 @@ pub(crate) fn to_responses_input(
                         }));
                     }
                 }
-                BLOCK_TOOL_USE => {
+                ContentBlock::ToolUse {
+                    id, name, input, ..
+                } => {
                     flush(&mut text, &mut parts, &mut use_parts, &mut out);
-                    let args = b.input.as_deref().map_or("", |r| r.get());
+                    let args = input.as_deref().map_or("", |r| r.get());
                     out.push(InputItem {
                         r#type: "function_call",
-                        call_id: sanitize_call_id(&b.id, call_id_max_len),
-                        name: b.name.clone(),
+                        call_id: sanitize_call_id(id, call_id_max_len),
+                        name: name.clone(),
                         arguments: if args.trim().is_empty() {
                             "{}".into()
                         } else {
@@ -238,12 +232,16 @@ pub(crate) fn to_responses_input(
                         ..Default::default()
                     });
                 }
-                BLOCK_TOOL_RESULT => {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } => {
                     flush(&mut text, &mut parts, &mut use_parts, &mut out);
                     out.push(InputItem {
                         r#type: "function_call_output",
-                        call_id: sanitize_call_id(&b.tool_use_id, call_id_max_len),
-                        output: Some(encode_tool_result_output(&b.content)),
+                        call_id: sanitize_call_id(tool_use_id, call_id_max_len),
+                        output: Some(encode_tool_result_output(content)),
                         ..Default::default()
                     });
                 }
@@ -258,14 +256,14 @@ pub(crate) fn to_responses_input(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct CachedDetails {
-    pub(crate) cached_tokens: i64,
+    pub(crate) cached_tokens: u64,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct OrUsage {
-    pub(crate) input_tokens: i64,
-    pub(crate) output_tokens: i64,
+    pub(crate) input_tokens: u64,
+    pub(crate) output_tokens: u64,
     #[serde(deserialize_with = "de_null_default")]
     pub(crate) input_tokens_details: CachedDetails,
 }
@@ -355,17 +353,14 @@ struct Frame {
 }
 
 /// Per-stream parser state for Responses / Codex SSE streams.
-///
-/// Tracks seen tool calls (to promote `stop_reason` to `"tool_use"`) and maps `output_index`
-/// to stable `tool_index` values so parallel tool-call argument deltas accumulate accurately.
 #[derive(Default)]
 pub(crate) struct ResponsesStreamState {
     seen_tool_call: bool,
-    tool_index_by_output: HashMap<i64, i64>,
-    tool_has_args: HashSet<i64>,
+    tool_index_by_output: HashMap<i64, usize>,
+    tool_has_args: HashSet<usize>,
     seen_text_delta: HashSet<i64>,
     seen_reasoning_delta: HashSet<i64>,
-    next_tool_index: i64,
+    next_tool_index: usize,
 }
 
 impl ResponsesStreamState {
@@ -374,12 +369,12 @@ impl ResponsesStreamState {
         event: &str,
         data: &str,
         err_prefix: &str,
-    ) -> Result<Vec<StreamEvent>, Error> {
+    ) -> Result<Vec<StreamEvent>> {
         let f = match serde_json::from_str::<Frame>(data) {
             Ok(f) => f,
             Err(_) => {
                 if event == "error" || event == "response.failed" {
-                    return Err(errorf(format!("{err_prefix}: {}", data.trim())));
+                    return Err(LlmError::provider(err_prefix, data.trim()));
                 }
                 return Ok(Vec::new());
             }
@@ -397,11 +392,10 @@ impl ResponsesStreamState {
                 if let Some(out_idx) = f.output_index {
                     self.tool_index_by_output.insert(out_idx, idx);
                 }
-                Ok(vec![StreamEvent {
-                    tool_id: f.item.call_id,
-                    tool_name: f.item.name,
-                    tool_index: idx,
-                    ..StreamEvent::of(se::TOOL_USE_START)
+                Ok(vec![StreamEvent::ToolUseStart {
+                    index: idx,
+                    id: f.item.call_id,
+                    name: f.item.name,
                 }])
             }
             "response.output_item.done" if f.item.r#type == "function_call" => {
@@ -418,26 +412,25 @@ impl ResponsesStreamState {
                         if let Some(oi) = f.output_index {
                             self.tool_index_by_output.insert(oi, idx);
                         }
-                        out.push(StreamEvent {
-                            tool_id: f.item.call_id,
-                            tool_name: f.item.name,
-                            tool_index: idx,
-                            ..StreamEvent::of(se::TOOL_USE_START)
+                        out.push(StreamEvent::ToolUseStart {
+                            index: idx,
+                            id: f.item.call_id,
+                            name: f.item.name,
                         });
                         idx
                     }
                 };
                 if !f.item.arguments.is_empty() && self.tool_has_args.insert(idx) {
-                    out.push(StreamEvent {
-                        tool_index: idx,
-                        ..StreamEvent::text(se::TOOL_INPUT_JSON, f.item.arguments)
+                    out.push(StreamEvent::ToolInputJson {
+                        index: idx,
+                        partial_json: f.item.arguments,
                     });
                 }
                 Ok(out)
             }
             "response.output_text.delta" | "response.refusal.delta" if !f.delta.is_empty() => {
                 self.seen_text_delta.insert(f.output_index.unwrap_or(-1));
-                Ok(vec![StreamEvent::text(se::TEXT_DELTA, f.delta)])
+                Ok(vec![StreamEvent::TextDelta(f.delta)])
             }
             "response.output_text.done" | "response.refusal.done" => {
                 let txt = if !f.text.is_empty() {
@@ -447,7 +440,7 @@ impl ResponsesStreamState {
                 };
                 let oi = f.output_index.unwrap_or(-1);
                 if !txt.is_empty() && self.seen_text_delta.insert(oi) {
-                    Ok(vec![StreamEvent::text(se::TEXT_DELTA, txt)])
+                    Ok(vec![StreamEvent::TextDelta(txt)])
                 } else {
                     Ok(Vec::new())
                 }
@@ -457,12 +450,12 @@ impl ResponsesStreamState {
             {
                 self.seen_reasoning_delta
                     .insert(f.output_index.unwrap_or(-1));
-                Ok(vec![StreamEvent::text(se::THINKING_DELTA, f.delta)])
+                Ok(vec![StreamEvent::ThinkingDelta(f.delta)])
             }
             "response.reasoning_summary_text.done" | "response.reasoning_text.done" => {
                 let oi = f.output_index.unwrap_or(-1);
                 if !f.text.is_empty() && self.seen_reasoning_delta.insert(oi) {
-                    Ok(vec![StreamEvent::text(se::THINKING_DELTA, f.text)])
+                    Ok(vec![StreamEvent::ThinkingDelta(f.text)])
                 } else {
                     Ok(Vec::new())
                 }
@@ -471,22 +464,22 @@ impl ResponsesStreamState {
                 let tool_index = f
                     .output_index
                     .and_then(|oi| self.tool_index_by_output.get(&oi).copied())
-                    .unwrap_or_else(|| (self.next_tool_index - 1).max(0));
+                    .unwrap_or_else(|| self.next_tool_index.saturating_sub(1));
                 self.tool_has_args.insert(tool_index);
-                Ok(vec![StreamEvent {
-                    tool_index,
-                    ..StreamEvent::text(se::TOOL_INPUT_JSON, f.delta)
+                Ok(vec![StreamEvent::ToolInputJson {
+                    index: tool_index,
+                    partial_json: f.delta,
                 }])
             }
             "response.function_call_arguments.done" if !f.arguments.is_empty() => {
                 let tool_index = f
                     .output_index
                     .and_then(|oi| self.tool_index_by_output.get(&oi).copied())
-                    .unwrap_or_else(|| (self.next_tool_index - 1).max(0));
+                    .unwrap_or_else(|| self.next_tool_index.saturating_sub(1));
                 if self.tool_has_args.insert(tool_index) {
-                    Ok(vec![StreamEvent {
-                        tool_index,
-                        ..StreamEvent::text(se::TOOL_INPUT_JSON, f.arguments)
+                    Ok(vec![StreamEvent::ToolInputJson {
+                        index: tool_index,
+                        partial_json: f.arguments,
                     }])
                 } else {
                     Ok(Vec::new())
@@ -499,14 +492,13 @@ impl ResponsesStreamState {
                         .error
                         .and_then(|e| e.format())
                         .unwrap_or_else(|| "response failed".to_owned());
-                    return Err(errorf(format!("{err_prefix}: {msg}")));
+                    return Err(LlmError::provider(err_prefix, msg));
                 }
                 let reason = f
                     .response
                     .incomplete_details
                     .as_ref()
-                    .map(|d| d.reason.as_str())
-                    .unwrap_or("");
+                    .map_or("", |d| d.reason.as_str());
                 let stop_reason = if f.response.status == "cancelled" {
                     "cancelled"
                 } else if reason == "max_output_tokens" {
@@ -519,17 +511,16 @@ impl ResponsesStreamState {
                     "end_turn"
                 };
                 Ok(vec![
-                    StreamEvent {
-                        stop_reason: stop_reason.into(),
+                    StreamEvent::MessageDelta {
+                        stop_reason: Some(stop_reason.to_owned()),
                         usage: f
                             .response
                             .usage
                             .as_ref()
                             .map(OrUsage::norm)
                             .unwrap_or_default(),
-                        ..StreamEvent::of(se::MESSAGE_DELTA)
                     },
-                    StreamEvent::of(se::MESSAGE_STOP),
+                    StreamEvent::MessageStop,
                 ])
             }
             "response.failed" | "error" => {
@@ -540,7 +531,7 @@ impl ResponsesStreamState {
                     .or_else(|| f.error.and_then(|e| e.format()))
                     .or_else(|| (!f.message.is_empty()).then_some(f.message))
                     .unwrap_or_else(|| "stream error".to_owned());
-                Err(errorf(format!("{err_prefix}: {msg}")))
+                Err(LlmError::provider(err_prefix, msg))
             }
             _ => Ok(Vec::new()),
         }
@@ -550,7 +541,6 @@ impl ResponsesStreamState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ROLE_USER, image_block, tool_result_text};
 
     #[test]
     fn sanitize_call_id_bounds_and_avoids_collisions() {
@@ -572,19 +562,18 @@ mod tests {
     #[test]
     fn empty_and_image_tool_results_preserve_output() {
         let msgs = vec![Message::new(
-            ROLE_USER,
+            Role::User,
             vec![
-                tool_result_text("c1", "", false),
-                ContentBlock {
-                    r#type: BLOCK_TOOL_RESULT.into(),
-                    tool_use_id: "c2".into(),
-                    content: vec![image_block(json!({
+                ContentBlock::tool_result_text("c1", "", false),
+                ContentBlock::tool_result(
+                    "c2",
+                    vec![ContentBlock::image(json!({
                         "type": "base64",
                         "media_type": "image/png",
                         "data": "AAAA"
                     }))],
-                    ..Default::default()
-                },
+                    false,
+                ),
             ],
         )];
         let items = to_responses_input(&msgs, None, true);
@@ -606,7 +595,7 @@ mod tests {
                 "openai-codex",
             )
             .unwrap();
-        assert_eq!(evs[0].r#type, se::TOOL_USE_START);
+        assert!(matches!(evs[0], StreamEvent::ToolUseStart { .. }));
         let done = st
             .parse_frame(
                 "response.completed",
@@ -615,8 +604,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(done.len(), 2);
-        assert_eq!(done[0].stop_reason, "tool_use");
-        assert_eq!(done[1].r#type, se::MESSAGE_STOP);
+        assert!(matches!(
+            &done[0],
+            StreamEvent::MessageDelta {
+                stop_reason: Some(r),
+                ..
+            } if r == "tool_use"
+        ));
+        assert_eq!(done[1], StreamEvent::MessageStop);
 
         let err = st
             .parse_frame(
