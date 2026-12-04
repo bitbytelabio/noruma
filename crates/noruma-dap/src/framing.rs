@@ -55,7 +55,18 @@ pub async fn read_message<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Option<V
             if let Some((name, value)) = text.split_once(':')
                 && name.trim().eq_ignore_ascii_case("content-length")
             {
-                content_length = value.trim().parse().ok();
+                let trimmed = value.trim();
+                let parsed: usize = trimmed
+                    .parse()
+                    .map_err(|_| format!("invalid DAP Content-Length: {trimmed:?}"))?;
+                if let Some(prev) = content_length
+                    && prev != parsed
+                {
+                    return Err(format!(
+                        "conflicting DAP Content-Length headers: {prev} vs {parsed}"
+                    ));
+                }
+                content_length = Some(parsed);
             }
         }
         let Some(len) = content_length else {
@@ -126,6 +137,19 @@ mod tests {
         assert_eq!(
             read_message(&mut r).await.unwrap_err(),
             "DAP stream ended mid-message"
+        );
+
+        let (mut a, b) = duplex(4096);
+        a.write_all(b"Content-Length: nope\r\n\r\n{}")
+            .await
+            .unwrap();
+        drop(a);
+        let mut r = BufReader::new(b);
+        assert!(
+            read_message(&mut r)
+                .await
+                .unwrap_err()
+                .contains("invalid DAP Content-Length")
         );
     }
 }

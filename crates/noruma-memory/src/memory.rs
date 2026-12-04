@@ -11,6 +11,7 @@ use noruma_tool::sys;
 use regex::Regex;
 
 use crate::learned::LEARNED_FILE;
+use crate::redact::redact_memory_secrets;
 
 /// Memory classification string.
 pub type Type = String;
@@ -52,6 +53,43 @@ pub fn slug(name: &str) -> String {
     s.trim_matches('-').to_owned()
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Safe filename stem for `name`: never empty (deterministic hash fallback for non-ASCII /
+/// punctuation-only names) and never collides with reserved files (`MEMORY.md`, `learned.md`).
+pub fn file_slug(name: &str) -> String {
+    let base = slug(name);
+    if base.is_empty() {
+        return format!("mem-{:016x}", fnv1a_64(name.trim().as_bytes()));
+    }
+    if base == "memory" || base == "learned" {
+        return format!("mem-{base}");
+    }
+    base
+}
+
+fn sanitize_frontmatter_field(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c == '\r' || c == '\n' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !c.is_control())
+        .collect();
+    cleaned.trim().to_owned()
+}
+
 impl Store {
     /// Roots a store at `dir` (created lazily on first write).
     pub fn new(dir: impl Into<PathBuf>) -> Store {
@@ -80,7 +118,11 @@ impl Store {
 
         let mut out = Vec::new();
         for (name, is_dir) in entries {
-            if is_dir || name == INDEX_FILE || name == LEARNED_FILE || !name.ends_with(".md") {
+            if is_dir
+                || name.eq_ignore_ascii_case(INDEX_FILE)
+                || name.eq_ignore_ascii_case(LEARNED_FILE)
+                || !name.ends_with(".md")
+            {
                 continue;
             }
             if let Ok(m) = self.read_file(&self.dir.join(&name)) {
@@ -93,7 +135,10 @@ impl Store {
 
     /// Reads the memory with the given name (or slug).
     pub fn read(&self, name: &str) -> Result<Memory, String> {
-        let p = self.dir.join(format!("{}.md", slug(name)));
+        if name.trim().is_empty() {
+            return Err("memory: name is required".to_owned());
+        }
+        let p = self.dir.join(format!("{}.md", file_slug(name)));
         self.read_file(&p)
     }
 
@@ -115,14 +160,21 @@ impl Store {
         Ok(m)
     }
 
-    /// Writes a memory file and rebuilds `MEMORY.md`.
+    /// Writes a memory file (redacting recognizable secrets) and rebuilds `MEMORY.md`.
     pub fn save(&self, m: &Memory) -> Result<(), String> {
         self.ensure()?;
-        if m.name.is_empty() {
+        if m.name.trim().is_empty() {
             return Err("memory: name is required".to_owned());
         }
-        let path = self.dir.join(format!("{}.md", slug(&m.name)));
-        sys::write_file(&path, render_frontmatter(m).as_bytes(), 0o644)
+        let sanitized = Memory {
+            name: sanitize_frontmatter_field(&redact_memory_secrets(&m.name)),
+            description: sanitize_frontmatter_field(&redact_memory_secrets(&m.description)),
+            typ: sanitize_frontmatter_field(&m.typ),
+            content: redact_memory_secrets(&m.content),
+            ..Memory::default()
+        };
+        let path = self.dir.join(format!("{}.md", file_slug(&sanitized.name)));
+        sys::write_file(&path, render_frontmatter(&sanitized).as_bytes(), 0o644)
             .map_err(|e| sys::path_error("write", &path, &e))?;
         self.rebuild_index()
     }
@@ -151,9 +203,9 @@ impl Store {
         for m in &mems {
             b.push_str(&format!(
                 "- [{}]({}.md) — {}\n",
-                m.name,
-                slug(&m.name),
-                m.description
+                sanitize_frontmatter_field(&m.name),
+                file_slug(&m.name),
+                sanitize_frontmatter_field(&m.description),
             ));
         }
         b
@@ -191,9 +243,12 @@ pub fn parse_frontmatter(s: &str) -> Memory {
 
 /// Serializes `m` as markdown with YAML-like frontmatter.
 pub fn render_frontmatter(m: &Memory) -> String {
-    let mut b = format!("---\nname: {}\ndescription: {}\n", m.name, m.description);
-    if !m.typ.is_empty() {
-        b.push_str(&format!("type: {}\n", m.typ));
+    let name = sanitize_frontmatter_field(&m.name);
+    let description = sanitize_frontmatter_field(&m.description);
+    let typ = sanitize_frontmatter_field(&m.typ);
+    let mut b = format!("---\nname: {name}\ndescription: {description}\n");
+    if !typ.is_empty() {
+        b.push_str(&format!("type: {typ}\n"));
     }
     b.push_str("---\n\n");
     b.push_str(m.content.trim_end_matches('\n'));
@@ -227,5 +282,34 @@ mod tests {
         assert_eq!(parsed.description, "D");
         assert_eq!(parsed.typ, TYPE_USER);
         assert_eq!(parsed.content.trim(), "Body line");
+    }
+
+    #[test]
+    fn reserved_non_ascii_frontmatter_injection_and_secret_redaction() {
+        let dir = std::env::temp_dir().join(format!("noruma-mem-p21-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::new(&dir);
+
+        // Reserved names ("learned", "MEMORY") must not clobber reserved files or vanish on scan.
+        for name in ["learned", "MEMORY", "日本語"] {
+            store
+                .save(&Memory {
+                    name: name.into(),
+                    description: format!("desc for {name}\ntype: forged"),
+                    typ: TYPE_PROJECT.into(),
+                    content: "Use token sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456".into(),
+                    ..Memory::default()
+                })
+                .expect("save");
+            let loaded = store.read(name).expect("read back");
+            assert_eq!(loaded.name, name);
+            assert_eq!(loaded.typ, TYPE_PROJECT);
+            assert!(!loaded.description.contains('\n'));
+            assert!(!loaded.content.contains("sk-ant-api03"));
+            assert!(loaded.content.contains("[REDACTED]"));
+        }
+        assert!(!dir.join(LEARNED_FILE).exists());
+        assert_eq!(store.scan().expect("scan").len(), 3);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

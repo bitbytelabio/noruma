@@ -351,23 +351,61 @@ struct Frontmatter {
     disable_model_invocation: bool,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(untagged)]
-enum StringOrList {
-    #[default]
-    None,
-    One(String),
-    Many(Vec<String>),
+#[derive(Default)]
+struct StringOrList(Option<Vec<String>>);
+
+fn parse_list(v: &str) -> Option<Vec<String>> {
+    let v = v.trim();
+    let v = v.strip_prefix('[').unwrap_or(v);
+    let v = v.strip_suffix(']').unwrap_or(v);
+    let out: Vec<String> = v
+        .split(',')
+        .map(|p| p.trim().trim_matches(['"', '\'', ' ']).trim())
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if out.is_empty() { None } else { Some(out) }
+}
+
+impl<'de> Deserialize<'de> for StringOrList {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let val = serde_norway::Value::deserialize(deserializer)?;
+        let parsed = match val {
+            serde_norway::Value::String(s) => parse_list(&s),
+            serde_norway::Value::Sequence(seq) => {
+                let mut out = Vec::with_capacity(seq.len());
+                let mut all_str = true;
+                for item in seq {
+                    match item {
+                        serde_norway::Value::String(s) => {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                out.push(trimmed.to_owned());
+                            }
+                        }
+                        _ => {
+                            all_str = false;
+                            break;
+                        }
+                    }
+                }
+                if all_str && !out.is_empty() {
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            // Match Go `stringOrList.UnmarshalYAML`: unparseable values leave `mcps` unset
+            // rather than failing deserialization of the entire frontmatter block.
+            _ => None,
+        };
+        Ok(StringOrList(parsed))
+    }
 }
 
 impl StringOrList {
     fn into_option(self) -> Option<Vec<String>> {
-        match self {
-            StringOrList::None => None,
-            StringOrList::One(s) if s.is_empty() => None,
-            StringOrList::One(s) => Some(vec![s]),
-            StringOrList::Many(v) => Some(v),
-        }
+        self.0
     }
 }
 
@@ -554,6 +592,32 @@ mod tests {
         let sk = parse("---\n: : : not valid\n\t- bad indent\n---\nStill loads.");
         assert_eq!(sk.instructions, "Still loads.");
         assert_eq!(parse("---\nname: d\n---\nbody").mcps, None);
+    }
+
+    #[test]
+    fn parse_mcps_comma_list_and_invalid_type_tolerance() {
+        assert_eq!(
+            parse("---\nname: a\nmcps: browser\n---\nbody").mcps,
+            Some(vec!["browser".into()])
+        );
+        assert_eq!(
+            parse("---\nname: b\nmcps: browser, nmap\n---\nbody").mcps,
+            Some(vec!["browser".into(), "nmap".into()])
+        );
+        assert_eq!(
+            parse("---\nname: c\nmcps: [browser, \"nmap\"]\n---\nbody").mcps,
+            Some(vec!["browser".into(), "nmap".into()])
+        );
+        assert_eq!(
+            parse("---\nname: d\nmcps: \"[browser, 'nmap']\"\n---\nbody").mcps,
+            Some(vec!["browser".into(), "nmap".into()])
+        );
+        assert_eq!(parse("---\nname: e\nmcps: []\n---\nbody").mcps, None);
+        let sk = parse("---\nname: keep-me\ndescription: intact\nmcps: 123\n---\nBody");
+        assert_eq!(sk.name, "keep-me");
+        assert_eq!(sk.description, "intact");
+        assert_eq!(sk.mcps, None);
+        assert_eq!(sk.instructions, "Body");
     }
 
     #[test]

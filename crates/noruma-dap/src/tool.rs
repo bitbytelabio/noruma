@@ -47,8 +47,8 @@ const ACTIONS: [&str; 31] = [
     "ida_setup",
 ];
 
-/// Actions that never change debuggee state; auto-allowed.
-pub(crate) const READ_ACTIONS: [&str; 13] = [
+/// Actions that never change debuggee or filesystem state; auto-allowed.
+pub(crate) const READ_ACTIONS: [&str; 12] = [
     "output",
     "threads",
     "stack_trace",
@@ -61,7 +61,6 @@ pub(crate) const READ_ACTIONS: [&str; 13] = [
     "sessions",
     "load_symbols",
     "rebase",
-    "ida_setup",
 ];
 
 const IDA_REF: &str = "accepts ida:<name>[+off] / ida:<module>!<name> after load_symbols";
@@ -377,6 +376,7 @@ mod tests {
             "write_memory",
             "custom_request",
             "terminate",
+            "ida_setup",
         ]
         .into_iter()
         .collect();

@@ -1,5 +1,7 @@
 //! Scripted-adapter tests: a fake DAP adapter over `tokio::io::duplex` drives the real tool.
 
+use std::sync::atomic::AtomicBool;
+
 use super::*;
 
 use noruma_permission::pipeline::{ASK, Context as PermissionContext};
@@ -285,9 +287,10 @@ async fn adapter_death_fails_the_request_and_terminates() {
 async fn read_actions_skip_permission_prompts() {
     let h = Harness::new("perm", Box::new(standard));
     let raw = |a: &str| RawValue::from_string(json!({"action": a}).to_string()).expect("raw json");
-    for a in ["stack_trace", "load_symbols", "ida_setup"] {
+    for a in ["stack_trace", "load_symbols"] {
         assert!(h.tool.is_read_only(&raw(a)), "{a} is read-only");
     }
+    assert!(!h.tool.is_read_only(&raw("ida_setup")));
     assert!(!h.tool.is_read_only(&raw("launch")));
     let input = RawValue::from_string(
         json!({"action": "launch", "adapter": "lldb-dap", "program": "/bin/ls"}).to_string(),
@@ -391,4 +394,67 @@ async fn run_in_terminal_only_during_launch() {
         replies[1]["message"],
         json!("runInTerminal is only accepted while launch or attach is pending")
     );
+}
+
+#[tokio::test]
+async fn continue_wait_honors_ctx_cancellation_and_failed_bp_does_not_corrupt_table() {
+    let fail_bp = Arc::new(AtomicBool::new(true));
+    let fbp = Arc::clone(&fail_bp);
+    let h = Harness::new(
+        "cancel_bp",
+        Box::new(
+            move |req: &Value| match req["command"].as_str().unwrap_or("") {
+                "setBreakpoints" => {
+                    if fbp.load(Ordering::SeqCst) {
+                        Some(vec![json!({
+                            "type": "response", "seq": 0, "request_seq": req["seq"],
+                            "command": "setBreakpoints", "success": false, "message": "bad line"
+                        })])
+                    } else {
+                        let n = req["arguments"]["breakpoints"]
+                            .as_array()
+                            .map_or(0, Vec::len);
+                        Some(vec![resp(
+                            req,
+                            json!({"breakpoints": vec![json!({"verified": true}); n]}),
+                        )])
+                    }
+                }
+                _ => standard(req),
+            },
+        ),
+    );
+    h.ok(json!({"action": "launch", "adapter": "lldb-dap", "program": h.program()}))
+        .await;
+
+    // First setBreakpoints fails; line 10 must NOT be retained when line 20 is later added.
+    let (err, _) = h
+        .call(json!({"action": "set_breakpoint", "file": "main.rs", "line": 10}))
+        .await;
+    assert!(err);
+    fail_bp.store(false, Ordering::SeqCst);
+    let out = h
+        .ok(json!({"action": "set_breakpoint", "file": "main.rs", "line": 20}))
+        .await;
+    assert!(out.contains("line 20: verified"), "{out}");
+    assert!(
+        !out.contains("line 10"),
+        "failed bp leaked into table: {out}"
+    );
+
+    // Context cancellation aborts continue wait promptly.
+    let (ctx, cancel) = Ctx::background().with_cancel();
+    let cancel_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        cancel.cancel();
+    });
+    let raw = RawValue::from_string(json!({"action": "continue", "timeout": 60}).to_string())
+        .expect("raw json");
+    let res = tokio::time::timeout(Duration::from_secs(2), h.tool.call(&ctx, &raw, None))
+        .await
+        .expect("cancel must not wait 60s")
+        .expect("tool result");
+    cancel_task.await.unwrap();
+    assert!(res.is_error);
+    assert!(res.flatten().contains("cancelled"), "{}", res.flatten());
 }

@@ -305,9 +305,16 @@ pub fn describe_runtime(
         .map(|l| format!("{} (static 0x{:x})", l.label, l.static_addr))
 }
 
-/// Runtime address of `st` under `slide`, as `0x..`.
-pub fn runtime_of(st: u64, slide: i128) -> String {
-    format!("0x{:x}", i128::from(st) + slide)
+/// Runtime address of `st` under `slide`, as `0x..`. Fails if the result falls outside `u64`.
+pub fn runtime_of(st: u64, slide: i128) -> Result<String, String> {
+    let raw = i128::from(st) + slide;
+    let addr = u64::try_from(raw).map_err(|_| {
+        format!(
+            "runtime address out of 64-bit range (static 0x{st:x} with slide {})",
+            fmt_slide(slide)
+        )
+    })?;
+    Ok(format!("0x{addr:x}"))
 }
 
 /// First `0x..` hex number in `s`.
@@ -363,7 +370,9 @@ mod tests {
                 address: 0x1_0000_3f50
             }
         );
-        assert_eq!(runtime_of(r.address, 0x400_0000), "0x104003f50");
+        assert_eq!(runtime_of(r.address, 0x400_0000).unwrap(), "0x104003f50");
+        assert!(runtime_of(0x10, -0x20).is_err());
+        assert!(runtime_of(u64::MAX, 1).is_err());
         assert_eq!(s.parse_ref("0x10").expect("plain"), None);
         assert_eq!(
             s.parse_ref("ida:target!g_config+16")

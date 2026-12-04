@@ -123,11 +123,10 @@ pub(crate) enum IncomingFrame {
         method: String,
         params: Value,
     },
-    /// Server-initiated JSON-RPC request (not expected in 2026-07-28 stateless core).
+    /// Server-initiated JSON-RPC request (not expected in 2026-07-28 stateless core,
+    /// but sent by legacy 1.x servers such as `ping` or `elicitation/create`).
     ServerRequest {
-        #[allow(dead_code)]
         id: RequestId,
-        #[allow(dead_code)]
         method: String,
     },
 }

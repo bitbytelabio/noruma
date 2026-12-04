@@ -43,6 +43,10 @@ fn empty_snapshot() -> CaptureSnapshot {
         temperature: None,
         working_dir: String::new(),
         non_streaming: true,
+        permission_mode: String::new(),
+        allowed_tools: Vec::new(),
+        disallowed_tools: Vec::new(),
+        can_use_tool: None,
         deps: QueryDeps::default(),
     }
 }
@@ -522,4 +526,18 @@ fn turn_end_signal_is_aborted() {
     assert!(sig(REASON_ABORTED_TOOLS).is_aborted());
     assert!(!sig(REASON_COMPLETED).is_aborted());
     assert!(!sig("").is_aborted());
+}
+
+#[tokio::test]
+async fn flush_unblocks_when_capture_executor_panics() {
+    let panicking: CaptureExecutor = Arc::new(|_ctx, _snap, _turns| {
+        Box::pin(async {
+            panic!("boom inside capture executor");
+        })
+    });
+    let ctrl = AutoLearnController::with_executor(eligible_settings(1), panicking);
+    assert!(turn(&ctrl, 1));
+    tokio::time::timeout(Duration::from_secs(2), ctrl.flush())
+        .await
+        .expect("flush must unblock even if capture executor panics");
 }

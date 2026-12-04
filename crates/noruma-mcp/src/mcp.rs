@@ -400,6 +400,15 @@ impl ClientConfig {
         }
         caps
     }
+
+    fn effective_legacy_capabilities(&self) -> ClientCapabilities {
+        // Legacy 1.x servers send server-initiated JSON-RPC requests for elicitation; our
+        // InputHandler serves MCP 2.0 MRTR (`input_required`), so do not advertise `elicitation`
+        // during legacy `initialize` to avoid server-initiated request deadlocks.
+        let mut caps = self.effective_capabilities();
+        caps.elicitation = None;
+        caps
+    }
 }
 
 // ---------------------------------------------------------------- Subscriptions handle
@@ -1095,7 +1104,7 @@ impl ClientInner {
 
         let params = json!({
             "protocolVersion": version,
-            "capabilities": self.cfg.effective_capabilities(),
+            "capabilities": self.cfg.effective_legacy_capabilities(),
             "clientInfo": self.cfg.client_info,
         });
         let raw = self
@@ -1429,7 +1438,9 @@ impl ClientInner {
         } else {
             Duration::from_millis(ms)
         };
-        raw.clamp(Duration::from_millis(10), self.cfg.max_poll_interval)
+        let min = Duration::from_millis(10);
+        let max = self.cfg.max_poll_interval.max(min);
+        raw.clamp(min, max)
     }
 
     fn wrap(self: &Arc<Self>, rt: ToolDef) -> Tool {
@@ -1539,5 +1550,35 @@ mod tests {
             .expect("call");
         assert_eq!(res.content.len(), 1);
         assert_eq!(res.content[0].r#type, noruma_llm::types::BLOCK_IMAGE);
+    }
+
+    #[test]
+    fn clamp_poll_interval_does_not_panic_when_max_below_10ms() {
+        let cache = Arc::new(ResponseCache::new(false));
+        let (r, _w) = std::io::pipe().expect("pipe");
+        let (_r2, w) = std::io::pipe().expect("pipe");
+        let router = crate::transport::NotificationRouter::new(Arc::clone(&cache));
+        let transport = crate::stdio::StdioTransport::new(Box::new(r), Box::new(w), None, router);
+        let client = Client::from_parts(
+            "t".into(),
+            transport,
+            cache,
+            ClientConfig {
+                max_poll_interval: Duration::from_millis(5),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            client.inner.clamp_poll_interval(0),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            client.inner.clamp_poll_interval(1),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            client.inner.clamp_poll_interval(1_000),
+            Duration::from_millis(10)
+        );
     }
 }

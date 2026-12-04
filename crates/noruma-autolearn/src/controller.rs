@@ -175,8 +175,30 @@ impl AutoLearnController {
     }
 
     fn spawn_capture_loop(self: &Arc<Self>, first_snapshot: CaptureSnapshot, max_turns: i64) {
+        struct InFlightGuard {
+            ctrl: Arc<AutoLearnController>,
+            armed: bool,
+        }
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let mut g = self.ctrl.state.lock().unwrap_or_else(|e| e.into_inner());
+                g.active_cancel = None;
+                g.capture_pending = None;
+                g.capture_in_flight = false;
+                drop(g);
+                self.ctrl.idle_notify.notify_waiters();
+            }
+        }
+
         let ctrl = Arc::clone(self);
         tokio::spawn(async move {
+            let mut guard = InFlightGuard {
+                ctrl: Arc::clone(&ctrl),
+                armed: true,
+            };
             let mut next = Some(first_snapshot);
             while let Some(snapshot) = next {
                 let (ctx, cancel) = Ctx::background().with_cancel();
@@ -186,6 +208,8 @@ impl AutoLearnController {
                         g.capture_in_flight = false;
                         g.capture_pending = None;
                         g.active_cancel = None;
+                        guard.armed = false;
+                        drop(g);
                         ctrl.idle_notify.notify_waiters();
                         return;
                     }
@@ -205,6 +229,8 @@ impl AutoLearnController {
                 if g.cancelled {
                     g.capture_pending = None;
                     g.capture_in_flight = false;
+                    guard.armed = false;
+                    drop(g);
                     ctrl.idle_notify.notify_waiters();
                     return;
                 }
@@ -212,6 +238,8 @@ impl AutoLearnController {
                     next = Some(pending);
                 } else {
                     g.capture_in_flight = false;
+                    guard.armed = false;
+                    drop(g);
                     ctrl.idle_notify.notify_waiters();
                     next = None;
                 }
@@ -222,7 +250,8 @@ impl AutoLearnController {
     /// Waits until any in-flight and coalesced pending background capture turns finish.
     pub async fn flush(&self) {
         loop {
-            let notified = self.idle_notify.notified();
+            let mut notified = std::pin::pin!(self.idle_notify.notified());
+            notified.as_mut().enable();
             {
                 let g = self.state.lock().expect("autolearn controller lock");
                 if !g.capture_in_flight && g.capture_pending.is_none() {

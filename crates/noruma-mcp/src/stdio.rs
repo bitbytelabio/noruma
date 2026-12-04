@@ -181,8 +181,13 @@ impl StdioTransport {
         let closed = CancellationToken::new();
         let (jobs, queue) = mpsc::channel();
         thread::spawn(move || write_loop(w, queue));
-        let (rst, rclosed, rrouter) = (Arc::clone(&st), closed.clone(), Arc::clone(&router));
-        thread::spawn(move || read_loop(&rst, &rclosed, &rrouter, &mut *r));
+        let (rst, rclosed, rrouter, rjobs) = (
+            Arc::clone(&st),
+            closed.clone(),
+            Arc::clone(&router),
+            jobs.clone(),
+        );
+        thread::spawn(move || read_loop(&rst, &rclosed, &rrouter, &rjobs, &mut *r));
         Arc::new(Self {
             st,
             next_id: AtomicI64::new(1),
@@ -395,6 +400,7 @@ impl Transport for StdioTransport {
     }
 
     fn close(&self) -> Result<(), Error> {
+        self.closed.cancel();
         self.router.close_all("mcp: connection closed");
         match &self.closer {
             Some(c) => c.close(),
@@ -403,10 +409,17 @@ impl Transport for StdioTransport {
     }
 }
 
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
 fn read_loop(
     st: &Mutex<ConnState>,
     closed: &CancellationToken,
     router: &NotificationRouter,
+    jobs: &mpsc::Sender<WriteJob>,
     r: &mut dyn Read,
 ) {
     let mut sc = Scanner::new();
@@ -440,7 +453,28 @@ fn read_loop(
             IncomingFrame::Notification { method, params } => {
                 router.dispatch_notification(&method, params);
             }
-            IncomingFrame::ServerRequest { .. } => {}
+            IncomingFrame::ServerRequest { id, method } => {
+                let reply = if method == "ping" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {}
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": crate::protocol::error_code::METHOD_NOT_FOUND,
+                            "message": format!("Method not found: {method}"),
+                        }
+                    })
+                };
+                if let Ok(mut data) = serde_json::to_vec(&reply) {
+                    data.push(b'\n');
+                    let _ = jobs.send(WriteJob { data, wrote: None });
+                }
+            }
         }
     }
     closed.cancel();
@@ -618,9 +652,7 @@ impl<F: AsFd> PollPipe<F> {
 
     fn close(&self) {
         if !self.closing.swap(true, Ordering::AcqRel) {
-            (&self.wake_w)
-                .write_all(&[0])
-                .expect("the mcp wake pipe takes one byte");
+            let _ = (&self.wake_w).write_all(&[0]);
         }
         lock(&self.f).take();
     }
@@ -677,9 +709,15 @@ impl Closer for StdioCloser {
         if let Some(mut child) = child {
             let _ = child.kill();
             let _ = child.wait();
-            self.stdout.close();
         }
+        self.stdout.close();
         Ok(())
+    }
+}
+
+impl Drop for StdioCloser {
+    fn drop(&mut self) {
+        let _ = self.close();
     }
 }
 
@@ -1406,5 +1444,133 @@ mod tests {
         .err()
         .expect("closed");
         assert_eq!(err.to_string(), "mcp: connection closed");
+    }
+
+    #[tokio::test]
+    async fn legacy_server_requests_reply_and_drop_closes_transport() {
+        struct FlagCloser(Arc<AtomicBool>);
+        impl Closer for FlagCloser {
+            fn close(&self) -> Result<(), Error> {
+                self.0.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let closed_flag = Arc::new(AtomicBool::new(false));
+        let (c_reader, mut s_writer) = io::pipe().expect("pipe");
+        let (s_reader, c_writer) = io::pipe().expect("pipe");
+        let saw_ping_ok = Arc::new(AtomicBool::new(false));
+        let saw_unknown_err = Arc::new(AtomicBool::new(false));
+        let saw_no_elicit = Arc::new(AtomicBool::new(false));
+        let (p_ok, u_err, no_el) = (
+            Arc::clone(&saw_ping_ok),
+            Arc::clone(&saw_unknown_err),
+            Arc::clone(&saw_no_elicit),
+        );
+
+        thread::spawn(move || {
+            for line in BufReader::new(s_reader).lines() {
+                let Ok(line) = line else { return };
+                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if let Some(method) = msg.get("method").and_then(Value::as_str) {
+                    let Some(id) = msg.get("id") else { continue };
+                    match method {
+                        "server/discover" => write_json(
+                            &mut s_writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32601, "message": "Method not found" }
+                            }),
+                        ),
+                        "initialize" => {
+                            let has_elicit =
+                                msg.pointer("/params/capabilities/elicitation").is_some();
+                            no_el.store(!has_elicit, Ordering::SeqCst);
+                            write_json(
+                                &mut s_writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "protocolVersion": PROTOCOL_VERSION_2025_11_25,
+                                        "capabilities": {},
+                                        "serverInfo": { "name": "legacy-1x", "version": "1.0" }
+                                    }
+                                }),
+                            );
+                        }
+                        "tools/list" => {
+                            // Server sends a ping and an unsupported elicitation request before answering.
+                            write_json(
+                                &mut s_writer,
+                                &json!({ "jsonrpc": "2.0", "id": "srv-ping", "method": "ping" }),
+                            );
+                            write_json(
+                                &mut s_writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": "srv-elicit",
+                                    "method": "elicitation/create",
+                                    "params": {}
+                                }),
+                            );
+                            write_json(
+                                &mut s_writer,
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": { "tools": [] }
+                                }),
+                            );
+                        }
+                        _ => {}
+                    }
+                } else if let Some(id) = msg.get("id").and_then(Value::as_str) {
+                    if id == "srv-ping" && msg.get("result").is_some() {
+                        p_ok.store(true, Ordering::SeqCst);
+                    } else if id == "srv-elicit"
+                        && msg.pointer("/error/code").and_then(Value::as_i64) == Some(-32601)
+                    {
+                        u_err.store(true, Ordering::SeqCst);
+                    }
+                }
+            }
+        });
+
+        let cfg = ClientConfig {
+            input_handler: Some(elicit_handler(ElicitationCapabilities::both(), |_, _| {
+                Box::pin(async { Ok(ElicitResult::decline()) })
+            })),
+            ..Default::default()
+        };
+        let (client, transport) = new_client_with_conn(
+            &Ctx::background(),
+            "srv",
+            Box::new(c_reader),
+            Box::new(c_writer),
+            Some(Box::new(FlagCloser(Arc::clone(&closed_flag)))),
+            cfg,
+        )
+        .await
+        .expect("legacy connect");
+
+        assert!(saw_no_elicit.load(Ordering::SeqCst));
+        let _ = client.list_tools(&Ctx::background()).await.expect("list");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(saw_ping_ok.load(Ordering::SeqCst), "server ping answered");
+        assert!(
+            saw_unknown_err.load(Ordering::SeqCst),
+            "unhandled server request returns -32601"
+        );
+
+        drop(client);
+        drop(transport);
+        assert!(
+            closed_flag.load(Ordering::SeqCst),
+            "dropping transport must invoke Closer::close"
+        );
     }
 }

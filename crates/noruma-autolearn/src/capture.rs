@@ -12,7 +12,7 @@ use noruma_llm::context::{BoxFuture, Ctx, Error};
 use noruma_llm::provider::Provider;
 use noruma_llm::types::{Message, user_text};
 use noruma_permission::pipeline::{
-    self as permission, Context as PermissionContext, Decision, mode,
+    self as permission, CanUseTool, Context as PermissionContext, Decision, mode,
 };
 use noruma_tool::registry::Registry;
 use noruma_tool::schema::Schema;
@@ -113,6 +113,14 @@ pub struct CaptureSnapshot {
     pub temperature: Option<f64>,
     pub working_dir: String,
     pub non_streaming: bool,
+    /// Host session permission mode (empty defaults fail-closed to [`mode::DEFAULT`], never `BYPASS`).
+    pub permission_mode: String,
+    /// Host session allow rules forwarded to the detached capture turn.
+    pub allowed_tools: Vec<String>,
+    /// Host session deny rules forwarded to the detached capture turn.
+    pub disallowed_tools: Vec<String>,
+    /// Optional host permission callback forwarded to the detached capture turn.
+    pub can_use_tool: Option<CanUseTool>,
     pub deps: QueryDeps,
 }
 
@@ -126,6 +134,11 @@ pub async fn run_capture_turn(
     let capture_registry = build_capture_registry(&snapshot.primary_registry);
     let mut messages = snapshot.messages;
     messages.push(user_text(AUTOLEARN_NUDGE_AUTOCONTINUE));
+    let permission_mode = if snapshot.permission_mode.trim().is_empty() {
+        mode::DEFAULT.to_owned()
+    } else {
+        snapshot.permission_mode
+    };
 
     let input = QueryInput {
         provider: snapshot.provider,
@@ -139,7 +152,10 @@ pub async fn run_capture_turn(
         temperature: snapshot.temperature,
         max_turns: if max_turns <= 0 { 4 } else { max_turns },
         working_dir: snapshot.working_dir,
-        permission_mode: mode::BYPASS.to_owned(),
+        permission_mode,
+        allowed: snapshot.allowed_tools,
+        disallowed: snapshot.disallowed_tools,
+        can_use_tool: snapshot.can_use_tool,
         non_streaming: snapshot.non_streaming,
         // Isolated: no transcript recorder, no user hooks, no background tasks, no TTSR.
         hooks: None,
@@ -265,6 +281,10 @@ mod tests {
             temperature: None,
             working_dir: String::new(),
             non_streaming: false,
+            permission_mode: mode::DEFAULT.to_owned(),
+            allowed_tools: Vec::new(),
+            disallowed_tools: Vec::new(),
+            can_use_tool: None,
             deps: QueryDeps {
                 call_model: Some(model),
                 ..QueryDeps::default()
@@ -300,5 +320,68 @@ mod tests {
                 "non-capture tools never execute"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn run_capture_turn_defaults_to_default_mode_and_honors_disallowed() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_c = Arc::clone(&ran);
+        let ask_tool = build(Spec {
+            name: "manage_skill".into(),
+            description: "manage skill".into(),
+            prompt: String::new(),
+            schema: Some(map([("type", s("object"))])),
+            read_only: Some(Arc::new(|_| false)),
+            concurrent: Some(Arc::new(|_| false)),
+            permissions: Some(Arc::new(|_, _, _| permission::ask_user("approve?"))),
+            run: run_fn(move |_, _, _| {
+                ran_c.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(text("ok")) })
+            }),
+            raw_input: false,
+        });
+        let model: CallModelFn = Arc::new(|_ctx, _req| {
+            let evs: Vec<Result<StreamEvent, Error>> = vec![
+                Ok(StreamEvent {
+                    tool_id: "c1".into(),
+                    tool_name: "manage_skill".into(),
+                    ..StreamEvent::of(se::TOOL_USE_START)
+                }),
+                Ok(StreamEvent::text(se::TOOL_INPUT_JSON, "{}")),
+                Ok(StreamEvent {
+                    stop_reason: "tool_use".into(),
+                    ..StreamEvent::of(se::MESSAGE_DELTA)
+                }),
+            ];
+            futures::stream::iter(evs).boxed()
+        });
+        let snap = CaptureSnapshot {
+            provider: None,
+            system: vec!["sys".into()],
+            dynamic_boundary: 0,
+            system_reminder: String::new(),
+            messages: vec![user_text("primary")],
+            primary_registry: Arc::new(Registry::new([ask_tool])),
+            deferred_tools: Vec::new(),
+            max_tokens: 1024,
+            temperature: None,
+            working_dir: String::new(),
+            non_streaming: false,
+            permission_mode: String::new(), // empty must NOT bypass approval!
+            allowed_tools: Vec::new(),
+            disallowed_tools: Vec::new(),
+            can_use_tool: None,
+            deps: QueryDeps {
+                call_model: Some(model),
+                ..QueryDeps::default()
+            },
+        };
+        run_capture_turn(&Ctx::background(), snap, 1)
+            .await
+            .expect("capture turn");
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "manage_skill must not bypass approval when permission_mode is empty/default"
+        );
     }
 }

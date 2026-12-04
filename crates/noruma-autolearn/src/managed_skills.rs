@@ -8,10 +8,14 @@ use std::io::Write as _;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use noruma_memory::redact_memory_secrets;
 use regex::Regex;
 use tokio::sync::Mutex as AsyncMutex;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum allowed byte size of a generated managed `SKILL.md` file.
 pub const MAX_MANAGED_SKILL_BYTES: usize = 64_000;
@@ -60,14 +64,17 @@ pub fn to_skill_frontmatter(name: &str, description: &str) -> String {
     format!("---\nname: {name}\ndescription: {escaped_desc}\n---\n\n")
 }
 
-/// Renders the final managed `SKILL.md` document and enforces the 64,000-byte limit.
+/// Renders the final managed `SKILL.md` document (redacting recognizable secrets) and enforces
+/// the 64,000-byte limit.
 pub fn render_managed_skill_file(
     name: &str,
     description: &str,
     body: &str,
 ) -> Result<String, String> {
-    let clean_desc = sanitize_managed_description(name, description)?;
-    let trimmed_body = body.trim();
+    let redacted_desc = redact_memory_secrets(description);
+    let clean_desc = sanitize_managed_description(name, &redacted_desc)?;
+    let redacted_body = redact_memory_secrets(body);
+    let trimmed_body = redacted_body.trim();
     if trimmed_body.is_empty() {
         return Err(format!("Managed skill \"{name}\" needs a non-empty body."));
     }
@@ -193,32 +200,17 @@ impl ManagedSkillStore {
                     format!("create {}: {e}", file.display())
                 }
             })?;
-        f.write_all(content.as_bytes())
-            .map_err(|e| format!("write {}: {e}", file.display()))?;
-        f.flush()
-            .map_err(|e| format!("flush {}: {e}", file.display()))?;
+        if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&file);
+            return Err(format!("write {}: {e}", file.display()));
+        }
 
         Ok(name)
     }
 
-    /// Overwrites an existing managed skill after verifying it is a regular, non-symlink,
-    /// single-link (`nlink <= 1`) file.
-    pub async fn update(
-        &self,
-        raw_name: &str,
-        description: &str,
-        body: &str,
-    ) -> Result<String, String> {
-        let name = normalize_skill_name(raw_name)?;
-        let content = render_managed_skill_file(&name, description, body)?;
-        let mutex = self.lock_for(&name);
-        let _guard = mutex.lock().await;
-
-        self.validate_root()?;
-        let (dir, file) = self.skill_paths(&name);
-        Self::ensure_not_symlink(&dir, "managed skill directory")?;
-
-        let meta = fs::symlink_metadata(&file).map_err(|e| {
+    fn verify_updatable_regular_file(file: &Path, name: &str) -> Result<(), String> {
+        let meta = fs::symlink_metadata(file).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 format!("Managed skill \"{name}\" does not exist; use action \"create\" instead.")
             } else {
@@ -245,16 +237,57 @@ impl ManagedSkillStore {
                 meta.nlink()
             ));
         }
+        Ok(())
+    }
 
+    /// Overwrites an existing managed skill atomically (temp-file + rename) after verifying it is
+    /// a regular, non-symlink, single-link (`nlink <= 1`) file.
+    pub async fn update(
+        &self,
+        raw_name: &str,
+        description: &str,
+        body: &str,
+    ) -> Result<String, String> {
+        let name = normalize_skill_name(raw_name)?;
+        let content = render_managed_skill_file(&name, description, body)?;
+        let mutex = self.lock_for(&name);
+        let _guard = mutex.lock().await;
+
+        self.validate_root()?;
+        let (dir, file) = self.skill_paths(&name);
+        Self::ensure_not_symlink(&dir, "managed skill directory")?;
+        Self::verify_updatable_regular_file(&file, &name)?;
+
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".SKILL.md.tmp.{}.{seq}", std::process::id()));
         let mut f = OpenOptions::new()
             .write(true)
-            .truncate(true)
-            .open(&file)
-            .map_err(|e| format!("open {} for update: {e}", file.display()))?;
-        f.write_all(content.as_bytes())
-            .map_err(|e| format!("write {}: {e}", file.display()))?;
-        f.flush()
-            .map_err(|e| format!("flush {}: {e}", file.display()))?;
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create temp {}: {e}", tmp.display()))?;
+        if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("write {}: {e}", tmp.display()));
+        }
+        drop(f);
+
+        // Re-check directory and target invariants before atomic rename so a concurrent symlink
+        // or hardlink swap cannot silently replace or follow an unexpected target.
+        if let Err(e) = Self::ensure_not_symlink(&dir, "managed skill directory")
+            .and_then(|()| Self::verify_updatable_regular_file(&file, &name))
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&tmp, &file) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "rename {} -> {}: {e}",
+                tmp.display(),
+                file.display()
+            ));
+        }
 
         Ok(name)
     }
@@ -357,6 +390,20 @@ mod tests {
         // Delete succeeds once, second delete fails
         store.delete("release-flow").await.expect("delete");
         assert!(store.delete("release-flow").await.is_err());
+
+        // Secrets in description and body are redacted on both create and update.
+        store
+            .create(
+                "secret-test",
+                "Uses Bearer YWJjZGVmZ2hpamtsbW5vcA==",
+                "Export ANTHROPIC_API_KEY=sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456",
+            )
+            .await
+            .expect("create redacted");
+        let raw = fs::read_to_string(store.root().join("secret-test").join("SKILL.md")).unwrap();
+        assert!(!raw.contains("YWJjZGVmZ2hpamtsbW5vcA=="));
+        assert!(!raw.contains("sk-ant-api03"));
+        assert!(raw.contains("[REDACTED]"));
 
         let _ = fs::remove_dir_all(&root);
     }

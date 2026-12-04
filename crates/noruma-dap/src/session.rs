@@ -205,8 +205,13 @@ impl Shared {
         self.changed.notify_waiters();
     }
 
-    /// Waits until `pred` holds or `deadline` passes; returns whether it held.
-    async fn wait_until(&self, deadline: Instant, pred: impl Fn(&State) -> bool) -> bool {
+    /// Waits until `pred` holds, `deadline` passes, or `ctx` cancels; returns whether `pred` held.
+    async fn wait_until(
+        &self,
+        ctx: &Ctx,
+        deadline: Instant,
+        pred: impl Fn(&State) -> bool,
+    ) -> bool {
         loop {
             let mut n = pin!(self.changed.notified());
             n.as_mut().enable();
@@ -214,6 +219,8 @@ impl Shared {
                 return true;
             }
             tokio::select! {
+                biased;
+                () = ctx.done() => return false,
                 () = n => {}
                 () = sleep_until(deadline) => return pred(&lock(&self.state)),
             }
@@ -222,8 +229,8 @@ impl Shared {
 
     /// Waits for a stop or termination newer than generation `after`. A stop already superseded
     /// by a `continued` event (a stale stop processed late) does not count.
-    async fn wait_gen(&self, after: u64, limit: Duration) -> bool {
-        self.wait_until(Instant::now() + limit, |s| {
+    async fn wait_gen(&self, ctx: &Ctx, after: u64, limit: Duration) -> bool {
+        self.wait_until(ctx, Instant::now() + limit, |s| {
             s.stop_gen > after && matches!(s.status, Status::Stopped | Status::Terminated)
         })
         .await
@@ -483,7 +490,11 @@ impl DebugManager {
                 &ida::dap_dir(&noruma_llm::credentials::noruma_home()),
             ));
         }
-        let mut slot = self.session.lock().await;
+        let mut slot = tokio::select! {
+            biased;
+            () = ctx.done() => return Err("cancelled".into()),
+            guard = self.session.lock() => guard,
+        };
         if let Some(s) = slot.as_ref()
             && s.client.is_closed().is_some()
             && s.status() != Status::Terminated
@@ -597,17 +608,36 @@ impl DebugManager {
         let sh = Arc::clone(&shared);
         let on_event: EventFn = Arc::new(move |e, b| sh.on_event(e, b));
         let output = Arc::new(OutputBuffer::default());
-        let client = self
-            .connect(&adapter, &cwd, spawn_env(tc), on_event, output)
-            .await
-            .map_err(warned)?;
-        *lock(&self.live_client) = Some(Arc::clone(&client));
-        let cmd = p.action.as_str();
-        let fail = |e: String| {
-            client.kill();
-            *lock(&self.live_client) = None;
-            warned(e)
+        let client = tokio::select! {
+            biased;
+            () = ctx.done() => return Err(warned("cancelled".into())),
+            res = self.connect(&adapter, &cwd, spawn_env(tc), on_event, output) => {
+                res.map_err(warned)?
+            }
         };
+        *lock(&self.live_client) = Some(Arc::clone(&client));
+        struct StartGuard<'a> {
+            live_client: &'a Mutex<Option<Arc<Client>>>,
+            client: Arc<Client>,
+            armed: bool,
+        }
+        impl Drop for StartGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.client.kill();
+                    let mut g = lock(self.live_client);
+                    if g.as_ref().is_some_and(|c| Arc::ptr_eq(c, &self.client)) {
+                        *g = None;
+                    }
+                }
+            }
+        }
+        let mut start_guard = StartGuard {
+            live_client: &self.live_client,
+            client: Arc::clone(&client),
+            armed: true,
+        };
+        let cmd = p.action.as_str();
         let init = json!({
             "clientID": "noruma", "clientName": "noruma", "adapterID": adapter.id, "locale": "en-US",
             "linesStartAt1": true, "columnsStartAt1": true, "pathFormat": "path",
@@ -616,7 +646,7 @@ impl DebugManager {
         });
         let capabilities = match client.request(ctx, "initialize", init, limit).await {
             Ok(c) => c,
-            Err(e) => return Err(fail(launch_error("initialize", &e))),
+            Err(e) => return Err(warned(launch_error("initialize", &e))),
         };
         let sess = Arc::new(DebugSession {
             id: format!("debug-{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1),
@@ -644,6 +674,8 @@ impl DebugManager {
                     }
                 }
                 tokio::select! {
+                    biased;
+                    () = ctx.done() => break,
                     () = n => {}
                     r = &mut handle, if early.is_none() => {
                         let r = joined(r);
@@ -655,6 +687,11 @@ impl DebugManager {
                     }
                     () = sleep_until(deadline) => break,
                 }
+            }
+            if ctx.err().is_some() {
+                handle.abort();
+                client.allow_run_in_terminal(false);
+                return Err(warned("cancelled".into()));
             }
             let ready = {
                 let st = sess.st();
@@ -681,7 +718,14 @@ impl DebugManager {
                     Ok(Value::Null)
                 }
             },
-            (None, None) => joined((&mut handle).await),
+            (None, None) => tokio::select! {
+                biased;
+                () = ctx.done() => {
+                    handle.abort();
+                    Err("cancelled".into())
+                }
+                r = &mut handle => joined(r),
+            },
         };
         client.allow_run_in_terminal(false);
         let err = match (launched, config_err) {
@@ -693,14 +737,15 @@ impl DebugManager {
             (Ok(_), None) => None,
         };
         if let Some(e) = err {
-            return Err(fail(e));
+            return Err(warned(e));
         }
+        start_guard.armed = false;
         *slot = Some(Arc::clone(&sess));
         // A stop with an empty stack (lldb-dap attaching over gdb-remote) is premature; give the
         // real one a moment.
         let mut seen = gen0;
         let mut wait = limit.min(SHORT);
-        while sess.shared.wait_gen(seen, wait).await && sess.status() == Status::Stopped {
+        while sess.shared.wait_gen(ctx, seen, wait).await && sess.status() == Status::Stopped {
             seen = sess.st().stop_gen;
             self.capture_frame(&sess, ctx).await;
             if sess.st().frame.is_some() || wait == PREMATURE_STOP {
@@ -732,10 +777,13 @@ impl DebugManager {
         }
         let seen = s
             .shared
-            .wait_until(Instant::now() + limit, |st| {
+            .wait_until(ctx, Instant::now() + limit, |st| {
                 st.initialized_seen || st.status == Status::Terminated
             })
             .await;
+        if !seen && ctx.err().is_some() {
+            return Err("cancelled".into());
+        }
         if !seen || s.status() == Status::Terminated {
             return Ok(());
         }
@@ -885,7 +933,7 @@ impl DebugManager {
             return Ok((text.to_owned(), None));
         };
         let sl = self.slide(Some(s), ctx, limit, &r.module).await?;
-        Ok((runtime_of(r.address, sl), Some(text.trim().to_owned())))
+        Ok((runtime_of(r.address, sl)?, Some(text.trim().to_owned())))
     }
 
     fn slides(&self, s: Option<&DebugSession>) -> HashMap<String, i128> {
@@ -935,11 +983,10 @@ impl DebugManager {
             s.st().slides.remove(&key);
         }
         let tail = match self.slide(s, ctx, limit, &key).await {
-            Ok(sl) => format!(
-                "Runtime base: {} (slide {})",
-                runtime_of(imagebase, sl),
-                fmt_slide(sl)
-            ),
+            Ok(sl) => match runtime_of(imagebase, sl) {
+                Ok(rt) => format!("Runtime base: {rt} (slide {})", fmt_slide(sl)),
+                Err(e) => format!("Runtime base: unresolved ({e}); pass base to load_symbols"),
+            },
             Err(e) if e == NO_ACTIVE => "Runtime base: unresolved (no active session)".into(),
             Err(e) => format!("Runtime base: unresolved ({e}); pass base to load_symbols"),
         };
@@ -963,7 +1010,7 @@ impl DebugManager {
             return Ok(format!(
                 "Static: 0x{:x} ({addr})\nRuntime: {}\nModule: {module} (slide {})",
                 r.address,
-                runtime_of(r.address, sl),
+                runtime_of(r.address, sl)?,
                 fmt_slide(sl)
             ));
         }
@@ -1171,7 +1218,7 @@ impl DebugManager {
             }
             return Err(format!("DAP {command} failed: {e}"));
         }
-        let stopped = s.shared.wait_gen(gen0, limit).await;
+        let stopped = s.shared.wait_gen(ctx, gen0, limit).await;
         self.after_wait(s, ctx, limit, stopped, |me, s| {
             let loc = me.location(s).unwrap_or_else(|| "unknown location".into());
             let mut out = format!("{verb} stopped at {loc}.");
@@ -1207,6 +1254,7 @@ impl DebugManager {
                 Some(c) => format!("Program terminated with exit code {c}."),
                 None => "Program terminated.".into(),
             }),
+            _ if ctx.err().is_some() => Err("cancelled".into()),
             _ => Ok(format!(
                 "Program is still running after {}s. Use pause to interrupt and inspect state.",
                 limit.as_secs()
@@ -1236,7 +1284,7 @@ impl DebugManager {
             }
             Err(e) => return Err(format!("DAP pause failed: {e}")),
         }
-        let stopped = s.shared.wait_gen(gen0, limit).await;
+        let stopped = s.shared.wait_gen(ctx, gen0, limit).await;
         self.after_wait(s, ctx, limit, stopped, |me, s| {
             format!("{}\nProgram paused.", me.snapshot(s))
         })
@@ -1251,9 +1299,9 @@ impl DebugManager {
         ctx: &Ctx,
         limit: Duration,
         path: &Path,
+        mut next: Vec<SourceBp>,
     ) -> Result<String, String> {
-        let list = s.st().source.get(path).cloned().unwrap_or_default();
-        let bps: Vec<Value> = list
+        let bps: Vec<Value> = next
             .iter()
             .map(|b| {
                 let mut m = Map::new();
@@ -1268,17 +1316,18 @@ impl DebugManager {
             .unwrap_or_default();
         let args =
             json!({"source": {"path": path.to_string_lossy(), "name": name}, "breakpoints": bps});
-        let r = s.client.request(ctx, "setBreakpoints", args, limit).await;
+        let body = s
+            .client
+            .request(ctx, "setBreakpoints", args, limit)
+            .await
+            .map_err(|e| format!("DAP setBreakpoints failed: {e}"))?;
+        merge_states(next.iter_mut().map(|b| &mut b.st), &body);
         let mut st = s.st();
-        if let Ok(body) = &r
-            && let Some(v) = st.source.get_mut(path)
-        {
-            merge_states(v.iter_mut().map(|b| &mut b.st), body);
-        }
-        if st.source.get(path).is_some_and(Vec::is_empty) {
+        if next.is_empty() {
             st.source.remove(path);
+        } else {
+            st.source.insert(path.to_path_buf(), next);
         }
-        r.map_err(|e| format!("DAP setBreakpoints failed: {e}"))?;
         let mut out = format!("Breakpoints for {}:", path.display());
         match st.source.get(path) {
             None => out.push_str("\n(none)"),
@@ -1302,9 +1351,9 @@ impl DebugManager {
         s: &DebugSession,
         ctx: &Ctx,
         limit: Duration,
+        mut next: Vec<FnBp>,
     ) -> Result<String, String> {
-        let list = s.st().function.clone();
-        let bps: Vec<Value> = list
+        let bps: Vec<Value> = next
             .iter()
             .map(|b| {
                 let mut m = Map::new();
@@ -1323,8 +1372,9 @@ impl DebugManager {
             )
             .await
             .map_err(|e| format!("DAP setFunctionBreakpoints failed: {e}"))?;
+        merge_states(next.iter_mut().map(|b| &mut b.st), &body);
         let mut st = s.st();
-        merge_states(st.function.iter_mut().map(|b| &mut b.st), &body);
+        st.function = next;
         let mut out = "Function breakpoints:".to_owned();
         if st.function.is_empty() {
             out.push_str("\n(none)");
@@ -1346,9 +1396,9 @@ impl DebugManager {
         s: &DebugSession,
         ctx: &Ctx,
         limit: Duration,
+        mut next: Vec<InsnBp>,
     ) -> Result<String, String> {
-        let list = s.st().instruction.clone();
-        let bps: Vec<Value> = list
+        let bps: Vec<Value> = next
             .iter()
             .map(|b| {
                 let mut m = Map::new();
@@ -1369,8 +1419,9 @@ impl DebugManager {
             )
             .await
             .map_err(|e| format!("DAP setInstructionBreakpoints failed: {e}"))?;
+        merge_states(next.iter_mut().map(|b| &mut b.st), &body);
         let mut st = s.st();
-        merge_states(st.instruction.iter_mut().map(|b| &mut b.st), &body);
+        st.instruction = next;
         let mut out = "Instruction breakpoints:".to_owned();
         if st.instruction.is_empty() {
             out.push_str("\n(none)");
@@ -1407,9 +1458,9 @@ impl DebugManager {
         s: &DebugSession,
         ctx: &Ctx,
         limit: Duration,
+        mut next: Vec<DataBp>,
     ) -> Result<String, String> {
-        let list = s.st().data.clone();
-        let bps: Vec<Value> = list
+        let bps: Vec<Value> = next
             .iter()
             .map(|b| {
                 let mut m = Map::new();
@@ -1430,8 +1481,9 @@ impl DebugManager {
             )
             .await
             .map_err(|e| format!("DAP setDataBreakpoints failed: {e}"))?;
+        merge_states(next.iter_mut().map(|b| &mut b.st), &body);
         let mut st = s.st();
-        merge_states(st.data.iter_mut().map(|b| &mut b.st), &body);
+        st.data = next;
         let mut out = "Data breakpoints:".to_owned();
         if st.data.is_empty() {
             out.push_str("\n(none)");
@@ -1461,41 +1513,36 @@ impl DebugManager {
         };
         if let (Some(file), Some(line)) = (nonempty(p.file.as_deref()), p.line) {
             let path = absolutize(&s.cwd, file);
-            {
-                let mut st = s.st();
-                let v = st.source.entry(path.clone()).or_default();
-                v.retain(|b| b.line != line);
-                if set {
-                    v.push(SourceBp {
-                        line,
-                        condition: p.condition.clone(),
-                        st: BpState::default(),
-                    });
-                }
-                v.sort_by_key(|b| b.line);
-                for b in v.iter_mut() {
-                    b.st = BpState::default();
-                }
+            let mut next = s.st().source.get(&path).cloned().unwrap_or_default();
+            next.retain(|b| b.line != line);
+            if set {
+                next.push(SourceBp {
+                    line,
+                    condition: p.condition.clone(),
+                    st: BpState::default(),
+                });
             }
-            return self.sync_source(s, ctx, limit, &path).await;
+            next.sort_by_key(|b| b.line);
+            for b in &mut next {
+                b.st = BpState::default();
+            }
+            return self.sync_source(s, ctx, limit, &path, next).await;
         }
         if let Some(name) = nonempty(p.function.as_deref()) {
-            {
-                let mut st = s.st();
-                st.function.retain(|b| b.name != name);
-                if set {
-                    st.function.push(FnBp {
-                        name: name.to_owned(),
-                        condition: p.condition.clone(),
-                        st: BpState::default(),
-                    });
-                }
-                st.function.sort_by(|a, b| a.name.cmp(&b.name));
-                for b in &mut st.function {
-                    b.st = BpState::default();
-                }
+            let mut next = s.st().function.clone();
+            next.retain(|b| b.name != name);
+            if set {
+                next.push(FnBp {
+                    name: name.to_owned(),
+                    condition: p.condition.clone(),
+                    st: BpState::default(),
+                });
             }
-            return self.sync_functions(s, ctx, limit).await;
+            next.sort_by(|a, b| a.name.cmp(&b.name));
+            for b in &mut next {
+                b.st = BpState::default();
+            }
+            return self.sync_functions(s, ctx, limit, next).await;
         }
         Err(format!("{verb} requires file+line or function"))
     }
@@ -1514,33 +1561,30 @@ impl DebugManager {
         let raw = nonempty(p.instruction_reference.as_deref())
             .ok_or_else(|| format!("{} requires instruction_reference", p.action))?;
         let (reference, label) = self.resolve_ref(s, ctx, limit, raw).await?;
-        {
-            let mut st = s.st();
-            if set {
-                st.instruction
-                    .retain(|b| !(b.reference == reference && b.offset == p.offset));
-                st.instruction.push(InsnBp {
-                    reference,
-                    offset: p.offset,
-                    condition: p.condition.clone(),
-                    hit_condition: p.hit_condition.clone(),
-                    label,
-                    st: BpState::default(),
-                });
-            } else {
-                st.instruction.retain(|b| {
-                    !(b.reference == reference && (p.offset.is_none() || b.offset == p.offset))
-                });
-            }
-            st.instruction.sort_by(|a, b| {
-                let key = |x: &InsnBp| (first_hex(&x.reference), x.reference.clone(), x.offset);
-                key(a).cmp(&key(b))
+        let mut next = s.st().instruction.clone();
+        if set {
+            next.retain(|b| !(b.reference == reference && b.offset == p.offset));
+            next.push(InsnBp {
+                reference,
+                offset: p.offset,
+                condition: p.condition.clone(),
+                hit_condition: p.hit_condition.clone(),
+                label,
+                st: BpState::default(),
             });
-            for b in &mut st.instruction {
-                b.st = BpState::default();
-            }
+        } else {
+            next.retain(|b| {
+                !(b.reference == reference && (p.offset.is_none() || b.offset == p.offset))
+            });
         }
-        self.sync_instructions(s, ctx, limit).await
+        next.sort_by(|a, b| {
+            let key = |x: &InsnBp| (first_hex(&x.reference), x.reference.clone(), x.offset);
+            key(a).cmp(&key(b))
+        });
+        for b in &mut next {
+            b.st = BpState::default();
+        }
+        self.sync_instructions(s, ctx, limit, next).await
     }
 
     async fn data_breakpoint(
@@ -1556,24 +1600,22 @@ impl DebugManager {
         }
         let id = nonempty(p.data_id.as_deref())
             .ok_or_else(|| format!("{} requires data_id", p.action))?;
-        {
-            let mut st = s.st();
-            st.data.retain(|b| b.data_id != id);
-            if set {
-                st.data.push(DataBp {
-                    data_id: id.to_owned(),
-                    access_type: p.access_type.clone(),
-                    condition: p.condition.clone(),
-                    hit_condition: p.hit_condition.clone(),
-                    st: BpState::default(),
-                });
-            }
-            st.data.sort_by(|a, b| a.data_id.cmp(&b.data_id));
-            for b in &mut st.data {
-                b.st = BpState::default();
-            }
+        let mut next = s.st().data.clone();
+        next.retain(|b| b.data_id != id);
+        if set {
+            next.push(DataBp {
+                data_id: id.to_owned(),
+                access_type: p.access_type.clone(),
+                condition: p.condition.clone(),
+                hit_condition: p.hit_condition.clone(),
+                st: BpState::default(),
+            });
         }
-        self.sync_data(s, ctx, limit).await
+        next.sort_by(|a, b| a.data_id.cmp(&b.data_id));
+        for b in &mut next {
+            b.st = BpState::default();
+        }
+        self.sync_data(s, ctx, limit, next).await
     }
 
     // ---------------------------------------------------------------- inspection

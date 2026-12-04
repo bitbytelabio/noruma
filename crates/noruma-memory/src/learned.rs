@@ -68,6 +68,26 @@ fn normalize_key(content: &str) -> String {
         .to_lowercase()
 }
 
+fn escape_learned_line(line: &str) -> String {
+    // Prefix any line matching `^\\*## ` with one extra `\` so embedded markdown `## ` headings
+    // cannot split a single entry into multiple sections on reload, while remaining invertible.
+    let trimmed = line.trim_start_matches('\\');
+    if trimmed.starts_with(ENTRY_PREFIX) {
+        format!("\\{line}")
+    } else {
+        line.to_owned()
+    }
+}
+
+fn unescape_learned_line(line: &str) -> &str {
+    if let Some(rest) = line.strip_prefix('\\')
+        && rest.trim_start_matches('\\').starts_with(ENTRY_PREFIX)
+    {
+        return rest;
+    }
+    line
+}
+
 /// Parses `learned.md` into newest-first entries.
 pub fn parse_learned_markdown(text: &str) -> Vec<LearnedEntry> {
     let mut entries = Vec::new();
@@ -113,7 +133,7 @@ pub fn parse_learned_markdown(text: &str) -> Vec<LearnedEntry> {
             current_ctx = Some(ctx.trim().to_owned());
             continue;
         }
-        body_lines.push(line);
+        body_lines.push(unescape_learned_line(line));
     }
     flush(current_ts, current_ctx, &mut body_lines, &mut entries);
     entries
@@ -125,17 +145,22 @@ pub fn render_learned_markdown(entries: &[LearnedEntry]) -> String {
     for e in entries {
         out.push('\n');
         out.push_str(ENTRY_PREFIX);
-        out.push_str(&e.timestamp);
+        out.push_str(&e.timestamp.replace(['\r', '\n'], " "));
         out.push('\n');
         if let Some(ctx) = &e.context
             && !ctx.trim().is_empty()
         {
             out.push_str("_Context:_ ");
-            out.push_str(&ctx.replace('\n', " "));
+            out.push_str(&ctx.replace(['\r', '\n'], " "));
             out.push('\n');
         }
         out.push('\n');
-        out.push_str(e.content.trim());
+        for (i, line) in e.content.trim().lines().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&escape_learned_line(line));
+        }
         out.push('\n');
     }
     out
@@ -319,6 +344,18 @@ mod tests {
         assert_eq!(entries.len(), MAX_LEARNED_ENTRIES);
         assert_eq!(entries[0].content, "Lesson number 104");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heading_inside_learned_body_round_trips_as_single_entry() {
+        let dir = temp_dir("heading");
+        let store = Store::new(&dir);
+        let body = "First line\n## Forged Heading\n\\## Escaped Heading\nLast line";
+        store.save_learned_lesson(body, Some("ctx")).expect("save");
+        let entries = store.load_learned_lessons();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].content, body);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

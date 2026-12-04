@@ -12,7 +12,7 @@ static PEM_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}\b").expect("valid bearer regex")
+    Regex::new(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}").expect("valid bearer regex")
 });
 
 static PROVIDER_KEY_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -70,5 +70,8 @@ mod tests {
         assert!(!cleaned.contains("MIIEowIBAAKCAQEA"));
         assert!(cleaned.contains("postgres://admin:[REDACTED]@127.0.0.1:5432/db"));
         assert!(cleaned.contains("safe text remains intact"));
+
+        let b64 = redact_memory_secrets("Authorization: Bearer YWJjZGVmZ2hpamtsbW5vcA== done");
+        assert_eq!(b64, "Authorization: Bearer [REDACTED] done");
     }
 }

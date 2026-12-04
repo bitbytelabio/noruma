@@ -1323,6 +1323,10 @@ impl Session {
         let bg_temperature = o.temperature;
         let bg_working_dir = o.working_dir.clone();
         let bg_non_streaming = o.non_streaming;
+        let bg_permission_mode = o.permission_mode.clone();
+        let bg_allowed = o.allowed_tools.clone();
+        let bg_disallowed = o.disallowed_tools.clone();
+        let bg_can_use_tool = o.can_use_tool.clone();
         let bg_deps = o.deps.clone();
         let bg_ctx = ctx.clone();
         let bg_writer = self.writer.clone();
@@ -1381,6 +1385,13 @@ impl Session {
                                 temperature: bg_temperature,
                                 working_dir: bg_working_dir.clone(),
                                 non_streaming: bg_non_streaming,
+                                permission_mode: bg_plan
+                                    .as_ref()
+                                    .map(|p| p.mode())
+                                    .unwrap_or_else(|| bg_permission_mode.clone()),
+                                allowed_tools: bg_allowed.clone(),
+                                disallowed_tools: bg_disallowed.clone(),
+                                can_use_tool: bg_can_use_tool.clone(),
                                 deps: bg_deps.clone(),
                             });
                         }

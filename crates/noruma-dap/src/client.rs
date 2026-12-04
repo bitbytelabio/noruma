@@ -377,16 +377,25 @@ async fn reader_loop(
     let status = match child.as_mut() {
         Some(ch) => match timeout(EXIT_WAIT, ch.wait()).await {
             Ok(Ok(s)) => {
-                // Reaped: the pid may be reused from now on, so never signal it again.
-                if let Some(pid) = lock(&c.child_pid).take() {
-                    tree_kill(pid);
-                }
+                // Reaped: the pid may be reused from now on, so clear it without signalling.
+                let _ = lock(&c.child_pid).take();
                 Some(
                     s.code()
                         .map_or_else(|| "signal".to_owned(), |c| format!("code {c}")),
                 )
             }
-            _ => None,
+            Ok(Err(_)) => {
+                let _ = lock(&c.child_pid).take();
+                None
+            }
+            Err(_) => {
+                // Still un-reaped (pid is pinned): kill its process group and reap best-effort.
+                if let Some(pid) = lock(&c.child_pid).take() {
+                    tree_kill(pid);
+                }
+                let _ = timeout(EXIT_WAIT, ch.wait()).await;
+                None
+            }
         },
         None => None,
     };
