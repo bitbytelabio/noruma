@@ -288,12 +288,23 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
-PostgreSQL integration tests are skipped unless `NORUMA_TEST_PG_DSN` is set:
+PostgreSQL integration tests self-skip unless `NORUMA_TEST_PG_DSN` is set. To run all PostgreSQL suites (`noruma-transcript`, `noruma-auth`, `noruma-nemo`) against an ephemeral Docker Postgres 17 container:
 
 ```sh
-docker run --rm -d -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17
-NORUMA_TEST_PG_DSN='postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable' \
-  cargo test -p noruma-auth --test postgres
+./scripts/test-postgres.sh
+# or via mise:
+mise run test-postgres
+# or pass custom cargo test arguments:
+./scripts/test-postgres.sh -p noruma-transcript --test backends -- --nocapture
+```
+
+Or run manually against an existing container (`docker-compose.test.yml` exposes `127.0.0.1:55432` by default):
+
+```sh
+docker compose -f docker-compose.test.yml up -d --wait
+NORUMA_TEST_PG_DSN='postgres://postgres:postgres@127.0.0.1:55432/noruma?sslmode=disable' \
+  cargo test -p noruma-transcript --test backends -- --nocapture
+docker compose -f docker-compose.test.yml down -v
 ```
 
 ## License

@@ -4,3 +4,7 @@ fnox = "latest"
 [tasks.test-search-live]
 description = "Live web_search smoke test (1 query x 1 result per backend; keys from fnox via rbw)"
 run = "fnox exec -- cargo test -p noruma-tool --test websearch_live -- --ignored --nocapture --test-threads=1"
+
+[tasks.test-postgres]
+description = "Run PostgreSQL integration tests (noruma-transcript, noruma-auth, noruma-nemo) against an ephemeral Docker Postgres 17 container"
+run = "./scripts/test-postgres.sh"
