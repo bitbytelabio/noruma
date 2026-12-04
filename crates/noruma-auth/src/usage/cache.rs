@@ -144,28 +144,35 @@ pub async fn ingest_headers(
         .cache_get_with_expiry(&last_good_key(provider, id), now)
         .await;
 
-    let (mut base_report, fresh_exp) = if let Some((raw, exp)) = fresh_entry
-        && let Ok(r) = serde_json::from_str::<UsageReport>(&raw)
-    {
-        (r, Some(exp))
-    } else if let Some((raw, _)) = last_good_entry
-        && let Ok(r) = serde_json::from_str::<UsageReport>(&raw)
-    {
-        (r, None)
-    } else {
-        (
-            UsageReport {
-                provider: provider.to_owned(),
-                fetched_at_ms: now,
-                limits: Vec::new(),
-                metadata: super::codex::header_report_metadata(),
-            },
-            None,
-        )
-    };
+    let (mut base_report, fresh_exp, last_good_exp, is_fresh_or_header_only) =
+        if let Some((raw, exp)) = fresh_entry
+            && let Ok(r) = serde_json::from_str::<UsageReport>(&raw)
+        {
+            (r, Some(exp), now + LAST_GOOD_TTL_MS, true)
+        } else if let Some((raw, exp)) = last_good_entry
+            && let Ok(r) = serde_json::from_str::<UsageReport>(&raw)
+        {
+            // Keep the original `fetched_at_ms` and TTL of the stale full report so header-only
+            // merges never disguise 24h-old metadata as freshly verified for `blocks.heal`.
+            (r, None, exp, false)
+        } else {
+            (
+                UsageReport {
+                    provider: provider.to_owned(),
+                    fetched_at_ms: now,
+                    limits: Vec::new(),
+                    metadata: super::codex::header_report_metadata(),
+                },
+                None,
+                now + LAST_GOOD_TTL_MS,
+                true,
+            )
+        };
 
     merge_limits(&mut base_report.limits, limits);
-    base_report.fetched_at_ms = base_report.fetched_at_ms.max(now);
+    if is_fresh_or_header_only {
+        base_report.fetched_at_ms = base_report.fetched_at_ms.max(now);
+    }
 
     let Ok(json) = serde_json::to_string(&base_report) else {
         return;
@@ -175,7 +182,7 @@ pub async fn ingest_headers(
         store.cache_set(&report_key(provider, id), &json, exp).await;
     }
     store
-        .cache_set(&last_good_key(provider, id), &json, now + LAST_GOOD_TTL_MS)
+        .cache_set(&last_good_key(provider, id), &json, last_good_exp)
         .await;
     store
         .cache_set(
@@ -371,6 +378,39 @@ mod tests {
         assert_eq!(lg.provider, P);
         assert_eq!(lg.fetched_at_ms, NOW);
         assert_eq!(lg.limits.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ingest_headers_does_not_refresh_stale_last_good_timestamp_or_ttl() {
+        let (store, dir) = temp_store("stale_lg").await;
+        let base_t = NOW + 1_000_000;
+        let stale = UsageReport {
+            provider: P.into(),
+            fetched_at_ms: base_t,
+            limits: vec![limit("a", 0.1, None, None)],
+            metadata: serde_json::Map::new(),
+        };
+        put(&store, P, 2, &stale, base_t).await;
+        let after_fresh_ttl = base_t + 10 * 60_000;
+        assert!(fresh_report(&store, P, 2, after_fresh_ttl).await.is_none());
+        ingest_headers(
+            &store,
+            P,
+            2,
+            &[limit("a", 0.5, None, None)],
+            after_fresh_ttl,
+        )
+        .await;
+        let rep = last_good_report(&store, P, 2, after_fresh_ttl)
+            .await
+            .expect("last good still present");
+        assert_eq!(rep.fetched_at_ms, base_t);
+        assert!(
+            last_good_report(&store, P, 2, base_t + LAST_GOOD_TTL_MS + 1)
+                .await
+                .is_none()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -142,8 +142,11 @@ impl Pool {
             });
         }
 
-        // Only fetch usage & rank when there is more than one candidate.
-        if candidates.len() > 1 {
+        // Fetch usage & heal blocks when ranking multiple candidates OR when the single
+        // remaining candidate is currently blocked (so stale blocks can still self-heal).
+        let single_blocked =
+            candidates.len() == 1 && candidates[0].blocked_until.is_some_and(|until| until > now);
+        if candidates.len() > 1 || single_blocked {
             self.refresh_candidates_parallel(provider, &mut candidates, now)
                 .await;
 
@@ -173,16 +176,22 @@ impl Pool {
                     .await;
             }
 
-            candidates = rank::rank(provider, model, candidates, now);
+            if candidates.len() > 1 {
+                candidates = rank::rank(provider, model, candidates, now);
+            }
         }
 
         // Ranked order puts unblocked candidates first; try each in turn.
         let mut earliest: Option<i64> = None;
+        let mut earliest_id: Option<i64> = None;
         for candidate in &candidates {
             if let Some(until) = candidate.blocked_until
                 && until > now
             {
-                earliest = Some(earliest.map_or(until, |current: i64| current.min(until)));
+                if earliest.is_none_or(|cur| until < cur) {
+                    earliest = Some(until);
+                    earliest_id = Some(candidate.account.id);
+                }
                 continue;
             }
             if let Some(row) = rows.iter().find(|r| r.id == candidate.account.id)
@@ -197,16 +206,34 @@ impl Pool {
         }
 
         // Everyone is blocked: wait out the earliest deadline if ≤ 5s and retry ONCE.
-        if !can_wait {
-            return None;
-        }
         let wait = earliest?.saturating_sub(now);
-        if wait > BLOCK_WAIT_MS {
-            return None;
+        if can_wait && wait <= BLOCK_WAIT_MS {
+            tokio::time::sleep(Duration::from_millis(u64::try_from(wait).unwrap_or(0) + 50)).await;
+            return Box::pin(self.resolve_inner(
+                provider,
+                model,
+                session_id,
+                force_refresh,
+                exclude,
+                false,
+            ))
+            .await;
         }
-        tokio::time::sleep(Duration::from_millis(u64::try_from(wait).unwrap_or(0) + 50)).await;
-        Box::pin(self.resolve_inner(provider, model, session_id, force_refresh, exclude, false))
-            .await
+
+        // Initial resolve with all candidates blocked solely by rate-limit scopes: attempt the
+        // earliest-resetting candidate as a last resort so callers see real 429 semantics instead
+        // of a synthetic 502 "no credentials available".
+        if exclude.is_empty()
+            && let Some(id) = earliest_id
+            && !inner
+                .blocks
+                .has_hard_block(store, provider, id, model, now)
+                .await
+            && let Some(row) = rows.iter().find(|r| r.id == id)
+        {
+            return self.try_account(provider, row, force_refresh).await;
+        }
+        None
     }
 
     /// Fetches missing/expired usage reports across all candidates in parallel (15s budget).
@@ -277,9 +304,10 @@ impl Pool {
         }
 
         // Refresh expired tokens before probing `/usage` so healthy expired accounts don't 401.
+        // Advisory mode ensures background usage probes never permanently disable credentials.
         let fresh_row = inner
             .refresher
-            .ensure_fresh(
+            .ensure_fresh_with_options(
                 &inner.store,
                 &inner.blocks,
                 &inner.http,
@@ -288,6 +316,7 @@ impl Pool {
                 &inner.opts.codex_auth_base,
                 &row,
                 false,
+                true,
             )
             .await?;
 

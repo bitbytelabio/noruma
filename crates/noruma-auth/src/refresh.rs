@@ -132,6 +132,36 @@ impl Refresher {
         row: &StoredCredential,
         force: bool,
     ) -> Result<StoredCredential, String> {
+        self.ensure_fresh_with_options(
+            store,
+            blocks,
+            http,
+            anthropic_api_base,
+            anthropic_oauth_base,
+            codex_auth_base,
+            row,
+            force,
+            false,
+        )
+        .await
+    }
+
+    /// Ensures `row` has a fresh access token. When `advisory` is true (e.g., background usage
+    /// probes), definitive refresh failures mark a transient auth block instead of permanently
+    /// disabling the credential.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ensure_fresh_with_options(
+        &self,
+        store: &Store,
+        blocks: &BlockStore,
+        http: &reqwest::Client,
+        anthropic_api_base: &str,
+        anthropic_oauth_base: &str,
+        codex_auth_base: &str,
+        row: &StoredCredential,
+        force: bool,
+        advisory: bool,
+    ) -> Result<StoredCredential, String> {
         let now = now_ms();
         if !force && !Self::needs_refresh(&row.cred, now) {
             return Ok(row.clone());
@@ -162,8 +192,8 @@ impl Refresher {
         }
 
         // Cross-process lease acquisition: never execute a token exchange without holding the lease.
-        let mut acquired = store
-            .lease_acquire(row.id, &self.owner, LEASE_TTL_MS, now)
+        let (mut acquired, mut taken_over) = store
+            .lease_acquire_with_takeover(row.id, &self.owner, LEASE_TTL_MS, now)
             .await?;
         if !acquired {
             let mut waited = 0u64;
@@ -180,11 +210,12 @@ impl Refresher {
                         return Ok(updated);
                     }
                 }
-                if store
-                    .lease_acquire(row.id, &self.owner, LEASE_TTL_MS, now_ms())
-                    .await?
-                {
+                let (acq, stole) = store
+                    .lease_acquire_with_takeover(row.id, &self.owner, LEASE_TTL_MS, now_ms())
+                    .await?;
+                if acq {
                     acquired = true;
+                    taken_over = stole;
                     break;
                 }
             }
@@ -193,7 +224,9 @@ impl Refresher {
                     if updated.disabled_cause.is_some() {
                         return Err(format!("credential {} is disabled", row.id));
                     }
-                    if !Self::needs_refresh(&updated.cred, now_ms()) {
+                    if (!force || updated.cred.access != latest.cred.access)
+                        && !Self::needs_refresh(&updated.cred, now_ms())
+                    {
                         return Ok(updated);
                     }
                 }
@@ -268,10 +301,16 @@ impl Refresher {
             match refresh_res {
                 Ok(new_cred) => {
                     let swapped = store
-                        .update_if_matches(latest.id, &latest.cred.access, &new_cred)
+                        .update_if_matches_fenced(
+                            latest.id,
+                            &latest.cred.access,
+                            &new_cred,
+                            Some(&self.owner),
+                        )
                         .await?;
-                    blocks.clear_auth(store, latest.id, &latest.provider).await;
-                    if !swapped && let Some(fresh) = store.get(latest.id).await? {
+                    if swapped {
+                        blocks.clear_auth(store, latest.id, &latest.provider).await;
+                    } else if let Some(fresh) = store.get(latest.id).await? {
                         if fresh.disabled_cause.is_some() {
                             return Err(format!("credential {} is disabled", latest.id));
                         }
@@ -283,16 +322,17 @@ impl Refresher {
                 }
                 Err(err_msg) => {
                     match classify_refresh_error(&err_msg) {
-                        RefreshFailureKind::Definitive => {
+                        RefreshFailureKind::Definitive if !advisory && !taken_over => {
                             let _ = store
-                                .try_disable_if_matches(
+                                .try_disable_if_matches_fenced(
                                     latest.id,
                                     &latest.cred.access,
                                     &format!("refresh: {err_msg}"),
+                                    Some(&self.owner),
                                 )
                                 .await;
                         }
-                        RefreshFailureKind::Transient => {
+                        RefreshFailureKind::Definitive | RefreshFailureKind::Transient => {
                             blocks
                                 .mark(
                                     store,

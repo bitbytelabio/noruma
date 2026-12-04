@@ -533,16 +533,40 @@ async fn dispatch_chat(
             }
         }
     } else {
-        let mut stream = provider.stream(&ctx, parsed.req);
-        // Wait for the first stream event before committing HTTP 200 + SSE headers so pre-first-byte
-        // failures (auth/rate-limit/4xx/5xx) return a classified JSON error response.
-        let first_event = match stream.next().await {
-            Some(Ok(ev)) => Some(ev),
-            Some(Err(err)) => {
-                let c = classify_error(&err);
-                return wire.error(c.status, c.error_type, &c.message);
+        const MAX_PRE_STREAM_ROTATIONS: usize = 3;
+        let mut attempt = 0usize;
+        let (first_event, stream) = loop {
+            let mut stream = provider.stream(&ctx, parsed.req.clone());
+            // Wait for the first stream event before committing HTTP 200 + SSE headers so
+            // pre-first-byte failures (HTTP errors or initial SSE `event: error` /
+            // `response.failed`) can rotate credentials or return a classified JSON error.
+            match stream.next().await {
+                Some(Ok(ev)) => break (Some(ev), stream),
+                Some(Err(err)) => {
+                    let c = classify_error(&err);
+                    if attempt < MAX_PRE_STREAM_ROTATIONS
+                        && matches!(c.status, 401 | 402 | 403 | 429 | 529)
+                        && state
+                            .pool
+                            .rotate(
+                                &resolved.provider,
+                                &parsed.req.session_id,
+                                &resolved.id,
+                                "",
+                                Some(c.status),
+                                &c.message,
+                                &HeaderMap::new(),
+                            )
+                            .await
+                            .is_some()
+                    {
+                        attempt += 1;
+                        continue;
+                    }
+                    return wire.error(c.status, c.error_type, &c.message);
+                }
+                None => break (None, stream),
             }
-            None => None,
         };
 
         let cancel_for_body = cancel_guard

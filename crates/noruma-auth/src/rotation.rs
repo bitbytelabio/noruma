@@ -7,7 +7,7 @@ use chrono::DateTime;
 use regex::Regex;
 
 use crate::Pool;
-use crate::blocks::{self, SCOPE_AUTH};
+use crate::blocks::{self, SCOPE_AUTH, SCOPE_OAUTH_ORG_POLICY};
 use crate::rank;
 use crate::store::now_ms;
 
@@ -17,9 +17,14 @@ const DEFAULT_RATE_LIMIT_MS: i64 = 60_000;
 const AUTH_BLOCK_MS: i64 = 60_000;
 /// Block duration on 403 model-policy denial.
 const MODEL_POLICY_BLOCK_MS: i64 = 60_000;
+/// Block duration on 403 organization-level OAuth policy denial (7 days).
+const OAUTH_ORG_POLICY_BLOCK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 static USAGE_LIMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)usage_limit|rate_limit|quota|limit_reached").expect("static regex")
+    Regex::new(
+        r"(?i)usage[_ ]limit|rate[_ ]limit|quota|limit[_ ]reached|out of credits|spending[_ ]limit|insufficient_quota|resource_exhausted",
+    )
+    .expect("static regex")
 });
 
 impl Pool {
@@ -64,7 +69,7 @@ impl Pool {
             failed_row = store.get(id).await.ok().flatten();
         }
 
-        let is_usage_limit = status == Some(429) || USAGE_LIMIT_RE.is_match(body);
+        let is_usage_limit = matches!(status, Some(402 | 429)) || USAGE_LIMIT_RE.is_match(body);
 
         if let Some(row) = failed_row {
             exclude.insert(row.cred.access.clone());
@@ -93,7 +98,22 @@ impl Pool {
                     .mark(store, row.id, provider, SCOPE_AUTH, now + AUTH_BLOCK_MS)
                     .await;
             } else if status == Some(403) {
-                if body.to_ascii_lowercase().contains("model") && !model.is_empty() {
+                let lower = body.to_ascii_lowercase();
+                if lower.contains("oauth_not_allowed_for_organization")
+                    || (lower.contains("organization")
+                        && (lower.contains("oauth") || lower.contains("not allowed")))
+                {
+                    inner
+                        .blocks
+                        .mark(
+                            store,
+                            row.id,
+                            provider,
+                            SCOPE_OAUTH_ORG_POLICY,
+                            now + OAUTH_ORG_POLICY_BLOCK_MS,
+                        )
+                        .await;
+                } else if lower.contains("model") && !model.is_empty() {
                     inner
                         .blocks
                         .mark(
@@ -115,8 +135,9 @@ impl Pool {
 
         inner.affinity.clear_pin(store, provider, session_id).await;
 
-        let force_refresh = status == Some(401);
-        self.resolve_inner(provider, model, session_id, force_refresh, &exclude, false)
+        // Do not force-refresh a healthy sibling account when rotating off a 401'd account,
+        // and allow short (<=5s) sibling block waits during rotation.
+        self.resolve_inner(provider, model, session_id, false, &exclude, true)
             .await
     }
 }
@@ -271,13 +292,17 @@ mod tests {
     fn usage_limit_regex() {
         for body in [
             "Usage_Limit_Reached",
+            "usage limit exceeded",
             "rate_limit_exceeded",
+            "rate limit reached",
             "Quota exceeded",
             "limit_reached",
+            "out of credits",
+            "spending limit reached",
         ] {
             assert!(USAGE_LIMIT_RE.is_match(body), "{body}");
         }
-        for body in ["rate limit", "overloaded"] {
+        for body in ["overloaded", "bad request"] {
             assert!(!USAGE_LIMIT_RE.is_match(body), "{body}");
         }
     }

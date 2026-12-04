@@ -422,11 +422,29 @@ impl Store {
         expected_access: &str,
         new_cred: &OAuthCredential,
     ) -> Result<bool, String> {
+        self.update_if_matches_fenced(id, expected_access, new_cred, None)
+            .await
+    }
+
+    /// Compare-and-swap update fenced by an optional refresh lease `lease_owner`.
+    pub async fn update_if_matches_fenced(
+        &self,
+        id: i64,
+        expected_access: &str,
+        new_cred: &OAuthCredential,
+        lease_owner: Option<&str>,
+    ) -> Result<bool, String> {
         let updated = match &self.pool {
             #[cfg(feature = "sqlite")]
-            DbPool::Sqlite(s) => s.update_if_matches(id, expected_access, new_cred).await?,
+            DbPool::Sqlite(s) => {
+                s.update_if_matches(id, expected_access, new_cred, lease_owner)
+                    .await?
+            }
             #[cfg(feature = "postgres")]
-            DbPool::Postgres(p) => p.update_if_matches(id, expected_access, new_cred).await?,
+            DbPool::Postgres(p) => {
+                p.update_if_matches(id, expected_access, new_cred, lease_owner)
+                    .await?
+            }
         };
         if updated {
             self.sync_local_revision().await;
@@ -442,11 +460,29 @@ impl Store {
         expected_access: &str,
         cause: &str,
     ) -> Result<bool, String> {
+        self.try_disable_if_matches_fenced(id, expected_access, cause, None)
+            .await
+    }
+
+    /// Compare-and-swap disable fenced by an optional refresh lease `lease_owner`.
+    pub async fn try_disable_if_matches_fenced(
+        &self,
+        id: i64,
+        expected_access: &str,
+        cause: &str,
+        lease_owner: Option<&str>,
+    ) -> Result<bool, String> {
         let disabled = match &self.pool {
             #[cfg(feature = "sqlite")]
-            DbPool::Sqlite(s) => s.try_disable_if_matches(id, expected_access, cause).await?,
+            DbPool::Sqlite(s) => {
+                s.try_disable_if_matches(id, expected_access, cause, lease_owner)
+                    .await?
+            }
             #[cfg(feature = "postgres")]
-            DbPool::Postgres(p) => p.try_disable_if_matches(id, expected_access, cause).await?,
+            DbPool::Postgres(p) => {
+                p.try_disable_if_matches(id, expected_access, cause, lease_owner)
+                    .await?
+            }
         };
         if disabled {
             self.sync_local_revision().await;
@@ -642,11 +678,31 @@ impl Store {
         ttl_ms: i64,
         now_ms: i64,
     ) -> Result<bool, String> {
+        Ok(self
+            .lease_acquire_with_takeover(credential_id, owner, ttl_ms, now_ms)
+            .await?
+            .0)
+    }
+
+    /// Acquires the refresh lease and reports `(acquired, taken_over_from_other_owner)`.
+    pub async fn lease_acquire_with_takeover(
+        &self,
+        credential_id: i64,
+        owner: &str,
+        ttl_ms: i64,
+        now_ms: i64,
+    ) -> Result<(bool, bool), String> {
         match &self.pool {
             #[cfg(feature = "sqlite")]
-            DbPool::Sqlite(s) => s.lease_acquire(credential_id, owner, ttl_ms, now_ms).await,
+            DbPool::Sqlite(s) => {
+                s.lease_acquire_with_takeover(credential_id, owner, ttl_ms, now_ms)
+                    .await
+            }
             #[cfg(feature = "postgres")]
-            DbPool::Postgres(p) => p.lease_acquire(credential_id, owner, ttl_ms, now_ms).await,
+            DbPool::Postgres(p) => {
+                p.lease_acquire_with_takeover(credential_id, owner, ttl_ms, now_ms)
+                    .await
+            }
         }
     }
 

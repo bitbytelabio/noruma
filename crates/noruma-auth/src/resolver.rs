@@ -6,6 +6,7 @@ use noruma_llm::context::{Ctx, Error, HttpStatusError, find_in_chain};
 use noruma_llm::{CredentialResolver, KeyAttempt, ResolvedKey};
 
 use crate::Pool;
+use crate::refresh::Refresher;
 use crate::store::{PROVIDER_ANTHROPIC, now_ms};
 use crate::usage::{cache, claude, codex};
 
@@ -142,6 +143,19 @@ impl Pool {
             inner.affinity.clear_pin(store, provider, session_id).await;
             return None;
         }
+        // If a peer already rotated this credential since `failed_token` was issued, adopt the
+        // newer token directly instead of burning another single-use refresh token.
+        if !failed_token.is_empty()
+            && row.cred.access != failed_token
+            && !Refresher::needs_refresh(&row.cred, now_ms())
+        {
+            return Some(ResolvedKey {
+                token: row.cred.access,
+                credential_id: Some(row.id),
+                account_id: row.cred.account_id,
+                oauth: true,
+            });
+        }
         let fresh = inner
             .refresher
             .ensure_fresh(
@@ -156,7 +170,9 @@ impl Pool {
             )
             .await
             .ok()?;
-        if fresh.cred.access == row.cred.access || fresh.cred.access == failed_token {
+        if fresh.cred.access == row.cred.access
+            || (!failed_token.is_empty() && fresh.cred.access == failed_token)
+        {
             return None;
         }
         Some(ResolvedKey {

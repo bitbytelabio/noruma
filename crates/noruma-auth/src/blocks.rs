@@ -8,6 +8,8 @@ use crate::usage::{LimitStatus, UsageReport, claude, codex};
 
 /// Scope for authentication failures (never healed by usage reports).
 pub const SCOPE_AUTH: &str = "auth";
+/// Scope for organization-level OAuth policy denials (7-day block, never cleared by refresh).
+pub const SCOPE_OAUTH_ORG_POLICY: &str = "oauth-org-policy";
 /// Legacy shared scope for Codex (read by all Codex requests, never written for new 429s).
 pub const SCOPE_SHARED: &str = "shared";
 /// Scope for Codex ChatGPT models.
@@ -42,12 +44,40 @@ impl BlockStore {
         for row in rows.iter().filter(|r| r.credential_id == credential_id) {
             let relevant = row.block_scope.is_empty()
                 || row.block_scope == SCOPE_AUTH
+                || row.block_scope == SCOPE_OAUTH_ORG_POLICY
                 || scopes.contains(&row.block_scope);
             if relevant {
                 best = Some(best.map_or(row.blocked_until_ms, |b| b.max(row.blocked_until_ms)));
             }
         }
         best
+    }
+
+    /// Returns true if `credential_id` has an active auth, org-policy, or model-policy block
+    /// (as opposed to a rate-limit/usage block) at `now_ms`.
+    pub async fn has_hard_block(
+        &self,
+        store: &Store,
+        provider: &str,
+        credential_id: i64,
+        model: &str,
+        now_ms: i64,
+    ) -> bool {
+        let Ok(rows) = store.blocks_load(&provider_key(provider)).await else {
+            return false;
+        };
+        let model_scope = if model.is_empty() {
+            None
+        } else {
+            Some(format!("model-policy:{model}"))
+        };
+        rows.iter()
+            .filter(|r| r.credential_id == credential_id && r.blocked_until_ms > now_ms)
+            .any(|r| {
+                r.block_scope == SCOPE_AUTH
+                    || r.block_scope == SCOPE_OAUTH_ORG_POLICY
+                    || model_scope.as_deref() == Some(r.block_scope.as_str())
+            })
     }
 
     /// Records a block scope until `until_ms`, keeping the longest deadline.

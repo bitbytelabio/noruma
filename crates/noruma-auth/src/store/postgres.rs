@@ -384,13 +384,28 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         id: i64,
         expected_access: &str,
         new_cred: &OAuthCredential,
+        lease_owner: Option<&str>,
     ) -> Result<bool, String> {
         let tbl = self.q("auth_credentials");
+        let lease_tbl = self.q("auth_credential_refresh_leases");
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| format!("begin cas tx: {e}"))?;
+
+        if let Some(owner) = lease_owner {
+            let held: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT owner FROM {lease_tbl} WHERE credential_id = $1 FOR UPDATE"
+            )))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("cas lease check {id}: {e}"))?;
+            if held.as_deref() != Some(owner) {
+                return Ok(false);
+            }
+        }
 
         let row = sqlx::query(AssertSqlSafe(format!(
             "SELECT data, disabled_cause FROM {tbl} WHERE id = $1 FOR UPDATE"
@@ -444,13 +459,28 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         id: i64,
         expected_access: &str,
         cause: &str,
+        lease_owner: Option<&str>,
     ) -> Result<bool, String> {
         let tbl = self.q("auth_credentials");
+        let lease_tbl = self.q("auth_credential_refresh_leases");
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| format!("begin cas disable tx: {e}"))?;
+
+        if let Some(owner) = lease_owner {
+            let held: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "SELECT owner FROM {lease_tbl} WHERE credential_id = $1 FOR UPDATE"
+            )))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("cas disable lease check {id}: {e}"))?;
+            if held.as_deref() != Some(owner) {
+                return Ok(false);
+            }
+        }
 
         let row = sqlx::query(AssertSqlSafe(format!(
             "SELECT data, disabled_cause FROM {tbl} WHERE id = $1 FOR UPDATE"
@@ -663,15 +693,31 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
 
     // ---------------------------------------------------------------- refresh leases
 
-    pub(crate) async fn lease_acquire(
+    pub(crate) async fn lease_acquire_with_takeover(
         &self,
         credential_id: i64,
         owner: &str,
         ttl_ms: i64,
         now_ms: i64,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, bool), String> {
         let tbl = self.q("auth_credential_refresh_leases");
         let exp = now_ms + ttl_ms;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("lease acquire begin: {e}"))?;
+        let existing: Option<(String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT owner, expires_at_ms FROM {tbl} WHERE credential_id = $1 FOR UPDATE"
+        )))
+        .bind(credential_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| format!("lease acquire read: {e}"))?;
+        let taken_over = matches!(
+            existing.as_ref(),
+            Some((prev_owner, prev_exp)) if prev_owner != owner && *prev_exp <= now_ms
+        );
         let res = sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {tbl} (credential_id, owner, expires_at_ms, updated_at)
              VALUES ($1, $2, $3, $4)
@@ -687,10 +733,14 @@ CREATE INDEX IF NOT EXISTS idx_auth_cache_expires
         .bind(exp)
         .bind(now_ms / 1000)
         .bind(now_ms)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("lease acquire: {e}"))?;
-        Ok(res.rows_affected() > 0)
+        tx.commit()
+            .await
+            .map_err(|e| format!("lease acquire commit: {e}"))?;
+        let acquired = res.rows_affected() > 0;
+        Ok((acquired, acquired && taken_over))
     }
 
     pub(crate) async fn lease_renew(

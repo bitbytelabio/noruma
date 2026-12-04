@@ -128,6 +128,16 @@ fn bucket_status(status: u16, message: String) -> ClassifiedError {
             error_type: "invalid_request_error",
             message,
         },
+        529 => ClassifiedError {
+            status: 529,
+            error_type: "overloaded_error",
+            message,
+        },
+        500..=599 => ClassifiedError {
+            status,
+            error_type: "upstream_error",
+            message,
+        },
         _ => ClassifiedError {
             status: 502,
             error_type: "upstream_error",
@@ -176,7 +186,16 @@ mod tests {
             message: "overloaded".into(),
         });
         let c = classify_error(&e);
-        assert_eq!((c.status, c.error_type), (502, "upstream_error"));
+        assert_eq!((c.status, c.error_type), (503, "upstream_error"));
+
+        let e: Error = Box::new(HttpStatusError {
+            status: 529,
+            body: String::new(),
+            headers: HeaderMap::new(),
+            message: "overloaded_error".into(),
+        });
+        let c = classify_error(&e);
+        assert_eq!((c.status, c.error_type), (529, "overloaded_error"));
     }
 
     #[test]

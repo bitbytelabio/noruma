@@ -227,7 +227,8 @@ impl Affinity {
 
     /// Returns the allowlist of identity keys applying to `(provider, session_id)`, if any.
     pub fn allowed(&self, provider: &str, session_id: &str) -> Option<Arc<HashSet<String>>> {
-        let map = self.restrictions.read().ok()?;
+        // Recover from lock poisoning rather than failing open and dropping client restrictions.
+        let map = self.restrictions.read().unwrap_or_else(|e| e.into_inner());
         map.values()
             .filter(|e| e.provider == provider && session_id.starts_with(e.session_prefix.as_str()))
             .max_by_key(|e| e.session_prefix.len())
