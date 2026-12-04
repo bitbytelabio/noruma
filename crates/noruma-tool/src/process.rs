@@ -49,6 +49,39 @@ impl ProcessCommand {
         }
     }
 
+    /// Resolved executable path or lookup error message.
+    pub(crate) fn resolved_path(&self) -> Result<&Path, &str> {
+        match &self.path {
+            Ok(p) => Ok(p.as_path()),
+            Err(e) => Err(e.as_str()),
+        }
+    }
+
+    /// Configured `argv[0]`.
+    #[cfg(test)]
+    pub(crate) fn arg0(&self) -> &str {
+        &self.arg0
+    }
+
+    /// Configured command arguments (`argv[1..]`).
+    pub(crate) fn args(&self) -> &[String] {
+        &self.args
+    }
+
+    /// Replaces the executable + args with a wrapper binary (e.g. `sandbox-exec` or `bwrap`)
+    /// while preserving `dir`, `env`, `setpgid`, and `sys_attr`.
+    pub(crate) fn into_wrapped(
+        mut self,
+        wrapper_path: PathBuf,
+        wrapper_arg0: &str,
+        wrapper_args: Vec<String>,
+    ) -> Self {
+        self.path = Ok(wrapper_path);
+        self.arg0 = wrapper_arg0.to_owned();
+        self.args = wrapper_args;
+        self
+    }
+
     /// Validates paths/env and builds a `std::process::Command` ready to spawn.
     pub(crate) fn prepare(&self, sys: &dyn Sys) -> Result<Command, String> {
         let path = self.path.clone()?;

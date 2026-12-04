@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
 use crate::error::{Result, ToolError};
+use crate::sandbox::SandboxConfig;
 use crate::schema::Schema;
 use crate::task::Manager;
 
@@ -48,6 +49,8 @@ pub struct ToolContext {
     pub tasks: Option<Arc<Manager>>,
     /// Extra `KEY=VALUE` entries for subprocesses.
     pub env: Vec<String>,
+    /// Optional OS sandbox applied to `Bash`, `Monitor`, and PTY `shell_open`.
+    pub sandbox: Option<SandboxConfig>,
 }
 
 impl fmt::Debug for ToolContext {
@@ -61,6 +64,7 @@ impl fmt::Debug for ToolContext {
             .field("emit", &self.emit.is_some())
             .field("tasks", &self.tasks.is_some())
             .field("env", &self.env)
+            .field("sandbox", &self.sandbox)
             .finish()
     }
 }

@@ -710,6 +710,19 @@ pub enum ToolChoice {
     Tool(String),
 }
 
+/// Prompt-caching retention policy for Anthropic requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheRetention {
+    /// Disable Anthropic `cache_control` breakpoints.
+    None,
+    /// Ephemeral 5-minute TTL (`{"type": "ephemeral"}`).
+    #[default]
+    Short,
+    /// Ephemeral 1-hour TTL (`{"type": "ephemeral", "ttl": "1h"}`).
+    Long,
+}
+
 // ---------------------------------------------------------------- CompletionRequest
 
 /// A provider-neutral model invocation.
@@ -758,6 +771,8 @@ pub struct CompletionRequest {
     /// Optional `metadata.user_id` override (Anthropic).
     #[serde(deserialize_with = "de_nonempty_string_opt")]
     pub metadata_user_id: Option<String>,
+    /// Per-request prompt-caching retention (`None` inherits `ProviderConfig.cache_retention`).
+    pub cache_retention: Option<CacheRetention>,
     /// Additional HTTP headers forwarded to the provider.
     #[serde(skip)]
     pub extra_headers: HeaderMap,

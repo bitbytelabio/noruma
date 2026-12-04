@@ -9,6 +9,7 @@ description = "Plan-mode controller and approval tools for noruma"
 
 [dependencies]
 futures.workspace = true
+noruma-harness.workspace = true
 noruma-llm.workspace = true
 noruma-permission.workspace = true
 noruma-tool.workspace = true

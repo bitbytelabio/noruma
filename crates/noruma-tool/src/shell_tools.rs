@@ -241,10 +241,23 @@ async fn shell_open(
             Err(e) => return error_result(format!("invalid prompt_regex: {e}")),
         }
     }
-    let (work_dir, env) = tc.map_or((None, &[][..]), |tc| {
-        (tc.working_dir.as_deref(), tc.env.as_slice())
+    let (work_dir, env, sb) = tc.map_or((None, &[][..], None), |tc| {
+        (
+            tc.working_dir.as_deref(),
+            tc.env.as_slice(),
+            tc.sandbox.as_ref(),
+        )
     });
-    let sess = match m.open_session(&a.command, work_dir, env, a.rows, a.cols, &mode, pr.clone()) {
+    let sess = match m.open_session(
+        &a.command,
+        work_dir,
+        env,
+        sb,
+        a.rows,
+        a.cols,
+        &mode,
+        pr.clone(),
+    ) {
         Ok(s) => s,
         Err(e) => return error_result(format!("failed to open session: {e}")),
     };

@@ -37,7 +37,39 @@ fn permission_rules_and_modes() {
     );
     let mut r = req("Bash", false, PermissionMode::Default);
     r.ctx.allowed = vec!["Bash(git:*)".to_owned()];
-    assert_eq!(evaluate(&r).behavior, Behavior::Allow, "paren rule matches");
+    r.input = Some(RawValue::from_string(r#"{"command":"git status"}"#.to_owned()).unwrap());
+    assert_eq!(
+        evaluate(&r).behavior,
+        Behavior::Allow,
+        "matching paren rule allows"
+    );
+
+    r.input = Some(RawValue::from_string(r#"{"command":"rm -rf /tmp/x"}"#.to_owned()).unwrap());
+    assert_eq!(
+        evaluate(&r).behavior,
+        Behavior::Deny,
+        "non-matching command must not be allowed by Bash(git:*)"
+    );
+
+    r.ctx.allowed = vec!["Bash(git *)".to_owned()];
+    r.ctx.disallowed = vec!["Bash(git push *)".to_owned()];
+    r.input =
+        Some(RawValue::from_string(r#"{"command":"git push origin main"}"#.to_owned()).unwrap());
+    assert_eq!(
+        evaluate(&r).behavior,
+        Behavior::Deny,
+        "parameterized deny beats parameterized allow"
+    );
+
+    let mut r = req("Read", true, PermissionMode::BypassPermissions);
+    r.ctx.working_dir = "/repo".to_owned();
+    r.ctx.disallowed = vec!["Read(/etc/**)".to_owned()];
+    r.input = Some(RawValue::from_string(r#"{"file_path":"/etc/passwd:1-5"}"#.to_owned()).unwrap());
+    assert_eq!(
+        evaluate(&r).behavior,
+        Behavior::Deny,
+        "parameterized deny beats read-only and bypass even with selector"
+    );
 }
 
 #[test]

@@ -8,6 +8,8 @@ use std::sync::{Arc, LazyLock};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
+use crate::rules;
+
 /// Raw JSON payload alias (`Box<RawValue>`).
 pub type RawJson = Box<RawValue>;
 
@@ -250,12 +252,13 @@ pub struct Request {
 pub fn evaluate(req: &Request) -> Decision {
     let name = req.tool_name.as_str();
     let mode = req.ctx.mode;
+    let input = req.input.as_deref();
+    let wd = req.ctx.working_dir.as_str();
     // Stage 1: deny rules, then a tool's hard deny.
-    // Denying `Edit` denies every edit variant, so a model switch or AstEdit cannot bypass it.
-    let edit_variant = matches!(name, "MultiEdit" | "apply_patch" | "AstEdit");
-    if match_rule(&req.ctx.disallowed, name)
-        || (edit_variant && match_rule(&req.ctx.disallowed, "Edit"))
-    {
+    // Denying `Edit` (or `Edit(pattern)`) covers every edit variant, so a model switch or AstEdit
+    // cannot bypass it.
+    let deny_alias = matches!(name, "MultiEdit" | "apply_patch" | "AstEdit").then_some("Edit");
+    if rules::matches_any_deny(&req.ctx.disallowed, name, deny_alias, input, wd) {
         return Decision::deny(format!("denied: tool '{name}' is disallowed by policy"));
     }
     if let Some(d) = &req.tool_decision
@@ -273,13 +276,12 @@ pub fn evaluate(req: &Request) -> Decision {
         return Decision::deny("denied: plan mode permits read-only tools only");
     }
     // Stage 3: allow rules and mode-based auto-allows.
-    let edit_allow_variant = matches!(name, "MultiEdit" | "apply_patch");
+    let allow_alias = matches!(name, "MultiEdit" | "apply_patch").then_some("Edit");
     let edit_tool = matches!(
         name,
         "Write" | "Edit" | "MultiEdit" | "apply_patch" | "AstEdit" | "NotebookEdit"
     );
-    if match_rule(&req.ctx.allowed, name)
-        || (edit_allow_variant && match_rule(&req.ctx.allowed, "Edit"))
+    if rules::matches_any_allow(&req.ctx.allowed, name, allow_alias, input, wd)
         || (mode == PermissionMode::AcceptEdits && edit_tool)
         || req.is_read_only
     {
@@ -306,13 +308,6 @@ pub fn evaluate(req: &Request) -> Decision {
             "denied: no approval handler configured for '{name}'"
         )),
     }
-}
-
-fn match_rule(rules: &[String], tool_name: &str) -> bool {
-    rules.iter().any(|r| {
-        let r = r.trim();
-        r == "*" || r == tool_name || r.find('(').is_some_and(|i| i > 0 && &r[..i] == tool_name)
-    })
 }
 
 #[cfg(test)]
@@ -367,12 +362,60 @@ mod tests {
 
     #[test]
     fn match_rule_forms() {
-        assert!(match_rule(&rules(&[" Bash "]), "Bash"));
-        assert!(match_rule(&rules(&["Bash(git:*)"]), "Bash"));
-        assert!(!match_rule(&rules(&["(Bash)"]), "Bash"));
-        assert!(!match_rule(&rules(&["BashOutput"]), "Bash"));
-        assert!(match_rule(&rules(&["Bash(x"]), "Bash"));
-        assert!(!match_rule(&[], "Bash"));
+        let git_status =
+            RawValue::from_string(r#"{"command":"git status"}"#.to_owned()).expect("valid json");
+        let rm_cmd =
+            RawValue::from_string(r#"{"command":"rm -rf /tmp/x"}"#.to_owned()).expect("valid json");
+        assert!(rules::matches_any_allow(
+            &rules(&[" Bash "]),
+            "Bash",
+            None,
+            None,
+            ""
+        ));
+        assert!(rules::matches_any_allow(
+            &rules(&["Bash(git:*)"]),
+            "Bash",
+            None,
+            Some(&git_status),
+            ""
+        ));
+        assert!(!rules::matches_any_allow(
+            &rules(&["Bash(git:*)"]),
+            "Bash",
+            None,
+            Some(&rm_cmd),
+            ""
+        ));
+        assert!(!rules::matches_any_allow(
+            &rules(&["Bash(git:*)"]),
+            "Bash",
+            None,
+            None,
+            ""
+        ));
+        assert!(!rules::matches_any_allow(
+            &rules(&["(Bash)"]),
+            "Bash",
+            None,
+            Some(&git_status),
+            ""
+        ));
+        assert!(!rules::matches_any_allow(
+            &rules(&["BashOutput"]),
+            "Bash",
+            None,
+            Some(&git_status),
+            ""
+        ));
+        assert!(!rules::matches_any_allow(
+            &rules(&["Bash(x"]),
+            "Bash",
+            None,
+            Some(&git_status),
+            ""
+        ));
+        assert!(!rules::matches_any_allow(&[], "Bash", None, None, ""));
     }
 
     #[test]

@@ -22,6 +22,7 @@ use tokio::sync::{Notify, watch};
 use crate::error::{Result, ToolError};
 use crate::helpers::{DEFAULT_MAX_OUTPUT, cut_head};
 use crate::process::{self, ProcessCommand, split_kv};
+use crate::sandbox::{self, SandboxConfig};
 use crate::shell_session::Sessions;
 use crate::sys::{self, OsSys, Sys};
 
@@ -104,6 +105,7 @@ pub struct SpawnSpec {
     pub kind: String,
     pub working_dir: Option<PathBuf>,
     pub env: Vec<String>,
+    pub sandbox: Option<SandboxConfig>,
 }
 
 /// Handle to a spawned task.
@@ -388,12 +390,21 @@ impl Manager {
             if let Some(e) = self.inner.root.err() {
                 return Err(ToolError::Ctx(e));
             }
-            let mut c = cmd.prepare(sys).map_err(ToolError::Task)?;
+            let prepared = sandbox::wrap_command(
+                sys,
+                cmd,
+                spec.sandbox.as_ref(),
+                spec.working_dir.as_deref(),
+                false,
+            )
+            .map_err(ToolError::Task)?;
+            let mut c = prepared.prepare(sys).map_err(ToolError::Task)?;
             let out = f
                 .try_clone()
-                .map_err(|e| ToolError::Task(cmd.spawn_error(&e)))?;
+                .map_err(|e| ToolError::Task(prepared.cmd.spawn_error(&e)))?;
             c.stdin(Stdio::null()).stdout(out).stderr(Stdio::from(f));
-            c.spawn().map_err(|e| ToolError::Task(cmd.spawn_error(&e)))
+            c.spawn()
+                .map_err(|e| ToolError::Task(prepared.cmd.spawn_error(&e)))
         })();
         let child = match started {
             Ok(c) => c,

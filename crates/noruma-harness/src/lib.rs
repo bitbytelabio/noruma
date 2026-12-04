@@ -10,11 +10,12 @@ mod untrusted;
 
 pub use error::{HarnessError, Result};
 pub use event::{
-    ContinueReason, Event, Terminal, TerminalReason, TtsrAction, TtsrEvent, TtsrRuleInfo,
+    ContinueReason, Event, GoalEvent, GoalEventKind, Terminal, TerminalReason, TtsrAction,
+    TtsrEvent, TtsrRuleInfo,
 };
 pub use inbox::Inbox;
 pub use query::{
-    Compactor, EventStream, HookFirer, HookRunner, PreToolUse, QueryDeps, QueryInput, Recorder,
-    Settlement, StopOutcome, SubagentStarter, TtsrCheckContext, TtsrMatchOutcome, TtsrRunner,
-    TtsrSource,
+    Compactor, EventStream, GoalGate, GoalStopDecision, HookFirer, HookRunner, PreToolUse,
+    QueryDeps, QueryInput, Recorder, Settlement, StopOutcome, SubagentStarter, TtsrCheckContext,
+    TtsrMatchOutcome, TtsrRunner, TtsrSource,
 };

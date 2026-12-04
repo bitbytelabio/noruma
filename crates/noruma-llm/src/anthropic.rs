@@ -19,8 +19,8 @@ use crate::provider::{Completion, Core, Provider, join_system};
 use crate::retry::{BuiltRequest, do_stream};
 use crate::sse::SseScanner;
 use crate::types::{
-    CompletionRequest, ContentBlock, JsonObject, Message, ProviderFormat, RawJson, Role,
-    StreamEvent, ToolChoice, Usage, de_null_default, empty_raw_json, raw_json_or_empty,
+    CacheRetention, CompletionRequest, ContentBlock, JsonObject, Message, ProviderFormat, RawJson,
+    Role, StreamEvent, ToolChoice, Usage, de_null_default, empty_raw_json, raw_json_or_empty,
 };
 
 /// Default Claude Code CLI version fallback (self-heals on `claude_code_version_too_old`).
@@ -47,6 +47,9 @@ const OAUTH_AGENT_BETAS: &[&str] = &[
 ];
 const EFFORT_BETA: &str = "effort-2025-11-24";
 const FALLBACK_CREDIT_BETA: &str = "fallback-credit-2026-06-01";
+const EXTENDED_CACHE_TTL_BETA: &str = "extended-cache-ttl-2025-04-11";
+const MAX_CACHE_BREAKPOINTS: usize = 4;
+const MAX_MESSAGE_BREAKPOINTS: usize = 2;
 
 const UNPREFIXED_TOOLS: &[&str] = &["web_search", "code_execution", "text_editor", "computer"];
 
@@ -149,7 +152,7 @@ struct AnthropicReq<'a> {
     model: &'a str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     system: Vec<SystemBlock>,
-    messages: Vec<Message>,
+    messages: Vec<AnthropicMessage<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<AnthropicTool<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -173,6 +176,30 @@ struct AnthropicReq<'a> {
 }
 
 #[derive(Serialize)]
+struct AnthropicMessage<'a> {
+    role: &'a Role,
+    content: Vec<AnthropicBlock<'a>>,
+}
+
+struct AnthropicBlock<'a> {
+    block: &'a ContentBlock,
+    cache_control: Option<&'a Value>,
+}
+
+impl Serialize for AnthropicBlock<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let Some(cc) = self.cache_control else {
+            return self.block.serialize(s);
+        };
+        let mut val = serde_json::to_value(self.block).map_err(serde::ser::Error::custom)?;
+        if let Value::Object(ref mut map) = val {
+            map.insert("cache_control".to_owned(), cc.clone());
+        }
+        val.serialize(s)
+    }
+}
+
+#[derive(Serialize)]
 pub(crate) struct TypeOnly<'a> {
     pub(crate) r#type: &'a str,
 }
@@ -187,6 +214,8 @@ struct AnthropicTool<'a> {
     name: String,
     description: &'a str,
     input_schema: &'a JsonObject,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<Value>,
 }
 
 impl AnthropicProvider {
@@ -335,7 +364,13 @@ fn build_request(
     };
 
     let cc_version = oauth.then(claude_code_version);
+    let cache_retention = req
+        .cache_retention
+        .or(core.cfg.cache_retention)
+        .unwrap_or(CacheRetention::Short);
+    let cc = cache_control_value(cache_retention);
 
+    let user_system = build_system(req, oauth, cc.as_ref());
     let mut system = Vec::new();
     if let Some(ver) = &cc_version {
         system.push(SystemBlock {
@@ -343,13 +378,16 @@ fn build_request(
             text: create_billing_header(first_user_message_text(&req.messages), ver),
             cache_control: None,
         });
+        // When user_system carries a static breakpoint after the identity block, Anthropic caches
+        // both in one breakpoint; only anchor on the identity block when user_system has none.
+        let user_has_bp = user_system.iter().any(|b| b.cache_control.is_some());
         system.push(SystemBlock {
             r#type: "text",
             text: CLAUDE_CODE_IDENTITY.to_owned(),
-            cache_control: Some(ephemeral()),
+            cache_control: if user_has_bp { None } else { cc.clone() },
         });
     }
-    system.extend(build_system(req, oauth));
+    system.extend(user_system);
 
     let mut messages = prepare_anthropic_messages(&req.messages, thinking_enabled);
     if oauth {
@@ -362,15 +400,30 @@ fn build_request(
         }
     }
 
-    let tools_vec: Vec<AnthropicTool<'_>> = req
+    let mut tools_vec: Vec<AnthropicTool<'_>> = req
         .tools
         .iter()
         .map(|t| AnthropicTool {
             name: encode_tool_name(&t.name, oauth),
             description: &t.description,
             input_schema: &t.input_schema,
+            cache_control: None,
         })
         .collect();
+    if let Some(cc_val) = &cc
+        && let Some(last) = tools_vec.last_mut()
+    {
+        last.cache_control = Some(cc_val.clone());
+    }
+    let head_bps = system.iter().filter(|b| b.cache_control.is_some()).count()
+        + tools_vec
+            .iter()
+            .filter(|t| t.cache_control.is_some())
+            .count();
+    let msg_budget = MAX_CACHE_BREAKPOINTS
+        .saturating_sub(head_bps)
+        .min(MAX_MESSAGE_BREAKPOINTS);
+    let wire_messages = build_wire_messages(&messages, cc.as_ref(), msg_budget);
     let tools = (oauth || !tools_vec.is_empty()).then_some(tools_vec);
 
     let metadata = if oauth {
@@ -389,7 +442,7 @@ fn build_request(
     let body_struct = AnthropicReq {
         model: &core.cfg.model,
         system,
-        messages,
+        messages: wire_messages,
         tools,
         tool_choice: tool_choice.map(|tc| encode_tool_choice(tc, oauth)),
         max_tokens,
@@ -425,6 +478,7 @@ fn build_request(
         "text/event-stream"
     };
     let thinking_or_effort = thinking_enabled || !effort.is_empty();
+    let long_cache_ttl = cache_retention == CacheRetention::Long;
     let headers = build_headers(
         core,
         req,
@@ -433,6 +487,7 @@ fn build_request(
         cc_version.as_deref(),
         thinking_or_effort,
         !effort.is_empty(),
+        long_cache_ttl,
         accept,
     );
 
@@ -444,8 +499,59 @@ fn build_request(
     })
 }
 
-fn ephemeral() -> Value {
-    json!({ "type": "ephemeral" })
+fn cache_control_value(retention: CacheRetention) -> Option<Value> {
+    match retention {
+        CacheRetention::None => None,
+        CacheRetention::Short => Some(json!({ "type": "ephemeral" })),
+        CacheRetention::Long => Some(json!({ "type": "ephemeral", "ttl": "1h" })),
+    }
+}
+
+fn is_cacheable_block(block: &ContentBlock) -> bool {
+    matches!(
+        block,
+        ContentBlock::Text { .. }
+            | ContentBlock::Image { .. }
+            | ContentBlock::ToolUse { .. }
+            | ContentBlock::ToolResult { .. }
+    )
+}
+
+fn build_wire_messages<'a>(
+    messages: &'a [Message],
+    cc: Option<&'a Value>,
+    budget: usize,
+) -> Vec<AnthropicMessage<'a>> {
+    let mut marked: Vec<(usize, usize)> = Vec::with_capacity(budget);
+    if cc.is_some() && budget > 0 {
+        for (mi, msg) in messages.iter().enumerate().rev() {
+            if marked.len() >= budget {
+                break;
+            }
+            if let Some(bi) = msg.blocks().iter().rposition(is_cacheable_block) {
+                marked.push((mi, bi));
+            }
+        }
+    }
+    messages
+        .iter()
+        .enumerate()
+        .map(|(mi, msg)| {
+            let content = msg
+                .blocks()
+                .iter()
+                .enumerate()
+                .map(|(bi, block)| AnthropicBlock {
+                    block,
+                    cache_control: if marked.contains(&(mi, bi)) { cc } else { None },
+                })
+                .collect();
+            AnthropicMessage {
+                role: &msg.role,
+                content,
+            }
+        })
+        .collect()
 }
 
 fn is_oauth_boilerplate_segment(seg: &str) -> bool {
@@ -453,7 +559,11 @@ fn is_oauth_boilerplate_segment(seg: &str) -> bool {
     trimmed.starts_with(CLAUDE_BILLING_PREFIX) || trimmed == CLAUDE_CODE_IDENTITY
 }
 
-fn build_system(req: &CompletionRequest, strip_oauth_boilerplate: bool) -> Vec<SystemBlock> {
+fn build_system(
+    req: &CompletionRequest,
+    strip_oauth_boilerplate: bool,
+    cc: Option<&Value>,
+) -> Vec<SystemBlock> {
     if req.system.is_empty() {
         return Vec::new();
     }
@@ -476,31 +586,23 @@ fn build_system(req: &CompletionRequest, strip_oauth_boilerplate: bool) -> Vec<S
         text,
         cache_control,
     };
-    if boundary == 0 {
+    if boundary == 0 || boundary >= segments.len() {
         let joined = join_system(&segments);
         if joined.is_empty() {
             return Vec::new();
         }
-        return vec![block(joined, None)];
+        return vec![block(joined, cc.cloned())];
     }
-    if boundary < segments.len() {
-        let mut out = Vec::new();
-        let head = join_system(&segments[..boundary]);
-        if !head.is_empty() {
-            out.push(block(head, Some(ephemeral())));
-        }
-        let tail = join_system(&segments[boundary..]);
-        if !tail.is_empty() {
-            out.push(block(tail, None));
-        }
-        out
-    } else {
-        let joined = join_system(&segments);
-        if joined.is_empty() {
-            return Vec::new();
-        }
-        vec![block(joined, Some(ephemeral()))]
+    let mut out = Vec::new();
+    let head = join_system(&segments[..boundary]);
+    if !head.is_empty() {
+        out.push(block(head, cc.cloned()));
     }
+    let tail = join_system(&segments[boundary..]);
+    if !tail.is_empty() {
+        out.push(block(tail, None));
+    }
+    out
 }
 
 fn insert_header(h: &mut HeaderMap, name: HeaderName, val: &str) {
@@ -558,6 +660,7 @@ fn build_headers(
     cc_version: Option<&str>,
     thinking_or_effort: bool,
     has_effort: bool,
+    long_cache_ttl: bool,
     accept: &str,
 ) -> HeaderMap {
     let mut h = HeaderMap::new();
@@ -664,6 +767,9 @@ fn build_headers(
         if thinking_or_effort {
             base_betas.push(EFFORT_BETA);
         }
+        if long_cache_ttl {
+            base_betas.push(EXTENDED_CACHE_TTL_BETA);
+        }
         base_betas.push(FALLBACK_CREDIT_BETA);
         let merged = merge_betas(&base_betas, &caller_betas, true);
         insert_header(&mut h, HeaderName::from_static("anthropic-beta"), &merged);
@@ -677,6 +783,9 @@ fn build_headers(
         let mut base_betas: Vec<&str> = Vec::new();
         if has_effort {
             base_betas.push(EFFORT_BETA);
+        }
+        if long_cache_ttl {
+            base_betas.push(EXTENDED_CACHE_TTL_BETA);
         }
         if !base_betas.is_empty() || !caller_betas.is_empty() {
             let merged = merge_betas(&base_betas, &caller_betas, false);
@@ -1635,8 +1744,153 @@ mod tests {
             ],
             ..Default::default()
         };
-        let blocks = build_system(&req, true);
+        let blocks = build_system(&req, true, None);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].text, "Real user system prompt");
+    }
+
+    fn count_cache_controls(v: &Value) -> usize {
+        let mut n = 0;
+        if let Some(arr) = v.get("system").and_then(Value::as_array) {
+            n += arr
+                .iter()
+                .filter(|b| b.get("cache_control").is_some())
+                .count();
+        }
+        if let Some(arr) = v.get("tools").and_then(Value::as_array) {
+            n += arr
+                .iter()
+                .filter(|t| t.get("cache_control").is_some())
+                .count();
+        }
+        if let Some(arr) = v.get("messages").and_then(Value::as_array) {
+            for m in arr {
+                if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+                    n += blocks
+                        .iter()
+                        .filter(|b| b.get("cache_control").is_some())
+                        .count();
+                }
+            }
+        }
+        n
+    }
+
+    #[tokio::test]
+    async fn cache_breakpoints_cover_tools_system_and_messages_within_four() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let ok_body = br#"{"type":"message","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}"#;
+        let transport = Arc::new(ScriptedTransport {
+            seen: Arc::clone(&seen),
+            replies: Mutex::new(vec![
+                (200, HeaderMap::new(), ok_body.to_vec()),
+                (200, HeaderMap::new(), ok_body.to_vec()),
+                (200, HeaderMap::new(), ok_body.to_vec()),
+            ]),
+        });
+        let p = ProviderConfig {
+            format: ProviderFormat::Anthropic,
+            base_url: Some("https://api.anthropic.com".into()),
+            api_key: Some("sk-ant-api03-test".into()),
+            model: "claude-sonnet-4-6".into(),
+            http_client: Some(HttpClient::new(transport)),
+            ..ProviderConfig::default()
+        }
+        .build()
+        .unwrap();
+
+        let base_req = CompletionRequest {
+            system: vec!["static".into(), "dynamic".into()],
+            dynamic_boundary: Some(1),
+            tools: vec![
+                ToolSchema {
+                    name: "Read".into(),
+                    description: "r".into(),
+                    ..Default::default()
+                },
+                ToolSchema {
+                    name: "Bash".into(),
+                    description: "b".into(),
+                    ..Default::default()
+                },
+            ],
+            messages: vec![
+                Message::user_text("u1"),
+                Message::new(
+                    Role::Assistant,
+                    vec![
+                        ContentBlock::thinking("hmm", "sig-1"),
+                        ContentBlock::text("a1"),
+                    ],
+                ),
+                Message::user_text("u2"),
+                Message::new(
+                    Role::Assistant,
+                    vec![ContentBlock::thinking("only thinking", "sig-2")],
+                ),
+                Message::user_text("u3"),
+            ],
+            thinking: Some("enabled".into()),
+            ..Default::default()
+        };
+
+        // 1. Default Short retention: 1 tool + 1 static system + 2 message breakpoints = 4.
+        p.complete(&Ctx::background(), base_req.clone())
+            .await
+            .unwrap();
+        // 2. Long retention adds ttl=1h and beta header.
+        let mut long_req = base_req.clone();
+        long_req.cache_retention = Some(CacheRetention::Long);
+        p.complete(&Ctx::background(), long_req).await.unwrap();
+        // 3. None retention removes every breakpoint.
+        let mut none_req = base_req;
+        none_req.cache_retention = Some(CacheRetention::None);
+        p.complete(&Ctx::background(), none_req).await.unwrap();
+
+        let sent = seen.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+
+        let b0: Value = serde_json::from_slice(&sent[0].body).unwrap();
+        assert_eq!(count_cache_controls(&b0), 4);
+        assert!(b0["tools"][0].get("cache_control").is_none());
+        assert_eq!(
+            b0["tools"][1]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            b0["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert!(b0["system"][1].get("cache_control").is_none());
+        // Message 4 (u3) and Message 2 (u2) get breakpoints; Message 3 (thinking-only) is skipped.
+        assert_eq!(
+            b0["messages"][4]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert!(
+            b0["messages"][3]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+        assert_eq!(
+            b0["messages"][2]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+
+        let b1: Value = serde_json::from_slice(&sent[1].body).unwrap();
+        assert_eq!(count_cache_controls(&b1), 4);
+        assert_eq!(
+            b1["tools"][1]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        let beta1 = sent[1]
+            .header
+            .get("anthropic-beta")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(beta1.contains(EXTENDED_CACHE_TTL_BETA));
+
+        let b2: Value = serde_json::from_slice(&sent[2].body).unwrap();
+        assert_eq!(count_cache_controls(&b2), 0);
     }
 }

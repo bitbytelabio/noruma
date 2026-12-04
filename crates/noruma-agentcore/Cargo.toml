@@ -15,6 +15,7 @@ noruma-compaction.workspace = true
 noruma-dap.workspace = true
 noruma-harness.workspace = true
 noruma-llm.workspace = true
+noruma-mcp.workspace = true
 noruma-memory.workspace = true
 noruma-permission.workspace = true
 noruma-plan.workspace = true

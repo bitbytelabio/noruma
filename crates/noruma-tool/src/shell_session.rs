@@ -18,6 +18,7 @@ use tokio::sync::{Notify, watch};
 use crate::error::{Result, ToolError};
 use crate::process;
 use crate::pty::{pty_supported, start_pty};
+use crate::sandbox::{self, SandboxConfig};
 use crate::sys::{OsSys, Sys};
 use crate::task::{
     KIND_BASH, KIND_MONITOR, Manager, Notification, TASK_COMPLETED, TASK_RUNNING, lock,
@@ -450,6 +451,7 @@ impl Manager {
         command: &str,
         work_dir: Option<&Path>,
         env: &[String],
+        sandbox: Option<&SandboxConfig>,
         rows: i64,
         cols: i64,
         mode: &str,
@@ -477,9 +479,11 @@ impl Manager {
         if let Some(e) = self.inner.root.err() {
             return Err(ToolError::Ctx(e));
         }
+        let prepared =
+            sandbox::wrap_command(sys, cmd, sandbox, work_dir, true).map_err(ToolError::Shell)?;
         let (wake_rx, wake_tx) =
             std::io::pipe().map_err(|e| ToolError::Shell(format!("create wake pipe: {e}")))?;
-        let (ptmx, child) = start_pty(sys, &cmd, rows, cols).map_err(ToolError::Shell)?;
+        let (ptmx, child) = start_pty(sys, &prepared, rows, cols).map_err(ToolError::Shell)?;
         let id = {
             let mut t = lock(&self.inner.sessions.mu);
             t.seq += 1;

@@ -30,6 +30,7 @@ use noruma_llm::types::{
 use noruma_permission::PermissionMode;
 use noruma_permission::pipeline::CanUseTool;
 use noruma_tool::registry::Registry;
+use noruma_tool::sandbox::SandboxConfig;
 use noruma_tool::sys::{OsSys, Sys};
 use noruma_tool::task::{Manager, WaitOutcome};
 use noruma_tool::todo::{TodoStore, render_todo_reminder};
@@ -39,7 +40,8 @@ use tokio::time::Instant;
 
 use crate::error::HarnessError;
 use crate::event::{
-    ContinueReason, Event, Terminal, TerminalReason, TtsrAction, TtsrEvent, TtsrRuleInfo,
+    ContinueReason, Event, GoalEvent, GoalEventKind, Terminal, TerminalReason, TtsrAction,
+    TtsrEvent, TtsrRuleInfo,
 };
 use crate::inbox::Inbox;
 use crate::streaming::StreamExec;
@@ -129,6 +131,10 @@ pub struct QueryInput {
     pub inbox: Option<Arc<Inbox>>,
     /// Per-request reasoning effort override (`None` = provider default).
     pub reasoning_effort: Option<String>,
+    /// Optional OS sandbox forwarded to `ToolContext` for `Bash`, `Monitor`, and PTY `shell_open`.
+    pub sandbox: Option<SandboxConfig>,
+    /// Autonomous goal-mode gate intercepting premature stops until criteria are verified.
+    pub goal: Option<Arc<dyn GoalGate>>,
 }
 
 /// Wrap-up phase run when `max_turns` or `max_duration` is hit.
@@ -151,6 +157,43 @@ impl Settlement {
             _ => &self.prompt,
         }
     }
+}
+
+/// Outcome of [`GoalGate::on_stop_attempt`] when the model tries to end the loop without tool calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GoalStopDecision {
+    /// Goal is inactive or already satisfied; allow the run to complete normally.
+    AllowStop,
+    /// Goal is still unsatisfied; inject `nudge` as a user message and continue the loop.
+    Continue { nudge: String, iteration: usize },
+    /// Goal ended without completion (e.g. blocked or continuation budget exhausted).
+    Terminate {
+        reason: TerminalReason,
+        message: Option<String>,
+        iteration: usize,
+    },
+}
+
+/// Autonomous goal-mode loop gate (implemented by `noruma-plan::goal::GoalController`).
+pub trait GoalGate: Send + Sync {
+    /// Returns `true` while a goal is actively driving the loop.
+    fn is_active(&self) -> bool;
+
+    /// Optional dynamic system prompt segment appended after `dynamic_boundary` while active.
+    fn system_prompt(&self) -> Option<String> {
+        None
+    }
+
+    /// Notifies the gate that the model executed at least one tool call on this turn.
+    fn on_tool_turn(&self) {}
+
+    /// Consulted when `tool_uses == 0` and the model attempts to stop.
+    fn on_stop_attempt<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        assistant_text: &'a str,
+        messages: &'a [Message],
+    ) -> BoxFuture<'a, GoalStopDecision>;
 }
 
 /// Context-window management (implemented by `noruma-compaction` and `noruma-noa-adapter`).
@@ -971,6 +1014,66 @@ impl Loop {
                         return self.finish(TerminalReason::Timeout, None, final_text).await;
                     }
                 }
+                if let Some(goal) = &i.goal {
+                    match goal
+                        .on_stop_attempt(&self.ctx, &final_text, &self.messages)
+                        .await
+                    {
+                        GoalStopDecision::AllowStop => {}
+                        GoalStopDecision::Continue { nudge, iteration } => {
+                            if max_duration.is_some_and(|dur| self.start_time.elapsed() >= dur) {
+                                self.notify_ttsr_turn_end();
+                                if self.begin_settlement(TerminalReason::Timeout, &mut schemas) {
+                                    sh.set_tool_ctx(self.ctx.clone());
+                                    self.last_continue = ContinueReason::NextTurn;
+                                    continue;
+                                }
+                                return self
+                                    .finish(TerminalReason::Timeout, None, final_text)
+                                    .await;
+                            }
+                            self.notify_ttsr_turn_end();
+                            self.push(Message::user_text(&nudge), Usage::default());
+                            self.emit(Event::Goal(GoalEvent {
+                                kind: GoalEventKind::Nudge,
+                                iteration,
+                                message: nudge,
+                            }))
+                            .await;
+                            self.last_continue = ContinueReason::GoalNotMet;
+                            continue;
+                        }
+                        GoalStopDecision::Terminate {
+                            reason,
+                            message,
+                            iteration,
+                        } => {
+                            self.notify_ttsr_turn_end();
+                            let kind = match reason {
+                                TerminalReason::GoalBlocked => GoalEventKind::Blocked,
+                                TerminalReason::GoalBudgetExhausted => {
+                                    GoalEventKind::BudgetExhausted
+                                }
+                                _ => GoalEventKind::Completed,
+                            };
+                            let text_out = message.unwrap_or(final_text);
+                            self.emit(Event::Goal(GoalEvent {
+                                kind,
+                                iteration,
+                                message: text_out.clone(),
+                            }))
+                            .await;
+                            if reason == TerminalReason::GoalBudgetExhausted
+                                && self.begin_settlement(reason, &mut schemas)
+                            {
+                                sh.set_tool_ctx(self.ctx.clone());
+                                self.last_continue = ContinueReason::NextTurn;
+                                continue;
+                            }
+                            return self.finish(reason, None, text_out).await;
+                        }
+                    }
+                }
                 if i.token_budget.is_some_and(|b| b > 0) && self.check_budget_continue() {
                     self.notify_ttsr_turn_end();
                     self.last_continue = ContinueReason::TokenBudget;
@@ -1056,6 +1159,9 @@ impl Loop {
             }
 
             // Only tool turns advance turn_count.
+            if let Some(goal) = &i.goal {
+                goal.on_tool_turn();
+            }
             self.stop_hook_active = false;
             if self.settling {
                 self.settle_turn = self.settle_turn.saturating_add(1);
@@ -1218,14 +1324,21 @@ impl Loop {
         if !i.system_reminder.is_empty() {
             msgs.insert(0, Message::user_text(i.system_reminder.as_str()));
         }
+        let mut system = i.system.clone();
+        if let Some(goal_sys) = i.goal.as_ref().and_then(|g| g.system_prompt())
+            && !goal_sys.is_empty()
+        {
+            system.push(goal_sys);
+        }
         let req = CompletionRequest {
-            system: i.system.clone(),
+            system,
             dynamic_boundary: i.dynamic_boundary,
             messages: msgs,
             tools: schemas.to_vec(),
             max_tokens: Some(self.max_tokens()),
             temperature: i.temperature,
             reasoning_effort: i.reasoning_effort.clone(),
+            session_id: self.ctx.session_id().map(str::to_owned),
             ..CompletionRequest::default()
         };
         if i.non_streaming {

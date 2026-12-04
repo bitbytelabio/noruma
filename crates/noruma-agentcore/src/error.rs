@@ -20,6 +20,10 @@ pub enum AgentError {
     #[error("{0}")]
     Llm(#[from] noruma_llm::LlmError),
 
+    /// MCP server connection or tool discovery error.
+    #[error("{0}")]
+    Mcp(#[from] noruma_mcp::McpError),
+
     /// Transcript persistence or resume error.
     #[error("{0}")]
     Transcript(#[from] noruma_transcript::TranscriptError),

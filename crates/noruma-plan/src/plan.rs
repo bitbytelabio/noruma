@@ -14,6 +14,8 @@ use noruma_tool::tool::{
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+use crate::goal::{GoalController, GoalDefaults, GoalSpec};
+
 /// Re-exported permission mode type for plan transitions.
 pub type Mode = PermissionMode;
 
@@ -116,6 +118,21 @@ pub fn tools(c: &Arc<Controller>, approve: Option<Approver>) -> Vec<Tool> {
     vec![enter_tool(c), exit_tool(c, approve)]
 }
 
+/// Returns `EnterPlanMode` and `ExitPlanMode` bound to `c`, `approve`, and an optional
+/// [`GoalController`] that is automatically activated with the approved plan + criteria on exit.
+#[must_use]
+pub fn tools_with_goal(
+    c: &Arc<Controller>,
+    approve: Option<Approver>,
+    goal: Option<Arc<GoalController>>,
+    defaults: GoalDefaults,
+) -> Vec<Tool> {
+    vec![
+        enter_tool(c),
+        exit_tool_with_goal(c, approve, goal, defaults),
+    ]
+}
+
 #[must_use]
 pub fn enter_tool(c: &Arc<Controller>) -> Tool {
     let c = Arc::clone(c);
@@ -145,26 +162,57 @@ pub fn enter_tool(c: &Arc<Controller>) -> Tool {
 #[serde(default)]
 struct ExitIn {
     plan: String,
+    criteria: Vec<String>,
 }
 
 #[must_use]
 pub fn exit_tool(c: &Arc<Controller>, approve: Option<Approver>) -> Tool {
+    exit_tool_with_goal(c, approve, None, GoalDefaults::default())
+}
+
+/// [`exit_tool`] that optionally activates `goal` upon plan approval (Plan → Goal handoff).
+#[must_use]
+pub fn exit_tool_with_goal(
+    c: &Arc<Controller>,
+    approve: Option<Approver>,
+    goal: Option<Arc<GoalController>>,
+    defaults: GoalDefaults,
+) -> Tool {
     let c = Arc::clone(c);
+    let has_goal = goal.is_some();
+    let prompt = if has_goal {
+        "Provide the complete plan as concise markdown steps in `plan` and concrete, checkable verification criteria in `criteria`. Upon approval, autonomous Goal Mode activates until all criteria are verified and CompleteGoal is called."
+    } else {
+        "Provide the complete plan as concise markdown steps in `plan`. Only call this after read-only exploration is done and the plan is ready."
+    };
     tool::build(Spec {
         name: "ExitPlanMode".into(),
         description: "Call when you have finished planning and are ready to implement. Presents your plan to the user for approval; on approval you may begin making changes.".into(),
-        prompt: "Provide the complete plan as concise markdown steps in `plan`. Only call this after read-only exploration is done and the plan is ready.".into(),
+        prompt: prompt.into(),
         schema: Some(map([
             ("type", s("object")),
             (
                 "properties",
-                Value::Object(map([(
-                    "plan",
-                    Value::Object(map([
-                        ("type", s("string")),
-                        ("description", s("The implementation plan, as markdown.")),
-                    ])),
-                )])),
+                Value::Object(map([
+                    (
+                        "plan",
+                        Value::Object(map([
+                            ("type", s("string")),
+                            ("description", s("The implementation plan, as markdown.")),
+                        ])),
+                    ),
+                    (
+                        "criteria",
+                        Value::Object(map([
+                            ("type", s("array")),
+                            ("items", Value::Object(map([("type", s("string"))]))),
+                            (
+                                "description",
+                                s("Optional concrete verification criteria to enforce in Goal Mode after approval."),
+                            ),
+                        ])),
+                    ),
+                ])),
             ),
             ("required", any_strings(&["plan"])),
         ])),
@@ -172,7 +220,15 @@ pub fn exit_tool(c: &Arc<Controller>, approve: Option<Approver>) -> Tool {
         concurrent: constant(false),
         permissions: allow_read_only(),
         run: tool::run_fn(move |ctx, input, tc| {
-            Box::pin(run_exit(Arc::clone(&c), approve.clone(), ctx, input, tc))
+            Box::pin(run_exit(
+                Arc::clone(&c),
+                approve.clone(),
+                goal.clone(),
+                defaults,
+                ctx,
+                input,
+                tc,
+            ))
         }),
         raw_input: false,
     })
@@ -181,6 +237,8 @@ pub fn exit_tool(c: &Arc<Controller>, approve: Option<Approver>) -> Tool {
 async fn run_exit(
     c: Arc<Controller>,
     approve: Option<Approver>,
+    goal: Option<Arc<GoalController>>,
+    defaults: GoalDefaults,
     ctx: &Ctx,
     input: &RawValue,
     _tc: Option<&ToolContext>,
@@ -200,6 +258,17 @@ async fn run_exit(
     };
     if answer.approved {
         c.approve();
+        if let Some(g) = &goal {
+            g.activate(GoalSpec {
+                objective: input.plan.clone(),
+                criteria: input.criteria.clone(),
+                defaults,
+            });
+            return Ok(tool::text(format!(
+                "The user approved the plan. Plan mode is now exited and autonomous Goal Mode is ACTIVE — execute the approved plan continuously, verify all criteria with observed evidence, and call CompleteGoal when finished:\n\n{}",
+                input.plan
+            )));
+        }
         return Ok(tool::text(format!(
             "The user approved the plan. Plan mode is now exited — implement the approved plan:\n\n{}",
             input.plan

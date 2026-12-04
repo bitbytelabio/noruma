@@ -42,6 +42,31 @@ pub struct TtsrEvent {
     pub discarded: bool,
 }
 
+/// Kind of goal-loop lifecycle event surfaced by [`Event::Goal`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum GoalEventKind {
+    /// Harness intercepted a premature stop and injected a continuation nudge.
+    #[default]
+    Nudge,
+    /// Goal completed and verified.
+    Completed,
+    /// Goal declared blocked / unachievable.
+    Blocked,
+    /// Goal continuation budget (consecutive or total nudges) exhausted.
+    BudgetExhausted,
+}
+
+/// Payload carried by [`Event::Goal`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GoalEvent {
+    pub kind: GoalEventKind,
+    /// 1-based nudge/check count within the active goal.
+    pub iteration: usize,
+    pub message: String,
+}
+
 /// One item of the agent loop's output stream.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -60,6 +85,8 @@ pub enum Event {
     Usage(Usage),
     /// Time-Traveling Stream Rules trigger event.
     Ttsr(TtsrEvent),
+    /// Autonomous goal-mode loop transition event.
+    Goal(GoalEvent),
     /// Final terminal event ending the run.
     Result(Box<Terminal>),
 }
@@ -76,6 +103,7 @@ impl Event {
             Self::Progress(_) => "progress",
             Self::Usage(_) => "usage",
             Self::Ttsr(_) => "ttsr",
+            Self::Goal(_) => "goal",
             Self::Result(_) => "result",
         }
     }
@@ -116,6 +144,8 @@ pub enum TerminalReason {
     HookStopped,
     MaxTurns,
     Timeout,
+    GoalBlocked,
+    GoalBudgetExhausted,
 }
 
 impl TerminalReason {
@@ -134,6 +164,8 @@ impl TerminalReason {
             Self::HookStopped => "hook_stopped",
             Self::MaxTurns => "max_turns",
             Self::Timeout => "timeout",
+            Self::GoalBlocked => "goal_blocked",
+            Self::GoalBudgetExhausted => "goal_budget_exhausted",
         }
     }
 
@@ -165,6 +197,7 @@ pub enum ContinueReason {
     InboxMessage,
     TtsrRetry,
     TtsrProse,
+    GoalNotMet,
 }
 
 impl ContinueReason {
@@ -182,6 +215,7 @@ impl ContinueReason {
             Self::InboxMessage => "inbox_message",
             Self::TtsrRetry => "ttsr_retry",
             Self::TtsrProse => "ttsr_prose_notice",
+            Self::GoalNotMet => "goal_not_met",
         }
     }
 }

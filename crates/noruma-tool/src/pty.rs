@@ -9,7 +9,7 @@ use std::process::{Child, Stdio};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 
-use super::process::ProcessCommand;
+use super::sandbox::PreparedSandbox;
 use super::sys::{self, Sys};
 
 pub(crate) fn pty_supported() -> bool {
@@ -41,7 +41,7 @@ fn open() -> Result<(OwnedFd, OwnedFd), String> {
 
 pub(crate) fn start_pty(
     sys: &dyn Sys,
-    cmd: &ProcessCommand,
+    prepared: &PreparedSandbox,
     rows: i64,
     cols: i64,
 ) -> Result<(File, Child), String> {
@@ -55,9 +55,9 @@ pub(crate) fn start_pty(
         ws_ypixel: 0,
     };
     tcsetwinsize(&master, ws).map_err(|e| io_text("ioctl", Path::new("/dev/ptmx"), e))?;
-    let mut c = cmd.prepare(sys)?;
+    let mut c = prepared.cmd.prepare(sys)?;
     let tty = File::from(slave);
-    let dup = |f: &File| f.try_clone().map_err(|e| cmd.spawn_error(&e));
+    let dup = |f: &File| f.try_clone().map_err(|e| prepared.cmd.spawn_error(&e));
     c.stdin(Stdio::from(dup(&tty)?))
         .stdout(Stdio::from(dup(&tty)?))
         .stderr(Stdio::from(tty));
@@ -74,6 +74,7 @@ pub(crate) fn start_pty(
             Ok(())
         });
     }
-    let child = c.spawn().map_err(|e| cmd.spawn_error(&e))?;
+    prepared.apply_pre_exec(&mut c);
+    let child = c.spawn().map_err(|e| prepared.cmd.spawn_error(&e))?;
     Ok((File::from(master), child))
 }

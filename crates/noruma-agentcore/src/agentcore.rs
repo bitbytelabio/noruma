@@ -19,19 +19,28 @@ use noruma_compaction::compaction::{Compactor as Compaction, Config, PreCompacti
 use noruma_compaction::summarizer::provider_summarizer;
 use noruma_dap::{DebugManager, DebugOptions};
 use noruma_harness::Inbox;
-use noruma_harness::event::Event;
+use noruma_harness::error::HarnessError;
+use noruma_harness::event::{Event, Terminal, TerminalReason};
 use noruma_harness::query::{
-    Compactor, HookRunner, ModeFn, QueryDeps, QueryInput, Recorder, Settlement, TtsrRunner, query,
+    Compactor, GoalGate, HookRunner, ModeFn, QueryDeps, QueryInput, Recorder, Settlement,
+    TtsrRunner, query,
 };
 use noruma_llm::boundary::{BoundaryMeta, pair_tool_blocks};
 use noruma_llm::context::{BoxFuture, BoxStream, Ctx};
 use noruma_llm::error::LlmError;
 use noruma_llm::provider::{Completion, ModelEntry, Provider};
 use noruma_llm::types::{CompletionRequest, ContentBlock, Message, Role, StreamEvent, Usage};
+use noruma_mcp::{
+    Client as McpClient, HttpConfig as McpHttpConfig, InProcessServer, InProcessTool,
+    InProcessToolSpec, StdioConfig as McpStdioConfig, mcp::in_process_server,
+};
 use noruma_memory::{LocalBackend, LocalBackendOptions, MemoryBackend, Store as MemoryStore};
 use noruma_permission::PermissionMode;
 use noruma_permission::pipeline::CanUseTool;
-use noruma_plan::{Approver, Controller, tools as plan_tools};
+use noruma_plan::{
+    Approver, Controller, DEFAULT_MAX_NUDGES, DEFAULT_MAX_TOTAL_NUDGES, DEFAULT_MAX_VERIFICATIONS,
+    GoalController, GoalDefaults, GoalSpec, GoalVerifier, complete_goal_tool, tools_with_goal,
+};
 use noruma_skill::discovery::{SkillDiscoveryOptions, discover as discover_skills};
 use noruma_skill::skill::Registry as Skills;
 use noruma_subagent::{
@@ -45,6 +54,9 @@ use noruma_tool::eval::{EvalHandle, EvalOptions, eval_tool_with_handle};
 use noruma_tool::find::{FindOptions, find_tool};
 use noruma_tool::http::CheckRedirect;
 use noruma_tool::registry::{Registry, default_tools_with};
+use noruma_tool::sandbox::SandboxConfig;
+use noruma_tool::shell_session::interactive_shell_disabled_with;
+use noruma_tool::shell_tools::shell_session_tools_with;
 use noruma_tool::sys::{OsSys, Sys};
 use noruma_tool::task::{Manager, background_tasks_disabled_with};
 use noruma_tool::task_tools::{
@@ -65,6 +77,8 @@ use tracing::warn as log_warn;
 
 use crate::error::{AgentError, Result};
 use crate::subagent::{ChildLink, SessionFactory};
+
+const DEFAULT_MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Receives configuration warnings during [`Session::new`].
 pub type OnWarn = Arc<dyn Fn(&str) + Send + Sync>;
@@ -226,6 +240,17 @@ pub struct Options {
     pub find: Option<FindOptions>,
     /// Adds the `Eval` tool (persistent Python kernel).
     pub eval: Option<EvalOptions>,
+    /// Registers the interactive PTY shell tools (`shell_open`, `shell_send`, `shell_read`,
+    /// `shell_close`, `shell_list`). Requires background tasks to be enabled.
+    pub enable_interactive_shell: bool,
+    /// Optional OS-level sandbox applied to `Bash`, `Monitor`, and (when `apply_to_pty` is true)
+    /// PTY `shell_open`. `None` disables sandboxing.
+    pub sandbox: Option<SandboxConfig>,
+    /// Declarative or pre-connected MCP servers managed by this session.
+    pub mcp: Option<McpOptions>,
+    /// Configures autonomous Goal Mode (`agy /goal` style), either activated immediately via
+    /// `objective` or handed off from approved `ExitPlanMode` calls.
+    pub goal: Option<GoalOptions>,
 }
 
 /// Plan mode configuration.
@@ -237,6 +262,97 @@ pub struct PlanOptions {
     pub start_in_plan_mode: bool,
     /// Permission mode entered after plan approval.
     pub target_mode: PermissionMode,
+    /// When `true`, approving `ExitPlanMode` automatically activates autonomous Goal Mode with
+    /// the approved plan and its `criteria`.
+    pub enter_goal_on_exit: bool,
+}
+
+/// Autonomous Goal Mode configuration (`agy /goal` style).
+#[derive(Clone, Default)]
+pub struct GoalOptions {
+    /// Initial objective for Direct Goal Mode (`None` leaves Goal Mode inactive until activated
+    /// by `ExitPlanMode` or [`Session::start_goal`]).
+    pub objective: Option<String>,
+    /// Concrete verification criteria for the initial objective.
+    pub criteria: Vec<String>,
+    /// Optional host verifier executed by `CompleteGoal` (and on stop when
+    /// `require_explicit_complete == Some(false)`).
+    pub verifier: Option<GoalVerifier>,
+    /// Cap on consecutive stop attempts without tool calls (`None` defaults to 5).
+    pub max_nudges: Option<usize>,
+    /// Cap on total continuation nudges across one goal (`None` defaults to 20).
+    pub max_total_nudges: Option<usize>,
+    /// Cap on failed host verifier attempts (`None` defaults to 10).
+    pub max_verifications: Option<usize>,
+    /// Require the model to call `CompleteGoal` explicitly (`None` defaults to `true`).
+    pub require_explicit_complete: Option<bool>,
+}
+
+impl GoalOptions {
+    fn defaults(&self) -> GoalDefaults {
+        GoalDefaults {
+            max_nudges: self
+                .max_nudges
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_MAX_NUDGES),
+            max_total_nudges: self
+                .max_total_nudges
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_MAX_TOTAL_NUDGES),
+            max_verifications: self
+                .max_verifications
+                .filter(|&n| n > 0)
+                .unwrap_or(DEFAULT_MAX_VERIFICATIONS),
+            require_explicit_complete: self.require_explicit_complete.unwrap_or(true),
+        }
+    }
+}
+
+/// One MCP server entry attached through [`Options::mcp`].
+#[derive(Clone)]
+pub enum McpServer {
+    /// Spawn and own a local stdio MCP server subprocess (closed by [`Session::close`]).
+    Stdio(McpStdioConfig),
+    /// Connect to a remote Streamable HTTP MCP server (closed by [`Session::close`]).
+    Http(McpHttpConfig),
+    /// Borrow an already-connected MCP [`McpClient`] (NOT closed by [`Session::close`]).
+    Client(McpClient),
+    /// Simple in-process MCP tools registered synchronously as `mcp__<server>__<tool>`.
+    InProcess {
+        server: String,
+        tools: Vec<InProcessTool>,
+    },
+    /// Rich MCP 2.0 in-process tools registered synchronously as `mcp__<server>__<tool>`.
+    InProcessRich {
+        server: String,
+        tools: Vec<InProcessToolSpec>,
+    },
+}
+
+/// Configures MCP servers managed by a [`Session`].
+#[derive(Clone)]
+pub struct McpOptions {
+    /// Servers to attach to the session.
+    pub servers: Vec<McpServer>,
+    /// When `true`, abort [`Session::connect_mcp`] (or the first [`Session::prompt`]) on the first
+    /// server connection/discovery failure; when `false` (default), warn and continue.
+    pub fail_fast: bool,
+    /// Append each connected server's `server_instructions()` to the dynamic system prompt
+    /// (default `true`).
+    pub include_instructions: bool,
+    /// Per-server connect + `tools/list` timeout (`None` defaults to 30s).
+    pub connect_timeout: Option<Duration>,
+}
+
+impl Default for McpOptions {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            fail_fast: false,
+            include_instructions: true,
+            connect_timeout: None,
+        }
+    }
 }
 
 /// Long-term memory configuration (`LocalBackend` via `store`, or any [`MemoryBackend`] such as
@@ -312,6 +428,7 @@ pub struct Session {
     pub(crate) registry: Arc<Registry>,
     pub(crate) compactor: Option<Arc<dyn Compactor>>,
     plan_ctrl: Option<Arc<Controller>>,
+    goal_ctrl: Option<Arc<GoalController>>,
     messages: Vec<Message>,
     usage: Usage,
     session_id: String,
@@ -351,6 +468,12 @@ pub struct Session {
     edit_env: Arc<EditEnv>,
     /// Whether the session owns the edit tools (default toolset, edits not filtered out).
     edit_managed: bool,
+    /// Shared MCP client/tool runtime (lazy-connected on first `prompt` or via `connect_mcp`).
+    mcp_runtime: Option<Arc<McpRuntime>>,
+    /// Async MCP server entries waiting for initial connection.
+    mcp_pending: Vec<McpServer>,
+    /// Stored MCP connect policy.
+    mcp_cfg: McpConnectCfg,
 }
 
 /// Event stream returned by [`Session::prompt`]. Errors arrive in [`Event::Result`].
@@ -480,6 +603,25 @@ impl Session {
             (None, None) => None,
         };
 
+        let want_goal =
+            opts.goal.is_some() || opts.plan.as_ref().is_some_and(|p| p.enter_goal_on_exit);
+        let (goal_ctrl, goal_defaults) = if want_goal {
+            let g_opts = opts.goal.take().unwrap_or_default();
+            let defaults = g_opts.defaults();
+            let ctrl = Arc::new(GoalController::new(g_opts.verifier));
+            if let Some(obj) = g_opts.objective.filter(|s| !s.trim().is_empty()) {
+                ctrl.activate(GoalSpec {
+                    objective: obj,
+                    criteria: g_opts.criteria,
+                    defaults,
+                });
+            }
+            tools.push(complete_goal_tool(&ctrl));
+            (Some(ctrl), defaults)
+        } else {
+            (None, GoalDefaults::default())
+        };
+
         let plan_ctrl = opts.plan.take().map(|p| {
             let start = if p.start_in_plan_mode {
                 PermissionMode::Plan
@@ -487,8 +629,49 @@ impl Session {
                 opts.permission_mode
             };
             let c = Arc::new(Controller::new(start, p.target_mode));
-            tools.extend(plan_tools(&c, p.approver));
+            let handoff_goal = p.enter_goal_on_exit.then(|| goal_ctrl.clone()).flatten();
+            tools.extend(tools_with_goal(&c, p.approver, handoff_goal, goal_defaults));
             c
+        });
+
+        let mut mcp_pending = Vec::new();
+        let mut mcp_cfg = McpConnectCfg::default();
+        let mut mcp_in_process_tools: Vec<Tool> = Vec::new();
+        let has_mcp = opts.mcp.is_some();
+        if let Some(m) = opts.mcp.take() {
+            mcp_cfg = McpConnectCfg {
+                fail_fast: m.fail_fast,
+                include_instructions: m.include_instructions,
+                connect_timeout: m
+                    .connect_timeout
+                    .filter(|d| !d.is_zero())
+                    .unwrap_or(DEFAULT_MCP_CONNECT_TIMEOUT),
+            };
+            for srv in m.servers {
+                match srv {
+                    McpServer::InProcess { server, tools: ts } => {
+                        let built = in_process_server(&server, &ts);
+                        mcp_in_process_tools.extend(built.iter().cloned());
+                        tools.extend(built);
+                    }
+                    McpServer::InProcessRich { server, tools: ts } => {
+                        let mut builder = InProcessServer::new(server);
+                        for spec in ts {
+                            builder = builder.tool(spec);
+                        }
+                        let built = builder.build();
+                        mcp_in_process_tools.extend(built.iter().cloned());
+                        tools.extend(built);
+                    }
+                    async_srv => mcp_pending.push(async_srv),
+                }
+            }
+        }
+        let mcp_runtime = has_mcp.then(|| {
+            Arc::new(McpRuntime::new(
+                mcp_pending.is_empty(),
+                mcp_in_process_tools,
+            ))
         });
 
         if let Some(mb) = &memory_backend {
@@ -666,6 +849,21 @@ impl Session {
                 monitor_tool(),
             ]);
         }
+        if opts.enable_interactive_shell {
+            if interactive_shell_disabled_with(sys) {
+                warn(
+                    &opts,
+                    "interactive shell disabled by AGENT_CORE_DISABLE_INTERACTIVE_SHELL",
+                );
+            } else if tasks.is_none() {
+                warn(
+                    &opts,
+                    "interactive shell requires background tasks; shell_* tools not registered",
+                );
+            } else {
+                tools.extend(shell_session_tools_with(Arc::new(OsSys)));
+            }
+        }
 
         let registry = Arc::new(Registry::new(tools));
         // Build hot refresh_skills closure holding a Weak<Registry> so no Arc cycle is formed.
@@ -805,6 +1003,7 @@ impl Session {
                         tree: Arc::downgrade(&tree),
                         background: tasks.is_some(),
                         model: Arc::clone(&model),
+                        mcp_runtime: mcp_runtime.clone(),
                     });
                     let (depth, owner, spawns) = match &link {
                         Some(l) => (l.depth, l.agent_id.as_str(), l.spawns.clone()),
@@ -838,6 +1037,7 @@ impl Session {
             registry,
             compactor,
             plan_ctrl,
+            goal_ctrl,
             messages: Vec::new(),
             usage: Usage::default(),
             session_id,
@@ -866,6 +1066,9 @@ impl Session {
             recorded_model: String::new(),
             edit_env,
             edit_managed,
+            mcp_runtime,
+            mcp_pending,
+            mcp_cfg,
         };
         session.sync_edit_tools();
         session
@@ -904,8 +1107,8 @@ impl Session {
         }
     }
 
-    /// Kills background tasks, cancels in-flight autolearn captures, and removes the task folder.
-    /// Safe to call repeatedly.
+    /// Kills background tasks, closes owned MCP clients, cancels in-flight autolearn captures,
+    /// and removes the task folder. Safe to call repeatedly.
     pub fn close(&mut self) {
         if let Some(ctrl) = &self.autolearn_ctrl {
             ctrl.cancel();
@@ -919,8 +1122,159 @@ impl Session {
         if let Some(ev) = &self.eval_handle {
             ev.shutdown();
         }
+        if let Some(rt) = &self.mcp_runtime {
+            rt.close_owned();
+        }
         if let Some(t) = self.tasks.take() {
             t.cleanup();
+        }
+    }
+
+    /// Eagerly connects all async MCP servers configured in [`Options::mcp`] and registers their
+    /// discovered tools into the session registry.
+    ///
+    /// Also invoked automatically on the first [`Session::prompt`] if not called explicitly.
+    /// Safe to call repeatedly; once connected, subsequent calls return `Ok(())`.
+    pub async fn connect_mcp(&mut self, ctx: &Ctx) -> Result<()> {
+        let Some(rt) = self.mcp_runtime.clone() else {
+            return Ok(());
+        };
+        let _guard = rt.connect_lock.lock().await;
+        if rt.is_connected() {
+            return Ok(());
+        }
+        let timeout = self.mcp_cfg.connect_timeout;
+        let fail_fast = self.mcp_cfg.fail_fast;
+        let include_instructions = self.mcp_cfg.include_instructions;
+        let allow_keep: Option<HashSet<String>> = self
+            .opts
+            .tool_allowlist
+            .as_ref()
+            .map(|list| list.iter().map(|n| normalize_tool_name(n)).collect());
+
+        let mut connected_clients: Vec<McpClient> = Vec::new();
+        let mut owned_clients: Vec<McpClient> = Vec::new();
+        let mut discovered_tools: Vec<Tool> = Vec::new();
+        let mut instructions: Vec<String> = Vec::new();
+
+        for srv in self.mcp_pending.clone() {
+            let (tctx, _cancel) = ctx.with_timeout(timeout);
+            let (client_res, is_owned, label) = match srv {
+                McpServer::Stdio(cfg) => {
+                    let lbl = cfg.server.clone();
+                    (McpClient::connect_stdio(&tctx, cfg).await, true, lbl)
+                }
+                McpServer::Http(cfg) => {
+                    let lbl = cfg.server.clone();
+                    (McpClient::connect_http(&tctx, cfg).await, true, lbl)
+                }
+                McpServer::Client(c) => {
+                    let lbl = c
+                        .server_info()
+                        .map_or_else(|| "client".to_owned(), |i| i.name);
+                    (Ok(c), false, lbl)
+                }
+                McpServer::InProcess { .. } | McpServer::InProcessRich { .. } => continue,
+            };
+            let client = match client_res {
+                Ok(c) => c,
+                Err(e) => {
+                    if fail_fast {
+                        for oc in owned_clients {
+                            let _ = oc.close();
+                        }
+                        return Err(AgentError::Mcp(e));
+                    }
+                    warn(&self.opts, &format!("mcp({label}): connect failed: {e}"));
+                    continue;
+                }
+            };
+            let tools_res = client.tools(&tctx).await;
+            match tools_res {
+                Ok(ts) => {
+                    if include_instructions
+                        && let Some(inst) = client.server_instructions()
+                        && !inst.trim().is_empty()
+                    {
+                        instructions.push(inst);
+                    }
+                    for t in ts {
+                        discovered_tools.push(Arc::clone(&t));
+                        let allowed = allow_keep
+                            .as_ref()
+                            .is_none_or(|keep| keep.contains(&normalize_tool_name(t.name())));
+                        if allowed {
+                            self.registry.add(t);
+                        }
+                    }
+                    if is_owned {
+                        owned_clients.push(client.clone());
+                    }
+                    connected_clients.push(client);
+                }
+                Err(e) => {
+                    if is_owned {
+                        let _ = client.close();
+                    }
+                    if fail_fast {
+                        for oc in owned_clients {
+                            let _ = oc.close();
+                        }
+                        return Err(AgentError::Mcp(e));
+                    }
+                    warn(&self.opts, &format!("mcp({label}): tools/list failed: {e}"));
+                }
+            }
+        }
+        self.mcp_pending.clear();
+        rt.finish_connect(
+            connected_clients,
+            owned_clients,
+            discovered_tools,
+            instructions,
+        );
+        Ok(())
+    }
+
+    /// Connected MCP clients managed or borrowed by this session.
+    #[must_use]
+    pub fn mcp_clients(&self) -> Vec<McpClient> {
+        self.mcp_runtime
+            .as_deref()
+            .map(McpRuntime::clients)
+            .unwrap_or_default()
+    }
+
+    /// Active Goal Mode controller, if configured on this session.
+    #[must_use]
+    pub fn goal(&self) -> Option<Arc<GoalController>> {
+        self.goal_ctrl.clone()
+    }
+
+    /// Activates autonomous Goal Mode with `spec`, registering `CompleteGoal` if needed.
+    pub fn start_goal(&mut self, spec: GoalSpec) {
+        let ctrl = match &self.goal_ctrl {
+            Some(c) => Arc::clone(c),
+            None => {
+                let c = Arc::new(GoalController::new(None));
+                let allowed = self.opts.tool_allowlist.as_ref().is_none_or(|list| {
+                    list.iter()
+                        .any(|n| normalize_tool_name(n) == normalize_tool_name("CompleteGoal"))
+                });
+                if allowed {
+                    self.registry.add(complete_goal_tool(&c));
+                }
+                self.goal_ctrl = Some(Arc::clone(&c));
+                c
+            }
+        };
+        ctrl.activate(spec);
+    }
+
+    /// Cancels any active goal on this session.
+    pub fn cancel_goal(&self) {
+        if let Some(g) = &self.goal_ctrl {
+            g.cancel();
         }
     }
 
@@ -972,6 +1326,9 @@ impl Session {
         }
         if let Some(ctrl) = &self.autolearn_ctrl {
             ctrl.reset_turn();
+        }
+        if let Some(g) = &self.goal_ctrl {
+            g.reset();
         }
     }
 
@@ -1161,6 +1518,9 @@ impl Session {
                 out.push(render_rulebook(&self.rulebook_rules));
             }
         }
+        if let Some(rt) = &self.mcp_runtime {
+            out.extend(rt.instructions());
+        }
         (out, boundary)
     }
 
@@ -1203,6 +1563,22 @@ impl Session {
     /// Appends the user message (after memory injection, hooks, and pending task notifications)
     /// and returns the loop's event stream.
     pub async fn prompt<'s>(&'s mut self, ctx: &Ctx, input: impl Into<String>) -> PromptStream<'s> {
+        if self
+            .mcp_runtime
+            .as_ref()
+            .is_some_and(|rt| !rt.is_connected())
+            && let Err(e) = self.connect_mcp(ctx).await
+        {
+            let msg = e.to_string();
+            return futures::stream::once(async move {
+                Event::Result(Box::new(Terminal {
+                    reason: TerminalReason::ModelError,
+                    err: Some(HarnessError::Message(msg)),
+                    ..Terminal::default()
+                }))
+            })
+            .boxed();
+        }
         let mut input: String = input.into();
         let skill_msg = self.expand_skill_command(&mut input);
         let is_first_turn = self.messages.is_empty();
@@ -1263,7 +1639,11 @@ impl Session {
             self.messages.push(m);
         }
         let user_msg = Message::user_text(input);
-        let mut ctx = ctx.clone();
+        let sid = match &self.link {
+            Some(l) => l.transcript_session_id.as_str(),
+            None => self.session_id.as_str(),
+        };
+        let mut ctx = ctx.with_session_id(sid);
         if let Some(w) = &self.writer {
             let cur = self.model();
             if cur != self.recorded_model {
@@ -1271,11 +1651,6 @@ impl Session {
                 self.recorded_model = cur;
             }
             w.record_message(&user_msg, Usage::default());
-            let sid = match &self.link {
-                Some(l) => l.transcript_session_id.as_str(),
-                None => self.session_id.as_str(),
-            };
-            ctx = ctx.with_session_id(sid);
             if let Some(p) = w.path() {
                 ctx = ctx.with_transcript_path(p);
             }
@@ -1291,7 +1666,8 @@ impl Session {
         let reminder_snapshot = build_system_reminder(&extra);
 
         if let Some(ctrl) = &self.autolearn_ctrl {
-            let in_goal = self.goal_mode_fn.as_ref().is_some_and(|f| f());
+            let in_goal = self.goal_ctrl.as_ref().is_some_and(|g| g.is_active())
+                || self.goal_mode_fn.as_ref().is_some_and(|f| f());
             ctrl.on_turn_start(in_goal);
         }
 
@@ -1342,6 +1718,8 @@ impl Session {
                 .unwrap_or_default(),
             inbox: self.inbox.clone(),
             reasoning_effort: o.reasoning_effort.clone(),
+            sandbox: o.sandbox.clone(),
+            goal: self.goal_ctrl.clone().map(|g| g as Arc<dyn GoalGate>),
             ..QueryInput::default()
         };
         let inner = query(&ctx, q_input, o.deps.clone());
@@ -1350,6 +1728,7 @@ impl Session {
         let bg_tasks = Arc::clone(&self.pending_bg_tasks);
         let bg_autolearn = self.autolearn_ctrl.clone();
         let bg_plan = self.plan_ctrl.clone();
+        let bg_goal_ctrl = self.goal_ctrl.clone();
         let bg_goal = self.goal_mode_fn.clone();
         let bg_registry = Arc::clone(&self.registry);
         let bg_provider = o.provider.clone();
@@ -1404,7 +1783,8 @@ impl Session {
                             let signal = TurnEndSignal {
                                 terminal_reason: t.reason,
                                 in_plan_mode: bg_plan.as_ref().is_some_and(|p| p.in_plan()),
-                                in_goal_mode: bg_goal.as_ref().is_some_and(|g| g()),
+                                in_goal_mode: bg_goal_ctrl.as_ref().is_some_and(|g| g.is_active())
+                                    || bg_goal.as_ref().is_some_and(|g| g()),
                             };
                             ctrl.on_turn_end(signal, || CaptureSnapshot {
                                 provider: bg_provider.clone(),
@@ -1454,6 +1834,97 @@ pub(crate) struct LiveModel {
     /// Set by [`Session::set_model`]: the build-time provider and injected call_model no longer
     /// apply.
     pub switched: bool,
+}
+
+#[derive(Clone, Copy)]
+struct McpConnectCfg {
+    fail_fast: bool,
+    include_instructions: bool,
+    connect_timeout: Duration,
+}
+
+impl Default for McpConnectCfg {
+    fn default() -> Self {
+        Self {
+            fail_fast: false,
+            include_instructions: true,
+            connect_timeout: DEFAULT_MCP_CONNECT_TIMEOUT,
+        }
+    }
+}
+
+struct McpState {
+    connected: bool,
+    clients: Vec<McpClient>,
+    owned_clients: Vec<McpClient>,
+    tools: Vec<Tool>,
+    instructions: Vec<String>,
+}
+
+/// Shared MCP runtime owned by a root [`Session`] and read by its subagent [`SessionFactory`].
+pub(crate) struct McpRuntime {
+    mu: Mutex<McpState>,
+    connect_lock: AsyncMutex<()>,
+}
+
+impl McpRuntime {
+    fn new(connected: bool, initial_tools: Vec<Tool>) -> Self {
+        Self {
+            mu: Mutex::new(McpState {
+                connected,
+                clients: Vec::new(),
+                owned_clients: Vec::new(),
+                tools: initial_tools,
+                instructions: Vec::new(),
+            }),
+            connect_lock: AsyncMutex::new(()),
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.mu.lock().expect("mcp runtime lock").connected
+    }
+
+    fn finish_connect(
+        &self,
+        clients: Vec<McpClient>,
+        owned_clients: Vec<McpClient>,
+        tools: Vec<Tool>,
+        instructions: Vec<String>,
+    ) {
+        let mut g = self.mu.lock().expect("mcp runtime lock");
+        g.clients.extend(clients);
+        g.owned_clients.extend(owned_clients);
+        g.tools.extend(tools);
+        g.instructions.extend(instructions);
+        g.connected = true;
+    }
+
+    fn clients(&self) -> Vec<McpClient> {
+        self.mu.lock().expect("mcp runtime lock").clients.clone()
+    }
+
+    pub(crate) fn tools(&self) -> Vec<Tool> {
+        self.mu.lock().expect("mcp runtime lock").tools.clone()
+    }
+
+    fn instructions(&self) -> Vec<String> {
+        self.mu
+            .lock()
+            .expect("mcp runtime lock")
+            .instructions
+            .clone()
+    }
+
+    fn close_owned(&self) {
+        let owned = {
+            let mut g = self.mu.lock().expect("mcp runtime lock");
+            std::mem::take(&mut g.owned_clients)
+        };
+        for c in owned {
+            let _ = c.close();
+        }
+    }
 }
 
 pub(crate) fn lock_model(m: &Mutex<LiveModel>) -> std::sync::MutexGuard<'_, LiveModel> {

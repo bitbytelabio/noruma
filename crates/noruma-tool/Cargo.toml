@@ -45,6 +45,9 @@ thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 serde_norway.workspace = true
 rustls.workspace = true

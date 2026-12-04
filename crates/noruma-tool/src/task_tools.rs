@@ -69,6 +69,7 @@ fn run_monitor(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult>
         kind: KIND_MONITOR.into(),
         working_dir: tc.working_dir.clone(),
         env: Vec::new(),
+        sandbox: tc.sandbox.clone(),
     }) {
         Ok(t) => t,
         Err(e) => return Ok(error_result(format!("Error: failed to start monitor: {e}"))),

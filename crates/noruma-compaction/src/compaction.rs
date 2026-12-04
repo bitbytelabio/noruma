@@ -83,7 +83,7 @@ impl Default for Config {
 
 /// Tools whose results MicroCompact may clear (LS, MultiEdit and NotebookEdit are deliberately
 /// absent).
-const COMPACTABLE_TOOLS: [&str; 13] = [
+const COMPACTABLE_TOOLS: [&str; 14] = [
     "Read",
     "Bash",
     "Grep",
@@ -97,6 +97,7 @@ const COMPACTABLE_TOOLS: [&str; 13] = [
     "AstEdit",
     "Find",
     "Eval",
+    "shell_read",
 ];
 /// Maximum token budget reserved for summary output.
 const MAX_SUMMARY_RESERVATION: u64 = 20_000;

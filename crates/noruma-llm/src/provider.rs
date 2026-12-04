@@ -19,7 +19,7 @@ use crate::openai_responses::OpenAiResponsesProvider;
 use crate::ratelimit::{RateLimit, RateLimiter};
 use crate::retry::exp_backoff;
 use crate::types::{
-    CompletionRequest, MaxTokensField, Message, ProviderFormat, StreamEvent, Usage,
+    CacheRetention, CompletionRequest, MaxTokensField, Message, ProviderFormat, StreamEvent, Usage,
 };
 
 const DEFAULT_RETRIES: u32 = 3;
@@ -83,6 +83,8 @@ pub struct ProviderConfig {
     pub reasoning_effort: Option<String>,
     /// OpenAI Chat Completions output-cap key.
     pub max_tokens_field: MaxTokensField,
+    /// Anthropic prompt-cache retention (`None` defaults to [`CacheRetention::Short`]).
+    pub cache_retention: Option<CacheRetention>,
 }
 
 impl fmt::Debug for ProviderConfig {

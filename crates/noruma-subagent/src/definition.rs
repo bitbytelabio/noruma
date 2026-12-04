@@ -64,7 +64,7 @@ pub struct AgentDefinition {
 }
 
 /// Tools that never modify the workspace (normalized names).
-const READ_ONLY_TOOLS: [&str; 16] = [
+const READ_ONLY_TOOLS: [&str; 19] = [
     "read",
     "find",
     "astgrep",
@@ -81,6 +81,9 @@ const READ_ONLY_TOOLS: [&str; 16] = [
     "submitresult",
     "tasklist",
     "taskoutput",
+    "shellread",
+    "shelllist",
+    "completegoal",
 ];
 
 impl AgentDefinition {

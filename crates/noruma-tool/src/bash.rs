@@ -19,7 +19,8 @@ use crate::edit::{EditEnv, EditSettings};
 use crate::error::Result;
 use crate::helpers::capture;
 use crate::input::{decode, decode_lenient};
-use crate::process::{self, ProcessCommand};
+use crate::process;
+use crate::sandbox::{self, PreparedSandbox, SandboxMode};
 use crate::schema::{Value, any_strings, map, prop, s};
 use crate::sys::{OsSys, Sys};
 use crate::task::{
@@ -140,6 +141,14 @@ async fn run_bash(
     if apply_patch::is_bash_apply_patch(&r#in.command)
         && let Some(patch) = apply_patch::extract_from_bash(&r#in.command)
     {
+        if tc
+            .and_then(|tc| tc.sandbox.as_ref())
+            .is_some_and(|s| s.mode == SandboxMode::ReadOnly)
+        {
+            return Ok(error_result(
+                "Error: apply_patch is blocked by read_only sandbox",
+            ));
+        }
         return Ok(apply_patch::run_patch(env, ctx, tc, &patch).await);
     }
     let timeout = if r#in.timeout_ms > 0 {
@@ -173,6 +182,7 @@ async fn run_bash_managed(
         working_dir: tc.working_dir.clone(),
         description: short(command),
         env: tc.env.clone(),
+        sandbox: tc.sandbox.clone(),
     };
     if explicit_bg {
         let t = match tasks.spawn(&spec) {
@@ -244,12 +254,20 @@ async fn run_bash_sync(
     timeout: Duration,
 ) -> ToolResult {
     let (cctx, _cancel) = ctx.with_timeout(timeout);
-    let (dir, env) = match tc {
-        Some(tc) => (tc.working_dir.as_deref(), tc.env.as_slice()),
-        None => (None, &[][..]),
+    let (dir, env, sb) = match tc {
+        Some(tc) => (
+            tc.working_dir.as_deref(),
+            tc.env.as_slice(),
+            tc.sandbox.as_ref(),
+        ),
+        None => (None, &[][..], None),
     };
     let cmd = shell_command(sys, command, dir, env, true);
-    let (end, buf) = run_combined(sys, &cmd, &cctx).await;
+    let prepared = match sandbox::wrap_command(sys, cmd, sb, dir, false) {
+        Ok(p) => p,
+        Err(e) => return error_result(format!("Error: {e}")),
+    };
+    let (end, buf) = run_combined(sys, &prepared, &cctx).await;
     let buf_text = String::from_utf8_lossy(&buf);
     let mut out = capture(tc, &buf_text);
     if cctx.err() == Some(CtxError::DeadlineExceeded) {
@@ -285,28 +303,28 @@ async fn run_bash_sync(
     }
 }
 
-async fn run_combined(sys: &dyn Sys, cmd: &ProcessCommand, ctx: &Ctx) -> (SyncEnd, Vec<u8>) {
+async fn run_combined(sys: &dyn Sys, prepared: &PreparedSandbox, ctx: &Ctx) -> (SyncEnd, Vec<u8>) {
     if let Some(e) = ctx.err() {
         return (SyncEnd::Failed(e.to_string()), Vec::new());
     }
-    let mut c = match cmd.prepare(sys) {
+    let mut c = match prepared.prepare(sys) {
         Ok(c) => c,
         Err(e) => return (SyncEnd::Failed(e), Vec::new()),
     };
     let (mut reader, writer) = match std::io::pipe() {
         Ok(p) => p,
-        Err(e) => return (SyncEnd::Failed(cmd.spawn_error(&e)), Vec::new()),
+        Err(e) => return (SyncEnd::Failed(prepared.cmd.spawn_error(&e)), Vec::new()),
     };
     let writer2 = match writer.try_clone() {
         Ok(w) => w,
-        Err(e) => return (SyncEnd::Failed(cmd.spawn_error(&e)), Vec::new()),
+        Err(e) => return (SyncEnd::Failed(prepared.cmd.spawn_error(&e)), Vec::new()),
     };
     c.stdin(Stdio::null()).stdout(writer).stderr(writer2);
     let child = c.spawn();
     drop(c);
     let mut child = match child {
         Ok(ch) => ch,
-        Err(e) => return (SyncEnd::Failed(cmd.spawn_error(&e)), Vec::new()),
+        Err(e) => return (SyncEnd::Failed(prepared.cmd.spawn_error(&e)), Vec::new()),
     };
     let pid = child.id();
     let (out_tx, out_rx) = oneshot::channel();

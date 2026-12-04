@@ -15,8 +15,8 @@ use http::{HeaderMap, HeaderValue};
 use noruma_llm::context::{BoxStream, CancelFn};
 use noruma_llm::types::{empty_raw_json, raw_json_or_empty};
 use noruma_llm::{
-    Completion, CompletionRequest, ContentBlock, Message, Role, StreamEvent, ToolChoice,
-    ToolSchema, Usage,
+    CacheRetention, Completion, CompletionRequest, ContentBlock, Message, Role, StreamEvent,
+    ToolChoice, ToolSchema, Usage,
 };
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -55,18 +55,27 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest> {
 
     let mut req = CompletionRequest::default();
 
-    // `system`: string or array of `{type: "text", text}` blocks.
+    // `system`: string or array of `{type: "text", text, cache_control?}` blocks.
+    let mut saw_long_ttl = false;
     if let Some(sys) = obj.get("system") {
         match sys {
             Value::String(s) if !s.is_empty() => req.system.push(s.clone()),
             Value::Array(arr) => {
+                let mut last_cc_boundary = None;
                 for item in arr {
                     if let Some(t) = item.get("text").and_then(Value::as_str)
                         && !t.is_empty()
                     {
                         req.system.push(t.to_owned());
+                        if let Some(cc) = item.get("cache_control").and_then(Value::as_object) {
+                            last_cc_boundary = Some(req.system.len());
+                            if cc.get("ttl").and_then(Value::as_str) == Some("1h") {
+                                saw_long_ttl = true;
+                            }
+                        }
                     }
                 }
+                req.dynamic_boundary = last_cc_boundary;
             }
             Value::Null | Value::String(_) => {}
             _ => {
@@ -75,6 +84,9 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest> {
                 ));
             }
         }
+    }
+    if saw_long_ttl {
+        req.cache_retention = Some(CacheRetention::Long);
     }
 
     // `messages`

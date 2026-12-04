@@ -17,7 +17,7 @@ use noruma_tool::deferred::UnlockSet;
 use noruma_tool::sys::OsSys;
 use noruma_tool::todo::TodoStore;
 
-use crate::agentcore::{LiveModel, Options, Session, lock_model};
+use crate::agentcore::{LiveModel, McpRuntime, Options, Session, lock_model};
 
 /// What a child session knows about its place in the tree.
 pub(crate) struct ChildLink {
@@ -40,6 +40,9 @@ pub(crate) struct SessionFactory {
     pub background: bool,
     /// The spawning session's current model; an inheriting child follows a runtime switch.
     pub model: Arc<Mutex<LiveModel>>,
+    /// Connected MCP runtime shared with the parent (subagents reuse parent tools without
+    /// spawning duplicate servers or closing parent clients).
+    pub mcp_runtime: Option<Arc<McpRuntime>>,
 }
 
 impl ChildFactory for SessionFactory {
@@ -135,6 +138,11 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
     }
     o.permission_mode = spec.permission_mode;
     o.plan = None;
+    o.goal = None;
+    o.mcp = None;
+    if let Some(rt) = &f.mcp_runtime {
+        o.extra_tools.extend(rt.tools());
+    }
     o.ask_user = None;
     o.memory = None;
     o.autolearn = None;
@@ -278,6 +286,7 @@ mod tests {
             skills: None,
             tree: Weak::new(),
             background,
+            mcp_runtime: None,
         }
     }
 

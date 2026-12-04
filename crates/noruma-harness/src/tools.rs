@@ -115,6 +115,7 @@ pub(crate) async fn exec_one(
         max_output_chars: i.max_tool_output_chars,
         tasks: i.tasks.clone(),
         env: i.bash_env.clone(),
+        sandbox: i.sandbox.clone(),
     };
     if i.untrusted_output_boundary {
         tc.max_output_chars = Some(boundary_cap(

@@ -19,6 +19,7 @@ mod path_list_tests;
 pub mod process;
 pub mod pty;
 pub mod registry;
+pub mod sandbox;
 pub mod schema;
 pub mod search;
 pub mod shell_session;
@@ -35,4 +36,5 @@ pub mod webfetch;
 pub mod websearch;
 
 pub use error::{BadPatternError, Result, ToolError};
+pub use sandbox::{LinuxBackend, NetworkPolicy, SandboxConfig, SandboxFallback, SandboxMode};
 pub use tool::{CoreTool, Tool, ToolContext, ToolResult};

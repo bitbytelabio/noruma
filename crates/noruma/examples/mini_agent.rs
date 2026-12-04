@@ -46,17 +46,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use futures::StreamExt as _;
-use noruma::agentcore::{Options, Session};
+use noruma::agentcore::{McpOptions, McpServer, Options, Session};
 use noruma::auth::{AuthProvider, CHECK_MODEL_CODEX, Pool};
 use noruma::harness::{Event, HookRunner};
 use noruma::hook::{HookEventKind, Registry, mcp_session_meta};
 use noruma::llm::{self, ContentBlock, Ctx, ProviderFormat};
 use noruma::mcp::{Client, StdioConfig};
 use noruma::permission::{CanUseTool, Decision, PermissionMode};
-use noruma::tool::edit::{EditEnv, EditSettings};
-use noruma::tool::registry::default_tools_with;
-use noruma::tool::sys::OsSys;
-use noruma::tool::tool::Tool;
+use noruma::tool::edit::EditSettings;
 use noruma::transcript::Store as TranscriptStore;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::sync::{Mutex, Notify};
@@ -127,9 +124,8 @@ struct Agent {
 
 /// A running ida-mcp server and what each session needs to use it.
 struct Ida {
-    /// Owns the server process; the tools call through it.
+    /// Owns the server process; sessions borrow it through [`Options::mcp`].
     client: Client,
-    tools: Vec<Tool>,
     hooks: Arc<dyn HookRunner>,
     transcript: Arc<TranscriptStore>,
 }
@@ -159,12 +155,10 @@ impl Ida {
             },
         )
         .await?;
-        let tools = client.tools(&Ctx::background()).await?;
         let mut hooks = Registry::new();
         hooks.on(HookEventKind::PreToolUse, mcp_session_meta("ida", "noruma"));
         Ok(Ida {
             client,
-            tools,
             hooks: Arc::new(hooks),
             transcript: Arc::new(TranscriptStore::open(home.join("transcripts"))),
         })
@@ -196,28 +190,20 @@ impl Agent {
                 )),
             )
         };
-        let (tools, hooks, transcript) = match &self.ida {
-            Some(ida) => {
-                let env = EditEnv::new(
-                    EditSettings {
-                        selector: format!("{}/{model}", backend.name),
-                        ..EditSettings::default()
-                    },
-                    None,
-                );
-                let mut tools = default_tools_with(Arc::new(OsSys), env);
-                tools.extend(ida.tools.iter().cloned());
-                (
-                    Some(tools),
-                    Some(Arc::clone(&ida.hooks)),
-                    Some(Arc::clone(&ida.transcript)),
-                )
-            }
+        let (mcp, hooks, transcript) = match &self.ida {
+            Some(ida) => (
+                Some(McpOptions {
+                    servers: vec![McpServer::Client(ida.client.clone())],
+                    ..Default::default()
+                }),
+                Some(Arc::clone(&ida.hooks)),
+                Some(Arc::clone(&ida.transcript)),
+            ),
             None => (None, None, None),
         };
-        Ok(Session::new(Options {
+        let mut session = Session::new(Options {
             provider: Some(provider),
-            tools,
+            mcp,
             hooks,
             transcript,
             system_prompt: vec![SYSTEM.into()],
@@ -232,7 +218,9 @@ impl Agent {
                 ..EditSettings::default()
             },
             ..Default::default()
-        }))
+        });
+        session.connect_mcp(&Ctx::background()).await?;
+        Ok(session)
     }
 }
 
