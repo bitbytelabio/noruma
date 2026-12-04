@@ -22,8 +22,8 @@ use noruma_llm::context::{Ctx, Error};
 use noruma_llm::skillmsg;
 use noruma_llm::ttsrmsg;
 use noruma_llm::types::{
-    BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT, BLOCK_TOOL_USE, ContentBlock, Message,
-    ROLE_USER, text_block,
+    BLOCK_IMAGE, BLOCK_REDACTED_THINKING, BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT,
+    BLOCK_TOOL_USE, ContentBlock, Message, ROLE_USER, text_block,
 };
 use serde::Deserialize;
 
@@ -77,7 +77,7 @@ impl Config {
 
 /// `compactableTools`: tools whose results MicroCompact may clear (claude-code
 /// COMPACTABLE_TOOLS; LS, MultiEdit and NotebookEdit are deliberately absent).
-const COMPACTABLE_TOOLS: [&str; 12] = [
+const COMPACTABLE_TOOLS: [&str; 13] = [
     "Read",
     "Bash",
     "Grep",
@@ -88,9 +88,12 @@ const COMPACTABLE_TOOLS: [&str; 12] = [
     "Write",
     "apply_patch",
     "AstGrep",
+    "AstEdit",
     "Find",
     "Eval",
 ];
+/// Estimated char budget per image block (~2000 tokens at 4 chars/token).
+const IMAGE_ESTIMATED_CHARS: usize = 8000;
 /// `microClearedMessage` (claude-code TIME_BASED_MC_CLEARED_MESSAGE).
 const MICRO_CLEARED_MESSAGE: &str = "[Old tool result content cleared]";
 /// `microKeepRecent`: compactable results MicroCompact keeps.
@@ -326,12 +329,14 @@ pub fn estimate_tokens(msgs: &[Message]) -> i64 {
     i64::try_from(chars / 4).unwrap_or(i64::MAX)
 }
 
-/// `blockChars`: text, thinking, tool_use name + raw input, nested tool_result content; any
-/// other type counts its text.
+/// `blockChars`: text, thinking, redacted thinking, images, tool_use name + raw input, nested
+/// tool_result content; any other type counts its text.
 fn block_chars(b: &ContentBlock) -> usize {
     match b.r#type.as_str() {
         BLOCK_TEXT => b.text.len(),
         BLOCK_THINKING => b.thinking.len(),
+        BLOCK_REDACTED_THINKING => b.data.len(),
+        BLOCK_IMAGE => IMAGE_ESTIMATED_CHARS,
         BLOCK_TOOL_USE => b.name.len() + b.input.as_deref().map_or(0, |r| r.get().len()),
         BLOCK_TOOL_RESULT => b.content.iter().map(block_chars).sum(),
         _ => b.text.len(),
@@ -743,6 +748,27 @@ mod tests {
             .collect();
         assert!(micro_compact(&mut msgs));
         assert_eq!(count_cleared(&msgs), 1);
+
+        let mut ast_msgs: Vec<Message> = (0..MICRO_KEEP_RECENT + 1)
+            .flat_map(|i| tool_pair("AstEdit", &format!("a{i}"), "y"))
+            .collect();
+        assert!(micro_compact(&mut ast_msgs));
+        assert_eq!(count_cleared(&ast_msgs), 1);
+    }
+
+    #[test]
+    fn estimate_tokens_charges_images_and_redacted_thinking() {
+        let img = ContentBlock {
+            r#type: BLOCK_IMAGE.into(),
+            ..ContentBlock::default()
+        };
+        let redacted = ContentBlock {
+            r#type: BLOCK_REDACTED_THINKING.into(),
+            data: "a".repeat(400),
+            ..ContentBlock::default()
+        };
+        let msg = Message::new(ROLE_USER, vec![img, redacted]);
+        assert_eq!(estimate_tokens(&[msg]), 2000 + 100);
     }
 
     #[test]

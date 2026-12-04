@@ -7,7 +7,7 @@ use noruma_agentcore::Options as AgentOptions;
 use noruma_compaction::compaction::is_overflow;
 use noruma_harness::Compactor as HarnessCompactor;
 use noruma_llm::context::{BoxFuture, Ctx};
-use noruma_llm::types::{Message, text_block};
+use noruma_llm::types::{BLOCK_IMAGE, BLOCK_REDACTED_THINKING, ContentBlock, Message, text_block};
 use noruma_noa::parse::{
     PARSE_CONTENT_NOT_LIST, PARSE_EMPTY_INPUT, PARSE_MISSING_CONTENT, PARSE_NO_VALID_RANGES,
     PARSE_TRUNCATED,
@@ -116,17 +116,29 @@ impl HarnessCompactor for Compactor {
     }
 }
 
-/// Estimates tokens of a rebuilt message slice (~4 bytes per token).
-pub fn estimate_messages(msgs: &[Message]) -> i64 {
+const IMAGE_ESTIMATED_TOKENS: i64 = 2000;
+
+fn estimate_block(b: &ContentBlock) -> i64 {
     let q = |n: usize| (n / 4) as i64;
+    if b.r#type == BLOCK_IMAGE {
+        return IMAGE_ESTIMATED_TOKENS;
+    }
+    let base = q(b.text.len())
+        + q(b.thinking.len())
+        + if b.r#type == BLOCK_REDACTED_THINKING {
+            q(b.data.len())
+        } else {
+            0
+        }
+        + q(b.input.as_deref().map_or(0, |r| r.get().len()));
+    base + b.content.iter().map(estimate_block).sum::<i64>()
+}
+
+/// Estimates tokens of a rebuilt message slice (~4 bytes per token, plus image budget).
+pub fn estimate_messages(msgs: &[Message]) -> i64 {
     msgs.iter()
         .flat_map(Message::blocks)
-        .map(|b| {
-            q(b.text.len())
-                + q(b.thinking.len())
-                + q(b.input.as_deref().map_or(0, |r| r.get().len()))
-                + b.content.iter().map(|i| q(i.text.len())).sum::<i64>()
-        })
+        .map(estimate_block)
         .sum()
 }
 
@@ -258,9 +270,12 @@ pub fn enable_with_session(
     }
     let sess = Arc::new(new_session(o)?);
     opts.compactor = Some(Arc::new(Compactor::new(Arc::clone(&sess))));
-    opts.tools
-        .get_or_insert_with(Vec::new)
-        .push(new_compress_tool(Arc::clone(&sess)));
+    let compress = new_compress_tool(Arc::clone(&sess));
+    if let Some(tools) = &mut opts.tools {
+        tools.push(compress);
+    } else {
+        opts.extra_tools.push(compress);
+    }
     opts.append_system_prompt
         .push(build_system_prompt(&Sections::default()));
     opts.dynamic_boundary = (opts.system_prompt.len() + opts.append_system_prompt.len()) as i64;

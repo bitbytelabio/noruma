@@ -96,6 +96,9 @@ pub struct Options {
     pub dynamic_boundary: i64,
     /// `Tools`: `None` (Go's nil) is `tool.DefaultTools()`; `Some(vec![])` is no tools.
     pub tools: Option<Vec<Tool>>,
+    /// Extra tools registered on top of `tools` (or the default toolset when `tools` is `None`),
+    /// without disabling managed edit-variant swapping.
+    pub extra_tools: Vec<Tool>,
     /// `DeferredTools`: tools whose schemas are withheld; non-empty adds `SearchExtraTools` and
     /// `ExecuteExtraTool`.
     pub deferred_tools: Vec<String>,
@@ -403,6 +406,7 @@ impl Session {
             .tools
             .clone()
             .unwrap_or_else(|| default_tools_with(Arc::new(OsSys), Arc::clone(&edit_env)));
+        tools.extend(opts.extra_tools.iter().cloned());
         if let Some(f) = &opts.find {
             match resolve_model_provider(&opts, &f.model, "find.model") {
                 Some(judge) => tools.push(new_find(judge, f.clone())),

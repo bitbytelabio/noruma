@@ -180,10 +180,12 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
     if let Some(make) = &tree.options().child_compactor {
         o.compactor = Some(make(&spec.agent_id, spec.depth));
         o.compaction = None;
+        o.extra_tools.retain(|t| t.name() != "Compress");
     } else if base.compactor.is_some() {
         // A host compactor holds per-conversation state; the child gets the built-in one.
         o.compactor = None;
         o.compaction = Some(base.compaction.unwrap_or_default());
+        o.extra_tools.retain(|t| t.name() != "Compress");
     }
     o
 }

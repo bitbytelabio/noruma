@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, HashMap};
 
 use noruma_llm::boundary::{last_boundary_index, pair_tool_blocks};
 use noruma_llm::types::{
-    BLOCK_REDACTED_THINKING, BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT, BLOCK_TOOL_USE,
-    ContentBlock, Message, ROLE_ASSISTANT, ROLE_USER, text_block,
+    BLOCK_IMAGE, BLOCK_REDACTED_THINKING, BLOCK_TEXT, BLOCK_THINKING, BLOCK_TOOL_RESULT,
+    BLOCK_TOOL_USE, ContentBlock, Message, ROLE_ASSISTANT, ROLE_USER, text_block,
 };
 use noruma_noa::types::ROLE_ASSISTANT as NOA_ASSISTANT;
 use noruma_noa::types::ROLE_USER as NOA_USER;
 use noruma_noa::types::{
     CT_REASONING, CT_TEXT, CT_TOOL_CALL, CT_TOOL_RESULT, NUDGE_MESSAGE_ID, ROLE_TOOL,
-    SUMMARY_ID_PREFIX,
+    SUMMARY_ID_PREFIX, TRUNCATION_MARKER,
 };
 use noruma_noa::{CompressionState, CoreMessage};
 use serde_json::value::RawValue;
@@ -107,6 +107,15 @@ fn project_block(
         }),
         BLOCK_THINKING => Some(core(NOA_ASSISTANT, CT_REASONING, b.thinking.clone())),
         BLOCK_REDACTED_THINKING => Some(core(NOA_ASSISTANT, CT_REASONING, b.data.clone())),
+        BLOCK_IMAGE => Some(core(
+            if role == ROLE_USER {
+                NOA_USER
+            } else {
+                NOA_ASSISTANT
+            },
+            CT_TEXT,
+            "[image]".to_owned(),
+        )),
         BLOCK_TOOL_USE => Some(CoreMessage {
             tool_name: b.name.clone(),
             tool_call_id: b.id.clone(),
@@ -242,12 +251,26 @@ fn rebuild_block(
             }
         }
         BLOCK_TOOL_RESULT => {
+            let non_text: Vec<ContentBlock> = if !c.text.contains(TRUNCATION_MARKER) {
+                b.content
+                    .iter()
+                    .filter(|cb| cb.r#type != BLOCK_TEXT)
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let body = if opts.tag {
                 tagged(&c.text, c, opts.state.as_deref_mut())
             } else {
                 c.text.clone()
             };
-            b.content = vec![text_block(body)];
+            let mut new_content = Vec::with_capacity(1 + non_text.len());
+            if !body.is_empty() || non_text.is_empty() {
+                new_content.push(text_block(body));
+            }
+            new_content.extend(non_text);
+            b.content = new_content;
             b.is_error = sc.tool_result_is_error.get(&c.id).copied().unwrap_or(false);
         }
         _ => {}
@@ -274,7 +297,10 @@ fn drop_empty(msgs: Vec<Message>) -> Vec<Message> {
                 return false;
             }
             if m.role == ROLE_ASSISTANT && m.text().is_empty() && m.tool_uses().is_none() {
-                return m.blocks().iter().any(|b| b.r#type == BLOCK_THINKING);
+                return m
+                    .blocks()
+                    .iter()
+                    .any(|b| b.r#type == BLOCK_THINKING || b.r#type == BLOCK_IMAGE);
             }
             true
         })

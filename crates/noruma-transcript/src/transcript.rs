@@ -303,8 +303,9 @@ impl Store {
         {
             let mut st = lock(&w.state);
             last_uuid.clone_into(&mut st.last);
-            // An empty chain (resume of a fresh id) still takes its preview from this writer.
-            st.preview_sent = !last_uuid.is_empty();
+            // Leave `preview_sent = false`: `Head::apply` preserves any existing non-empty
+            // preview, while a resumed chain that had no user message yet still gets one.
+            st.preview_sent = false;
         }
         w
     }
@@ -317,9 +318,32 @@ impl Store {
         recs: &[Record],
     ) -> Result<(), Error> {
         match &self.backend {
-            Backend::Jsonl(j) => j.append(&j.chain_path(session_id, agent_id), recs),
+            Backend::Jsonl(j) => {
+                let j = Arc::clone(j);
+                let path = j.chain_path(session_id, agent_id);
+                let recs = recs.to_vec();
+                blocking(move || j.append(&path, &recs)).await?
+            }
             #[cfg(any(feature = "sqlite", feature = "postgres"))]
             Backend::Sql(s) => s.append(session_id, agent_id, recs).await,
+        }
+    }
+
+    async fn append_if_empty(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        recs: &[Record],
+    ) -> Result<bool, Error> {
+        match &self.backend {
+            Backend::Jsonl(j) => {
+                let j = Arc::clone(j);
+                let path = j.chain_path(session_id, agent_id);
+                let recs = recs.to_vec();
+                blocking(move || j.append_if_empty(&path, &recs)).await?
+            }
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Backend::Sql(s) => s.append_if_empty(session_id, agent_id, recs).await,
         }
     }
 
@@ -405,16 +429,6 @@ impl Store {
             }
             recs.truncate(i + 1);
         }
-        if !self
-            .load(new_session_id, "")
-            .await
-            .map_err(|e| e.err)?
-            .is_empty()
-        {
-            return Err(errorf(format!(
-                "transcript: session {new_session_id:?} already exists"
-            )));
-        }
         let copied = recs.len();
         for r in &mut recs {
             new_session_id.clone_into(&mut r.session_id);
@@ -429,7 +443,11 @@ impl Store {
             parent_session: session_id.to_owned(),
             ..Record::default()
         });
-        self.append(new_session_id, "", &recs).await?;
+        if !self.append_if_empty(new_session_id, "", &recs).await? {
+            return Err(errorf(format!(
+                "transcript: session {new_session_id:?} already exists"
+            )));
+        }
         Ok(copied)
     }
 
@@ -455,11 +473,12 @@ impl Store {
         agent_id: &str,
         recs: &[Record],
     ) -> Result<usize, Error> {
-        let present = self.load(session_id, agent_id).await.map_err(|e| e.err)?;
-        if recs.is_empty() || !present.is_empty() {
+        if recs.is_empty() {
             return Ok(0);
         }
-        self.append(session_id, agent_id, recs).await?;
+        if !self.append_if_empty(session_id, agent_id, recs).await? {
+            return Ok(0);
+        }
         Ok(recs.len())
     }
 }
@@ -594,6 +613,9 @@ impl Writer {
     /// Records `items` as one unit: one write, sharing one timestamp.
     fn write<'a>(&self, items: impl IntoIterator<Item = Item<'a>>) {
         let mut guard = lock(&self.state);
+        if lock(&self.err).is_some() {
+            return;
+        }
         let st = &mut *guard;
         let now = (self.now)();
         let ts = format_ts(now);

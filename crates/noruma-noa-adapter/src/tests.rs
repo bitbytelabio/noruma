@@ -310,9 +310,12 @@ fn enable_wires_one_session_and_fails_cleanly() {
     )
     .expect("enable");
     assert_eq!(opts.dynamic_boundary, 2);
-    let tools = opts.tools.as_ref().expect("Tools nil gets only Compress");
-    assert_eq!(tools.len(), 1);
-    let t = &tools[0];
+    assert!(
+        opts.tools.is_none(),
+        "enable preserves default toolset instead of wiping it"
+    );
+    assert_eq!(opts.extra_tools.len(), 1);
+    let t = &opts.extra_tools[0];
     assert!(t.accepts_raw_input());
     for args in [r#"{"content":"[]"}"#, "```json\n{}\n```", ""] {
         assert!(validate_input(t.input_schema(), args).is_err() || t.accepts_raw_input());
@@ -428,7 +431,7 @@ fn project_block_kinds() {
                 thinking("deep", "s"),
                 redacted("D"),
                 text_block("a"),
-                block(BLOCK_IMAGE),
+                block("unknown_custom"),
                 tool_use_with("t1", "Bash", r#"{"cmd":"ls"}"#),
             ],
         ),
@@ -540,6 +543,35 @@ fn reassemble_round_trip() {
         reassemble(&cores, &msgs, &sc, ReassembleOptions::default()),
         msgs
     );
+}
+
+#[test]
+fn images_survive_project_and_reassemble_and_charge_tokens() {
+    let img = ContentBlock {
+        r#type: BLOCK_IMAGE.into(),
+        source: Some(serde_json::json!({"type":"base64","media_type":"image/png","data":"AA=="})),
+        ..ContentBlock::default()
+    };
+    let msgs = vec![
+        Message::new(ROLE_USER, vec![text_block("look"), img.clone()]),
+        Message::new(ROLE_ASSISTANT, vec![tool_use("t1", "Read")]),
+        Message::new(
+            ROLE_USER,
+            vec![ContentBlock {
+                r#type: BLOCK_TOOL_RESULT.into(),
+                tool_use_id: "t1".into(),
+                content: vec![text_block("[image p.png]"), img.clone()],
+                ..ContentBlock::default()
+            }],
+        ),
+    ];
+    let (cores, sc) = project(&msgs);
+    let rebuilt = reassemble(&cores, &msgs, &sc, ReassembleOptions::default());
+    assert_eq!(rebuilt[0].blocks().len(), 2);
+    assert_eq!(rebuilt[0].blocks()[1], img);
+    assert_eq!(rebuilt[2].blocks()[0].content.len(), 2);
+    assert_eq!(rebuilt[2].blocks()[0].content[1], img);
+    assert!(estimate_messages(&rebuilt) >= 4000);
 }
 
 #[test]

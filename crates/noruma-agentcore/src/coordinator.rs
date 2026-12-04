@@ -80,12 +80,9 @@ impl CoordinatorConfig {
     /// agent and appends the coordinator guidance to the system prompt.
     pub fn apply(&self, opts: &mut Options) {
         let names: Vec<String> = if self.worker_tools.is_empty() {
-            opts.tools
-                .clone()
-                .unwrap_or_else(default_tools)
-                .iter()
-                .map(|t| t.name().to_owned())
-                .collect()
+            let mut ts = opts.tools.clone().unwrap_or_else(default_tools);
+            ts.extend(opts.extra_tools.iter().cloned());
+            ts.iter().map(|t| t.name().to_owned()).collect()
         } else {
             self.worker_tools.clone()
         };
@@ -146,6 +143,7 @@ pub async fn run_parallel(
     if base.compactor.is_some() {
         base.compactor = None;
         base.compaction = Some(base.compaction.unwrap_or_default());
+        base.extra_tools.retain(|t| t.name() != "Compress");
     }
     base.ttsr = opts.ttsr.clone().map(|mut t| {
         if let Some(mgr) = t.manager.take() {

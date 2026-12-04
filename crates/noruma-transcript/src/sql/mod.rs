@@ -19,7 +19,7 @@ use tokio::sync::oneshot;
 use crate::jsonl::MsgProbe;
 use crate::transcript::{
     LoadError, Record, Resumed, SessionInfo, SharedError, TYPE_BOUNDARY, TYPE_MESSAGE, TYPE_MODEL,
-    TYPE_TTSR_INJECTION, latch, preview_of, push_rules,
+    TYPE_TTSR_INJECTION, latch, lock, preview_of, push_rules,
 };
 
 /// Rows a writer's drain task gathers into one transaction (a single `Op::Rows` is never split).
@@ -218,49 +218,31 @@ impl SqlStore {
         t.map(Head::from_tuple).transpose()
     }
 
-    /// Stores `rows` after the chain's current end in one transaction. `head` caches the chain
-    /// summary between calls (`None` reads it inside the transaction); it is reset on failure.
+    /// Stores `rows` after the chain's current end in one serialized transaction. Always reads
+    /// the latest chain head inside the transaction so external writers cannot cause PK collisions
+    /// or lost summary updates.
     async fn append_rows(
         &self,
         session_id: &str,
         agent_id: &str,
-        head: &mut Option<Head>,
         rows: &[Row],
-    ) -> Result<(), Error> {
-        let res = match self {
+        only_if_empty: bool,
+    ) -> Result<bool, Error> {
+        match self {
             #[cfg(feature = "sqlite")]
             SqlStore::Sqlite(s) => {
-                s.append_rows(session_id, agent_id, head.as_ref(), rows)
+                s.append_rows(session_id, agent_id, rows, only_if_empty)
                     .await
             }
             #[cfg(feature = "postgres")]
             SqlStore::Postgres(s) => {
-                s.append_rows(session_id, agent_id, head.as_ref(), rows)
+                s.append_rows(session_id, agent_id, rows, only_if_empty)
                     .await
-            }
-        };
-        match res {
-            Ok(next) => {
-                *head = Some(next);
-                Ok(())
-            }
-            Err(e) => {
-                *head = None;
-                Err(e)
             }
         }
     }
 
-    /// Appends `recs` unchanged (import, fork).
-    pub(crate) async fn append(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-        recs: &[Record],
-    ) -> Result<(), Error> {
-        if recs.is_empty() {
-            return Ok(());
-        }
+    fn encode_records(agent_id: &str, recs: &[Record]) -> Result<Vec<Row>, Error> {
         let mut preview_sent = !agent_id.is_empty();
         let mut rows = Vec::with_capacity(recs.len());
         for r in recs {
@@ -290,8 +272,36 @@ impl SqlStore {
                 model: (r.r#type == TYPE_MODEL).then(|| r.model.clone()),
             });
         }
-        self.append_rows(session_id, agent_id, &mut None, &rows)
-            .await
+        Ok(rows)
+    }
+
+    /// Appends `recs` unchanged.
+    pub(crate) async fn append(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        recs: &[Record],
+    ) -> Result<(), Error> {
+        if recs.is_empty() {
+            return Ok(());
+        }
+        let rows = Self::encode_records(agent_id, recs)?;
+        self.append_rows(session_id, agent_id, &rows, false).await?;
+        Ok(())
+    }
+
+    /// Atomically appends `recs` only if `(session_id, agent_id)` has no records yet.
+    pub(crate) async fn append_if_empty(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        recs: &[Record],
+    ) -> Result<bool, Error> {
+        if recs.is_empty() {
+            return Ok(false);
+        }
+        let rows = Self::encode_records(agent_id, recs)?;
+        self.append_rows(session_id, agent_id, &rows, true).await
     }
 
     pub(crate) async fn load(
@@ -396,7 +406,6 @@ async fn drain(
     mut rx: UnboundedReceiver<Op>,
     err: Arc<Mutex<Option<SharedError>>>,
 ) {
-    let mut head = None;
     let mut rows = Vec::new();
     let mut flushes = Vec::new();
     while let Some(op) = rx.recv().await {
@@ -413,9 +422,10 @@ async fn drain(
             };
         }
         if !rows.is_empty() {
-            if let Err(e) = store
-                .append_rows(&session_id, &agent_id, &mut head, &rows)
-                .await
+            if lock(&err).is_none()
+                && let Err(e) = store
+                    .append_rows(&session_id, &agent_id, &rows, false)
+                    .await
             {
                 latch(&err, e);
             }
@@ -454,11 +464,8 @@ pub(crate) fn chunks(rows: &[Row], base: i64) -> impl Iterator<Item = (i64, &[Ro
 }
 
 /// The summary after `rows`, and the seq of the first row.
-pub(crate) fn advance(head: Option<&Head>, fetched: Option<Head>, rows: &[Row]) -> (Head, i64) {
-    let mut next = match head {
-        Some(h) => h.clone(),
-        None => fetched.unwrap_or_else(Head::fresh),
-    };
+pub(crate) fn advance(fetched: Option<Head>, rows: &[Row]) -> (Head, i64) {
+    let mut next = fetched.unwrap_or_else(Head::fresh);
     let base = next.apply(rows);
     (next, base)
 }

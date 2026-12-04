@@ -87,31 +87,24 @@ impl PgStore {
     }
 
     async fn init_schema(&self) -> Result<(), Error> {
-        let mut conn = self
+        let mut tx = self
             .pool
-            .acquire()
+            .begin()
             .await
-            .map_err(|e| db_err("acquire postgres connection", e))?;
-        sqlx::query("SELECT pg_advisory_lock($1)")
+            .map_err(|e| db_err("begin postgres schema tx", e))?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(PG_TRANSCRIPT_SCHEMA_LOCK_KEY)
-            .execute(&mut *conn)
+            .execute(&mut *tx)
             .await
             .map_err(|e| db_err("postgres schema advisory lock", e))?;
-        let init = sqlx::raw_sql(AssertSqlSafe(self.ddl()))
-            .execute(&mut *conn)
+        sqlx::raw_sql(AssertSqlSafe(self.ddl()))
+            .execute(&mut *tx)
             .await
-            .map_err(|e| db_err("apply postgres schema", e));
-        let unlock = sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(PG_TRANSCRIPT_SCHEMA_LOCK_KEY)
-            .execute(&mut *conn)
-            .await;
-        if let Err(e) = unlock {
-            // A connection still holding the lock must not go back to the pool.
-            let _ = conn.detach();
-            init?;
-            return Err(db_err("postgres schema advisory unlock", e));
-        }
-        init.map(|_| ())
+            .map_err(|e| db_err("apply postgres schema", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| db_err("commit postgres schema", e))?;
+        Ok(())
     }
 
     fn ddl(&self) -> String {
@@ -182,23 +175,31 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
         &self,
         session_id: &str,
         agent_id: &str,
-        head: Option<&Head>,
         rows: &[Row],
-    ) -> Result<Head, Error> {
+        only_if_empty: bool,
+    ) -> Result<bool, Error> {
         let err = |e| db_err("append", e);
         let mut tx = self.pool.begin().await.map_err(err)?;
-        let fetched = match head {
-            Some(_) => None,
-            None => sqlx::query_as::<_, HeadTuple>(AssertSqlSafe(self.select_head()))
-                .bind(session_id)
-                .bind(agent_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(err)?
-                .map(Head::from_tuple)
-                .transpose()?,
-        };
-        let (next, base) = advance(head, fetched, rows);
+        // Serialize appends per (schema, session_id, agent_id) so concurrent writers cannot
+        // read the same `records` count and collide on the `(session_id, agent_id, seq)` PK.
+        let lock_key = format!("{}:{session_id}\0{agent_id}", self.schema);
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(&lock_key)
+            .execute(&mut *tx)
+            .await
+            .map_err(err)?;
+        let fetched = sqlx::query_as::<_, HeadTuple>(AssertSqlSafe(self.select_head()))
+            .bind(session_id)
+            .bind(agent_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(err)?
+            .map(Head::from_tuple)
+            .transpose()?;
+        if only_if_empty && fetched.is_some() {
+            return Ok(false);
+        }
+        let (next, base) = advance(fetched, rows);
         let records = self.q("transcript_records");
         for (first, chunk) in chunks(rows, base) {
             let sql = format!(
@@ -245,7 +246,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
             .await
             .map_err(err)?;
         tx.commit().await.map_err(err)?;
-        Ok(next)
+        Ok(true)
     }
 
     /// Payloads of a chain with `seq > after_seq`, in order.

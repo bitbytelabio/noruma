@@ -128,23 +128,23 @@ impl SqliteStore {
         &self,
         session_id: &str,
         agent_id: &str,
-        head: Option<&Head>,
         rows: &[Row],
-    ) -> Result<Head, Error> {
+        only_if_empty: bool,
+    ) -> Result<bool, Error> {
         let err = |e| db_err("append", e);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(err)?;
-        let fetched = match head {
-            Some(_) => None,
-            None => sqlx::query_as::<_, HeadTuple>(SELECT_HEAD)
-                .bind(session_id)
-                .bind(agent_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(err)?
-                .map(Head::from_tuple)
-                .transpose()?,
-        };
-        let (next, base) = advance(head, fetched, rows);
+        let fetched = sqlx::query_as::<_, HeadTuple>(SELECT_HEAD)
+            .bind(session_id)
+            .bind(agent_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(err)?
+            .map(Head::from_tuple)
+            .transpose()?;
+        if only_if_empty && fetched.is_some() {
+            return Ok(false);
+        }
+        let (next, base) = advance(fetched, rows);
         for (first, chunk) in chunks(rows, base) {
             let sql = format!(
                 "INSERT INTO transcript_records (session_id, agent_id, seq, payload) VALUES {}",
@@ -178,7 +178,7 @@ impl SqliteStore {
             .await
             .map_err(err)?;
         tx.commit().await.map_err(err)?;
-        Ok(next)
+        Ok(true)
     }
 
     /// Payloads of a chain with `seq > after_seq`, in order.

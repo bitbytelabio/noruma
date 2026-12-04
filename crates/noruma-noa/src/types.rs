@@ -201,7 +201,9 @@ pub const COMPRESS_TOOL_NAME: &str = "Compress";
 /// Mirrors `AlwaysProtectedTools`.
 pub const ALWAYS_PROTECTED_TOOLS: &[&str] = &[COMPRESS_TOOL_NAME];
 /// Mirrors `NeverPreserveRecentTools`.
-pub const NEVER_PRESERVE_RECENT_TOOLS: &[&str] = &["Read", "Grep", "Glob", "Bash", "LS"];
+pub const NEVER_PRESERVE_RECENT_TOOLS: &[&str] = &[
+    "Read", "Grep", "Glob", "Bash", "LS", "AstGrep", "Find", "Eval",
+];
 
 /// Token counting callback.
 pub type TokenCountFn = Arc<dyn Fn(&str) -> i64 + Send + Sync>;

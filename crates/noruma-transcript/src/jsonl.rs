@@ -9,7 +9,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
 
 use chrono::DateTime;
 use noruma_llm::context::{self, Error, MessageError};
@@ -158,6 +157,25 @@ impl JsonlStore {
         let _g = lock(&self.mu);
         let mut f = self.open_for_append(path)?;
         write_unit(path, &mut f, &buf)
+    }
+
+    /// Atomically appends `recs` to `path` only if the chain currently has no records.
+    pub(crate) fn append_if_empty(&self, path: &Path, recs: &[Record]) -> Result<bool, Error> {
+        if recs.is_empty() {
+            return Ok(false);
+        }
+        let mut buf = Vec::new();
+        for r in recs {
+            serde_json::to_writer(&mut buf, r).map_err(boxed)?;
+            buf.push(b'\n');
+        }
+        let _g = lock(&self.mu);
+        if self.scan(path, false, false)?.records > 0 {
+            return Ok(false);
+        }
+        let mut f = self.open_for_append(path)?;
+        write_unit(path, &mut f, &buf)?;
+        Ok(true)
     }
 
     /// Opens `path` for appending after repairing a torn final line. The caller holds `mu`.
@@ -339,15 +357,10 @@ impl JsonlStore {
             let Some(sid) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let mtime = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            files.push((mtime, sid.to_owned(), path));
-        }
-        files.sort_unstable_by_key(|f| std::cmp::Reverse(f.0));
-        if limit > 0 {
-            files.truncate(limit);
+            files.push((sid.to_owned(), path));
         }
         let mut out = Vec::with_capacity(files.len());
-        for (_, session_id, path) in files {
+        for (session_id, path) in files {
             let Ok(s) = self.scan(&path, false, true) else {
                 continue;
             };
@@ -365,6 +378,9 @@ impl JsonlStore {
             });
         }
         out.sort_by_key(|i| std::cmp::Reverse(i.updated_at_ms));
+        if limit > 0 {
+            out.truncate(limit);
+        }
         Ok(out)
     }
 }
@@ -597,6 +613,13 @@ mod tests {
         assert_eq!(list[0].session_id, "ok");
         assert_eq!(list[0].preview, "hi");
         assert_eq!(list[0].records, 1);
+
+        // `limit: 1` still returns `ok` even if newer empty/corrupt files exist.
+        write(&t.0.join("z_empty.jsonl"), "");
+        write(&t.0.join("z_corrupt.jsonl"), "not-json\n");
+        let top1 = JsonlStore::new(&t.0).list(1).unwrap();
+        assert_eq!(top1.len(), 1);
+        assert_eq!(top1[0].session_id, "ok");
     }
 
     #[test]
