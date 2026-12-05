@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use shardx::{GeoInfo, Profile, ProxyCheckResult, ShardX, ShardXOptions};
 
 use crate::error::{BrowserError, Result};
+use crate::tls::TrustedCaConfig;
 
 /// Allowed declarative noise vector names accepted by `shardx::Profile::set_noise`.
 pub const NOISE_VECTORS: [&str; 6] = [
@@ -91,6 +92,17 @@ pub struct ProfileSummary {
     pub webrtc_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub geo: Option<GeoInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trusted_ca: Option<TrustedCaConfig>,
+}
+
+/// Noruma-managed sidecar settings stored next to ShardX's `profile.json`
+/// (`<profiles_dir>/<id>/noruma_config.json`) without polluting the fingerprint JSON.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ProfileNorumaConfig {
+    #[serde(skip_serializing_if = "TrustedCaConfig::is_empty")]
+    trusted_ca: TrustedCaConfig,
 }
 
 /// Resolves the default directory for persistent noruma browser profiles.
@@ -445,6 +457,45 @@ impl ProfileStore {
     #[must_use]
     pub fn profile_dir(&self, id: &str) -> PathBuf {
         self.profiles_dir.join(id)
+    }
+
+    fn noruma_config_path(&self, id: &str) -> PathBuf {
+        self.profile_dir(id).join("noruma_config.json")
+    }
+
+    /// Loads per-profile [`TrustedCaConfig`] sidecar metadata (empty if unset).
+    pub fn load_profile_trusted_ca(&self, id: &str) -> Result<TrustedCaConfig> {
+        let path = self.noruma_config_path(id);
+        if !path.exists() {
+            return Ok(TrustedCaConfig::default());
+        }
+        let raw = fs::read_to_string(&path)?;
+        if raw.trim().is_empty() {
+            return Ok(TrustedCaConfig::default());
+        }
+        let cfg: ProfileNorumaConfig = serde_json::from_str(&raw)?;
+        Ok(cfg.trusted_ca)
+    }
+
+    /// Saves (or clears, when empty) per-profile [`TrustedCaConfig`] sidecar metadata.
+    pub fn save_profile_trusted_ca(&self, id: &str, trusted_ca: &TrustedCaConfig) -> Result<()> {
+        let path = self.noruma_config_path(id);
+        if trusted_ca.is_empty() {
+            if path.exists() {
+                fs::remove_file(&path)?;
+            }
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let meta = ProfileNorumaConfig {
+            trusted_ca: trusted_ca.clone(),
+        };
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        fs::write(&tmp, serde_json::to_vec_pretty(&meta)?)?;
+        fs::rename(&tmp, &path)?;
+        Ok(())
     }
 }
 

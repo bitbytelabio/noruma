@@ -24,6 +24,7 @@ use crate::profiles::{
     ProfileStore, ProfileSummary, normalize_import_cookies, read_cookies_file, write_secret_json,
 };
 use crate::snapshot::{DEFAULT_SNAPSHOT_MAX_CHARS, build_snapshot};
+use crate::tls::TrustedCaConfig;
 use crate::tool::{BrowserIn, browser_tool};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -43,6 +44,8 @@ pub struct BrowserOptions {
     pub headless: bool,
     /// Optional default proxy URL applied when `launch` omits `proxy`.
     pub default_proxy: Option<String>,
+    /// Default trusted CA / MITM proxy TLS settings applied to every launched or connected session.
+    pub trusted_ca: TrustedCaConfig,
     /// Optional origin allowlist (e.g. `https://example.com`, `*.example.com`, `localhost:3000`).
     pub allowed_origins: Vec<String>,
     /// Optional origin blocklist (takes precedence over `allowed_origins`).
@@ -62,6 +65,7 @@ impl Default for BrowserOptions {
             profiles_dir: None,
             headless: true,
             default_proxy: None,
+            trusted_ca: TrustedCaConfig::default(),
             allowed_origins: Vec::new(),
             blocked_origins: Vec::new(),
             default_timeout: DEFAULT_TIMEOUT,
@@ -405,15 +409,15 @@ impl BrowserManager {
         match input.action.as_str() {
             // ---- Profiles & Proxy ----
             "list_templates" => self.act_list_templates(&input).await,
-            "create_profile" => self.act_create_profile(&input).await,
+            "create_profile" => self.act_create_profile(tc, &input).await,
             "list_profiles" => self.act_list_profiles(),
-            "update_profile" => self.act_update_profile(&input),
+            "update_profile" => self.act_update_profile(tc, &input),
             "delete_profile" => self.act_delete_profile(&input),
             "check_proxy" => self.act_check_proxy(&input).await,
 
             // ---- Session & Tabs ----
-            "launch" => self.act_launch(ctx, &input, timeout).await,
-            "connect" => self.act_connect(ctx, &input, timeout).await,
+            "launch" => self.act_launch(ctx, tc, &input, timeout).await,
+            "connect" => self.act_connect(ctx, tc, &input, timeout).await,
             "close" => self.act_close(&input).await,
             "tabs" => self.act_tabs(ctx, &input, timeout).await,
             "new_tab" => self.act_new_tab(ctx, &input, timeout).await,
@@ -479,7 +483,17 @@ impl BrowserManager {
         Ok(ToolResult::text(serde_json::to_string_pretty(&body)?))
     }
 
-    async fn act_create_profile(&self, input: &BrowserIn) -> Result<ToolResult> {
+    async fn act_create_profile(
+        &self,
+        tc: Option<&ToolContext>,
+        input: &BrowserIn,
+    ) -> Result<ToolResult> {
+        let working_dir = tc.and_then(|c| c.working_dir.as_deref());
+        let profile_ca = trusted_ca_from_input(input);
+        if let Some(ref ca) = profile_ca {
+            // Fail fast on bad CA paths, PEMs, or SPKI hashes before creating a profile.
+            ca.resolve(working_dir)?;
+        }
         let (profile, alias) = self
             .profiles
             .create_profile(
@@ -491,6 +505,12 @@ impl BrowserManager {
                 input.overrides.clone(),
             )
             .await?;
+        let saved_ca = if let Some(ca) = profile_ca {
+            self.profiles.save_profile_trusted_ca(&profile.id, &ca)?;
+            (!ca.is_empty()).then_some(ca)
+        } else {
+            None
+        };
         let summary = ProfileSummary {
             id: profile.id.clone(),
             name: alias,
@@ -504,6 +524,7 @@ impl BrowserManager {
             quic_enabled: None,
             webrtc_mode: None,
             geo: None,
+            trusted_ca: saved_ca,
         };
         Ok(ToolResult::text(serde_json::to_string_pretty(&summary)?))
     }
@@ -518,6 +539,11 @@ impl BrowserManager {
             seen.insert(profile.id.clone());
             let running_sess = reg.sessions.get(&profile.id);
             let active = reg.active_profile.as_deref() == Some(profile.id.as_str());
+            let saved_ca = self
+                .profiles
+                .load_profile_trusted_ca(&profile.id)
+                .ok()
+                .filter(|c| !c.is_empty());
             summaries.push(ProfileSummary {
                 id: profile.id.clone(),
                 name: alias,
@@ -531,6 +557,7 @@ impl BrowserManager {
                 quic_enabled: running_sess.and_then(|s| s.quic_enabled),
                 webrtc_mode: running_sess.and_then(|s| s.webrtc_mode.clone()),
                 geo: running_sess.and_then(|s| s.geo.clone()),
+                trusted_ca: saved_ca,
             });
         }
 
@@ -550,6 +577,7 @@ impl BrowserManager {
                     quic_enabled: sess.quic_enabled,
                     webrtc_mode: sess.webrtc_mode.clone(),
                     geo: sess.geo.clone(),
+                    trusted_ca: None,
                 });
             }
         }
@@ -562,16 +590,34 @@ impl BrowserManager {
         }))?))
     }
 
-    fn act_update_profile(&self, input: &BrowserIn) -> Result<ToolResult> {
+    fn act_update_profile(
+        &self,
+        tc: Option<&ToolContext>,
+        input: &BrowserIn,
+    ) -> Result<ToolResult> {
         let target = input.profile.as_deref().ok_or_else(|| {
             BrowserError::InvalidInput("update_profile requires `profile`".into())
         })?;
+        let working_dir = tc.and_then(|c| c.working_dir.as_deref());
+        let new_ca = trusted_ca_from_input(input);
+        if let Some(ref ca) = new_ca {
+            ca.resolve(working_dir)?;
+        }
         let (profile, alias) = self.profiles.update_profile(
             target,
             input.noise.as_deref(),
             input.overrides.clone(),
             input.name.as_deref(),
         )?;
+        let saved_ca = if let Some(ca) = new_ca {
+            self.profiles.save_profile_trusted_ca(&profile.id, &ca)?;
+            (!ca.is_empty()).then_some(ca)
+        } else {
+            self.profiles
+                .load_profile_trusted_ca(&profile.id)
+                .ok()
+                .filter(|c| !c.is_empty())
+        };
         let running = self.lock_registry().sessions.contains_key(&profile.id);
         let summary = ProfileSummary {
             id: profile.id.clone(),
@@ -586,12 +632,13 @@ impl BrowserManager {
             quic_enabled: None,
             webrtc_mode: None,
             geo: None,
+            trusted_ca: saved_ca,
         };
         let mut val = serde_json::to_value(&summary)?;
         if running && let Some(obj) = val.as_object_mut() {
             obj.insert(
                 "note".into(),
-                json!("profile is currently running; close and relaunch for fingerprint changes to take effect"),
+                json!("profile is currently running; close and relaunch for fingerprint or trusted_ca changes to take effect"),
             );
         }
         Ok(ToolResult::text(serde_json::to_string_pretty(&val)?))
@@ -635,12 +682,15 @@ impl BrowserManager {
     async fn act_launch(
         &self,
         ctx: &Ctx,
+        tc: Option<&ToolContext>,
         input: &BrowserIn,
         timeout: Duration,
     ) -> Result<ToolResult> {
         if let Some(ref initial_url) = input.url {
             self.check_origin(initial_url)?;
         }
+
+        let working_dir = tc.and_then(|c| c.working_dir.as_deref());
 
         // Resolve existing saved profile or auto-create a persistent `"default"` profile.
         let (profile, alias) = if let Some(req_profile) = input
@@ -671,6 +721,17 @@ impl BrowserManager {
             ));
         }
 
+        // Merge trusted CA config: BrowserOptions -> per-profile sidecar -> per-launch override.
+        let saved_ca = self.profiles.load_profile_trusted_ca(&profile.id)?;
+        let mut merged_ca = self.opts.trusted_ca.merge(&saved_ca);
+        if let Some(call_ca) = trusted_ca_from_input(input) {
+            merged_ca = merged_ca.merge(&call_ca);
+        }
+        if let Some(explicit_ignore) = input.ignore_cert_errors {
+            merged_ca.ignore_cert_errors = explicit_ignore;
+        }
+        let resolved_tls = merged_ca.resolve(working_dir)?;
+
         let proxy = input
             .proxy
             .clone()
@@ -684,12 +745,29 @@ impl BrowserManager {
             Some(s) => Some(parse_screen_mode(s)?),
         };
 
+        let mut extra_args = input.extra_args.clone().unwrap_or_default();
+        resolved_tls.apply_to_launch_args(&mut extra_args);
+
+        let mut env = Vec::new();
+        let bundle_path = resolved_tls.write_pem_bundle(
+            &self
+                .profiles
+                .profile_dir(&profile.id)
+                .join("noruma-trusted-ca.pem"),
+        )?;
+        if let Some(ref path) = bundle_path {
+            env.push((
+                "NORUMA_TRUSTED_CA_FILE".to_owned(),
+                path.display().to_string(),
+            ));
+        }
+
         let launch_opts = LaunchOptions {
             proxy: proxy.clone(),
             cdp: true,
             headless: input.headless.unwrap_or(self.opts.headless),
-            extra_args: input.extra_args.clone().unwrap_or_default(),
-            env: Vec::new(),
+            extra_args,
+            env,
             webrtc,
             webrtc_public_ip: None,
             quic: input.quic,
@@ -724,8 +802,9 @@ impl BrowserManager {
             ..SessionRuntimeState::default()
         }));
         let hook = build_event_hook(Arc::clone(&runtime));
+        let tls_ref = (!resolved_tls.is_empty()).then_some(&resolved_tls);
 
-        let cdp = match CdpClient::connect(&cdp_url, timeout, Some(hook)).await {
+        let cdp = match CdpClient::connect_with_tls(&cdp_url, timeout, Some(hook), tls_ref).await {
             Ok(c) => Arc::new(c),
             Err(err) => {
                 let _ = engine.stop().await;
@@ -737,6 +816,10 @@ impl BrowserManager {
             cdp.close();
             let _ = engine.stop().await;
             return Err(err);
+        }
+
+        if resolved_tls.ignore_cert_errors {
+            apply_cdp_ignore_cert_errors(ctx, &cdp, &runtime, timeout).await;
         }
 
         let pid = engine.pid;
@@ -781,6 +864,15 @@ impl BrowserManager {
             let _ = self.act_navigate(ctx, &nav_in, timeout).await?;
         }
 
+        let trusted_ca_info = (!resolved_tls.is_empty()).then(|| {
+            json!({
+                "spki_hashes": resolved_tls.spki_hashes,
+                "cert_count": resolved_tls.cert_ders.len(),
+                "ignore_cert_errors": resolved_tls.ignore_cert_errors,
+                "bundle_path": bundle_path,
+            })
+        });
+
         Ok(ToolResult::text(serde_json::to_string_pretty(&json!({
             "profile_id": profile_id,
             "name": alias,
@@ -794,18 +886,30 @@ impl BrowserManager {
             "quic_enabled": quic_enabled,
             "webrtc_mode": webrtc_mode,
             "geo": geo,
+            "trusted_ca": trusted_ca_info,
         }))?))
     }
 
     async fn act_connect(
         &self,
         ctx: &Ctx,
+        tc: Option<&ToolContext>,
         input: &BrowserIn,
         timeout: Duration,
     ) -> Result<ToolResult> {
         let endpoint = input.url.as_deref().ok_or_else(|| {
             BrowserError::InvalidInput("connect requires `url` (ws:// or http://host:port)".into())
         })?;
+        let working_dir = tc.and_then(|c| c.working_dir.as_deref());
+        let mut merged_ca = self.opts.trusted_ca.clone();
+        if let Some(call_ca) = trusted_ca_from_input(input) {
+            merged_ca = merged_ca.merge(&call_ca);
+        }
+        if let Some(explicit_ignore) = input.ignore_cert_errors {
+            merged_ca.ignore_cert_errors = explicit_ignore;
+        }
+        let resolved_tls = merged_ca.resolve(working_dir)?;
+
         let key = {
             let mut reg = self.lock_registry();
             if let Some(name) = input
@@ -829,11 +933,17 @@ impl BrowserManager {
             ..SessionRuntimeState::default()
         }));
         let hook = build_event_hook(Arc::clone(&runtime));
-        let cdp = Arc::new(CdpClient::connect(endpoint, timeout, Some(hook)).await?);
+        let tls_ref = (!resolved_tls.is_empty()).then_some(&resolved_tls);
+        let cdp =
+            Arc::new(CdpClient::connect_with_tls(endpoint, timeout, Some(hook), tls_ref).await?);
 
         // Remote Chrome may or may not support ShardX's `Motion.*` domain; default to `false`
         // unless caller explicitly overrides `human: true` on an action.
         attach_initial_page(ctx, &cdp, &runtime, timeout, false).await?;
+
+        if resolved_tls.ignore_cert_errors {
+            apply_cdp_ignore_cert_errors(ctx, &cdp, &runtime, timeout).await;
+        }
 
         let ws_url = cdp.ws_url().to_owned();
         let active_tab = runtime
@@ -865,10 +975,19 @@ impl BrowserManager {
             reg.active_profile = Some(key.clone());
         }
 
+        let trusted_ca_info = (!resolved_tls.is_empty()).then(|| {
+            json!({
+                "spki_hashes": resolved_tls.spki_hashes,
+                "cert_count": resolved_tls.cert_ders.len(),
+                "ignore_cert_errors": resolved_tls.ignore_cert_errors,
+            })
+        });
+
         Ok(ToolResult::text(serde_json::to_string_pretty(&json!({
             "profile_id": key,
             "cdp_url": ws_url,
             "active_tab": active_tab,
+            "trusted_ca": trusted_ca_info,
         }))?))
     }
 
@@ -3686,5 +3805,82 @@ fn origin_matches(pattern: &str, url: &Url) -> bool {
         host_lc == suffix || host_lc.ends_with(&format!(".{suffix}"))
     } else {
         host_lc == want_host
+    }
+}
+
+fn trusted_ca_from_input(input: &BrowserIn) -> Option<TrustedCaConfig> {
+    if input.trusted_ca.is_none()
+        && input.trusted_ca_pem.is_none()
+        && input.trusted_ca_spki.is_none()
+        && input.ignore_cert_errors.is_none()
+    {
+        return None;
+    }
+    let mut cfg = TrustedCaConfig {
+        ignore_cert_errors: input.ignore_cert_errors.unwrap_or(false),
+        ..TrustedCaConfig::default()
+    };
+    if let Some(ref items) = input.trusted_ca {
+        for item in &items.0 {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.contains("-----BEGIN ") {
+                cfg.cert_pems.push(item.clone());
+            } else {
+                cfg.cert_paths.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    if let Some(ref pem) = input.trusted_ca_pem
+        && !pem.trim().is_empty()
+    {
+        cfg.cert_pems.push(pem.clone());
+    }
+    if let Some(ref pins) = input.trusted_ca_spki {
+        for pin in pins {
+            let trimmed = pin.trim();
+            if !trimmed.is_empty() {
+                cfg.spki_hashes.push(trimmed.to_owned());
+            }
+        }
+    }
+    Some(cfg)
+}
+
+async fn apply_cdp_ignore_cert_errors(
+    ctx: &Ctx,
+    cdp: &CdpClient,
+    runtime: &Arc<Mutex<SessionRuntimeState>>,
+    timeout: Duration,
+) {
+    let short = timeout.min(Duration::from_secs(5));
+    // Prefer browser-level target (applies to every tab/subframe/worker); fallback to active page.
+    if cdp
+        .call(
+            ctx,
+            None,
+            "Security.setIgnoreCertificateErrors",
+            json!({ "ignore": true }),
+            short,
+        )
+        .await
+        .is_err()
+    {
+        let sid = runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_tab()
+            .and_then(|t| t.cdp_session().map(str::to_owned));
+        let _ = cdp
+            .call(
+                ctx,
+                sid.as_deref(),
+                "Security.setIgnoreCertificateErrors",
+                json!({ "ignore": true }),
+                short,
+            )
+            .await;
     }
 }

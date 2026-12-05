@@ -15,12 +15,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::connect_async_with_config;
+use tokio_tungstenite::connect_async_tls_with_config;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use url::Url;
 
 use crate::error::{BrowserError, Result};
+use crate::tls::{ResolvedTrustedCa, ensure_rustls_crypto_provider};
 
 const MAX_MESSAGE_BYTES: usize = 64 << 20;
 const MAX_FRAME_BYTES: usize = 32 << 20;
@@ -96,6 +97,16 @@ fn lock_pending(m: &Mutex<PendingMap>) -> std::sync::MutexGuard<'_, PendingMap> 
 
 /// Resolves an `http://`, `https://`, `ws://`, or `wss://` endpoint into a WebSocket debugger URL.
 pub async fn resolve_ws_url(endpoint: &str, timeout: Duration) -> Result<String> {
+    resolve_ws_url_with_tls(endpoint, timeout, None).await
+}
+
+/// Resolves an `http://`, `https://`, `ws://`, or `wss://` endpoint into a WebSocket debugger URL,
+/// optionally applying custom trusted CA roots for `https://` discovery requests.
+pub async fn resolve_ws_url_with_tls(
+    endpoint: &str,
+    timeout: Duration,
+    tls: Option<&ResolvedTrustedCa>,
+) -> Result<String> {
     let trimmed = endpoint.trim();
     if trimmed.is_empty() {
         return Err(BrowserError::InvalidInput("empty CDP endpoint URL".into()));
@@ -118,6 +129,9 @@ pub async fn resolve_ws_url(endpoint: &str, timeout: Duration) -> Result<String>
             let mut builder = reqwest::Client::builder().timeout(timeout);
             if is_loopback {
                 builder = builder.no_proxy();
+            }
+            if let Some(ca) = tls {
+                builder = ca.apply_to_reqwest(builder)?;
             }
             let client = builder
                 .build()
@@ -155,14 +169,34 @@ impl CdpClient {
         timeout: Duration,
         hook: Option<EventHook>,
     ) -> Result<Self> {
-        let ws_url = resolve_ws_url(endpoint, timeout).await?;
+        Self::connect_with_tls(endpoint, timeout, hook, None).await
+    }
+
+    /// Connects to a CDP WebSocket endpoint with optional custom trusted CA roots (for `https://`
+    /// `/json/version` discovery and `wss://` WebSocket TLS handshakes).
+    pub async fn connect_with_tls(
+        endpoint: &str,
+        timeout: Duration,
+        hook: Option<EventHook>,
+        tls: Option<&ResolvedTrustedCa>,
+    ) -> Result<Self> {
+        let ws_url = resolve_ws_url_with_tls(endpoint, timeout, tls).await?;
         let ws_config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_FRAME_BYTES));
+        let connector = if ws_url.starts_with("wss://") {
+            ensure_rustls_crypto_provider();
+            match tls {
+                Some(ca) => ca.tungstenite_connector()?,
+                None => None,
+            }
+        } else {
+            None
+        };
 
         let (ws_stream, _resp) = tokio::time::timeout(
             timeout,
-            connect_async_with_config(&ws_url, Some(ws_config), true),
+            connect_async_tls_with_config(&ws_url, Some(ws_config), true, connector),
         )
         .await
         .map_err(|_| BrowserError::Timeout {

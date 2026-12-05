@@ -11,6 +11,7 @@ use serde_json::value::RawValue;
 use url::Url;
 
 use crate::session::BrowserManager;
+use crate::tls::StringOrVec;
 
 const DESCRIPTION: &str = "Browser automation via Chrome DevTools Protocol (CDP) and ShardX anti-detect engine: manage persistent isolated profiles (220+ fingerprints, per-vector noise, proxies, cookies/storage), run multiple profiles and tabs concurrently, inspect pages via compact @eN accessibility snapshots and screenshots, interact with human-like Motion.* desktop/mobile gestures (with Input.dispatch* fallback), inspect console/network/dialogs, evaluate JS, and send raw CDP commands.";
 
@@ -102,6 +103,10 @@ pub(crate) struct BrowserIn {
     pub android_media: Option<bool>,
     pub hide_profile_name: Option<bool>,
     pub extra_args: Option<Vec<String>>,
+    pub trusted_ca: Option<StringOrVec>,
+    pub trusted_ca_pem: Option<String>,
+    pub trusted_ca_spki: Option<Vec<String>>,
+    pub ignore_cert_errors: Option<bool>,
     pub url: Option<String>,
     pub all: Option<bool>,
 
@@ -252,7 +257,7 @@ fn str_array(desc: &str) -> Value {
 }
 
 fn schema() -> Schema {
-    let strings: [(&str, &str); 32] = [
+    let strings: [(&str, &str); 33] = [
         (
             "profile",
             "profile alias or id (defaults to active profile)",
@@ -342,6 +347,10 @@ fn schema() -> Schema {
         ("cookie_path", "cookies: cookie path attribute"),
         ("same_site", "cookies set: Strict, Lax, or None"),
         ("method", "cdp: raw CDP method name (e.g. Page.printToPDF)"),
+        (
+            "trusted_ca_pem",
+            "create_profile/update_profile/launch/connect: inline PEM CA certificate or bundle for MITM proxy TLS",
+        ),
     ];
 
     let ints: [(&str, &str); 9] = [
@@ -395,7 +404,7 @@ fn schema() -> Schema {
         ),
     ];
 
-    let bools: [(&str, &str); 21] = [
+    let bools: [(&str, &str); 22] = [
         (
             "headless",
             "launch: run headless (default from BrowserOptions)",
@@ -452,6 +461,10 @@ fn schema() -> Schema {
             "browser_target",
             "cdp: send to browser target instead of active page session",
         ),
+        (
+            "ignore_cert_errors",
+            "create_profile/update_profile/launch/connect: pass --ignore-certificate-errors + CDP Security.setIgnoreCertificateErrors (fallback when MITM proxy omits root CA from handshake chain)",
+        ),
         ("reset", "unused reserved flag"),
     ];
 
@@ -486,6 +499,17 @@ fn schema() -> Schema {
     props.insert(
         "extra_args".into(),
         str_array("launch: additional Chromium CLI flags"),
+    );
+    props.insert(
+        "trusted_ca".into(),
+        Value::Object(map([(
+            "description",
+            s("create_profile/update_profile/launch/connect: path or array of paths (or inline PEMs) to trusted CA cert files (.pem/.crt/.der) for MITM proxies (mapped to Chromium --ignore-certificate-errors-spki-list + rustls roots)"),
+        )])),
+    );
+    props.insert(
+        "trusted_ca_spki".into(),
+        str_array("create_profile/update_profile/launch/connect: pre-computed Base64 SHA-256 SPKI pins for Chromium --ignore-certificate-errors-spki-list"),
     );
     props.insert(
         "values".into(),

@@ -16,16 +16,25 @@ use noruma_browser::profiles::{
 use noruma_browser::session::{BrowserManager, BrowserOptions, check_origin_policy};
 use noruma_browser::shardx::Profile;
 use noruma_browser::snapshot::build_snapshot;
+use noruma_browser::tls::{TrustedCaConfig, validate_spki_hash};
 use noruma_llm::context::Ctx;
 use noruma_llm::types::ContentBlock;
 use noruma_permission::pipeline::{Behavior, Context as PermissionContext, Decision};
 use noruma_tool::tool::{Tool, ToolContext, ToolResult};
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
+
+const TLS_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../noruma-tool/tests/fixtures/tls"
+);
+const FIXTURE_CA_SPKI: &str = "yudAL4C8Yqbhi/j4MceZDj6+2Ag5QrcEowNTOPw5JLk=";
 
 // ---------------------------------------------------------------- Mock CDP Server
 
@@ -251,6 +260,7 @@ fn handle_mock_cdp(
         | "Page.handleJavaScriptDialog"
         | "Network.setExtraHTTPHeaders"
         | "Emulation.setDeviceMetricsOverride"
+        | "Security.setIgnoreCertificateErrors"
         | "Browser.close" => ok(json!({})),
         "Page.navigate" => {
             let url = params["url"].as_str().unwrap_or("about:blank");
@@ -1008,6 +1018,312 @@ async fn browser_tool_full_flow_motion_fallback_multimodal_and_isolation() {
     let after = run_tool(&tool, Some(&tc), json!({ "action": "tabs" })).await;
     assert!(after.is_error);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------- Trusted CA & MITM TLS Tests
+
+#[test]
+fn trusted_ca_spki_matches_openssl_der_pem_bundle_and_launch_args() {
+    let dir = temp_dir("trusted-ca");
+    let ca_pem_path = std::path::PathBuf::from(format!("{TLS_FIXTURES}/ca.pem"));
+
+    // 1. PEM file produces exact OpenSSL SPKI SHA-256 Base64 pin.
+    let cfg = TrustedCaConfig::from_cert_file(&ca_pem_path);
+    let resolved = cfg.resolve(None).unwrap();
+    assert_eq!(resolved.spki_hashes, vec![FIXTURE_CA_SPKI]);
+    assert_eq!(resolved.cert_ders.len(), 1);
+    assert_eq!(resolved.pem_blocks.len(), 1);
+    assert!(!resolved.ignore_cert_errors);
+
+    // 2. Raw DER certificate file (e.g. Burp Suite `cacert.der`) yields identical SPKI pin.
+    let der_path = dir.join("cacert.der");
+    std::fs::write(&der_path, &resolved.cert_ders[0]).unwrap();
+    let from_der = TrustedCaConfig::from_cert_file(&der_path)
+        .resolve(None)
+        .unwrap();
+    assert_eq!(from_der.spki_hashes, vec![FIXTURE_CA_SPKI]);
+    assert_eq!(from_der.cert_ders, resolved.cert_ders);
+
+    // 3. SPKI hash validation normalizes `sha256/` prefixes and rejects invalid pins.
+    assert_eq!(
+        validate_spki_hash(&format!("sha256/{FIXTURE_CA_SPKI}")).unwrap(),
+        FIXTURE_CA_SPKI
+    );
+    assert_eq!(
+        validate_spki_hash(&format!("sha256//{FIXTURE_CA_SPKI}")).unwrap(),
+        FIXTURE_CA_SPKI
+    );
+    assert!(validate_spki_hash("not-base64!!!").is_err());
+    assert!(validate_spki_hash(&BASE64.encode([0u8; 16])).is_err());
+
+    // 4. Invalid inputs fail fast (private key, missing path, garbage).
+    assert!(
+        TrustedCaConfig::from_cert_file(format!("{TLS_FIXTURES}/srv.key"))
+            .resolve(None)
+            .is_err()
+    );
+    assert!(
+        TrustedCaConfig::from_cert_file("/nonexistent/mitm-ca.pem")
+            .resolve(None)
+            .is_err()
+    );
+    assert!(
+        TrustedCaConfig::from_pem("not a certificate")
+            .resolve(None)
+            .is_err()
+    );
+
+    // 5. Chromium launch arg injection merges cleanly with existing SPKI flag & deduplicates.
+    let other_pin = BASE64.encode([7u8; 32]);
+    let merged_cfg = cfg.merge(&TrustedCaConfig {
+        spki_hashes: vec![other_pin.clone()],
+        ignore_cert_errors: true,
+        ..TrustedCaConfig::default()
+    });
+    let merged_resolved = merged_cfg.resolve(None).unwrap();
+
+    let existing_pin = BASE64.encode([3u8; 32]);
+    let mut extra_args = vec![
+        "--disable-gpu".to_owned(),
+        format!("--ignore-certificate-errors-spki-list={existing_pin},{FIXTURE_CA_SPKI}"),
+    ];
+    merged_resolved.apply_to_launch_args(&mut extra_args);
+    assert_eq!(
+        extra_args,
+        vec![
+            "--disable-gpu".to_owned(),
+            format!(
+                "--ignore-certificate-errors-spki-list={existing_pin},{FIXTURE_CA_SPKI},{other_pin}"
+            ),
+            "--ignore-certificate-errors".to_owned(),
+        ]
+    );
+
+    // 6. Combined PEM bundle writes valid PEM text.
+    let bundle_path = dir.join("noruma-trusted-ca.pem");
+    assert_eq!(
+        merged_resolved.write_pem_bundle(&bundle_path).unwrap(),
+        Some(bundle_path.clone())
+    );
+    let bundle_text = std::fs::read_to_string(&bundle_path).unwrap();
+    assert!(bundle_text.contains("-----BEGIN CERTIFICATE-----"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn trusted_ca_persists_in_profile_sidecar_without_polluting_fingerprint() {
+    let dir = temp_dir("trusted-ca-profile");
+    let mgr = BrowserManager::new(BrowserOptions {
+        cache_dir: Some(dir.join("cache")),
+        profiles_dir: Some(dir.join("profiles")),
+        ..BrowserOptions::default()
+    });
+    let tool = mgr.tool();
+
+    // Save a custom profile directly without hitting CDN.
+    let profile = Profile::new(
+        json!({
+            "name": "burp-fp",
+            "navigator": { "platform": "MacIntel" }
+        }),
+        Some("ca11cafe01".into()),
+    );
+    mgr.profiles()
+        .save_custom_profile(&profile, Some("mitm"))
+        .unwrap();
+
+    // Attach trusted CA via `update_profile` using a single string path.
+    let ca_path = format!("{TLS_FIXTURES}/ca.pem");
+    let upd = run_tool(
+        &tool,
+        None,
+        json!({
+            "action": "update_profile",
+            "profile": "mitm",
+            "trusted_ca": ca_path,
+            "ignore_cert_errors": true
+        }),
+    )
+    .await;
+    assert!(!upd.is_error, "update_profile failed: {}", upd.flatten());
+    assert!(upd.flatten().contains("\"ignore_cert_errors\": true"));
+
+    // Verify sidecar `noruma_config.json` exists while ShardX's `profile.json` stays untouched.
+    let pdir = dir.join("profiles").join("ca11cafe01");
+    assert!(pdir.join("noruma_config.json").exists());
+    let fp_json = std::fs::read_to_string(pdir.join("profile.json")).unwrap();
+    assert!(!fp_json.contains("trusted_ca"));
+
+    // Updating unrelated noise preserves saved trusted_ca.
+    let upd_noise = run_tool(
+        &tool,
+        None,
+        json!({ "action": "update_profile", "profile": "mitm", "noise": ["canvas"] }),
+    )
+    .await;
+    assert!(!upd_noise.is_error);
+    let listed = run_tool(&tool, None, json!({ "action": "list_profiles" })).await;
+    assert!(listed.flatten().contains("ca.pem"));
+
+    // Passing invalid CA file fails fast.
+    let bad = run_tool(
+        &tool,
+        None,
+        json!({ "action": "update_profile", "profile": "mitm", "trusted_ca": "/does/not/exist.pem" }),
+    )
+    .await;
+    assert!(bad.is_error);
+
+    // Clearing trusted_ca removes sidecar file.
+    let cleared = run_tool(
+        &tool,
+        None,
+        json!({ "action": "update_profile", "profile": "mitm", "trusted_ca": [], "ignore_cert_errors": false }),
+    )
+    .await;
+    assert!(!cleared.is_error);
+    assert!(!pdir.join("noruma_config.json").exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn wss_cdp_server_enforces_trusted_ca_and_cdp_ignore_cert_errors() {
+    let pem = std::fs::read(format!("{TLS_FIXTURES}/srv.pem")).unwrap();
+    let key = std::fs::read(format!("{TLS_FIXTURES}/srv.key")).unwrap();
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(&key).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(Mutex::new(MockCdpState::default()));
+    let srv_state = Arc::clone(&state);
+
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let acc = acceptor.clone();
+            let st = Arc::clone(&srv_state);
+            tokio::spawn(async move {
+                let Ok(tls) = acc.accept(tcp).await else {
+                    return;
+                };
+                let Ok(ws) = accept_async(tls).await else {
+                    return;
+                };
+                let (mut sink, mut rx) = ws.split();
+                let (ev_tx, _) = mpsc::unbounded_channel();
+                while let Some(Ok(frame)) = rx.next().await {
+                    let Message::Text(text) = frame else {
+                        continue;
+                    };
+                    let Ok(req) = serde_json::from_str::<Value>(text.as_str()) else {
+                        continue;
+                    };
+                    let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let sid = req.get("sessionId").and_then(Value::as_str);
+                    st.lock().unwrap().calls.push(RecordedCall {
+                        method: method.to_owned(),
+                        params: params.clone(),
+                        session_id: sid.map(str::to_owned),
+                    });
+                    let resp = handle_mock_cdp(&st, id, method, &params, sid, &ev_tx);
+                    if sink
+                        .send(Message::Text(resp.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let wss_url = format!("wss://127.0.0.1:{}/devtools/browser/tls", addr.port());
+    let dir = temp_dir("wss-tls");
+
+    // 1. Without trusted_ca, WSS connect to self-signed CA MUST fail.
+    let mgr_plain = BrowserManager::new(BrowserOptions {
+        cache_dir: Some(dir.join("cache")),
+        profiles_dir: Some(dir.join("profiles")),
+        ..BrowserOptions::default()
+    });
+    let r_fail = run_tool(
+        &mgr_plain.tool(),
+        None,
+        json!({ "action": "connect", "url": wss_url }),
+    )
+    .await;
+    assert!(r_fail.is_error, "untrusted CA must fail WSS handshake");
+
+    // 2. With `trusted_ca` pointing to `ca.pem`, WSS connect succeeds and reports SPKI hash.
+    let r_trusted = run_tool(
+        &mgr_plain.tool(),
+        None,
+        json!({
+            "action": "connect",
+            "profile": "ca-pinned",
+            "url": wss_url,
+            "trusted_ca": format!("{TLS_FIXTURES}/ca.pem")
+        }),
+    )
+    .await;
+    assert!(
+        !r_trusted.is_error,
+        "trusted CA connect failed: {}",
+        r_trusted.flatten()
+    );
+    assert!(r_trusted.flatten().contains(FIXTURE_CA_SPKI));
+
+    let eval_ok = run_tool(
+        &mgr_plain.tool(),
+        None,
+        json!({ "action": "evaluate", "profile": "ca-pinned", "expression": "1 + 41" }),
+    )
+    .await;
+    assert_eq!(eval_ok.flatten().trim(), "42");
+
+    // 3. With `ignore_cert_errors: true`, WSS succeeds AND sends CDP `Security.setIgnoreCertificateErrors`.
+    let r_ignore = run_tool(
+        &mgr_plain.tool(),
+        None,
+        json!({
+            "action": "connect",
+            "profile": "mitm-ignore",
+            "url": wss_url,
+            "ignore_cert_errors": true
+        }),
+    )
+    .await;
+    assert!(
+        !r_ignore.is_error,
+        "ignore_cert_errors connect failed: {}",
+        r_ignore.flatten()
+    );
+    let recorded = state.lock().unwrap().calls.clone();
+    assert!(recorded.iter().any(|c| {
+        c.method == "Security.setIgnoreCertificateErrors" && c.params["ignore"] == json!(true)
+    }));
+
+    mgr_plain.shutdown();
+    srv_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

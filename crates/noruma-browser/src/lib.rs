@@ -7,6 +7,7 @@ pub mod motion;
 pub mod profiles;
 pub mod session;
 pub mod snapshot;
+pub mod tls;
 pub mod tool;
 
 pub use cdp::{CdpClient, CdpEvent, EventHook};
@@ -16,4 +17,5 @@ pub use profiles::{NOISE_VECTORS, ProfileStore, ProfileSummary};
 pub use session::{BrowserManager, BrowserOptions, check_origin_policy};
 pub use shardx;
 pub use snapshot::{DEFAULT_SNAPSHOT_MAX_CHARS, Snapshot, build_snapshot};
+pub use tls::{ResolvedTrustedCa, TrustedCaConfig, spki_hash_from_x509_der, validate_spki_hash};
 pub use tool::browser_tool;

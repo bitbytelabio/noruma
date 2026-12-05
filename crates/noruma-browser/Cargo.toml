@@ -20,8 +20,10 @@ noruma-permission.workspace = true
 noruma-tool.workspace = true
 reqwest.workspace = true
 rustix = { workspace = true, features = ["process"] }
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 shardx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -30,6 +32,7 @@ url.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true
