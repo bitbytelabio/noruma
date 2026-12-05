@@ -3,6 +3,7 @@
 pub mod js;
 pub mod js_rewrite;
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -80,6 +81,9 @@ pub struct EvalOptions {
     pub default_language: EvalLanguage,
     /// Configuration for the persistent JavaScript/TypeScript kernel (`language: "js"`).
     pub js: EvalJsOptions,
+    /// Command prefix every Python/JS/package-manager process is started through (e.g. a sandbox
+    /// wrapper); empty runs the program directly.
+    pub launcher: Vec<String>,
 }
 
 impl Default for EvalOptions {
@@ -91,6 +95,7 @@ impl Default for EvalOptions {
             default_timeout: Duration::from_secs(30),
             default_language: EvalLanguage::Python,
             js: EvalJsOptions::default(),
+            launcher: Vec::new(),
         }
     }
 }
@@ -170,7 +175,7 @@ pub fn eval_tool(opts: EvalOptions) -> Tool {
 pub fn eval_tool_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
     let kernel: Arc<Mutex<Option<Kernel>>> = Arc::new(Mutex::new(None));
     let live_pid = Arc::new(AtomicU32::new(0));
-    let js_handle = EvalJsHandle::new(opts.js.environment);
+    let js_handle = EvalJsHandle::new(opts.js.environment, &opts.launcher);
     let handle = EvalHandle {
         kernel: Arc::clone(&kernel),
         live_pid: Arc::clone(&live_pid),
@@ -309,6 +314,19 @@ fn uv_path() -> Option<PathBuf> {
     sys::look_path(&OsSys, "uv").ok()
 }
 
+/// Builds the command running `program`, through `launcher` (`launcher[0] launcher[1..] program`)
+/// when it is not empty.
+pub(crate) fn eval_command(launcher: &[String], program: impl AsRef<OsStr>) -> Command {
+    match launcher.split_first() {
+        None => Command::new(program),
+        Some((head, rest)) => {
+            let mut cmd = Command::new(head);
+            cmd.args(rest).arg(program);
+            cmd
+        }
+    }
+}
+
 pub(crate) async fn run_cmd(ctx: &Ctx, cmd: &mut Command) -> std::result::Result<String, String> {
     if let Some(e) = ctx.err() {
         return Err(e.to_string());
@@ -427,7 +445,7 @@ async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> std::result::Result<Path
     }
     run_cmd(
         ctx,
-        Command::new(&uv)
+        eval_command(&opts.launcher, &uv)
             .args(["venv", "--quiet", "--clear", "--python", ">=3.10"])
             .arg(&dir),
     )
@@ -435,7 +453,7 @@ async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> std::result::Result<Path
     if !opts.packages.is_empty() {
         run_cmd(
             ctx,
-            Command::new(&uv)
+            eval_command(&opts.launcher, &uv)
                 .args(["pip", "install", "--quiet", "--python"])
                 .arg(&python)
                 .args(&opts.packages),
@@ -477,11 +495,12 @@ async fn resolve_python(
 }
 
 async fn spawn(
+    launcher: &[String],
     python: PathBuf,
     live_pid: Arc<AtomicU32>,
     tc: Option<&ToolContext>,
 ) -> std::result::Result<Kernel, String> {
-    let mut cmd = Command::new(&python);
+    let mut cmd = eval_command(launcher, &python);
     cmd.args(["-u", "-c", DRIVER])
         .current_dir(working_dir(tc))
         .stdin(Stdio::piped())
@@ -607,13 +626,18 @@ fn preprocess(code: &str) -> (String, Vec<String>) {
     (out.join("\n"), pip)
 }
 
-async fn pip_install(ctx: &Ctx, python: &Path, args: &str) -> std::result::Result<String, String> {
+async fn pip_install(
+    ctx: &Ctx,
+    launcher: &[String],
+    python: &Path,
+    args: &str,
+) -> std::result::Result<String, String> {
     let args: Vec<&str> = args.split_whitespace().collect();
     match uv_path() {
         Some(uv) => {
             run_cmd(
                 ctx,
-                Command::new(uv)
+                eval_command(launcher, uv)
                     .args(["pip", "install", "--quiet", "--python"])
                     .arg(python)
                     .args(&args),
@@ -623,7 +647,7 @@ async fn pip_install(ctx: &Ctx, python: &Path, args: &str) -> std::result::Resul
         None => {
             run_cmd(
                 ctx,
-                Command::new(python)
+                eval_command(launcher, python)
                     .args(["-m", "pip", "install", "--quiet"])
                     .args(&args),
             )
@@ -740,7 +764,7 @@ async fn run_eval(
             Ok(p) => p,
             Err(e) => return Ok(error_result(e)),
         };
-        match spawn(python, Arc::clone(live_pid), tc).await {
+        match spawn(&opts.launcher, python, Arc::clone(live_pid), tc).await {
             Ok(k) => *guard = Some(k),
             Err(e) => return Ok(error_result(format!("Eval: {e}"))),
         }
@@ -751,7 +775,7 @@ async fn run_eval(
     let (code, pip) = preprocess(&r#in.code);
     let mut out = String::new();
     for args in pip {
-        match pip_install(ctx, &k.python, &args).await {
+        match pip_install(ctx, &opts.launcher, &k.python, &args).await {
             Ok(text) => out.push_str(&text),
             Err(e) => {
                 return Ok(error_result(format!(
@@ -874,6 +898,21 @@ mod tests {
             venv_dir: std::env::temp_dir().join(format!("noruma-eval-venv-{}", std::process::id())),
             ..EvalOptions::default()
         })
+    }
+
+    #[test]
+    fn eval_command_prefixes_launcher() {
+        let cmd = eval_command(&["/usr/bin/env".into()], "python3");
+        assert_eq!(cmd.as_std().get_program(), "/usr/bin/env");
+        assert_eq!(cmd.as_std().get_args().collect::<Vec<_>>(), ["python3"]);
+
+        let cmd = eval_command(&["sandbox".into(), "--ro".into()], "bun");
+        assert_eq!(cmd.as_std().get_program(), "sandbox");
+        assert_eq!(cmd.as_std().get_args().collect::<Vec<_>>(), ["--ro", "bun"]);
+
+        let cmd = eval_command(&[], "python3");
+        assert_eq!(cmd.as_std().get_program(), "python3");
+        assert_eq!(cmd.as_std().get_args().count(), 0);
     }
 
     #[test]

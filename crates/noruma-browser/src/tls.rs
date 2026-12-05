@@ -591,7 +591,7 @@ impl ServerCertVerifier for NoCertificateVerification {
 
 /// Serde helper allowing a tool field to accept either a single string or an array of strings.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StringOrVec(pub Vec<String>);
+pub struct StringOrVec(pub Vec<String>);
 
 impl<'de> Deserialize<'de> for StringOrVec {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>

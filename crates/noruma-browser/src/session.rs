@@ -24,7 +24,7 @@ use crate::profiles::{
     ProfileStore, ProfileSummary, normalize_import_cookies, read_cookies_file, write_secret_json,
 };
 use crate::snapshot::{DEFAULT_SNAPSHOT_MAX_CHARS, build_snapshot};
-use crate::tls::TrustedCaConfig;
+use crate::tls::{ResolvedTrustedCa, TrustedCaConfig};
 use crate::tool::{BrowserIn, browser_tool};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -56,6 +56,8 @@ pub struct BrowserOptions {
     pub max_log_entries: usize,
     /// Use ShardX engine-native `Motion.*` input by default when available (default: `true`).
     pub human_motion: bool,
+    /// Chromium arguments added to every `launch`, before the per-call `extra_args` (default: empty).
+    pub extra_args: Vec<String>,
 }
 
 impl Default for BrowserOptions {
@@ -71,8 +73,20 @@ impl Default for BrowserOptions {
             default_timeout: DEFAULT_TIMEOUT,
             max_log_entries: DEFAULT_MAX_LOG_ENTRIES,
             human_motion: true,
+            extra_args: Vec::new(),
         }
     }
+}
+
+/// One attached page tab of a running session, as returned by [`BrowserManager::session_tabs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabRef {
+    /// CDP target ID of the page.
+    pub target_id: String,
+    /// Flattened CDP session ID attached to the page (empty when not attached).
+    pub session_id: String,
+    /// Whether this is the session's active tab.
+    pub active: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -398,8 +412,38 @@ impl BrowserManager {
             .ok_or(BrowserError::NotConnected)
     }
 
+    /// Returns the CDP client of a running session (by alias, profile ID, or the active default).
+    ///
+    /// # Errors
+    /// [`BrowserError::NotConnected`] when no session is running, or
+    /// [`BrowserError::ProfileNotRunning`] when `profile` names a session that is not running.
+    pub fn session_cdp(&self, profile: Option<&str>) -> Result<Arc<CdpClient>> {
+        Ok(Arc::clone(&self.resolve_running_session(profile)?.cdp))
+    }
+
+    /// Lists the attached page tabs of a running session (by alias, profile ID, or the active default).
+    ///
+    /// # Errors
+    /// Same as [`BrowserManager::session_cdp`].
+    pub fn session_tabs(&self, profile: Option<&str>) -> Result<Vec<TabRef>> {
+        let session = self.resolve_running_session(profile)?;
+        let rt = session.lock_runtime();
+        Ok(rt
+            .tabs
+            .values()
+            .map(|t| TabRef {
+                target_id: t.target_id.clone(),
+                session_id: t.session_id.clone(),
+                active: rt.active_tab.as_deref() == Some(t.target_id.as_str()),
+            })
+            .collect())
+    }
+
     /// Dispatches one decoded `Browser` tool invocation.
-    pub(crate) async fn dispatch(
+    ///
+    /// # Errors
+    /// Any [`BrowserError`] raised by the requested action.
+    pub async fn dispatch(
         &self,
         ctx: &Ctx,
         tc: Option<&ToolContext>,
@@ -745,8 +789,7 @@ impl BrowserManager {
             Some(s) => Some(parse_screen_mode(s)?),
         };
 
-        let mut extra_args = input.extra_args.clone().unwrap_or_default();
-        resolved_tls.apply_to_launch_args(&mut extra_args);
+        let extra_args = launch_args(&self.opts, input, &resolved_tls);
 
         let mut env = Vec::new();
         let bundle_path = resolved_tls.write_pem_bundle(
@@ -3734,6 +3777,17 @@ fn redact_proxy_url(raw: &str) -> String {
     u.to_string()
 }
 
+/// Chromium launch args: `BrowserOptions.extra_args`, then the per-call `extra_args`, then the
+/// trusted-CA flags.
+fn launch_args(opts: &BrowserOptions, input: &BrowserIn, tls: &ResolvedTrustedCa) -> Vec<String> {
+    let call_args = input.extra_args.as_deref().unwrap_or_default();
+    let mut args = Vec::with_capacity(opts.extra_args.len() + call_args.len() + 2);
+    args.extend_from_slice(&opts.extra_args);
+    args.extend_from_slice(call_args);
+    tls.apply_to_launch_args(&mut args);
+    args
+}
+
 /// Checks `raw_url` against `allowed_origins` and `blocked_origins`.
 pub fn check_origin_policy(
     raw_url: &str,
@@ -3882,5 +3936,56 @@ async fn apply_cdp_ignore_cert_errors(
                 short,
             )
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use super::*;
+
+    #[test]
+    fn options_extra_args_come_first_in_launch_args() {
+        let opts = BrowserOptions {
+            extra_args: vec!["--opt-a".into(), "--opt-b".into()],
+            ..BrowserOptions::default()
+        };
+        let input = BrowserIn {
+            extra_args: Some(vec!["--call-a".into()]),
+            ..BrowserIn::default()
+        };
+        let tls = ResolvedTrustedCa {
+            ignore_cert_errors: true,
+            ..ResolvedTrustedCa::default()
+        };
+        let args = launch_args(&opts, &input, &tls);
+        assert_eq!(&args[..3], ["--opt-a", "--opt-b", "--call-a"]);
+        assert_eq!(args.len(), 4, "{args:?}");
+    }
+
+    #[test]
+    fn launch_args_without_options_keep_call_args() {
+        let input = BrowserIn {
+            extra_args: Some(vec!["--call-a".into()]),
+            ..BrowserIn::default()
+        };
+        let args = launch_args(
+            &BrowserOptions::default(),
+            &input,
+            &ResolvedTrustedCa::default(),
+        );
+        assert_eq!(args, ["--call-a"]);
+    }
+
+    #[test]
+    fn session_cdp_without_running_session_is_not_connected() {
+        let mgr = BrowserManager::new(BrowserOptions::default());
+        assert_matches!(mgr.session_cdp(None), Err(BrowserError::NotConnected));
+        assert_matches!(mgr.session_tabs(None), Err(BrowserError::NotConnected));
+        assert_matches!(
+            mgr.session_cdp(Some("work")),
+            Err(BrowserError::ProfileNotRunning(p)) if p == "work"
+        );
     }
 }

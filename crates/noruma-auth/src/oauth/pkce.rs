@@ -25,21 +25,25 @@ impl Pkce {
         h.update(verifier.as_bytes());
         let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(h.finalize());
 
-        let mut state_bytes = [0u8; 16];
-        getrandom::fill(&mut state_bytes)
-            .map_err(|e| AuthError::oauth(format!("state random: {e}")))?;
-        let mut state = String::with_capacity(32);
-        for b in state_bytes {
-            use std::fmt::Write as _;
-            let _ = write!(state, "{b:02x}");
-        }
-
         Ok(Pkce {
             verifier,
             challenge,
-            state,
+            state: random_hex::<16>()?,
         })
     }
+}
+
+/// `N` random bytes as lowercase hex.
+pub(crate) fn random_hex<const N: usize>() -> Result<String> {
+    use std::fmt::Write as _;
+
+    let mut bytes = [0u8; N];
+    getrandom::fill(&mut bytes).map_err(|e| AuthError::oauth(format!("random: {e}")))?;
+    let mut out = String::with_capacity(N * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

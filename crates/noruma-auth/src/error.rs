@@ -55,6 +55,10 @@ pub enum AuthError {
     #[error("{0}")]
     OAuth(String),
 
+    /// A device login the user has not approved yet; finishing it again may succeed.
+    #[error("login not completed yet: approve the code in the browser, then finish again")]
+    LoginPending,
+
     /// Invalid database or pool configuration.
     #[error("{0}")]
     InvalidConfig(String),

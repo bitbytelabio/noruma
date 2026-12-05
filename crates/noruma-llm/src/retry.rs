@@ -287,7 +287,9 @@ fn should_retry_header(headers: &HeaderMap) -> bool {
 
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+/// The server-requested wait from `retry-after-ms` / `retry-after` (seconds or HTTP date),
+/// capped at `cap`; `None` when absent, unparsable, or not in the future.
+pub(crate) fn parse_retry_after(headers: &HeaderMap, cap: Duration) -> Option<Duration> {
     if let Some(ms) = headers
         .get("retry-after-ms")
         .and_then(|v| v.to_str().ok())
@@ -296,7 +298,7 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
         && ms > 0.0
     {
         return Some(Duration::from_secs_f64(
-            (ms / 1000.0).min(MAX_RETRY_AFTER.as_secs_f64()),
+            (ms / 1000.0).min(cap.as_secs_f64()),
         ));
     }
     let raw = headers.get("retry-after")?.to_str().ok()?.trim();
@@ -304,9 +306,7 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
         && secs.is_finite()
         && secs > 0.0
     {
-        return Some(Duration::from_secs_f64(
-            secs.min(MAX_RETRY_AFTER.as_secs_f64()),
-        ));
+        return Some(Duration::from_secs_f64(secs.min(cap.as_secs_f64())));
     }
     if let Ok(dt) = DateTime::parse_from_rfc2822(raw) {
         let now_ms = SystemTime::now()
@@ -315,7 +315,7 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
             .unwrap_or(0);
         let diff_ms = dt.timestamp_millis() - now_ms;
         if diff_ms > 0 {
-            return Some(Duration::from_millis(diff_ms as u64).min(MAX_RETRY_AFTER));
+            return Some(Duration::from_millis(diff_ms as u64).min(cap));
         }
     }
     None
@@ -339,7 +339,7 @@ fn jitter_duration(base: Duration, attempt: u32) -> Duration {
 }
 
 fn retry_delay_with_headers(cfg: &ProviderConfig, headers: &HeaderMap, attempt: u32) -> Duration {
-    if let Some(d) = parse_retry_after(headers) {
+    if let Some(d) = parse_retry_after(headers, MAX_RETRY_AFTER) {
         return d;
     }
     match cfg.retry_interval {
