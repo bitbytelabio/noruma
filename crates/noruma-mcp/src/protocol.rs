@@ -902,6 +902,17 @@ pub struct CallToolResult {
 }
 
 impl CallToolResult {
+    /// Every text block's text, concatenated in order; other blocks are skipped.
+    pub fn text(&self) -> String {
+        self.content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Converts this MCP `CallToolResult` into a `noruma_tool::tool::ToolResult`, preserving
     /// text and image blocks and falling back to `structuredContent` JSON when no text block is
     /// present.
