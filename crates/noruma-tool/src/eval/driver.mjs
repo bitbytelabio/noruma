@@ -9,6 +9,11 @@ import { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import * as util from "node:util";
 
+let interrupted = false;
+process.on("SIGINT", () => {
+  interrupted = true;
+});
+
 const PROTO_TOKEN = process.env.NORUMA_EVAL_PROTO_TOKEN || "__NORUMA_EVAL_PROTO__:";
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 const rawStderrWrite = process.stderr.write.bind(process.stderr);
@@ -255,11 +260,6 @@ function formatError(err) {
 function sendReply(resp) {
   rawStdoutWrite(PROTO_TOKEN + JSON.stringify(resp) + "\n");
 }
-
-let interrupted = false;
-process.on("SIGINT", () => {
-  interrupted = true;
-});
 
 const rl = readline.createInterface({
   input: process.stdin,

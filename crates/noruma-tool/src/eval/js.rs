@@ -717,16 +717,9 @@ pub(crate) async fn run_js_eval(
         }
         WaitResult::TimedOut => {
             interrupt_js(k);
-            tokio::select! {
-                o = read_js_reply(k, id) => o,
-                () = tokio::time::sleep(INTERRUPT_GRACE) => {
-                    let _ = k.child.start_kill();
-                    *guard = None;
-                    return Ok(error_result(format!(
-                        "Eval (js) timed out after {}s; worker restarted, state lost",
-                        timeout.as_secs()
-                    )));
-                }
+            let grace = tokio::select! {
+                o = read_js_reply(k, id) => Some(o),
+                () = tokio::time::sleep(INTERRUPT_GRACE) => None,
                 () = ctx.done() => {
                     let _ = k.child.start_kill();
                     *guard = None;
@@ -734,6 +727,22 @@ pub(crate) async fn run_js_eval(
                         "Eval canceled: {}",
                         ctx.err()
                             .map_or_else(|| "context canceled".to_owned(), |e| e.to_string())
+                    )));
+                }
+            };
+            match grace {
+                Some(JsOutcome::Reply(mut r, stray)) => {
+                    if r.error.is_none() || r.error.as_deref() == Some("Interrupted") {
+                        r.error = Some(format!("Eval (js) timed out after {}s", timeout.as_secs()));
+                    }
+                    JsOutcome::Reply(r, stray)
+                }
+                Some(JsOutcome::Died(_)) | None => {
+                    let _ = k.child.start_kill();
+                    *guard = None;
+                    return Ok(error_result(format!(
+                        "Eval (js) timed out after {}s; worker restarted, state lost",
+                        timeout.as_secs()
                     )));
                 }
             }
@@ -893,6 +902,11 @@ mod tests {
         let Some(opts) = js_opts() else { return };
         let d = TestDir::new("eval-js-timeout");
         let (tool, handle) = eval_js_tool_with_handle(opts);
+        // Warm up the worker so `timeout: 1` measures loop interruption rather than cold startup.
+        let warm = call(&tool, &d, json!({"code": "const before = 1; before"})).await;
+        assert!(!warm.is_error, "{warm:?}");
+        assert_eq!(warm.flatten(), "→ 1");
+
         let out = call(&tool, &d, json!({"code": "while (true) {}", "timeout": 1})).await;
         assert!(out.is_error);
         assert!(out.flatten().contains("timed out"), "{}", out.flatten());
