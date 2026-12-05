@@ -258,12 +258,18 @@ pub(crate) async fn run_one(
         .max_turns
         .filter(|&n| n > 0)
         .or_else(|| tree.opts.max_turns.filter(|&n| n > 0));
+    let thinking_level = l
+        .effort
+        .as_deref()
+        .and_then(|s| s.parse().ok())
+        .or(l.def.thinking_level);
     let spec = ChildSpec {
         agent_id: l.id.clone(),
         definition: l.def,
         system_prompt,
         model: l.model,
         reasoning_effort: l.effort,
+        thinking_level,
         working_dir: worktree.as_ref().map(|w| w.child_cwd.clone()),
         permission_mode: l.permission_mode,
         max_turns,

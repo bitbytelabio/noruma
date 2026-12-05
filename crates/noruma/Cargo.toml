@@ -24,6 +24,7 @@ transcript-postgres = ["noruma-transcript/postgres"]
 noruma-agentcore.workspace = true
 noruma-auth = { workspace = true, default-features = false, optional = true }
 noruma-autolearn.workspace = true
+noruma-browser.workspace = true
 noruma-compaction.workspace = true
 noruma-dap.workspace = true
 noruma-harness.workspace = true

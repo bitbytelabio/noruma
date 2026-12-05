@@ -6,6 +6,7 @@ use std::path::Path;
 use ast_grep_core::Language as _;
 use ast_grep_core::tree_sitter::LanguageExt as _;
 pub use ast_grep_language::SupportLang;
+pub use tree_sitter;
 use tree_sitter::{Node, Parser, Tree};
 
 pub mod search;
@@ -46,6 +47,12 @@ pub struct NodeSpan {
     pub start_line: usize,
     pub end_line: usize,
     pub kind: String,
+}
+
+/// Parses `text` with the tree-sitter grammar for `lang`.
+#[must_use]
+pub fn parse_tree(lang: SupportLang, text: &str) -> Option<Tree> {
+    parse(lang, text)
 }
 
 pub(crate) fn parse(lang: SupportLang, text: &str) -> Option<Tree> {

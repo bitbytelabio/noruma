@@ -1,0 +1,20 @@
+# noruma-browser
+
+Chrome DevTools Protocol (CDP) client, [ShardX](https://github.com/ProxyShard/ShardBrowser)
+multi-profile anti-detect browser management, and the `Browser` tool for noruma.
+
+## Features
+
+- **Multi-profile isolation (`shardx` 2.1.7)**: 220+ bundled fingerprint templates,
+  friendly profile aliases, declarative per-vector noise (`canvas`, `webgl`, `audio`,
+  `client_rects`, `sensors`, `fonts`), persistent `user_data_dir` cookies/storage across
+  restarts, SOCKS5 UDP/QUIC/WebRTC/geo proxy probing.
+- **Full-duplex async CDP client**: JSON-RPC request multiplexing, `flatten: true`
+  multi-tab `sessionId` routing, 64 MiB frames for screenshots, synchronous event hooks
+  for loss-free console/network/dialog capture, and `Ctx` cancellation.
+- **Engine-native human-like `Motion.*` input**: Fitts-law pointer glides, taps, drags,
+  platform-accurate wheel/trackpad scroll, natural typing/keys, and mobile touch/pinch/
+  orientation gestures, with automatic fallback to `Input.dispatch*` on plain Chromium.
+- **AI-friendly `Browser` tool**: `@eN` accessibility snapshots, multimodal PNG/JPEG
+  screenshots (`ContentBlock::Image`), live cookie/storage CRUD + JSON import/export
+  (`0600` on Unix), origin policy enforcement, and raw `cdp` escape hatch.

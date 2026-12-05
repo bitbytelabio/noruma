@@ -1,4 +1,7 @@
-//! Eval: a persistent Python kernel (state survives across calls), provisioned through uv.
+//! Eval: persistent Python (via uv) and JavaScript/TypeScript (via Bun/Node) kernels.
+
+pub mod js;
+pub mod js_rewrite;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -11,37 +14,72 @@ use noruma_llm::context::Ctx;
 use noruma_llm::types::ContentBlock;
 use noruma_permission::pipeline::{Context as PermissionContext, Decision};
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
+pub use js::{
+    EvalJsHandle, EvalJsOptions, JsRuntime, JsRuntimeKind, detect_runtime, eval_js_tool,
+    eval_js_tool_with_handle,
+};
+pub use js_rewrite::JsEnvMode;
+
 use crate::error::Result;
 use crate::helpers::capture;
-use crate::input::decode;
+use crate::input::{decode, decode_lenient};
 use crate::process;
 use crate::schema::{Value, any_strings, map, prop, s};
 use crate::sys::{self, OsSys};
 use crate::tool::{Spec, Tool, ToolContext, ToolResult, build, error_result, run_fn};
 
 const DRIVER: &str = include_str!("driver.py");
-const MAX_TIMEOUT: Duration = Duration::from_secs(600);
-const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
-const MAX_STDERR_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const MAX_STDERR_BYTES: usize = 64 * 1024;
 const MARKER: &str = ".noruma-eval";
 
-/// Eval configuration.
+/// Execution language supported by the unified `Eval` tool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EvalLanguage {
+    /// Persistent Python kernel (provisioned via `uv`).
+    #[default]
+    #[serde(alias = "py")]
+    Python,
+    /// Persistent JavaScript/TypeScript kernel (Bun preferred, Node >= 20 fallback).
+    #[serde(alias = "javascript", alias = "ts", alias = "typescript")]
+    Js,
+}
+
+impl EvalLanguage {
+    fn parse_str(raw: &str) -> std::result::Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "python" | "py" => Ok(Self::Python),
+            "js" | "javascript" | "ts" | "typescript" => Ok(Self::Js),
+            other => Err(format!(
+                "Eval: unsupported language {other:?} (expected \"python\" or \"js\")"
+            )),
+        }
+    }
+}
+
+/// Eval configuration (covers both Python and JavaScript/TypeScript persistent kernels).
 #[derive(Clone, Debug, PartialEq)]
 pub struct EvalOptions {
-    /// Explicit interpreter; empty resolves one (virtualenv, conda, project venv, managed venv).
+    /// Explicit Python interpreter; empty resolves one (virtualenv, conda, project venv, managed venv).
     pub python: String,
-    /// Managed venv location; empty uses the user cache dir (`noruma/eval/venv`).
+    /// Managed Python venv location; empty uses the user cache dir (`noruma/eval/venv`).
     pub venv_dir: PathBuf,
-    /// Packages preinstalled into the managed venv.
+    /// Python packages preinstalled into the managed venv.
     pub packages: Vec<String>,
     /// Per-call timeout when the call sets none.
     pub default_timeout: Duration,
+    /// Default language when `Eval` is called without an explicit `language` parameter.
+    pub default_language: EvalLanguage,
+    /// Configuration for the persistent JavaScript/TypeScript kernel (`language: "js"`).
+    pub js: EvalJsOptions,
 }
 
 impl Default for EvalOptions {
@@ -51,6 +89,19 @@ impl Default for EvalOptions {
             venv_dir: PathBuf::new(),
             packages: Vec::new(),
             default_timeout: Duration::from_secs(30),
+            default_language: EvalLanguage::Python,
+            js: EvalJsOptions::default(),
+        }
+    }
+}
+
+impl EvalOptions {
+    /// Creates `EvalOptions` defaulting to JavaScript/TypeScript.
+    #[must_use]
+    pub fn js_default() -> Self {
+        Self {
+            default_language: EvalLanguage::Js,
+            ..Self::default()
         }
     }
 }
@@ -86,15 +137,16 @@ impl Drop for Kernel {
     }
 }
 
-/// Lifecycle handle for the persistent Python kernel backing an `Eval` tool.
+/// Lifecycle handle for the persistent Python and JavaScript/TypeScript kernels backing `Eval`.
 #[derive(Clone)]
 pub struct EvalHandle {
     kernel: Arc<Mutex<Option<Kernel>>>,
     live_pid: Arc<AtomicU32>,
+    js: EvalJsHandle,
 }
 
 impl EvalHandle {
-    /// Terminates any running Python kernel process group immediately. Safe to call repeatedly.
+    /// Terminates any running Python and JS/TS kernel process groups immediately. Safe to call repeatedly.
     pub fn shutdown(&self) {
         let pid = self.live_pid.swap(0, Ordering::AcqRel);
         if pid != 0 {
@@ -103,10 +155,11 @@ impl EvalHandle {
         if let Ok(mut g) = self.kernel.try_lock() {
             *g = None;
         }
+        self.js.shutdown();
     }
 }
 
-/// Runs Python in a persistent kernel.
+/// Runs Python or JavaScript/TypeScript in persistent per-language kernels.
 #[must_use]
 pub fn eval_tool(opts: EvalOptions) -> Tool {
     eval_tool_with_handle(opts).0
@@ -117,25 +170,58 @@ pub fn eval_tool(opts: EvalOptions) -> Tool {
 pub fn eval_tool_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
     let kernel: Arc<Mutex<Option<Kernel>>> = Arc::new(Mutex::new(None));
     let live_pid = Arc::new(AtomicU32::new(0));
+    let js_handle = EvalJsHandle::new(opts.js.environment);
     let handle = EvalHandle {
         kernel: Arc::clone(&kernel),
         live_pid: Arc::clone(&live_pid),
+        js: js_handle.clone(),
+    };
+    let default_lang_name = match opts.default_language {
+        EvalLanguage::Python => "python",
+        EvalLanguage::Js => "js",
     };
     let tool = build(Spec {
         name: "Eval".into(),
-        description: "Run Python in a persistent kernel (state survives across calls). Top-level await works. The last expression's repr is returned. %pip install <pkgs> installs into the kernel's environment via uv; lines starting with ! run shell commands.".into(),
+        description: format!(
+            "Run Python or JavaScript/TypeScript in persistent per-language kernels (state survives across calls; default language: {default_lang_name}). Top-level await works in both languages and the last expression's value is returned. Python: `%pip install <pkgs>` via uv, `!cmd` shell lines. JS/TS (Bun preferred, Node fallback): `%bun add <pkgs>` (--ignore-scripts), `%load <path>`, `%environment managed|project`, `!cmd` shell lines, `displayImage(buf, mime)`."
+        ),
         prompt: String::new(),
         schema: Some(map([
             ("type", s("object")),
             (
                 "properties",
                 Value::Object(map([
-                    ("code", prop("string", "Python code to run.")),
+                    (
+                        "code",
+                        prop("string", "Python or JavaScript/TypeScript code to run."),
+                    ),
+                    (
+                        "language",
+                        Value::Object(map([
+                            ("type", s("string")),
+                            ("enum", any_strings(&["python", "js"])),
+                            (
+                                "description",
+                                s(&format!(
+                                    "Target kernel: \"python\" (aliases: py) or \"js\" (aliases: javascript, ts, typescript). Defaults to \"{default_lang_name}\"."
+                                )),
+                            ),
+                        ])),
+                    ),
                     (
                         "timeout",
-                        prop("integer", "Seconds before the cell is interrupted (max 600)."),
+                        prop(
+                            "integer",
+                            "Seconds before the cell is interrupted (max 600).",
+                        ),
                     ),
-                    ("reset", prop("boolean", "Restart the kernel first, dropping all state.")),
+                    (
+                        "reset",
+                        prop(
+                            "boolean",
+                            "Restart the selected language's kernel first, dropping its state.",
+                        ),
+                    ),
                 ])),
             ),
             ("required", any_strings(&["code"])),
@@ -145,19 +231,42 @@ pub fn eval_tool_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
         permissions: {
             let opts = opts.clone();
             Some(Arc::new(
-                move |_: &Ctx, _: &RawValue, pc: &PermissionContext| -> Decision {
-                    let wd = (!pc.working_dir.is_empty()).then(|| PathBuf::from(&pc.working_dir));
-                    let python = local_python(&opts, None, wd)
-                        .map_or_else(|| "the managed uv venv".to_owned(), |p| p.display().to_string());
-                    Decision::ask(format!("run Python code with {python}"))
+                move |_: &Ctx, raw: &RawValue, pc: &PermissionContext| -> Decision {
+                    let parsed: EvalIn = decode_lenient(raw);
+                    let lang = if parsed.language.trim().is_empty() {
+                        opts.default_language
+                    } else {
+                        EvalLanguage::parse_str(&parsed.language).unwrap_or(opts.default_language)
+                    };
+                    match lang {
+                        EvalLanguage::Python => {
+                            let wd = (!pc.working_dir.is_empty())
+                                .then(|| PathBuf::from(&pc.working_dir));
+                            let python = local_python(&opts, None, wd).map_or_else(
+                                || "the managed uv venv".to_owned(),
+                                |p| p.display().to_string(),
+                            );
+                            Decision::ask(format!("run Python code with {python}"))
+                        }
+                        EvalLanguage::Js => {
+                            let rt = detect_runtime(&opts.js).map_or_else(
+                                || "bun/node".to_owned(),
+                                |r| r.path.display().to_string(),
+                            );
+                            Decision::ask(format!("run JavaScript/TypeScript code with {rt}"))
+                        }
+                    }
                 },
             ))
         },
         run: run_fn(move |ctx, input, tc| {
             let kernel = Arc::clone(&kernel);
             let live_pid = Arc::clone(&live_pid);
+            let js_handle = js_handle.clone();
             let opts = opts.clone();
-            Box::pin(async move { run_eval(&opts, &kernel, &live_pid, ctx, input, tc).await })
+            Box::pin(async move {
+                run_eval(&opts, &kernel, &live_pid, &js_handle, ctx, input, tc).await
+            })
         }),
         raw_input: false,
     });
@@ -168,6 +277,7 @@ pub fn eval_tool_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
 #[serde(default)]
 struct EvalIn {
     code: String,
+    language: String,
     timeout: i64,
     reset: bool,
 }
@@ -184,7 +294,7 @@ fn env_var(tc: Option<&ToolContext>, key: &str) -> Option<String> {
     .filter(|v| !v.is_empty())
 }
 
-fn working_dir(tc: Option<&ToolContext>) -> PathBuf {
+pub(crate) fn working_dir(tc: Option<&ToolContext>) -> PathBuf {
     tc.and_then(|t| t.working_dir.as_deref())
         .filter(|d| !d.as_os_str().is_empty())
         .map(Path::to_path_buf)
@@ -199,7 +309,7 @@ fn uv_path() -> Option<PathBuf> {
     sys::look_path(&OsSys, "uv").ok()
 }
 
-async fn run_cmd(ctx: &Ctx, cmd: &mut Command) -> std::result::Result<String, String> {
+pub(crate) async fn run_cmd(ctx: &Ctx, cmd: &mut Command) -> std::result::Result<String, String> {
     if let Some(e) = ctx.err() {
         return Err(e.to_string());
     }
@@ -239,7 +349,7 @@ async fn run_cmd(ctx: &Ctx, cmd: &mut Command) -> std::result::Result<String, St
 }
 
 /// Removes the creation lock when dropped.
-struct LockFile(PathBuf);
+pub(crate) struct LockFile(PathBuf);
 
 impl Drop for LockFile {
     fn drop(&mut self) {
@@ -250,7 +360,7 @@ impl Drop for LockFile {
 /// A lock older than this was left by a process that died mid-creation.
 const STALE_LOCK: Duration = Duration::from_secs(600);
 
-async fn lock(ctx: &Ctx, path: PathBuf) -> std::result::Result<LockFile, String> {
+pub(crate) async fn lock(ctx: &Ctx, path: PathBuf) -> std::result::Result<LockFile, String> {
     for _ in 0..600 {
         if let Some(e) = ctx.err() {
             return Err(e.to_string());
@@ -572,6 +682,7 @@ async fn run_eval(
     opts: &EvalOptions,
     kernel: &Mutex<Option<Kernel>>,
     live_pid: &Arc<AtomicU32>,
+    js_handle: &EvalJsHandle,
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
@@ -580,6 +691,32 @@ async fn run_eval(
         return Ok(error_result(format!("Eval canceled: {e}")));
     }
     let r#in: EvalIn = decode(input)?;
+    let language = if r#in.language.trim().is_empty() {
+        opts.default_language
+    } else {
+        match EvalLanguage::parse_str(&r#in.language) {
+            Ok(l) => l,
+            Err(e) => return Ok(error_result(e)),
+        }
+    };
+    if language == EvalLanguage::Js {
+        let mut js_opts = opts.js.clone();
+        if js_opts.default_timeout == EvalJsOptions::default().default_timeout
+            && opts.default_timeout != EvalOptions::default().default_timeout
+        {
+            js_opts.default_timeout = opts.default_timeout;
+        }
+        return js::run_js_eval(
+            &js_opts,
+            js_handle,
+            &r#in.code,
+            r#in.timeout,
+            r#in.reset,
+            ctx,
+            tc,
+        )
+        .await;
+    }
     let timeout = if r#in.timeout > 0 {
         Duration::from_secs(u64::try_from(r#in.timeout).unwrap_or(600)).min(MAX_TIMEOUT)
     } else {
@@ -813,5 +950,50 @@ mod tests {
         .await;
         assert!(!out.is_error, "{}", out.flatten());
         assert!(out.flatten().ends_with("→ 1"), "{}", out.flatten());
+    }
+
+    #[tokio::test]
+    async fn unified_eval_runs_js_alongside_python_independently() {
+        let Some(rt) = detect_runtime(&EvalJsOptions::default()) else {
+            eprintln!("skip: neither bun nor node found");
+            return;
+        };
+        let mut opts = test_opts().unwrap_or_default();
+        opts.js = EvalJsOptions {
+            runtime: rt.path.display().to_string(),
+            env_dir: std::env::temp_dir()
+                .join(format!("noruma-eval-unified-js-{}", std::process::id())),
+            ..EvalJsOptions::default()
+        };
+        let d = TestDir::new("eval-unified");
+        let (tool, handle) = eval_tool_with_handle(opts);
+
+        let out = call(
+            &tool,
+            &d,
+            serde_json::json!({"language": "js", "code": "const v = 123; v"}),
+        )
+        .await;
+        assert!(!out.is_error, "{out:?}");
+        assert_eq!(out.flatten(), "→ 123");
+
+        if uv_path().is_some() {
+            let py = call(&tool, &d, serde_json::json!({"code": "v = 999\nv"})).await;
+            assert!(!py.is_error, "{py:?}");
+            assert_eq!(py.flatten(), "→ 999");
+
+            // Resetting JS does not disturb Python state.
+            let js_reset = call(
+                &tool,
+                &d,
+                serde_json::json!({"language": "js", "reset": true, "code": "typeof v"}),
+            )
+            .await;
+            assert_eq!(js_reset.flatten(), "→ 'undefined'");
+
+            let py_still = call(&tool, &d, serde_json::json!({"code": "v"})).await;
+            assert_eq!(py_still.flatten(), "→ 999");
+        }
+        handle.shutdown();
     }
 }

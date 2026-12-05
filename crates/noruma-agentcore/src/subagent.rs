@@ -179,6 +179,9 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
     if let Some(effort) = spec.reasoning_effort.as_deref().filter(|s| !s.is_empty()) {
         o.reasoning_effort = Some(effort.to_owned());
     }
+    if let Some(level) = spec.thinking_level {
+        o.thinking_level = Some(level);
+    }
     o.session_id = Some(format!("{}.{}", spec.transcript_session_id, spec.agent_id));
     o.disable_background_tasks = base.disable_background_tasks || !f.background;
     if let Some(make) = &tree.options().child_compactor {
@@ -302,6 +305,7 @@ mod tests {
             system_prompt: vec!["role".into()],
             model: None,
             reasoning_effort: None,
+            thinking_level: None,
             working_dir: None,
             permission_mode: PermissionMode::BypassPermissions,
             max_turns: None,
@@ -377,9 +381,11 @@ mod tests {
 
         s.working_dir = Some(PathBuf::from("/wt"));
         s.reasoning_effort = Some("high".into());
+        s.thinking_level = Some(noruma_llm::ThinkingLevel::XHigh);
         let o = child_options(&f, &s, &t);
         assert_eq!(o.working_dir.as_deref(), Some(Path::new("/wt")));
         assert_eq!(o.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(o.thinking_level, Some(noruma_llm::ThinkingLevel::XHigh));
     }
 
     #[test]

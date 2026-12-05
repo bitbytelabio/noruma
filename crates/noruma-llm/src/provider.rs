@@ -19,6 +19,7 @@ use crate::openai_codex::{CODEX_BASE_URL, OpenAiCodexProvider};
 use crate::openai_responses::OpenAiResponsesProvider;
 use crate::ratelimit::{RateLimit, RateLimiter};
 use crate::retry::exp_backoff;
+use crate::thinking::{ThinkingBudgets, ThinkingLevel, ThinkingProfile};
 use crate::types::{
     CacheRetention, CompletionRequest, MaxTokensField, Message, ProviderFormat, StreamEvent, Usage,
 };
@@ -82,6 +83,12 @@ pub struct ProviderConfig {
     pub thinking_type: Option<String>,
     /// Reasoning strength; `None` omits it.
     pub reasoning_effort: Option<String>,
+    /// Unified cross-provider default thinking level (`None` leaves thinking unset unless requested).
+    pub thinking_level: Option<ThinkingLevel>,
+    /// Optional per-level token budget overrides for budget-mode providers and headroom sizing.
+    pub thinking_budgets: Option<ThinkingBudgets>,
+    /// Optional explicit model thinking capability profile (`None` infers from `format` + `model`).
+    pub thinking_profile: Option<ThinkingProfile>,
     /// OpenAI Chat Completions output-cap key.
     pub max_tokens_field: MaxTokensField,
     /// Anthropic prompt-cache retention (`None` defaults to [`CacheRetention::Short`]).
@@ -155,6 +162,15 @@ impl ProviderConfig {
 
     pub(crate) fn reasoning_effort_str(&self) -> &str {
         self.reasoning_effort.as_deref().unwrap_or("")
+    }
+
+    /// Returns the explicit [`ThinkingProfile`] if configured, otherwise infers one from
+    /// `self.format`, `self.model`, and `self.base_url`.
+    #[must_use]
+    pub fn resolved_thinking_profile(&self) -> ThinkingProfile {
+        self.thinking_profile.clone().unwrap_or_else(|| {
+            ThinkingProfile::infer_for(self.format, &self.model, self.base_url_str())
+        })
     }
 
     /// Builds a built-in [`Provider`] for `self.format`, filling defaults from env and public endpoints.

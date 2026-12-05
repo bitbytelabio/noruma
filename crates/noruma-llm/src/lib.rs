@@ -16,6 +16,7 @@ pub mod responses_common;
 pub mod retry;
 pub mod skillmsg;
 pub mod sse;
+pub mod thinking;
 pub mod ttsrmsg;
 pub mod types;
 
@@ -28,6 +29,10 @@ pub use credentials::{
 pub use error::{CtxError, HttpStatusError, LlmError, Result, UrlError};
 pub use provider::{Completion, ModelEntry, Provider, ProviderConfig, RetryPolicy};
 pub use ratelimit::RateLimit;
+pub use thinking::{
+    DisablePolicy, OpenAiChatDialect, ParseThinkingLevelError, ResolvedThinking, ThinkingBudgets,
+    ThinkingControlMode, ThinkingLevel, ThinkingProfile, ThinkingTagSplitter,
+};
 pub use types::{
     CacheRetention, CompletionRequest, ContentBlock, JsonObject, MaxTokensField, Message,
     ProviderFormat, RawJson, Role, StreamEvent, ToolChoice, ToolSchema, Usage,

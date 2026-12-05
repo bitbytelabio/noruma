@@ -21,6 +21,7 @@ use crate::responses_common::{
 };
 use crate::retry::{BuiltRequest, do_stream};
 use crate::sse::SseScanner;
+use crate::thinking::{DisablePolicy, ResolvedThinking, ThinkingLevel};
 use crate::types::{CompletionRequest, ProviderFormat, StreamEvent};
 
 /// Default ChatGPT backend-api base URL for Codex.
@@ -121,11 +122,48 @@ struct CodexReq<'a> {
 }
 
 fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes> {
-    let effort = req
+    let profile = core.cfg.resolved_thinking_profile();
+    let unified_level = req.thinking_level.or(core.cfg.thinking_level);
+    let legacy_effort = req
         .reasoning_effort
         .as_deref()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| core.cfg.reasoning_effort_str());
+        .or_else(|| {
+            core.cfg
+                .reasoning_effort
+                .as_deref()
+                .filter(|s| !s.is_empty())
+        });
+
+    let reasoning_effort_owned: Option<String> = if let Some(level) = unified_level {
+        match profile.resolve(level) {
+            ResolvedThinking::Unsupported => None,
+            ResolvedThinking::Off(DisablePolicy::NoneEffort) => Some("none".to_owned()),
+            ResolvedThinking::Off(_) => None,
+            ResolvedThinking::Enabled { level: clamped, .. } => {
+                Some(profile.wire_effort(clamped).to_owned())
+            }
+        }
+    } else if req.thinking.as_deref() == Some("disabled") {
+        None
+    } else if let Some(raw_effort) = legacy_effort {
+        if raw_effort.eq_ignore_ascii_case("none") {
+            Some("none".to_owned())
+        } else if let Ok(parsed) = raw_effort.parse::<ThinkingLevel>() {
+            match profile.resolve(parsed) {
+                ResolvedThinking::Unsupported => None,
+                ResolvedThinking::Off(DisablePolicy::NoneEffort) => Some("none".to_owned()),
+                ResolvedThinking::Off(_) => None,
+                ResolvedThinking::Enabled { level: clamped, .. } => {
+                    Some(profile.wire_effort(clamped).to_owned())
+                }
+            }
+        } else {
+            Some(raw_effort.to_owned())
+        }
+    } else {
+        None
+    };
 
     let non_empty_sys: Vec<&str> = req
         .system
@@ -179,12 +217,12 @@ fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes> {
         input,
         tools,
         tool_choice,
-        reasoning: (req.thinking.as_deref() != Some("disabled") && !effort.is_empty()).then_some(
-            CodexReasoning {
+        reasoning: reasoning_effort_owned
+            .as_deref()
+            .map(|effort| CodexReasoning {
                 effort,
-                summary: (effort != "none").then_some("auto"),
-            },
-        ),
+                summary: (effort != "none" && !req.hide_thinking_summary).then_some("auto"),
+            }),
         include: &["reasoning.encrypted_content"],
         prompt_cache_key: req.session_id.as_deref().unwrap_or(""),
     };

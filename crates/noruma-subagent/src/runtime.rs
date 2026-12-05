@@ -10,6 +10,7 @@ use std::time::Duration;
 use noruma_harness::query::ModeFn;
 use noruma_harness::{Inbox, TerminalReason};
 use noruma_llm::context::{BoxFuture, Ctx};
+use noruma_llm::thinking::ThinkingLevel;
 use noruma_llm::types::Usage;
 use noruma_permission::PermissionMode;
 use tokio::sync::Semaphore;
@@ -62,6 +63,8 @@ pub struct ChildSpec {
     pub model: Option<String>,
     /// `None` = inherit/default, or `Some("low" | "medium" | "high")`.
     pub reasoning_effort: Option<String>,
+    /// Unified thinking level override (`None` = inherit from parent session).
+    pub thinking_level: Option<ThinkingLevel>,
     /// Working directory override (an isolated worktree).
     pub working_dir: Option<PathBuf>,
     pub permission_mode: PermissionMode,
@@ -84,6 +87,7 @@ impl fmt::Debug for ChildSpec {
             .field("definition", &self.definition.name)
             .field("model", &self.model)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("thinking_level", &self.thinking_level)
             .field("working_dir", &self.working_dir)
             .field("permission_mode", &self.permission_mode)
             .field("max_turns", &self.max_turns)

@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use noruma_llm::thinking::ThinkingLevel;
 use noruma_permission::PermissionMode;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -51,6 +52,8 @@ pub struct AgentDefinition {
     pub disable_model_prompt: bool,
     /// Default effort: `None`, or `Some("lo" | "med" | "hi")`.
     pub effort: Option<String>,
+    /// Unified thinking level parsed from frontmatter `thinking` / `thinking-level` / `effort`.
+    pub thinking_level: Option<ThinkingLevel>,
     /// Tool-turn budget (`None` = inherit).
     pub max_turns: Option<usize>,
     /// Permission mode for the child (`None` = the subagent policy).
@@ -247,6 +250,12 @@ pub fn parse_agent(text: &str, fallback_name: &str, source: &Path) -> Result<Age
         "" => effort_from_thinking(&fm.thinking).map(str::to_owned),
         e => Some(e.to_lowercase()),
     };
+    let thinking_level = fm
+        .effort
+        .trim()
+        .parse::<ThinkingLevel>()
+        .ok()
+        .or_else(|| fm.thinking.trim().parse::<ThinkingLevel>().ok());
     let name = if fm.name.trim().is_empty() {
         fallback_name.to_owned()
     } else {
@@ -262,6 +271,7 @@ pub fn parse_agent(text: &str, fallback_name: &str, source: &Path) -> Result<Age
         model: fm.model.into_option().unwrap_or_default(),
         disable_model_prompt: fm.model_prompt == Some(false),
         effort,
+        thinking_level,
         max_turns,
         permission_mode,
         output,

@@ -1,0 +1,19 @@
+//! Chrome DevTools Protocol (CDP) client, ShardX multi-profile anti-detect browser
+//! manager, and the `Browser` tool for noruma.
+
+pub mod cdp;
+pub mod error;
+pub mod motion;
+pub mod profiles;
+pub mod session;
+pub mod snapshot;
+pub mod tool;
+
+pub use cdp::{CdpClient, CdpEvent, EventHook};
+pub use error::{BrowserError, Result};
+pub use motion::MotionClient;
+pub use profiles::{NOISE_VECTORS, ProfileStore, ProfileSummary};
+pub use session::{BrowserManager, BrowserOptions, check_origin_policy};
+pub use shardx;
+pub use snapshot::{DEFAULT_SNAPSHOT_MAX_CHARS, Snapshot, build_snapshot};
+pub use tool::browser_tool;

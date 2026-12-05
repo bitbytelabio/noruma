@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 
 use crate::error::LlmError;
+use crate::thinking::{ThinkingBudgets, ThinkingLevel};
 
 /// Raw JSON payload (`Box<RawValue>`).
 pub type RawJson = Box<RawValue>;
@@ -765,6 +766,18 @@ pub struct CompletionRequest {
     /// Per-request reasoning effort override (`None` inherits `ProviderConfig.reasoning_effort`).
     #[serde(deserialize_with = "de_nonempty_string_opt")]
     pub reasoning_effort: Option<String>,
+    /// Unified cross-provider thinking level (`None` falls back to `ProviderConfig.thinking_level`
+    /// or legacy `thinking`/`reasoning_effort`).
+    #[serde(alias = "thinkingLevel")]
+    pub thinking_level: Option<ThinkingLevel>,
+    /// Optional per-level thinking token budgets (overrides provider defaults for budget mode and
+    /// output headroom).
+    #[serde(alias = "thinkingBudgets")]
+    pub thinking_budgets: Option<ThinkingBudgets>,
+    /// Suppresses thinking summary display where supported (Anthropic `display: "omitted"`,
+    /// Gemini `includeThoughts: false`, OpenAI Responses/Codex omit `reasoning.summary`).
+    #[serde(alias = "hideThinkingSummary")]
+    pub hide_thinking_summary: bool,
     /// Session identifier for prompt caching, credential stickiness, and Codex headers.
     #[serde(deserialize_with = "de_nonempty_string_opt")]
     pub session_id: Option<String>,

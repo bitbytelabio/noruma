@@ -12,6 +12,7 @@ base64.workspace = true
 chrono.workspace = true
 futures.workspace = true
 noruma-autolearn.workspace = true
+noruma-browser.workspace = true
 noruma-compaction.workspace = true
 noruma-dap.workspace = true
 noruma-harness.workspace = true

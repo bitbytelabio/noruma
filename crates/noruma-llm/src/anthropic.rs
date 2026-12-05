@@ -18,6 +18,11 @@ use crate::error::{LlmError, Result};
 use crate::provider::{Completion, Core, Provider, join_system};
 use crate::retry::{BuiltRequest, do_stream};
 use crate::sse::SseScanner;
+use crate::thinking::{
+    ANTHROPIC_DEFAULT_BUDGETS, ANTHROPIC_MIN_BUDGET, DisablePolicy, OUTPUT_FALLBACK_BUFFER,
+    ResolvedThinking, ThinkingControlMode, ThinkingLevel, adjust_max_tokens_for_thinking,
+    map_anthropic_adaptive_effort,
+};
 use crate::types::{
     CacheRetention, CompletionRequest, ContentBlock, JsonObject, Message, ProviderFormat, RawJson,
     Role, StreamEvent, ToolChoice, Usage, de_null_default, empty_raw_json, raw_json_or_empty,
@@ -145,6 +150,8 @@ struct AnthropicThinking<'a> {
     r#type: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     budget_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -200,13 +207,8 @@ impl Serialize for AnthropicBlock<'_> {
 }
 
 #[derive(Serialize)]
-pub(crate) struct TypeOnly<'a> {
-    pub(crate) r#type: &'a str,
-}
-
-#[derive(Serialize)]
-pub(crate) struct Effort<'a> {
-    pub(crate) effort: &'a str,
+struct Effort<'a> {
+    effort: &'a str,
 }
 
 #[derive(Serialize)]
@@ -330,38 +332,163 @@ fn build_request(
         .then_some(req.tool_choice.as_ref())
         .flatten();
     let forced_tool_choice = matches!(tool_choice, Some(ToolChoice::Any | ToolChoice::Tool(_)));
-    let raw_thinking_type = req
-        .thinking
+
+    let profile = core.cfg.resolved_thinking_profile();
+    let raw_req_thinking = req.thinking.as_deref().filter(|s| !s.is_empty());
+    let raw_cfg_thinking = core.cfg.thinking_type.as_deref().filter(|s| !s.is_empty());
+    let unified_level = req.thinking_level.or(core.cfg.thinking_level);
+    let legacy_effort_raw = req
+        .reasoning_effort
         .as_deref()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| core.cfg.thinking_type_str());
-    let thinking_type = if forced_tool_choice && matches!(raw_thinking_type, "enabled" | "adaptive")
-    {
-        ""
-    } else {
-        raw_thinking_type
-    };
-    let thinking_enabled = matches!(thinking_type, "enabled" | "adaptive");
-    let thinking_budget = if thinking_type == "enabled" {
-        let budget = match req.thinking_budget_tokens {
-            Some(b) if b > 0 => b.max(1024),
-            _ => max_tokens.saturating_sub(1).clamp(1024, 10_000),
-        };
-        if max_tokens <= budget {
-            max_tokens = budget.saturating_add(1);
+        .or_else(|| {
+            core.cfg
+                .reasoning_effort
+                .as_deref()
+                .filter(|s| !s.is_empty())
+        });
+
+    let mut thinking_type_str: Option<String> = None;
+    let mut thinking_budget: Option<u32> = None;
+    let mut thinking_display: Option<&'static str> = None;
+    let mut effort_str: Option<String> = None;
+    let mut thinking_enabled = false;
+
+    // Unified ThinkingLevel path (or legacy `reasoning_effort` alone when no raw `thinking` is set).
+    let effective_unified = unified_level.or_else(|| {
+        if raw_req_thinking.is_none() && raw_cfg_thinking.is_none() {
+            legacy_effort_raw.and_then(|s| s.parse::<ThinkingLevel>().ok())
+        } else {
+            None
         }
-        Some(budget)
+    });
+
+    if let Some(level) = effective_unified {
+        let boost_headroom = unified_level.is_some();
+        match profile.resolve(level) {
+            ResolvedThinking::Unsupported => {}
+            ResolvedThinking::Off(policy) => match policy {
+                DisablePolicy::ThinkingDisabled => {
+                    thinking_type_str = Some("disabled".to_owned());
+                }
+                DisablePolicy::BetweenTools => {
+                    thinking_type_str = Some("between_tools".to_owned());
+                }
+                _ => {}
+            },
+            ResolvedThinking::Enabled { level: clamped, .. } => {
+                if !forced_tool_choice {
+                    let budget_est = profile.resolve_budget(
+                        clamped,
+                        req.thinking_budget_tokens,
+                        req.thinking_budgets.as_ref(),
+                        core.cfg.thinking_budgets.as_ref(),
+                        &ANTHROPIC_DEFAULT_BUDGETS,
+                    );
+                    match profile.mode {
+                        ThinkingControlMode::AnthropicAdaptive => {
+                            thinking_type_str = Some("adaptive".to_owned());
+                            thinking_enabled = true;
+                            if profile.supports_display {
+                                thinking_display = Some(if req.hide_thinking_summary {
+                                    "omitted"
+                                } else {
+                                    "summarized"
+                                });
+                            }
+                            effort_str =
+                                Some(map_anthropic_adaptive_effort(&profile, clamped).to_owned());
+                            if boost_headroom {
+                                max_tokens = match req.max_tokens {
+                                    Some(base) => adjust_max_tokens_for_thinking(
+                                        Some(base),
+                                        profile.model_max_tokens,
+                                        budget_est,
+                                    )
+                                    .unwrap_or(base),
+                                    None => max_tokens
+                                        .max(budget_est.saturating_add(OUTPUT_FALLBACK_BUFFER))
+                                        .min(profile.model_max_tokens.unwrap_or(u32::MAX)),
+                                };
+                            }
+                        }
+                        ThinkingControlMode::Budget
+                        | ThinkingControlMode::AnthropicBudgetEffort
+                        | ThinkingControlMode::Effort
+                        | ThinkingControlMode::GoogleLevel => {
+                            let mut budget = budget_est.max(ANTHROPIC_MIN_BUDGET);
+                            if boost_headroom {
+                                max_tokens = match req.max_tokens {
+                                    Some(base) => adjust_max_tokens_for_thinking(
+                                        Some(base),
+                                        profile.model_max_tokens,
+                                        budget,
+                                    )
+                                    .unwrap_or(base),
+                                    None => max_tokens
+                                        .max(budget.saturating_add(OUTPUT_FALLBACK_BUFFER))
+                                        .min(profile.model_max_tokens.unwrap_or(u32::MAX)),
+                                };
+                            }
+                            if let Some(cap) = profile.model_max_tokens
+                                && max_tokens == cap
+                                && max_tokens < budget.saturating_add(OUTPUT_FALLBACK_BUFFER)
+                            {
+                                budget = max_tokens.saturating_sub(OUTPUT_FALLBACK_BUFFER);
+                            }
+                            if budget < ANTHROPIC_MIN_BUDGET {
+                                thinking_type_str = Some("disabled".to_owned());
+                            } else {
+                                if max_tokens <= budget {
+                                    max_tokens = budget.saturating_add(1);
+                                }
+                                thinking_type_str = Some("enabled".to_owned());
+                                thinking_budget = Some(budget);
+                                thinking_display = req.hide_thinking_summary.then_some("omitted");
+                                thinking_enabled = true;
+                                if profile.mode == ThinkingControlMode::AnthropicBudgetEffort {
+                                    effort_str = Some(
+                                        map_anthropic_adaptive_effort(&profile, clamped).to_owned(),
+                                    );
+                                }
+                            }
+                        }
+                        ThinkingControlMode::Unsupported => {}
+                    }
+                }
+            }
+        }
     } else {
-        None
-    };
-    let effort = if raw_thinking_type == "disabled" {
-        ""
-    } else {
-        req.reasoning_effort
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| core.cfg.reasoning_effort_str())
-    };
+        // Legacy raw pass-through path (preserves auth-gateway `/v1/messages` exact semantics).
+        let raw_thinking_type = raw_req_thinking.or(raw_cfg_thinking).unwrap_or("");
+        let thinking_type =
+            if forced_tool_choice && matches!(raw_thinking_type, "enabled" | "adaptive") {
+                ""
+            } else {
+                raw_thinking_type
+            };
+        thinking_enabled = matches!(thinking_type, "enabled" | "adaptive");
+        if !thinking_type.is_empty() {
+            thinking_type_str = Some(thinking_type.to_owned());
+        }
+        if thinking_type == "enabled" {
+            let budget = match req.thinking_budget_tokens {
+                Some(b) if b > 0 => b.max(ANTHROPIC_MIN_BUDGET),
+                _ => max_tokens
+                    .saturating_sub(1)
+                    .clamp(ANTHROPIC_MIN_BUDGET, 10_000),
+            };
+            if max_tokens <= budget {
+                max_tokens = budget.saturating_add(1);
+            }
+            thinking_budget = Some(budget);
+        }
+        if raw_thinking_type != "disabled"
+            && let Some(e) = legacy_effort_raw
+        {
+            effort_str = Some(e.to_owned());
+        }
+    }
 
     let cc_version = oauth.then(claude_code_version);
     let cache_retention = req
@@ -450,11 +577,12 @@ fn build_request(
         top_p: (!thinking_enabled).then_some(req.top_p).flatten(),
         top_k: (!thinking_enabled).then_some(req.top_k).flatten(),
         stop_sequences: &req.stop,
-        thinking: (!thinking_type.is_empty()).then_some(AnthropicThinking {
-            r#type: thinking_type,
+        thinking: thinking_type_str.as_deref().map(|t| AnthropicThinking {
+            r#type: t,
             budget_tokens: thinking_budget,
+            display: thinking_display,
         }),
-        output_config: (!effort.is_empty()).then_some(Effort { effort }),
+        output_config: effort_str.as_deref().map(|effort| Effort { effort }),
         metadata,
         stream,
     };
@@ -477,7 +605,8 @@ fn build_request(
     } else {
         "text/event-stream"
     };
-    let thinking_or_effort = thinking_enabled || !effort.is_empty();
+    let has_effort = effort_str.is_some();
+    let thinking_or_effort = thinking_enabled || has_effort;
     let long_cache_ttl = cache_retention == CacheRetention::Long;
     let headers = build_headers(
         core,
@@ -486,7 +615,7 @@ fn build_request(
         oauth,
         cc_version.as_deref(),
         thinking_or_effort,
-        !effort.is_empty(),
+        has_effort,
         long_cache_ttl,
         accept,
     );

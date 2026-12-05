@@ -356,7 +356,7 @@ fn classify_tool(tool_name: &str, input: Option<&RawValue>) -> ToolKind {
         }
         "Glob" | "Grep" | "AstGrep" | "AstEdit" | "Find" => ToolKind::DelimitedPaths,
         "WebFetch" => ToolKind::WebFetch,
-        "Debug" => ToolKind::Action,
+        "Debug" | "Browser" => ToolKind::Action,
         _ => ToolKind::RawJson,
     }
 }
@@ -1320,6 +1320,41 @@ mod tests {
             "mcp__other__run",
             None,
             Some(&raw(r#"{}"#)),
+            "/repo"
+        ));
+    }
+
+    #[test]
+    fn browser_action_rules() {
+        let allow = rules(&["Browser(navigate)", "Browser(click)", "Browser(cookies)"]);
+        assert!(matches_any_allow(
+            &allow,
+            "Browser",
+            None,
+            Some(&raw(r#"{"action":"navigate","url":"https://example.com"}"#)),
+            "/repo"
+        ));
+        assert!(matches_any_allow(
+            &allow,
+            "Browser",
+            None,
+            Some(&raw(r#"{"action":"cookies","op":"get"}"#)),
+            "/repo"
+        ));
+        assert!(!matches_any_allow(
+            &allow,
+            "Browser",
+            None,
+            Some(&raw(r#"{"action":"evaluate","expression":"1+1"}"#)),
+            "/repo"
+        ));
+
+        let wildcard = rules(&["Browser(*)"]);
+        assert!(matches_any_allow(
+            &wildcard,
+            "Browser",
+            None,
+            Some(&raw(r#"{"action":"cdp","method":"Page.reload"}"#)),
             "/repo"
         ));
     }

@@ -45,6 +45,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 serde_norway = "0.9"
 sha2 = "0.11"
+shardx = { version = "2.1.7", default-features = false }
 similar = "3.2.1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs"] }
 subtle = "2"
@@ -52,6 +53,7 @@ tar = "0.4.46"
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros", "sync", "net", "io-util", "io-std", "process", "signal", "fs"] }
 tokio-rustls = "0.26"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 tokio-util = "0.7.20"
 toml = "1"
 tracing = "0.1"
@@ -72,6 +74,7 @@ noruma-tool = { path = "crates/noruma-tool" }
 noruma-syntax = { path = "crates/noruma-syntax" }
 noruma-compaction = { path = "crates/noruma-compaction" }
 noruma-dap = { path = "crates/noruma-dap" }
+noruma-browser = { path = "crates/noruma-browser" }
 noruma-transcript = { path = "crates/noruma-transcript", default-features = false }
 noruma-harness = { path = "crates/noruma-harness" }
 noruma-memory = { path = "crates/noruma-memory" }

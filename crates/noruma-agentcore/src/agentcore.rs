@@ -15,6 +15,7 @@ use noruma_autolearn::{
     AutoLearnController, CaptureSnapshot, LiveAutoLearnSettings, ManagedSkillStore,
     RefreshSkillsFn, TurnEndSignal, learn_tool, manage_skill_tool, render_autolearn_guidance,
 };
+use noruma_browser::{BrowserManager, BrowserOptions};
 use noruma_compaction::compaction::{Compactor as Compaction, Config, PreCompactionContextFn};
 use noruma_compaction::summarizer::provider_summarizer;
 use noruma_dap::{DebugManager, DebugOptions};
@@ -29,6 +30,7 @@ use noruma_llm::boundary::{BoundaryMeta, pair_tool_blocks};
 use noruma_llm::context::{BoxFuture, BoxStream, Ctx};
 use noruma_llm::error::LlmError;
 use noruma_llm::provider::{Completion, ModelEntry, Provider};
+use noruma_llm::thinking::{ThinkingBudgets, ThinkingLevel};
 use noruma_llm::types::{
     CacheRetention, CompletionRequest, ContentBlock, Message, Role, StreamEvent, Usage,
 };
@@ -195,6 +197,8 @@ pub struct Options {
     pub ask_user: Option<AskUserFunc>,
     /// Adds the `Debug` tool (DAP client with IDA symbol-map support).
     pub debug: Option<DebugOptions>,
+    /// Adds the `Browser` tool (CDP + ShardX multi-profile browser automation).
+    pub browser: Option<BrowserOptions>,
     /// Dynamic `<system-reminder>` content callback.
     pub system_reminder_func: Option<ReminderFn>,
     /// Maximum tool turns per prompt (`None` = unlimited).
@@ -237,6 +241,12 @@ pub struct Options {
     pub subagents: Option<SubagentOptions>,
     /// Per-request reasoning effort (`None` = provider's configured effort).
     pub reasoning_effort: Option<String>,
+    /// Unified cross-provider thinking level (`None` = provider default / legacy fields).
+    pub thinking_level: Option<ThinkingLevel>,
+    /// Optional per-level thinking token budgets.
+    pub thinking_budgets: Option<ThinkingBudgets>,
+    /// Suppresses visible thinking summaries where supported.
+    pub hide_thinking_summary: bool,
     /// Per-request Anthropic prompt-cache retention (`None` = provider's configured retention).
     pub cache_retention: Option<CacheRetention>,
     /// Keeps only the tools whose normalized name (see [`normalize_tool_name`]) is listed. The
@@ -470,6 +480,8 @@ pub struct Session {
     inbox: Option<Arc<Inbox>>,
     /// Owner of the Debug tool's adapter processes.
     debug: Option<Arc<DebugManager>>,
+    /// Owner of the Browser tool's CDP clients and ShardX browser processes.
+    browser: Option<Arc<BrowserManager>>,
     /// Owner of the Eval tool's persistent Python kernel.
     eval_handle: Option<EvalHandle>,
     /// True when the built-in compactor was created with a `NilProvider` fallback.
@@ -866,6 +878,10 @@ impl Session {
         if let Some(d) = &debug {
             tools.push(d.tool());
         }
+        let browser = opts.browser.take().map(BrowserManager::new);
+        if let Some(b) = &browser {
+            tools.push(b.tool());
+        }
 
         // A session id is always needed: it names the background-task folder too.
         let session_id = opts
@@ -1098,6 +1114,7 @@ impl Session {
             agent_tree,
             inbox,
             debug,
+            browser,
             eval_handle,
             compactor_has_nil_provider,
             model,
@@ -1158,6 +1175,9 @@ impl Session {
         }
         if let Some(d) = &self.debug {
             d.shutdown();
+        }
+        if let Some(b) = &self.browser {
+            b.shutdown();
         }
         if let Some(ev) = &self.eval_handle {
             ev.shutdown();
@@ -1442,6 +1462,12 @@ impl Session {
         ctx
     }
 
+    /// Browser manager backing the `Browser` tool, if configured on this session.
+    #[must_use]
+    pub fn browser(&self) -> Option<&Arc<BrowserManager>> {
+        self.browser.as_ref()
+    }
+
     /// Async shutdown helper: fires `SessionEnd` hooks once, flushes pending background work, and
     /// calls [`Session::close`].
     pub async fn close_async(&mut self) {
@@ -1453,6 +1479,9 @@ impl Session {
             hf.fire_session_end(&end_ctx).await;
         }
         self.flush_background().await;
+        if let Some(b) = &self.browser {
+            b.shutdown_async().await;
+        }
         self.close();
     }
 
@@ -1550,6 +1579,28 @@ impl Session {
     #[must_use]
     pub fn model(&self) -> String {
         lock_model(&self.model).key.clone()
+    }
+
+    /// Current session-level unified thinking level override (`None` = provider default).
+    #[must_use]
+    pub const fn thinking_level(&self) -> Option<ThinkingLevel> {
+        self.opts.thinking_level
+    }
+
+    /// Updates the unified thinking level from the next prompt on (`None` restores provider default).
+    pub fn set_thinking_level(&mut self, level: Option<ThinkingLevel>) {
+        self.opts.thinking_level = level;
+    }
+
+    /// Current session-level per-tier thinking budgets override.
+    #[must_use]
+    pub const fn thinking_budgets(&self) -> Option<ThinkingBudgets> {
+        self.opts.thinking_budgets
+    }
+
+    /// Updates per-tier thinking budgets from the next prompt on.
+    pub fn set_thinking_budgets(&mut self, budgets: Option<ThinkingBudgets>) {
+        self.opts.thinking_budgets = budgets;
     }
 
     /// Switches to `key` of `Options.models` from the next prompt on: its provider and prompt
@@ -1891,6 +1942,9 @@ impl Session {
                 .unwrap_or_default(),
             inbox: self.inbox.clone(),
             reasoning_effort: o.reasoning_effort.clone(),
+            thinking_level: o.thinking_level,
+            thinking_budgets: o.thinking_budgets,
+            hide_thinking_summary: o.hide_thinking_summary,
             cache_retention: o.cache_retention,
             sandbox: o.sandbox.clone(),
             goal: self.goal_ctrl.clone().map(|g| g as Arc<dyn GoalGate>),
@@ -2683,5 +2737,20 @@ mod tests {
                 "<system-reminder>\n# currentDate\nToday's date is {date}.\nextra\n</system-reminder>"
             )
         );
+    }
+
+    #[test]
+    fn browser_option_registers_tool_and_thinking_level_updates() {
+        let mut sess = Session::new(Options {
+            browser: Some(BrowserOptions::default()),
+            thinking_level: Some(ThinkingLevel::Medium),
+            ..quiet()
+        });
+        assert!(sess.registry.get("Browser").is_some());
+        assert!(sess.browser().is_some());
+        assert_eq!(sess.thinking_level(), Some(ThinkingLevel::Medium));
+        sess.set_thinking_level(Some(ThinkingLevel::XHigh));
+        assert_eq!(sess.thinking_level(), Some(ThinkingLevel::XHigh));
+        sess.close();
     }
 }

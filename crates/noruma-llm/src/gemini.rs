@@ -23,6 +23,10 @@ use crate::error::{LlmError, Result};
 use crate::provider::{Completion, Core, Provider, join_system};
 use crate::retry::{BuiltRequest, backoff_sleep, do_stream};
 use crate::sse::SseScanner;
+use crate::thinking::{
+    DisablePolicy, GOOGLE_DEFAULT_BUDGETS, MIN_OUTPUT_TOKENS, ResolvedThinking,
+    ThinkingControlMode, ThinkingLevel, adjust_max_tokens_for_thinking, map_google_thinking_level,
+};
 use crate::types::{
     CompletionRequest, ContentBlock, JsonObject, Message, ProviderFormat, Role, StreamEvent,
     ToolChoice, Usage, de_null_default, empty_raw_json, raw_json_or_empty,
@@ -403,53 +407,127 @@ fn sanitize_tool_schema(schema: &JsonObject) -> Value {
     sanitize_schema_value(&Value::Object(schema.clone()))
 }
 
-fn map_thinking_level(effort: &str) -> String {
-    match effort.trim().to_ascii_lowercase().as_str() {
-        "minimal" => "MINIMAL".to_owned(),
-        "low" => "LOW".to_owned(),
-        "medium" => "MEDIUM".to_owned(),
-        "high" => "HIGH".to_owned(),
-        "xhigh" => "xhigh".to_owned(),
-        other => other.to_ascii_uppercase(),
-    }
-}
-
-fn build_thinking_config(core: &Core, req: &CompletionRequest) -> Option<GeminiThinkingConfig> {
+fn resolve_gemini_thinking(
+    core: &Core,
+    req: &CompletionRequest,
+) -> (Option<GeminiThinkingConfig>, Option<u32>) {
+    let profile = core.cfg.resolved_thinking_profile();
+    let mut max_output_tokens = req.max_tokens;
+    let unified_level = req.thinking_level.or(core.cfg.thinking_level);
     let thinking_type = req
         .thinking
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| core.cfg.thinking_type_str());
-    let effort = req
+    let effort_str = req
         .reasoning_effort
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| core.cfg.reasoning_effort_str());
-    let budget = req.thinking_budget_tokens.filter(|&b| b > 0);
+    let explicit_budget = req.thinking_budget_tokens.filter(|&b| b > 0);
 
-    if thinking_type == "disabled" || effort.eq_ignore_ascii_case("none") {
-        return Some(GeminiThinkingConfig {
-            include_thoughts: Some(false),
-            thinking_budget: Some(0),
-            thinking_level: None,
-        });
+    let off_config = |policy: DisablePolicy| -> Option<GeminiThinkingConfig> {
+        match policy {
+            DisablePolicy::GoogleBudgetZero => Some(GeminiThinkingConfig {
+                include_thoughts: Some(false),
+                thinking_budget: Some(0),
+                thinking_level: None,
+            }),
+            DisablePolicy::GoogleLowest => {
+                let lowest = profile.lowest_effort().unwrap_or(ThinkingLevel::Minimal);
+                Some(GeminiThinkingConfig {
+                    include_thoughts: Some(false),
+                    thinking_budget: None,
+                    thinking_level: Some(map_google_thinking_level(lowest).to_owned()),
+                })
+            }
+            _ => None,
+        }
+    };
+
+    // Determine effective unified ThinkingLevel if set explicitly or via legacy fields.
+    let parsed_legacy = if thinking_type == "disabled" || effort_str.eq_ignore_ascii_case("none") {
+        Some(ThinkingLevel::Off)
+    } else if !effort_str.is_empty() {
+        effort_str.parse::<ThinkingLevel>().ok()
+    } else {
+        None
+    };
+
+    if let Some(level) = unified_level.or(parsed_legacy) {
+        let boost_headroom = unified_level.is_some();
+        match profile.resolve(level) {
+            ResolvedThinking::Unsupported => return (None, max_output_tokens),
+            ResolvedThinking::Off(policy) => return (off_config(policy), max_output_tokens),
+            ResolvedThinking::Enabled {
+                level: clamped,
+                forced_floor,
+            } => {
+                let include_thoughts = Some(!forced_floor && !req.hide_thinking_summary);
+                let use_level =
+                    profile.mode == ThinkingControlMode::GoogleLevel && explicit_budget.is_none();
+                let headroom = profile.resolve_budget(
+                    clamped,
+                    explicit_budget,
+                    req.thinking_budgets.as_ref(),
+                    core.cfg.thinking_budgets.as_ref(),
+                    &GOOGLE_DEFAULT_BUDGETS,
+                );
+                if boost_headroom {
+                    max_output_tokens = adjust_max_tokens_for_thinking(
+                        max_output_tokens,
+                        profile.model_max_tokens,
+                        headroom,
+                    );
+                }
+                if use_level {
+                    return (
+                        Some(GeminiThinkingConfig {
+                            include_thoughts,
+                            thinking_budget: None,
+                            thinking_level: Some(map_google_thinking_level(clamped).to_owned()),
+                        }),
+                        max_output_tokens,
+                    );
+                }
+                let mut budget = headroom;
+                if let Some(max_out) = max_output_tokens
+                    && max_out <= budget
+                {
+                    let shrunk = max_out.saturating_sub(MIN_OUTPUT_TOKENS);
+                    if shrunk == 0 {
+                        return (off_config(profile.disable), max_output_tokens);
+                    }
+                    budget = shrunk;
+                }
+                return (
+                    Some(GeminiThinkingConfig {
+                        include_thoughts,
+                        thinking_budget: Some(budget),
+                        thinking_level: None,
+                    }),
+                    max_output_tokens,
+                );
+            }
+        }
     }
 
-    if matches!(thinking_type, "enabled" | "adaptive") || !effort.is_empty() || budget.is_some() {
-        let (thinking_budget, thinking_level) = if let Some(b) = budget {
-            (Some(b), None)
-        } else if !effort.is_empty() {
-            (None, Some(map_thinking_level(effort)))
-        } else {
-            (None, None)
-        };
-        return Some(GeminiThinkingConfig {
-            include_thoughts: Some(true),
-            thinking_budget,
-            thinking_level,
-        });
+    // Fallback for raw `thinking: "enabled" | "adaptive"` or explicit `thinking_budget_tokens`
+    // without an effort level.
+    if matches!(thinking_type, "enabled" | "adaptive") || explicit_budget.is_some() {
+        if profile.mode == ThinkingControlMode::Unsupported {
+            return (None, max_output_tokens);
+        }
+        return (
+            Some(GeminiThinkingConfig {
+                include_thoughts: Some(!req.hide_thinking_summary),
+                thinking_budget: explicit_budget,
+                thinking_level: None,
+            }),
+            max_output_tokens,
+        );
     }
-    None
+    (None, max_output_tokens)
 }
 
 fn build_tool_config(tc: &ToolChoice) -> Option<GeminiToolConfig> {
@@ -769,13 +847,14 @@ fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes> {
         None => None,
     };
 
+    let (thinking_config, max_output_tokens) = resolve_gemini_thinking(core, req);
     let gen_cfg = GeminiGenerationConfig {
-        max_output_tokens: req.max_tokens,
+        max_output_tokens,
         temperature: req.temperature,
         top_p: req.top_p,
         top_k: req.top_k,
         stop_sequences: req.stop.clone(),
-        thinking_config: build_thinking_config(core, req),
+        thinking_config,
     };
     let generation_config = (!gen_cfg.is_empty()).then_some(gen_cfg);
     let contents = convert_messages(&req.messages, model);

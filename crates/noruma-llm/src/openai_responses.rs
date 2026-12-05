@@ -7,9 +7,9 @@ use futures::future::BoxFuture;
 use http::HeaderMap;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::anthropic::{Effort, body_msg};
+use crate::anthropic::body_msg;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::ResolvedKey;
 use crate::error::{LlmError, Result};
@@ -20,6 +20,7 @@ use crate::responses_common::{
 };
 use crate::retry::{BuiltRequest, do_stream};
 use crate::sse::SseScanner;
+use crate::thinking::{DisablePolicy, ResolvedThinking, ThinkingLevel};
 use crate::types::{
     CompletionRequest, ContentBlock, Message, ProviderFormat, Role, StreamEvent, de_null_default,
     raw_json_or_empty,
@@ -46,7 +47,9 @@ struct OrReq<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning: Option<Effort<'a>>,
+    reasoning: Option<Value>,
+    #[serde(skip_serializing_if = "<[&str]>::is_empty")]
+    include: &'static [&'static str],
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,11 +61,70 @@ struct OrReq<'a> {
 }
 
 fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Bytes> {
-    let effort = req
+    let profile = core.cfg.resolved_thinking_profile();
+    let unified_level = req.thinking_level.or(core.cfg.thinking_level);
+    let legacy_effort = req
         .reasoning_effort
         .as_deref()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| core.cfg.reasoning_effort_str());
+        .or_else(|| {
+            core.cfg
+                .reasoning_effort
+                .as_deref()
+                .filter(|s| !s.is_empty())
+        });
+
+    let mut reasoning: Option<Value> = None;
+    let mut include: &'static [&'static str] = &[];
+
+    if let Some(level) = unified_level {
+        match profile.resolve(level) {
+            ResolvedThinking::Unsupported => {}
+            ResolvedThinking::Off(policy) => match policy {
+                DisablePolicy::NoneEffort => {
+                    reasoning = Some(json!({ "effort": "none" }));
+                }
+                DisablePolicy::OpenRouterDisabled => {
+                    reasoning = Some(json!({ "enabled": false }));
+                }
+                _ => {}
+            },
+            ResolvedThinking::Enabled { level: clamped, .. } => {
+                let wire = profile.wire_effort(clamped);
+                if wire == "none" {
+                    reasoning = Some(json!({ "effort": "none" }));
+                } else if req.hide_thinking_summary {
+                    reasoning = Some(json!({ "effort": wire }));
+                    include = &["reasoning.encrypted_content"];
+                } else {
+                    reasoning = Some(json!({ "effort": wire, "summary": "auto" }));
+                    include = &["reasoning.encrypted_content"];
+                }
+            }
+        }
+    } else if req.thinking.as_deref() != Some("disabled")
+        && let Some(raw_effort) = legacy_effort
+    {
+        if let Ok(parsed) = raw_effort.parse::<ThinkingLevel>() {
+            match profile.resolve(parsed) {
+                ResolvedThinking::Unsupported => {}
+                ResolvedThinking::Off(DisablePolicy::NoneEffort) => {
+                    reasoning = Some(json!({ "effort": "none" }));
+                }
+                ResolvedThinking::Off(DisablePolicy::OpenRouterDisabled) => {
+                    reasoning = Some(json!({ "enabled": false }));
+                }
+                ResolvedThinking::Off(_) => {}
+                ResolvedThinking::Enabled { level: clamped, .. } => {
+                    let wire = profile.wire_effort(clamped);
+                    reasoning = Some(json!({ "effort": wire }));
+                }
+            }
+        } else {
+            reasoning = Some(json!({ "effort": raw_effort }));
+        }
+    }
+
     let tools: Vec<OrTool<'_>> = req
         .tools
         .iter()
@@ -78,6 +140,7 @@ fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Byte
         .then_some(req.tool_choice.as_ref())
         .flatten()
         .map(encode_responses_tool_choice);
+    let allow_sampling = profile.supports_sampling_params;
     let body = OrReq {
         model: &core.cfg.model,
         instructions: join_system(&req.system),
@@ -85,10 +148,10 @@ fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Byte
         tools,
         tool_choice,
         max_output_tokens: req.max_tokens,
-        reasoning: (req.thinking.as_deref() != Some("disabled") && !effort.is_empty())
-            .then_some(Effort { effort }),
-        temperature: req.temperature,
-        top_p: req.top_p,
+        reasoning,
+        include,
+        temperature: allow_sampling.then_some(req.temperature).flatten(),
+        top_p: allow_sampling.then_some(req.top_p).flatten(),
         prompt_cache_key: req.session_id.as_deref().unwrap_or(""),
         stream,
         store: false,

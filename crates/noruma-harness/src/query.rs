@@ -23,6 +23,7 @@ use noruma_llm::context::{BoxFuture, BoxStream, CancelFn, Ctx};
 use noruma_llm::error::LlmError;
 use noruma_llm::provider::{Completion, Provider};
 use noruma_llm::skillmsg::{is_todo_reminder, todo_reminder_message};
+use noruma_llm::thinking::{ThinkingBudgets, ThinkingLevel};
 use noruma_llm::types::{
     CacheRetention, CompletionRequest, ContentBlock, Message, RawJson, Role, StreamEvent,
     ToolSchema, Usage, empty_raw_json, raw_json_or_empty,
@@ -131,6 +132,12 @@ pub struct QueryInput {
     pub inbox: Option<Arc<Inbox>>,
     /// Per-request reasoning effort override (`None` = provider default).
     pub reasoning_effort: Option<String>,
+    /// Unified cross-provider thinking level (`None` = provider default / legacy fields).
+    pub thinking_level: Option<ThinkingLevel>,
+    /// Optional per-level thinking token budgets.
+    pub thinking_budgets: Option<ThinkingBudgets>,
+    /// Suppresses visible thinking summaries where the provider supports it.
+    pub hide_thinking_summary: bool,
     /// Per-request Anthropic prompt-cache retention override (`None` = provider default).
     pub cache_retention: Option<CacheRetention>,
     /// Optional OS sandbox forwarded to `ToolContext` for `Bash`, `Monitor`, and PTY `shell_open`.
@@ -1369,6 +1376,9 @@ impl Loop {
             max_tokens: Some(self.max_tokens()),
             temperature: i.temperature,
             reasoning_effort: i.reasoning_effort.clone(),
+            thinking_level: i.thinking_level,
+            thinking_budgets: i.thinking_budgets,
+            hide_thinking_summary: i.hide_thinking_summary,
             cache_retention: i.cache_retention,
             session_id: self.ctx.session_id().map(str::to_owned),
             ..CompletionRequest::default()

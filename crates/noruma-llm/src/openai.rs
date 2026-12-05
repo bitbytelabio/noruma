@@ -10,7 +10,7 @@ use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::anthropic::{TypeOnly, body_msg};
+use crate::anthropic::body_msg;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::ResolvedKey;
 use crate::error::{LlmError, Result};
@@ -18,6 +18,9 @@ use crate::provider::{Completion, Core, Provider, join_system};
 use crate::responses_common::image_source_to_url;
 use crate::retry::{BuiltRequest, backoff_sleep, do_stream};
 use crate::sse::SseScanner;
+use crate::thinking::{
+    DisablePolicy, OpenAiChatDialect, ResolvedThinking, ThinkingLevel, ThinkingTagSplitter,
+};
 use crate::types::{
     CompletionRequest, ContentBlock, JsonObject, MaxTokensField, Message, ProviderFormat, Role,
     StreamEvent, ToolChoice, Usage, de_null_default, raw_json_or_empty,
@@ -113,6 +116,13 @@ struct OaStreamOpts {
 }
 
 #[derive(Serialize)]
+struct OaThinking<'a> {
+    r#type: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<&'a str>,
+}
+
+#[derive(Serialize)]
 struct OaReq<'a> {
     model: &'a str,
     messages: Vec<OaMessage>,
@@ -131,9 +141,15 @@ struct OaReq<'a> {
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     stop: &'a [String],
     #[serde(skip_serializing_if = "Option::is_none")]
-    thinking: Option<TypeOnly<'a>>,
+    thinking: Option<OaThinking<'a>>,
     #[serde(skip_serializing_if = "str::is_empty")]
     reasoning_effort: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enable_thinking: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_template_kwargs: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<Value>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<OaStreamOpts>,
@@ -353,27 +369,130 @@ pub(crate) fn flatten_text(blocks: &[ContentBlock]) -> String {
 }
 
 fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Bytes> {
+    let profile = core.cfg.resolved_thinking_profile();
+    let unified_level = req.thinking_level.or(core.cfg.thinking_level);
     let req_thinking = req.thinking.as_deref().unwrap_or("");
     let cfg_thinking = core.cfg.thinking_type_str();
-    let thinking_type = if req_thinking.is_empty() {
-        cfg_thinking
-    } else if req_thinking == "disabled" && cfg_thinking.is_empty() {
-        ""
+    let legacy_effort = req
+        .reasoning_effort
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            core.cfg
+                .reasoning_effort
+                .as_deref()
+                .filter(|s| !s.is_empty())
+        });
+
+    let mut thinking_type: Option<String> = None;
+    let mut thinking_effort_in_obj: Option<String> = None;
+    let mut effort_owned = String::new();
+    let mut enable_thinking: Option<bool> = None;
+    let mut chat_template_kwargs: Option<Value> = None;
+    let mut reasoning_obj: Option<Value> = None;
+    let mut thinking_active = false;
+
+    let effective_unified = unified_level.or_else(|| {
+        if req_thinking.is_empty() && cfg_thinking.is_empty() {
+            legacy_effort.and_then(|s| s.parse::<ThinkingLevel>().ok())
+        } else {
+            None
+        }
+    });
+
+    if let Some(level) = effective_unified {
+        match profile.resolve(level) {
+            ResolvedThinking::Unsupported => {}
+            ResolvedThinking::Off(policy) => match policy {
+                DisablePolicy::NoneEffort => {
+                    effort_owned = "none".to_owned();
+                }
+                DisablePolicy::ThinkingDisabled => {
+                    thinking_type = Some("disabled".to_owned());
+                }
+                DisablePolicy::QwenDisable => {
+                    enable_thinking = Some(false);
+                }
+                DisablePolicy::QwenChatTemplateDisable => {
+                    chat_template_kwargs = Some(json!({ "enable_thinking": false }));
+                }
+                DisablePolicy::OpenRouterDisabled => {
+                    reasoning_obj = Some(json!({ "enabled": false }));
+                }
+                _ => {}
+            },
+            ResolvedThinking::Enabled { level: clamped, .. } => {
+                let wire = profile.wire_effort(clamped);
+                thinking_active = wire != "none";
+                match profile.openai_dialect {
+                    OpenAiChatDialect::Standard => {
+                        effort_owned = wire.to_owned();
+                    }
+                    OpenAiChatDialect::Zai => {
+                        thinking_type = Some(
+                            if wire == "none" {
+                                "disabled"
+                            } else {
+                                "enabled"
+                            }
+                            .to_owned(),
+                        );
+                    }
+                    OpenAiChatDialect::ZaiEffort => {
+                        if wire == "none" {
+                            thinking_type = Some("disabled".to_owned());
+                        } else {
+                            thinking_type = Some("enabled".to_owned());
+                            effort_owned = wire.to_owned();
+                        }
+                    }
+                    OpenAiChatDialect::Kimi => {
+                        if wire == "none" {
+                            thinking_type = Some("disabled".to_owned());
+                        } else {
+                            thinking_type = Some("enabled".to_owned());
+                            thinking_effort_in_obj = Some(wire.to_owned());
+                        }
+                    }
+                    OpenAiChatDialect::Qwen => {
+                        enable_thinking = Some(true);
+                    }
+                    OpenAiChatDialect::QwenChatTemplate => {
+                        chat_template_kwargs = Some(json!({
+                            "enable_thinking": true,
+                            "reasoning_effort": wire,
+                        }));
+                    }
+                    OpenAiChatDialect::OpenRouter => {
+                        reasoning_obj = Some(json!({ "effort": wire }));
+                    }
+                }
+            }
+        }
     } else {
-        req_thinking
-    };
-    let effort = if req_thinking == "disabled" || thinking_type == "disabled" {
-        ""
-    } else {
-        req.reasoning_effort
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| core.cfg.reasoning_effort_str())
-    };
-    let thinking = (!thinking_type.is_empty() && thinking_type != "disabled") || !effort.is_empty();
+        let raw_thinking_type = if req_thinking.is_empty() {
+            cfg_thinking
+        } else if req_thinking == "disabled" && cfg_thinking.is_empty() {
+            ""
+        } else {
+            req_thinking
+        };
+        if !raw_thinking_type.is_empty() {
+            thinking_type = Some(raw_thinking_type.to_owned());
+        }
+        if req_thinking != "disabled"
+            && raw_thinking_type != "disabled"
+            && let Some(e) = legacy_effort
+        {
+            effort_owned = e.to_owned();
+        }
+        thinking_active = (!raw_thinking_type.is_empty() && raw_thinking_type != "disabled")
+            || !effort_owned.is_empty();
+    }
+
     let msgs = sanitize_openai_messages(
         to_openai_messages(join_system(&req.system), &req.messages),
-        thinking,
+        thinking_active,
     );
     let completion_cap = core.cfg.max_tokens_field == MaxTokensField::MaxCompletionTokens;
     let tools: Vec<OaTool<'_>> = req
@@ -392,6 +511,7 @@ fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Byte
         .then_some(req.tool_choice.as_ref())
         .flatten()
         .map(encode_chat_tool_choice);
+    let allow_sampling = profile.supports_sampling_params;
     let body = OaReq {
         model: &core.cfg.model,
         messages: msgs,
@@ -399,13 +519,17 @@ fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Byte
         tool_choice,
         max_tokens: (!completion_cap).then_some(req.max_tokens).flatten(),
         max_completion_tokens: completion_cap.then_some(req.max_tokens).flatten(),
-        temperature: req.temperature,
-        top_p: req.top_p,
+        temperature: allow_sampling.then_some(req.temperature).flatten(),
+        top_p: allow_sampling.then_some(req.top_p).flatten(),
         stop: &req.stop,
-        thinking: (!thinking_type.is_empty()).then_some(TypeOnly {
-            r#type: thinking_type,
+        thinking: thinking_type.as_deref().map(|t| OaThinking {
+            r#type: t,
+            effort: thinking_effort_in_obj.as_deref(),
         }),
-        reasoning_effort: effort,
+        reasoning_effort: &effort_owned,
+        enable_thinking,
+        chat_template_kwargs,
+        reasoning: reasoning_obj,
         stream,
         stream_options: stream.then_some(OaStreamOpts {
             include_usage: true,
@@ -457,6 +581,8 @@ impl Provider for OpenAiProvider {
                 let mut stop_reason = String::new();
                 let mut usage = Usage::default();
                 let mut emitted = false;
+                let mut tag_splitter = ThinkingTagSplitter::new();
+                let mut saw_structured_thinking = false;
                 loop {
                     let frame = match scan.next().await {
                         Ok(Some(f)) => f,
@@ -484,9 +610,28 @@ impl Provider for OpenAiProvider {
                         usage = u;
                     }
                     for ev in parsed.events {
-                        emitted = true;
-                        yield Ok(ev);
+                        match ev {
+                            StreamEvent::ThinkingDelta(_) => {
+                                saw_structured_thinking = true;
+                                emitted = true;
+                                yield Ok(ev);
+                            }
+                            StreamEvent::TextDelta(txt) if !saw_structured_thinking => {
+                                for split_ev in tag_splitter.feed(&txt) {
+                                    emitted = true;
+                                    yield Ok(split_ev);
+                                }
+                            }
+                            other => {
+                                emitted = true;
+                                yield Ok(other);
+                            }
+                        }
                     }
+                }
+                for tail_ev in tag_splitter.finish() {
+                    emitted = true;
+                    yield Ok(tail_ev);
                 }
                 drop(scan);
                 if !emitted && is_empty_response_retryable(&stop_reason) && attempt < core.cfg.resolved_empty_retries() {
@@ -683,7 +828,24 @@ fn parse_response(raw: &[u8]) -> Result<Completion> {
         blocks.push(ContentBlock::thinking(think, ""));
     }
     if !m.content.is_empty() {
-        blocks.push(ContentBlock::text(m.content));
+        if think.is_empty() {
+            let mut sp = ThinkingTagSplitter::new();
+            let mut events = sp.feed(&m.content);
+            events.extend(sp.finish());
+            for ev in events {
+                match ev {
+                    StreamEvent::ThinkingDelta(t) if !t.is_empty() => {
+                        blocks.push(ContentBlock::thinking(t, ""));
+                    }
+                    StreamEvent::TextDelta(t) if !t.is_empty() => {
+                        blocks.push(ContentBlock::text(t));
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            blocks.push(ContentBlock::text(m.content));
+        }
     } else if !m.refusal.is_empty() {
         blocks.push(ContentBlock::text(m.refusal));
     }
