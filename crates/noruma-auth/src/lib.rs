@@ -9,6 +9,7 @@ pub mod affinity;
 pub mod blocks;
 pub mod config;
 pub mod error;
+pub mod models;
 pub mod oauth;
 pub mod rank;
 pub mod refresh;
@@ -33,6 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::affinity::{Affinity, Lease};
 use crate::blocks::BlockStore;
+use crate::models::{ModelDiscovery, ModelSource};
 use crate::refresh::Refresher;
 use crate::store::now_ms;
 use crate::usage::{UsageReport, cache};
@@ -108,6 +110,8 @@ pub(crate) struct Inner {
     pub rotate_index: AtomicU64,
     /// Logins started by [`Pool::login_start`], by challenge id.
     pub pending: Mutex<HashMap<String, PendingLogin>>,
+    /// Discovered model lists by provider, with their expiry (epoch ms).
+    pub model_cache: Mutex<HashMap<AuthProvider, (i64, ModelDiscovery)>>,
 }
 
 /// A shared, cloneable multi-account credential pool.
@@ -173,6 +177,7 @@ impl Pool {
             opts,
             rotate_index: AtomicU64::new(0),
             pending: Mutex::new(HashMap::new()),
+            model_cache: Mutex::new(HashMap::new()),
         })))
     }
 
@@ -333,6 +338,107 @@ impl Pool {
             AuthError::credential_not_found(format!("credential {id} vanished after upsert"))
         })?;
         Ok(Account::from(&row))
+    }
+
+    /// Models `provider` serves: the live list of the first enabled account that answers (cached
+    /// 1 h), else the bundled list with a warning (cached 60 s). `force` skips the cache.
+    ///
+    /// Only store errors propagate; token refresh is advisory, so this never disables credentials.
+    pub async fn discover_models(
+        &self,
+        provider: AuthProvider,
+        force: bool,
+    ) -> Result<ModelDiscovery> {
+        const LIVE_TTL_MS: i64 = 3_600_000;
+        const BUNDLED_TTL_MS: i64 = 60_000;
+        let inner = &self.0;
+        if !force
+            && let Some((expires, d)) = self.lock_model_cache().get(&provider)
+            && *expires > now_ms()
+        {
+            return Ok(d.clone());
+        }
+        let rows: Vec<_> = inner
+            .store
+            .list(provider)
+            .await?
+            .into_iter()
+            .filter(|r| r.disabled_cause.is_none())
+            .take(3)
+            .collect();
+        let mut last_err: Option<String> = None;
+        for row in &rows {
+            let fresh = match inner
+                .refresher
+                .ensure_fresh_with_options(
+                    &inner.store,
+                    &inner.blocks,
+                    &inner.http,
+                    &inner.opts.anthropic_api_base,
+                    &inner.opts.anthropic_oauth_base,
+                    &inner.opts.codex_auth_base,
+                    row,
+                    false,
+                    true,
+                )
+                .await
+            {
+                Ok(fresh) => fresh,
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    continue;
+                }
+            };
+            let fetched = match provider {
+                AuthProvider::Anthropic => {
+                    models::anthropic::fetch(
+                        &inner.http,
+                        &inner.opts.anthropic_api_base,
+                        &fresh.cred,
+                    )
+                    .await
+                }
+                AuthProvider::OpenAiCodex => {
+                    models::codex::fetch(&inner.http, &inner.opts.codex_backend_base, &fresh.cred)
+                        .await
+                }
+            };
+            match fetched {
+                Ok(Some(list)) => {
+                    let d = ModelDiscovery {
+                        provider,
+                        source: ModelSource::Live,
+                        models: list.into(),
+                        warning: None,
+                    };
+                    self.lock_model_cache()
+                        .insert(provider, (now_ms() + LIVE_TTL_MS, d.clone()));
+                    return Ok(d);
+                }
+                Ok(None) => last_err = Some("model list unavailable".to_owned()),
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+        let warning = match last_err {
+            None => format!("no signed-in {provider} account; showing the bundled model list"),
+            Some(e) => format!("live model list failed ({e}); showing the bundled model list"),
+        };
+        let d = ModelDiscovery {
+            provider,
+            source: ModelSource::Bundled,
+            models: models::bundled(provider).into(),
+            warning: Some(warning),
+        };
+        self.lock_model_cache()
+            .insert(provider, (now_ms() + BUNDLED_TTL_MS, d.clone()));
+        Ok(d)
+    }
+
+    fn lock_model_cache(&self) -> MutexGuard<'_, HashMap<AuthProvider, (i64, ModelDiscovery)>> {
+        self.0
+            .model_cache
+            .lock()
+            .expect("no code panics holding the model-cache lock")
     }
 
     fn lock_pending(&self) -> MutexGuard<'_, HashMap<String, PendingLogin>> {

@@ -55,6 +55,26 @@ impl GatewayState {
             .map(|a| a.provider)
             .collect()
     }
+
+    /// The configured catalog with each `enabled` provider without a `[models]` allowlist
+    /// replaced by the pool's discovered list (live, or bundled when the live call fails).
+    async fn served_catalog(&self, enabled: &HashSet<AuthProvider>) -> ModelCatalog {
+        let mut found = Vec::with_capacity(enabled.len());
+        for &p in enabled {
+            if self.catalog.is_overridden(p) {
+                continue;
+            }
+            match self.pool.discover_models(p, false).await {
+                Ok(d) => found.push(d),
+                Err(err) => tracing::warn!(
+                    %err,
+                    provider = %p,
+                    "model discovery failed; using configured catalog"
+                ),
+            }
+        }
+        self.catalog.with_discovered(&found)
+    }
 }
 
 #[derive(Clone)]
@@ -256,7 +276,8 @@ async fn handle_models(State(state): State<Arc<GatewayState>>, headers: HeaderMa
         return unauthorized_response();
     };
     let enabled = state.enabled_providers().await;
-    let models = state.catalog.list_served(&enabled, |prov, id| {
+    let catalog = state.served_catalog(&enabled).await;
+    let models = catalog.list_served(&enabled, |prov, id| {
         identity
             .client()
             .is_none_or(|c| c.allows(prov.as_str(), id))
@@ -453,7 +474,8 @@ async fn dispatch_chat(
     };
 
     let enabled = state.enabled_providers().await;
-    let Some(resolved) = state.catalog.resolve(&parsed.model, &enabled, |prov, id| {
+    let catalog = state.served_catalog(&enabled).await;
+    let Some(resolved) = catalog.resolve(&parsed.model, &enabled, |prov, id| {
         identity
             .client()
             .is_none_or(|c| c.allows(prov.as_str(), id))
