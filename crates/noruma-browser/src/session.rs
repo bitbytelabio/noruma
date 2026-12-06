@@ -367,6 +367,13 @@ impl BrowserManager {
                     .cdp
                     .call(&Ctx::background(), None, "Browser.close", json!({}), Duration::from_secs(2))
                     .await;
+                // As `stop` does after a WebSocket `Browser.close`: up to 5 s for the engine to
+                // write the profile out and exit, which closes its end of the pipe. A signal
+                // sooner cuts that short.
+                let until = Instant::now() + Duration::from_secs(5);
+                while !session.cdp.is_closed() && Instant::now() < until {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
             }
             session.cdp.close();
             let _ = eng.stop().await;
