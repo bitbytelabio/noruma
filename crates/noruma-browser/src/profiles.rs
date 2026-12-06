@@ -493,10 +493,33 @@ impl ProfileStore {
             trusted_ca: trusted_ca.clone(),
         };
         let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        clear_for_write(&tmp)?;
         fs::write(&tmp, serde_json::to_vec_pretty(&meta)?)?;
         fs::rename(&tmp, &path)?;
         Ok(())
     }
+}
+
+/// Removes a symlink or a hard-linked file at `path`, so the write that follows creates a file of
+/// its own instead of writing through the link (the profile folder may belong to the engine's
+/// user). A missing path is fine.
+pub(crate) fn clear_for_write(path: &Path) -> std::io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    #[cfg(unix)]
+    let shared = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.is_file() && meta.nlink() > 1
+    };
+    #[cfg(not(unix))]
+    let shared = false;
+    if meta.file_type().is_symlink() || shared {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- Cookie jar JSON helpers

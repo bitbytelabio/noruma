@@ -58,6 +58,12 @@ pub struct BrowserOptions {
     pub human_motion: bool,
     /// Chromium arguments added to every `launch`, before the per-call `extra_args` (default: empty).
     pub extra_args: Vec<String>,
+    /// Launch ShardX with CDP over a pipe instead of a TCP port (Unix; default: `false`).
+    pub cdp_pipe: bool,
+    /// Run the ShardX engine as this user (Unix, needs root; default: `None`).
+    pub run_as: Option<shardx::RunAs>,
+    /// Extra environment for the engine process (default: empty).
+    pub engine_env: Vec<(String, String)>,
 }
 
 impl Default for BrowserOptions {
@@ -74,6 +80,9 @@ impl Default for BrowserOptions {
             max_log_entries: DEFAULT_MAX_LOG_ENTRIES,
             human_motion: true,
             extra_args: Vec::new(),
+            cdp_pipe: false,
+            run_as: None,
+            engine_env: Vec::new(),
         }
     }
 }
@@ -351,7 +360,14 @@ impl BrowserManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(mut eng) = engine {
-            // Close our WS after `eng.stop()` sends `Browser.close` (or close WS first if needed).
+            // `eng.stop()` sends `Browser.close` over the WebSocket endpoint; a pipe session has
+            // none, so ask here first to let the profile be written out before the signal.
+            if session.is_shardx && session.cdp.ws_url().is_empty() {
+                let _ = session
+                    .cdp
+                    .call(&Ctx::background(), None, "Browser.close", json!({}), Duration::from_secs(2))
+                    .await;
+            }
             session.cdp.close();
             let _ = eng.stop().await;
         } else {
@@ -791,7 +807,7 @@ impl BrowserManager {
 
         let extra_args = launch_args(&self.opts, input, &resolved_tls);
 
-        let mut env = Vec::new();
+        let mut env: Vec<(String, String)> = self.opts.engine_env.clone();
         let bundle_path = resolved_tls.write_pem_bundle(
             &self
                 .profiles
@@ -808,7 +824,12 @@ impl BrowserManager {
         let launch_opts = LaunchOptions {
             proxy: proxy.clone(),
             cdp: true,
+            cdp_pipe: self.opts.cdp_pipe,
+            run_as: self.opts.run_as,
             headless: input.headless.unwrap_or(self.opts.headless),
+            light: false,
+            lean: false,
+            proxy_tls: None,
             extra_args,
             env,
             webrtc,
@@ -833,13 +854,6 @@ impl BrowserManager {
             .await
             .map_err(|e| BrowserError::ShardX(e.to_string()))?;
 
-        let Some(cdp_url) = engine.cdp_url.clone() else {
-            let _ = engine.stop().await;
-            return Err(BrowserError::ShardX(
-                "ShardX launched without a CDP WebSocket URL".into(),
-            ));
-        };
-
         let runtime = Arc::new(Mutex::new(SessionRuntimeState {
             max_log_entries: self.opts.max_log_entries,
             ..SessionRuntimeState::default()
@@ -847,7 +861,20 @@ impl BrowserManager {
         let hook = build_event_hook(Arc::clone(&runtime));
         let tls_ref = (!resolved_tls.is_empty()).then_some(&resolved_tls);
 
-        let cdp = match CdpClient::connect_with_tls(&cdp_url, timeout, Some(hook), tls_ref).await {
+        let cdp_url = engine.cdp_url.clone();
+        #[cfg(unix)]
+        let pipe = engine.take_cdp_pipe();
+        #[cfg(not(unix))]
+        let pipe: Option<std::convert::Infallible> = None;
+        let connected = match (pipe, &cdp_url) {
+            #[cfg(unix)]
+            (Some(p), _) => CdpClient::from_pipe(p.to_browser, p.from_browser, Some(hook)),
+            (None, Some(url)) => CdpClient::connect_with_tls(url, timeout, Some(hook), tls_ref).await,
+            (None, None) => Err(BrowserError::ShardX(
+                "ShardX launched without a CDP WebSocket URL".into(),
+            )),
+        };
+        let cdp = match connected {
             Ok(c) => Arc::new(c),
             Err(err) => {
                 let _ = engine.stop().await;

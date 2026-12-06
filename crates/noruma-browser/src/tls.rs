@@ -233,6 +233,7 @@ impl ResolvedTrustedCa {
             combined.push_str(block.trim());
             combined.push('\n');
         }
+        crate::profiles::clear_for_write(path)?;
         fs::write(path, combined)?;
         Ok(Some(path.to_path_buf()))
     }
