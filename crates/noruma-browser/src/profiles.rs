@@ -469,7 +469,7 @@ impl ProfileStore {
         if !path.exists() {
             return Ok(TrustedCaConfig::default());
         }
-        let raw = fs::read_to_string(&path)?;
+        let raw = read_profile_file(&path)?;
         if raw.trim().is_empty() {
             return Ok(TrustedCaConfig::default());
         }
@@ -498,6 +498,50 @@ impl ProfileStore {
         fs::rename(&tmp, &path)?;
         Ok(())
     }
+}
+
+/// Largest profile metadata file [`read_profile_file`] reads.
+const PROFILE_FILE_MAX: u64 = 8 << 20;
+
+/// Reads a file in a profile folder, which may belong to the engine's user: a symlink, a hard
+/// link, anything but a regular file, or more than 8 MiB is refused rather than followed, blocked
+/// on, or read without end.
+pub(crate) fn read_profile_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut open = OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // The flag bits fit a C int; `custom_flags` takes one.
+        #[expect(clippy::cast_possible_wrap)]
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        open.custom_flags(flags);
+    }
+    let file = open.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    let shared = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.nlink() > 1
+    };
+    #[cfg(not(unix))]
+    let shared = false;
+    if !meta.is_file() || shared || meta.len() > PROFILE_FILE_MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a plain file of at most 8 MiB", path.display()),
+        ));
+    }
+    let mut text = String::new();
+    file.take(PROFILE_FILE_MAX + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > PROFILE_FILE_MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} grew past 8 MiB while read", path.display()),
+        ));
+    }
+    Ok(text)
 }
 
 /// Removes a symlink or a hard-linked file at `path`, so the write that follows creates a file of
@@ -661,4 +705,31 @@ pub fn read_cookies_file(path: &Path) -> Result<Vec<Value>> {
     let raw = fs::read_to_string(path)?;
     let parsed: Value = serde_json::from_str(&raw)?;
     normalize_import_cookies(&parsed)
+}
+
+#[cfg(all(test, unix))]
+mod read_profile_file_tests {
+    use std::fs;
+    use std::path::Path;
+
+    use super::read_profile_file;
+
+    #[test]
+    fn links_and_special_files_are_refused() {
+        let dir = std::env::temp_dir().join(format!("noruma-read-profile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside.json");
+        fs::write(&outside, "{}").unwrap();
+        let sym = dir.join("noruma_config.json");
+        std::os::unix::fs::symlink(&outside, &sym).unwrap();
+        assert!(read_profile_file(&sym).is_err());
+        let hard = dir.join("hard.json");
+        fs::hard_link(&outside, &hard).unwrap();
+        assert!(read_profile_file(&hard).is_err());
+        assert!(read_profile_file(Path::new("/dev/zero")).is_err());
+        fs::remove_file(&hard).unwrap();
+        assert_eq!(read_profile_file(&outside).unwrap(), "{}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

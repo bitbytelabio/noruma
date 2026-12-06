@@ -35,6 +35,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -4553,7 +4554,7 @@ dependencies = [
 [[package]]
 name = "shardx"
 version = "2.1.8"
-source = "git+https://github.com/bitbytelabio/shardx?rev=bce2e5b58729c20c1049a34632271dbf1f7aefdf#bce2e5b58729c20c1049a34632271dbf1f7aefdf"
+source = "git+https://github.com/bitbytelabio/shardx?rev=831bfa47a8c2c5dbcfcba7091e00a24e34b326ab#831bfa47a8c2c5dbcfcba7091e00a24e34b326ab"
 dependencies = [
  "anyhow",
  "chromiumoxide",
@@ -4948,7 +4949,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",

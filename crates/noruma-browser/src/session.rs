@@ -782,7 +782,11 @@ impl BrowserManager {
         }
 
         // Merge trusted CA config: BrowserOptions -> per-profile sidecar -> per-launch override.
-        let saved_ca = self.profiles.load_profile_trusted_ca(&profile.id)?;
+        let mut saved_ca = self.profiles.load_profile_trusted_ca(&profile.id)?;
+        if self.opts.run_as.is_some() {
+            // The sidecar sits in a folder the engine's user owns: its paths would be read as us.
+            saved_ca.cert_paths.clear();
+        }
         let mut merged_ca = self.opts.trusted_ca.merge(&saved_ca);
         if let Some(call_ca) = trusted_ca_from_input(input) {
             merged_ca = merged_ca.merge(&call_ca);

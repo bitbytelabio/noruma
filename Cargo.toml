@@ -114,4 +114,4 @@ codegen-units = 1
 
 [patch.crates-io]
 # bitbytelabio/shardx fork: zip 9, CDP over a pipe, run_as.
-shardx = { git = "https://github.com/bitbytelabio/shardx", rev = "bce2e5b58729c20c1049a34632271dbf1f7aefdf" }
+shardx = { git = "https://github.com/bitbytelabio/shardx", rev = "831bfa47a8c2c5dbcfcba7091e00a24e34b326ab" }
