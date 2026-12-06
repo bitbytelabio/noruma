@@ -207,7 +207,7 @@ impl ProfileStore {
             .profiles_dir
             .join(format!(".aliases.json.tmp.{}", std::process::id()));
         let bytes = serde_json::to_vec_pretty(aliases)?;
-        fs::write(&tmp, bytes)?;
+        write_private(&tmp, &bytes)?;
         fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -493,8 +493,7 @@ impl ProfileStore {
             trusted_ca: trusted_ca.clone(),
         };
         let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        clear_for_write(&tmp)?;
-        fs::write(&tmp, serde_json::to_vec_pretty(&meta)?)?;
+        write_private(&tmp, &serde_json::to_vec_pretty(&meta)?)?;
         fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -564,6 +563,25 @@ pub(crate) fn clear_for_write(path: &Path) -> std::io::Result<()> {
         fs::remove_file(path)?;
     }
     Ok(())
+}
+
+/// Writes `bytes` to `path` readable by the owner only (`0600` on Unix, also when the file
+/// already existed with wider permissions), after [`clear_for_write`].
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    clear_for_write(path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let f = opts.mode(0o600).open(path)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        (&f).write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        opts.open(path)?.write_all(bytes)
+    }
 }
 
 // ---------------------------------------------------------------- Cookie jar JSON helpers
@@ -712,7 +730,25 @@ mod read_profile_file_tests {
     use std::fs;
     use std::path::Path;
 
-    use super::read_profile_file;
+    use super::{read_profile_file, write_private};
+
+    #[test]
+    fn write_private_leaves_owner_only_file() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = std::env::temp_dir().join(format!("noruma-write-private-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fresh = dir.join("aliases.json");
+        write_private(&fresh, b"{}").unwrap();
+        assert_eq!(fs::metadata(&fresh).unwrap().mode() & 0o777, 0o600);
+        let existing = dir.join("old.json");
+        fs::write(&existing, "old").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&existing, b"{}").unwrap();
+        assert_eq!(fs::metadata(&existing).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "{}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn links_and_special_files_are_refused() {
