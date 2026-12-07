@@ -233,6 +233,7 @@ impl ResolvedTrustedCa {
             combined.push_str(block.trim());
             combined.push('\n');
         }
+        crate::profiles::clear_for_write(path)?;
         fs::write(path, combined)?;
         Ok(Some(path.to_path_buf()))
     }
@@ -591,7 +592,7 @@ impl ServerCertVerifier for NoCertificateVerification {
 
 /// Serde helper allowing a tool field to accept either a single string or an array of strings.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StringOrVec(pub Vec<String>);
+pub struct StringOrVec(pub Vec<String>);
 
 impl<'de> Deserialize<'de> for StringOrVec {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>

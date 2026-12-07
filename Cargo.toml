@@ -45,7 +45,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 serde_norway = "0.9"
 sha2 = "0.11"
-shardx = { version = "2.1.7", default-features = false }
+shardx = { version = "2.1.8", default-features = false }
 similar = "3.2.1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs"] }
 subtle = "2"
@@ -111,3 +111,7 @@ unnecessary_wraps = "warn"
 [profile.release]
 lto = true
 codegen-units = 1
+
+[patch.crates-io]
+# bitbytelabio/shardx fork: zip 9, CDP over a pipe, run_as.
+shardx = { git = "https://github.com/bitbytelabio/shardx", rev = "831bfa47a8c2c5dbcfcba7091e00a24e34b326ab" }

@@ -6,12 +6,15 @@ pub mod boundary;
 pub mod context;
 pub mod credentials;
 pub mod error;
+pub mod failover;
 pub mod gemini;
+pub mod keypool;
 pub mod openai;
 pub mod openai_codex;
 pub mod openai_responses;
 pub mod provider;
 pub mod ratelimit;
+pub mod record;
 pub mod responses_common;
 pub mod retry;
 pub mod skillmsg;
@@ -27,6 +30,7 @@ pub use credentials::{
     CredentialResolver, KeyAttempt, ResolvedKey, is_anthropic_oauth_token, noruma_home,
 };
 pub use error::{CtxError, HttpStatusError, LlmError, Result, UrlError};
+pub use keypool::StaticKeyPool;
 pub use provider::{Completion, ModelEntry, Provider, ProviderConfig, RetryPolicy};
 pub use ratelimit::RateLimit;
 pub use thinking::{

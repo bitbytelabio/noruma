@@ -4,242 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use noruma_auth::AuthProvider;
+use noruma_auth::models::{BUNDLED_MODELS, ModelDiscovery, default_dims};
 use noruma_llm::ProviderFormat;
 use serde::Serialize;
 
 use crate::config::GatewayConfig;
-
-/// Bundled chat model catalog extracted from omp's catalog for `anthropic` and `openai-codex`.
-///
-/// Tuple: `(provider, id, display_name, context_length, max_output_tokens)`.
-pub const MODELS: &[(AuthProvider, &str, &str, u64, u64)] = &[
-    // Anthropic Claude models
-    (
-        AuthProvider::Anthropic,
-        "claude-fable-5",
-        "Claude Fable 5",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-fable-5-1",
-        "Claude Fable 5.1",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-fable-5-2",
-        "Claude Fable 5.2",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-haiku-4-5",
-        "Claude Haiku 4.5",
-        200_000,
-        64_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-haiku-4-5-20251001",
-        "Claude Haiku 4.5",
-        200_000,
-        64_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-haiku-5-5",
-        "Claude Haiku 5.5",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-mythos-5",
-        "Claude Mythos 5",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-mythos-5-1",
-        "Claude Mythos 5.1",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-mythos-5-2",
-        "Claude Mythos 5.2",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-opus-4-5",
-        "Claude Opus 4.5",
-        200_000,
-        64_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-opus-4-5-20251101",
-        "Claude Opus 4.5",
-        200_000,
-        64_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-opus-4-6",
-        "Claude Opus 4.6",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-opus-4-7",
-        "Claude Opus 4.7",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-opus-4-8",
-        "Claude Opus 4.8",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-opus-5",
-        "Claude Opus 5",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-opus-5-5",
-        "Claude Opus 5.5",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-sonnet-4-5",
-        "Claude Sonnet 4.5",
-        200_000,
-        64_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-sonnet-4-5-20250929",
-        "Claude Sonnet 4.5",
-        200_000,
-        64_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-sonnet-4-6",
-        "Claude Sonnet 4.6",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-sonnet-5",
-        "Claude Sonnet 5",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::Anthropic,
-        "claude-sonnet-5-5",
-        "Claude Sonnet 5.5",
-        1_000_000,
-        128_000,
-    ),
-    // OpenAI Codex models
-    (
-        AuthProvider::OpenAiCodex,
-        "gpt-5.6-luna",
-        "GPT-5.6 Luna",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::OpenAiCodex,
-        "gpt-5.6-sol",
-        "GPT-5.6 Sol",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::OpenAiCodex,
-        "gpt-5.6-terra",
-        "GPT-5.6 Terra",
-        1_000_000,
-        128_000,
-    ),
-    (
-        AuthProvider::OpenAiCodex,
-        "gpt-6-astra",
-        "GPT-6 Astra",
-        272_000,
-        128_000,
-    ),
-    (
-        AuthProvider::OpenAiCodex,
-        "gpt-6-luna",
-        "GPT-6 Luna",
-        272_000,
-        128_000,
-    ),
-    (
-        AuthProvider::OpenAiCodex,
-        "gpt-6-sol",
-        "GPT-6 Sol",
-        272_000,
-        128_000,
-    ),
-    (
-        AuthProvider::OpenAiCodex,
-        "gpt-6.1-sol",
-        "GPT-6.1 Sol",
-        500_000,
-        128_000,
-    ),
-    (
-        AuthProvider::OpenAiCodex,
-        "gpt-6.1-terra",
-        "GPT-6.1 Terra",
-        500_000,
-        128_000,
-    ),
-    (
-        AuthProvider::OpenAiCodex,
-        "gpt-6.2-astra",
-        "GPT-6.2 Astra",
-        272_000,
-        128_000,
-    ),
-    (
-        AuthProvider::OpenAiCodex,
-        "gpt-6.2-sol",
-        "GPT-6.2 Sol",
-        500_000,
-        128_000,
-    ),
-    (
-        AuthProvider::OpenAiCodex,
-        "gpt-daybreak-blue-latest",
-        "Daybreak Blue",
-        272_000,
-        128_000,
-    ),
-];
 
 /// One served model entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,6 +78,8 @@ pub fn provider_format(provider: &str) -> Option<ProviderFormat> {
 #[derive(Clone, Debug)]
 pub struct ModelCatalog {
     entries: Vec<ModelEntry>,
+    /// Providers listed in `[models]` of gateway.toml.
+    overridden: HashSet<AuthProvider>,
 }
 
 impl Default for ModelCatalog {
@@ -340,13 +111,15 @@ impl ModelCatalog {
     #[must_use]
     pub fn from_overrides(overrides: &HashMap<String, Vec<String>>) -> ModelCatalog {
         let mut defaults_by_key: HashMap<(AuthProvider, &str), (&str, u64, u64)> = HashMap::new();
-        for &(prov, id, name, ctx, max) in MODELS {
+        for &(prov, id, name, ctx, max) in BUNDLED_MODELS {
             defaults_by_key.insert((prov, id), (name, ctx, max));
         }
 
         let mut entries = Vec::new();
+        let mut overridden = HashSet::new();
         for provider in [AuthProvider::Anthropic, AuthProvider::OpenAiCodex] {
             if let Some(custom_ids) = overrides.get(provider.as_str()) {
+                overridden.insert(provider);
                 for id in custom_ids {
                     let trimmed = id.trim();
                     if trimmed.is_empty() {
@@ -355,7 +128,10 @@ impl ModelCatalog {
                     let (display_name, context_length, max_output_tokens) = defaults_by_key
                         .get(&(provider, trimmed))
                         .copied()
-                        .unwrap_or_else(|| default_dims(provider, trimmed));
+                        .unwrap_or_else(|| {
+                            let (c, m) = default_dims(provider);
+                            (trimmed, c, m)
+                        });
                     entries.push(ModelEntry {
                         provider,
                         id: trimmed.to_owned(),
@@ -365,7 +141,7 @@ impl ModelCatalog {
                     });
                 }
             } else {
-                for &(prov, id, name, ctx, max) in MODELS {
+                for &(prov, id, name, ctx, max) in BUNDLED_MODELS {
                     if prov == provider {
                         entries.push(ModelEntry {
                             provider: prov,
@@ -378,7 +154,47 @@ impl ModelCatalog {
                 }
             }
         }
-        ModelCatalog { entries }
+        ModelCatalog {
+            entries,
+            overridden,
+        }
+    }
+
+    /// Whether `[models]` of gateway.toml lists `provider` explicitly.
+    #[must_use]
+    pub fn is_overridden(&self, provider: AuthProvider) -> bool {
+        self.overridden.contains(&provider)
+    }
+
+    /// This catalog with each discovered provider's entries replaced by its discovered list,
+    /// except for providers with an explicit `[models]` allowlist.
+    #[must_use]
+    pub fn with_discovered(&self, discovered: &[ModelDiscovery]) -> ModelCatalog {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for provider in [AuthProvider::Anthropic, AuthProvider::OpenAiCodex] {
+            let found = (!self.overridden.contains(&provider))
+                .then(|| discovered.iter().find(|d| d.provider == provider))
+                .flatten();
+            match found {
+                Some(d) => entries.extend(d.models.iter().map(|m| ModelEntry {
+                    provider,
+                    id: m.id.clone(),
+                    display_name: m.display_name.clone(),
+                    context_length: m.context_window,
+                    max_output_tokens: m.max_output_tokens,
+                })),
+                None => entries.extend(
+                    self.entries
+                        .iter()
+                        .filter(|e| e.provider == provider)
+                        .cloned(),
+                ),
+            }
+        }
+        ModelCatalog {
+            entries,
+            overridden: self.overridden.clone(),
+        }
     }
 
     /// All configured model entries across providers.
@@ -432,11 +248,11 @@ impl ModelCatalog {
             {
                 return Some(found.clone());
             }
-            let (display_name, context_length, max_output_tokens) = default_dims(provider, id);
+            let (context_length, max_output_tokens) = default_dims(provider);
             return Some(ModelEntry {
                 provider,
                 id: id.to_owned(),
-                display_name: display_name.to_owned(),
+                display_name: id.to_owned(),
                 context_length,
                 max_output_tokens,
             });
@@ -454,11 +270,11 @@ impl ModelCatalog {
         if !enabled_providers.contains(&inferred) || !allow(inferred, trimmed) {
             return None;
         }
-        let (display_name, context_length, max_output_tokens) = default_dims(inferred, trimmed);
+        let (context_length, max_output_tokens) = default_dims(inferred);
         Some(ModelEntry {
             provider: inferred,
             id: trimmed.to_owned(),
-            display_name: display_name.to_owned(),
+            display_name: trimmed.to_owned(),
             context_length,
             max_output_tokens,
         })
@@ -482,13 +298,6 @@ fn infer_provider(bare_id: &str) -> Option<AuthProvider> {
         return Some(AuthProvider::OpenAiCodex);
     }
     None
-}
-
-fn default_dims(provider: AuthProvider, id: &str) -> (&str, u64, u64) {
-    match provider {
-        AuthProvider::Anthropic => (id, 200_000, 64_000),
-        AuthProvider::OpenAiCodex => (id, 272_000, 128_000),
-    }
 }
 
 /// Extracts the `[models]` section of `gateway.toml` using the standard TOML parser.

@@ -207,7 +207,7 @@ impl ProfileStore {
             .profiles_dir
             .join(format!(".aliases.json.tmp.{}", std::process::id()));
         let bytes = serde_json::to_vec_pretty(aliases)?;
-        fs::write(&tmp, bytes)?;
+        write_private(&tmp, &bytes)?;
         fs::rename(&tmp, &path)?;
         Ok(())
     }
@@ -469,7 +469,7 @@ impl ProfileStore {
         if !path.exists() {
             return Ok(TrustedCaConfig::default());
         }
-        let raw = fs::read_to_string(&path)?;
+        let raw = read_profile_file(&path)?;
         if raw.trim().is_empty() {
             return Ok(TrustedCaConfig::default());
         }
@@ -493,9 +493,94 @@ impl ProfileStore {
             trusted_ca: trusted_ca.clone(),
         };
         let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        fs::write(&tmp, serde_json::to_vec_pretty(&meta)?)?;
+        write_private(&tmp, &serde_json::to_vec_pretty(&meta)?)?;
         fs::rename(&tmp, &path)?;
         Ok(())
+    }
+}
+
+/// Largest profile metadata file [`read_profile_file`] reads.
+const PROFILE_FILE_MAX: u64 = 8 << 20;
+
+/// Reads a file in a profile folder, which may belong to the engine's user: a symlink, a hard
+/// link, anything but a regular file, or more than 8 MiB is refused rather than followed, blocked
+/// on, or read without end.
+pub(crate) fn read_profile_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut open = OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // The flag bits fit a C int; `custom_flags` takes one.
+        #[expect(clippy::cast_possible_wrap)]
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        open.custom_flags(flags);
+    }
+    let file = open.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    let shared = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.nlink() > 1
+    };
+    #[cfg(not(unix))]
+    let shared = false;
+    if !meta.is_file() || shared || meta.len() > PROFILE_FILE_MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a plain file of at most 8 MiB", path.display()),
+        ));
+    }
+    let mut text = String::new();
+    file.take(PROFILE_FILE_MAX + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > PROFILE_FILE_MAX {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} grew past 8 MiB while read", path.display()),
+        ));
+    }
+    Ok(text)
+}
+
+/// Removes a symlink or a hard-linked file at `path`, so the write that follows creates a file of
+/// its own instead of writing through the link (the profile folder may belong to the engine's
+/// user). A missing path is fine.
+pub(crate) fn clear_for_write(path: &Path) -> std::io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    #[cfg(unix)]
+    let shared = {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.is_file() && meta.nlink() > 1
+    };
+    #[cfg(not(unix))]
+    let shared = false;
+    if meta.file_type().is_symlink() || shared {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to `path` readable by the owner only (`0600` on Unix, also when the file
+/// already existed with wider permissions), after [`clear_for_write`].
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    clear_for_write(path)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let f = opts.mode(0o600).open(path)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        (&f).write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        opts.open(path)?.write_all(bytes)
     }
 }
 
@@ -638,4 +723,49 @@ pub fn read_cookies_file(path: &Path) -> Result<Vec<Value>> {
     let raw = fs::read_to_string(path)?;
     let parsed: Value = serde_json::from_str(&raw)?;
     normalize_import_cookies(&parsed)
+}
+
+#[cfg(all(test, unix))]
+mod read_profile_file_tests {
+    use std::fs;
+    use std::path::Path;
+
+    use super::{read_profile_file, write_private};
+
+    #[test]
+    fn write_private_leaves_owner_only_file() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let dir = std::env::temp_dir().join(format!("noruma-write-private-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fresh = dir.join("aliases.json");
+        write_private(&fresh, b"{}").unwrap();
+        assert_eq!(fs::metadata(&fresh).unwrap().mode() & 0o777, 0o600);
+        let existing = dir.join("old.json");
+        fs::write(&existing, "old").unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&existing, b"{}").unwrap();
+        assert_eq!(fs::metadata(&existing).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "{}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn links_and_special_files_are_refused() {
+        let dir = std::env::temp_dir().join(format!("noruma-read-profile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let outside = dir.join("outside.json");
+        fs::write(&outside, "{}").unwrap();
+        let sym = dir.join("noruma_config.json");
+        std::os::unix::fs::symlink(&outside, &sym).unwrap();
+        assert!(read_profile_file(&sym).is_err());
+        let hard = dir.join("hard.json");
+        fs::hard_link(&outside, &hard).unwrap();
+        assert!(read_profile_file(&hard).is_err());
+        assert!(read_profile_file(Path::new("/dev/zero")).is_err());
+        fs::remove_file(&hard).unwrap();
+        assert_eq!(read_profile_file(&outside).unwrap(), "{}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

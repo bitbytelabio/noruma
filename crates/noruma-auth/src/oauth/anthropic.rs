@@ -7,10 +7,11 @@ use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
-use super::callback::CallbackServer;
-use super::pkce::Pkce;
+use super::callback::{CallbackCode, CallbackServer, parse_pasted_code};
+use super::pkce::{Pkce, random_hex};
+use super::{LoginChallenge, LoginMode, PendingLogin, login_expiry_ms};
 use crate::error::{AuthError, Result};
-use crate::store::{OAuthCredential, now_ms};
+use crate::store::{AuthProvider, OAuthCredential, now_ms};
 
 pub const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 pub const AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
@@ -64,17 +65,51 @@ fn non_empty(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
 }
 
-/// Interactive browser OAuth login for Anthropic.
+/// Interactive browser OAuth login for Anthropic: [`start`], then the local callback (or a
+/// pasted redirect URL on stdin), then [`finish`]'s token exchange.
 pub async fn login(
     http: &reqwest::Client,
     api_base: &str,
     oauth_base: &str,
 ) -> Result<OAuthCredential> {
-    let pkce = Pkce::generate()?;
     let server =
         CallbackServer::bind(CALLBACK_PORT, CALLBACK_PATH, true, "callback port busy").await?;
     let redirect_uri = format!("http://localhost:{}{CALLBACK_PATH}", server.port);
+    let (challenge, pending) = authorize(redirect_uri)?;
 
+    eprintln!("Open this URL in your browser to sign in to Anthropic (Claude Pro/Max):\n");
+    eprintln!("  {}\n", challenge.url);
+    eprintln!(
+        "Waiting for callback on {} (or paste redirect URL / code#state)...",
+        pending.redirect_uri
+    );
+
+    let cb = server.wait(&pending.state).await?;
+    exchange(http, api_base, oauth_base, &pending, cb).await
+}
+
+/// Starts a browser login without binding a listener: the user opens the challenge URL and
+/// pastes the redirect URL (or `code#state`) back into [`finish`].
+pub fn start() -> Result<(LoginChallenge, PendingLogin)> {
+    authorize(format!("http://localhost:{CALLBACK_PORT}{CALLBACK_PATH}"))
+}
+
+/// Finishes a login from [`start`] with the pasted redirect URL, query string, or `code#state`.
+pub async fn finish(
+    http: &reqwest::Client,
+    api_base: &str,
+    oauth_base: &str,
+    pending: &PendingLogin,
+    pasted: &str,
+) -> Result<OAuthCredential> {
+    let cb =
+        parse_pasted_code(pasted).ok_or_else(|| AuthError::oauth("paste the redirect URL"))??;
+    exchange(http, api_base, oauth_base, pending, cb).await
+}
+
+/// Builds the PKCE authorize URL redirecting to `redirect_uri`.
+fn authorize(redirect_uri: String) -> Result<(LoginChallenge, PendingLogin)> {
+    let pkce = Pkce::generate()?;
     let mut auth_url = Url::parse(AUTHORIZE_URL)?;
     auth_url
         .query_pairs_mut()
@@ -86,18 +121,43 @@ pub async fn login(
         .append_pair("code_challenge_method", "S256")
         .append_pair("state", &pkce.state)
         .append_pair("code", "true");
+    let expires_at_ms = login_expiry_ms();
+    let challenge = LoginChallenge {
+        id: random_hex::<16>()?,
+        provider: AuthProvider::Anthropic,
+        mode: LoginMode::Browser,
+        url: auth_url.into(),
+        user_code: None,
+        expires_at_ms,
+    };
+    let pending = PendingLogin {
+        provider: AuthProvider::Anthropic,
+        mode: LoginMode::Browser,
+        verifier: pkce.verifier,
+        state: pkce.state,
+        redirect_uri,
+        device_auth_id: None,
+        user_code: None,
+        poll_interval_secs: 0,
+        expires_at_ms,
+    };
+    Ok((challenge, pending))
+}
 
-    eprintln!("Open this URL in your browser to sign in to Anthropic (Claude Pro/Max):\n");
-    eprintln!("  {auth_url}\n");
-    eprintln!("Waiting for callback on {redirect_uri} (or paste redirect URL / code#state)...");
-
-    let cb = server.wait(&pkce.state).await?;
+/// Checks the callback's state and exchanges its code for tokens.
+async fn exchange(
+    http: &reqwest::Client,
+    api_base: &str,
+    oauth_base: &str,
+    pending: &PendingLogin,
+    cb: CallbackCode,
+) -> Result<OAuthCredential> {
     if let Some(ref st) = cb.state
-        && st != &pkce.state
+        && st != &pending.state
     {
         return Err(AuthError::oauth("OAuth state mismatch"));
     }
-    let state = cb.state.unwrap_or_else(|| pkce.state.clone());
+    let state = cb.state.unwrap_or_else(|| pending.state.clone());
 
     let token_url = format!("{}/v1/oauth/token", oauth_base.trim_end_matches('/'));
     let ua = format!("claude-code/{}", claude_code_version());
@@ -110,8 +170,8 @@ pub async fn login(
             "grant_type": "authorization_code",
             "client_id": CLIENT_ID,
             "code": cb.code,
-            "redirect_uri": redirect_uri,
-            "code_verifier": pkce.verifier,
+            "redirect_uri": pending.redirect_uri,
+            "code_verifier": pending.verifier,
             "state": state,
         }))
         .send()

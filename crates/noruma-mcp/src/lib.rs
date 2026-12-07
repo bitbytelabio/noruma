@@ -3,6 +3,7 @@
 
 mod cache;
 pub mod error;
+pub mod guard;
 pub mod http;
 pub mod mcp;
 mod process;
@@ -11,6 +12,7 @@ pub mod stdio;
 mod transport;
 
 pub use error::{McpError, Result};
+pub use guard::{BlockedDial, DialGuard};
 pub use http::HttpConfig;
 pub use mcp::{
     Client, ClientConfig, InProcessServer, InProcessTool, InProcessToolSpec, InputHandler,

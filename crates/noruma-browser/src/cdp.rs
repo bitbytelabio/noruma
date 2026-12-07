@@ -275,7 +275,85 @@ impl CdpClient {
         })
     }
 
-    /// Connected WebSocket debugger URL.
+    /// Speaks CDP over a `--remote-debugging-pipe` pair: NUL-terminated JSON messages, written to
+    /// `to_browser` and read from `from_browser`. Must run inside a Tokio runtime.
+    #[cfg(unix)]
+    pub fn from_pipe(
+        to_browser: std::os::fd::OwnedFd,
+        from_browser: std::os::fd::OwnedFd,
+        hook: Option<EventHook>,
+    ) -> Result<Self> {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::unix::pipe;
+
+        let pipe_err = |e: std::io::Error| BrowserError::Transport(format!("CDP pipe: {e}"));
+        let mut sink = pipe::Sender::from_owned_fd(to_browser).map_err(pipe_err)?;
+        let mut source =
+            tokio::io::BufReader::new(pipe::Receiver::from_owned_fd(from_browser).map_err(pipe_err)?);
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (events_tx, _) = broadcast::channel::<CdpEvent>(EVENT_BROADCAST_CAPACITY);
+        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
+
+        let writer_closed = Arc::clone(&closed);
+        let writer_pending = Arc::clone(&pending);
+        let writer_task = tokio::spawn(async move {
+            while let Some(payload) = rx.recv().await {
+                let sent = match sink.write_all(payload.as_bytes()).await {
+                    Ok(()) => sink.write_all(&[0]).await,
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = sent {
+                    fail_all_pending(
+                        &writer_closed,
+                        &writer_pending,
+                        &format!("CDP pipe write failed: {err}"),
+                    );
+                    break;
+                }
+            }
+        });
+
+        let reader_closed = Arc::clone(&closed);
+        let reader_pending = Arc::clone(&pending);
+        let reader_events = events_tx.clone();
+        let reader_task = tokio::spawn(async move {
+            let limit = MAX_MESSAGE_BYTES as u64 + 1;
+            let mut buf = Vec::new();
+            let reason = loop {
+                buf.clear();
+                match (&mut source).take(limit).read_until(0, &mut buf).await {
+                    Ok(_) if buf.last() == Some(&0) => {
+                        buf.pop();
+                        if let Ok(text) = std::str::from_utf8(&buf) {
+                            handle_incoming_text(text, &reader_pending, &reader_events, hook.as_ref());
+                        }
+                    }
+                    Ok(_) if buf.len() > MAX_MESSAGE_BYTES => {
+                        break "CDP pipe message exceeds 64 MiB".to_owned();
+                    }
+                    // EOF, with or without a message cut short.
+                    Ok(_) => break "CDP pipe closed".to_owned(),
+                    Err(err) => break format!("CDP pipe read error: {err}"),
+                }
+            };
+            fail_all_pending(&reader_closed, &reader_pending, &reason);
+        });
+
+        Ok(Self {
+            ws_url: String::new(),
+            next_id: AtomicU64::new(1),
+            closed,
+            pending,
+            tx,
+            events: events_tx,
+            reader_task: Mutex::new(Some(reader_task)),
+            writer_task: Mutex::new(Some(writer_task)),
+        })
+    }
+
+    /// Connected WebSocket debugger URL; empty for a pipe connection.
     #[must_use]
     pub fn ws_url(&self) -> &str {
         &self.ws_url
@@ -438,5 +516,76 @@ fn fail_all_pending(closed: &AtomicBool, pending: &Mutex<PendingMap>, reason: &s
     let waiters: Vec<_> = lock_pending(pending).drain().collect();
     for (_, tx) in waiters {
         let _ = tx.send(Err(BrowserError::Transport(reason.to_owned())));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod pipe_tests {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::time::Duration;
+
+    use noruma_llm::context::Ctx;
+    use serde_json::{Value, json};
+
+    use super::CdpClient;
+    use crate::error::BrowserError;
+
+    /// A client wired to a fake browser: the browser's end reads requests and writes replies.
+    fn wired() -> (CdpClient, BufReader<std::io::PipeReader>, std::io::PipeWriter) {
+        let (to_r, to_w) = std::io::pipe().unwrap();
+        let (from_r, from_w) = std::io::pipe().unwrap();
+        let client = CdpClient::from_pipe(to_w.into(), from_r.into(), None).unwrap();
+        (client, BufReader::new(to_r), from_w)
+    }
+
+    fn read_request(r: &mut BufReader<std::io::PipeReader>) -> Value {
+        let mut buf = Vec::new();
+        r.read_until(0, &mut buf).unwrap();
+        assert_eq!(buf.pop(), Some(0));
+        serde_json::from_slice(&buf).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_gets_its_reply() {
+        let (client, mut requests, mut replies) = wired();
+        let browser = std::thread::spawn(move || {
+            let req = read_request(&mut requests);
+            assert_eq!(req["method"], "Browser.getVersion");
+            let reply = json!({ "id": req["id"], "result": { "product": "x" } });
+            replies.write_all(format!("{reply}\0").as_bytes()).unwrap();
+            (requests, replies)
+        });
+        let got = client
+            .call(&Ctx::background(), None, "Browser.getVersion", json!({}), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(got, json!({ "product": "x" }));
+        let _ = browser.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn events_reach_subscribers() {
+        let (client, _requests, mut replies) = wired();
+        let mut events = client.subscribe();
+        replies.write_all(b"{\"method\":\"Target.targetCreated\",\"params\":{}}\0").unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+        assert_eq!(ev.method, "Target.targetCreated");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_closed_pipe_fails_the_waiting_call() {
+        let (client, mut requests, replies) = wired();
+        let browser = std::thread::spawn(move || {
+            read_request(&mut requests);
+            drop(replies);
+            requests
+        });
+        let err = client
+            .call(&Ctx::background(), None, "Browser.getVersion", json!({}), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BrowserError::Transport(_)), "{err:?}");
+        assert!(client.is_closed());
+        let _ = browser.join().unwrap();
     }
 }

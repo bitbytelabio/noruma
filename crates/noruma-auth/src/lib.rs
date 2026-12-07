@@ -9,6 +9,7 @@ pub mod affinity;
 pub mod blocks;
 pub mod config;
 pub mod error;
+pub mod models;
 pub mod oauth;
 pub mod rank;
 pub mod refresh;
@@ -18,9 +19,10 @@ pub mod select;
 pub mod store;
 pub mod usage;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures::StreamExt as _;
@@ -32,13 +34,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::affinity::{Affinity, Lease};
 use crate::blocks::BlockStore;
+use crate::models::{ModelDiscovery, ModelSource};
 use crate::refresh::Refresher;
 use crate::store::now_ms;
 use crate::usage::{UsageReport, cache};
 
 pub use crate::config::{DatabaseConfig, DbBackend};
 pub use crate::error::{AuthError, Result};
-pub use crate::oauth::LoginMode;
+pub use crate::oauth::{LoginChallenge, LoginMode, PendingLogin};
 pub use crate::store::{Account, AuthProvider, OAuthCredential, Store};
 
 /// Default model used by `Pool::check(strict=true)` for Anthropic credentials.
@@ -105,6 +108,10 @@ pub(crate) struct Inner {
     pub http: reqwest::Client,
     pub opts: PoolOptions,
     pub rotate_index: AtomicU64,
+    /// Logins started by [`Pool::login_start`], by challenge id.
+    pub pending: Mutex<HashMap<String, PendingLogin>>,
+    /// Discovered model lists by provider, with their expiry (epoch ms).
+    pub model_cache: Mutex<HashMap<AuthProvider, (i64, ModelDiscovery)>>,
 }
 
 /// A shared, cloneable multi-account credential pool.
@@ -169,6 +176,8 @@ impl Pool {
             http,
             opts,
             rotate_index: AtomicU64::new(0),
+            pending: Mutex::new(HashMap::new()),
+            model_cache: Mutex::new(HashMap::new()),
         })))
     }
 
@@ -231,13 +240,218 @@ impl Pool {
                 oauth::codex::login_device(&inner.http, &inner.opts.codex_auth_base).await?
             }
         };
-        let id = inner.store.upsert(provider, &cred).await?;
+        self.store_login(provider, &cred).await
+    }
+
+    /// Starts a login without blocking on it (for web UIs): the returned challenge says what the
+    /// user must open (and, for a device login, which code to enter); [`Pool::login_finish`]
+    /// completes it within [`oauth::LOGIN_TTL`].
+    pub async fn login_start(
+        &self,
+        provider: AuthProvider,
+        mode: LoginMode,
+    ) -> Result<LoginChallenge> {
+        let inner = &self.0;
+        self.prune_pending();
+        let (challenge, pending) = match (provider, mode) {
+            (AuthProvider::Anthropic, LoginMode::Device) => {
+                return Err(AuthError::UnsupportedLoginMode { provider, mode });
+            }
+            (AuthProvider::Anthropic, LoginMode::Browser) => oauth::anthropic::start()?,
+            (AuthProvider::OpenAiCodex, LoginMode::Browser) => {
+                oauth::codex::start_browser(&inner.opts.codex_auth_base)?
+            }
+            (AuthProvider::OpenAiCodex, LoginMode::Device) => {
+                oauth::codex::start_device(&inner.http, &inner.opts.codex_auth_base).await?
+            }
+        };
+        self.lock_pending().insert(challenge.id.clone(), pending);
+        Ok(challenge)
+    }
+
+    /// Finishes a login from [`Pool::login_start`] and stores its credential like
+    /// [`Pool::login`]. A browser login needs the `pasted` redirect URL (or `code#state`); a
+    /// device login polls for up to 120 s and answers [`AuthError::LoginPending`] while the user
+    /// has not approved the code, keeping the login finishable. Any other outcome consumes it.
+    pub async fn login_finish(&self, id: &str, pasted: Option<&str>) -> Result<Account> {
+        let inner = &self.0;
+        self.prune_pending();
+        let pending = {
+            let mut map = self.lock_pending();
+            let pending = map.remove(id).ok_or_else(|| {
+                AuthError::credential_not_found(format!(
+                    "no pending login {id:?} (unknown or expired)"
+                ))
+            })?;
+            if pending.mode == LoginMode::Browser && pasted.is_none() {
+                map.insert(id.to_owned(), pending);
+                return Err(AuthError::oauth("paste the redirect URL"));
+            }
+            pending
+        };
+        let pasted = pasted.unwrap_or_default();
+        let res = match (pending.provider, pending.mode) {
+            (AuthProvider::Anthropic, LoginMode::Browser) => {
+                oauth::anthropic::finish(
+                    &inner.http,
+                    &inner.opts.anthropic_api_base,
+                    &inner.opts.anthropic_oauth_base,
+                    &pending,
+                    pasted,
+                )
+                .await
+            }
+            (AuthProvider::OpenAiCodex, LoginMode::Browser) => {
+                oauth::codex::finish_browser(
+                    &inner.http,
+                    &inner.opts.codex_auth_base,
+                    &pending,
+                    pasted,
+                )
+                .await
+            }
+            (AuthProvider::OpenAiCodex, LoginMode::Device) => {
+                oauth::codex::finish_device(&inner.http, &inner.opts.codex_auth_base, &pending)
+                    .await
+            }
+            (provider @ AuthProvider::Anthropic, mode @ LoginMode::Device) => {
+                Err(AuthError::UnsupportedLoginMode { provider, mode })
+            }
+        };
+        match res {
+            Ok(cred) => self.store_login(pending.provider, &cred).await,
+            Err(AuthError::LoginPending) => {
+                self.lock_pending().insert(id.to_owned(), pending);
+                Err(AuthError::LoginPending)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Stores a freshly logged-in credential: upsert, clear its blocks, invalidate its usage.
+    async fn store_login(&self, provider: AuthProvider, cred: &OAuthCredential) -> Result<Account> {
+        let inner = &self.0;
+        let id = inner.store.upsert(provider, cred).await?;
         inner.blocks.clear_all(&inner.store, id, provider).await;
         cache::invalidate(&inner.store, provider, id).await;
         let row = inner.store.get(id).await?.ok_or_else(|| {
             AuthError::credential_not_found(format!("credential {id} vanished after upsert"))
         })?;
         Ok(Account::from(&row))
+    }
+
+    /// Models `provider` serves: the live list of the first enabled account that answers (cached
+    /// 1 h), else the bundled list with a warning (cached 60 s). `force` skips the cache.
+    ///
+    /// Only store errors propagate; token refresh is advisory, so this never disables credentials.
+    pub async fn discover_models(
+        &self,
+        provider: AuthProvider,
+        force: bool,
+    ) -> Result<ModelDiscovery> {
+        const LIVE_TTL_MS: i64 = 3_600_000;
+        const BUNDLED_TTL_MS: i64 = 60_000;
+        let inner = &self.0;
+        if !force
+            && let Some((expires, d)) = self.lock_model_cache().get(&provider)
+            && *expires > now_ms()
+        {
+            return Ok(d.clone());
+        }
+        let rows: Vec<_> = inner
+            .store
+            .list(provider)
+            .await?
+            .into_iter()
+            .filter(|r| r.disabled_cause.is_none())
+            .take(3)
+            .collect();
+        let mut last_err: Option<String> = None;
+        for row in &rows {
+            let fresh = match inner
+                .refresher
+                .ensure_fresh_with_options(
+                    &inner.store,
+                    &inner.blocks,
+                    &inner.http,
+                    &inner.opts.anthropic_api_base,
+                    &inner.opts.anthropic_oauth_base,
+                    &inner.opts.codex_auth_base,
+                    row,
+                    false,
+                    true,
+                )
+                .await
+            {
+                Ok(fresh) => fresh,
+                Err(e) => {
+                    last_err = Some(e.to_string());
+                    continue;
+                }
+            };
+            let fetched = match provider {
+                AuthProvider::Anthropic => {
+                    models::anthropic::fetch(
+                        &inner.http,
+                        &inner.opts.anthropic_api_base,
+                        &fresh.cred,
+                    )
+                    .await
+                }
+                AuthProvider::OpenAiCodex => {
+                    models::codex::fetch(&inner.http, &inner.opts.codex_backend_base, &fresh.cred)
+                        .await
+                }
+            };
+            match fetched {
+                Ok(Some(list)) => {
+                    let d = ModelDiscovery {
+                        provider,
+                        source: ModelSource::Live,
+                        models: list.into(),
+                        warning: None,
+                    };
+                    self.lock_model_cache()
+                        .insert(provider, (now_ms() + LIVE_TTL_MS, d.clone()));
+                    return Ok(d);
+                }
+                Ok(None) => last_err = Some("model list unavailable".to_owned()),
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+        let warning = match last_err {
+            None => format!("no signed-in {provider} account; showing the bundled model list"),
+            Some(e) => format!("live model list failed ({e}); showing the bundled model list"),
+        };
+        let d = ModelDiscovery {
+            provider,
+            source: ModelSource::Bundled,
+            models: models::bundled(provider).into(),
+            warning: Some(warning),
+        };
+        self.lock_model_cache()
+            .insert(provider, (now_ms() + BUNDLED_TTL_MS, d.clone()));
+        Ok(d)
+    }
+
+    fn lock_model_cache(&self) -> MutexGuard<'_, HashMap<AuthProvider, (i64, ModelDiscovery)>> {
+        self.0
+            .model_cache
+            .lock()
+            .expect("no code panics holding the model-cache lock")
+    }
+
+    fn lock_pending(&self) -> MutexGuard<'_, HashMap<String, PendingLogin>> {
+        self.0
+            .pending
+            .lock()
+            .expect("no code panics holding the pending-login lock")
+    }
+
+    /// Drops started logins past their expiry.
+    fn prune_pending(&self) {
+        let now = now_ms();
+        self.lock_pending().retain(|_, p| p.expires_at_ms > now);
     }
 
     /// Lists accounts, redacted of tokens.

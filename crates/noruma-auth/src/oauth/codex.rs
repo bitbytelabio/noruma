@@ -8,10 +8,11 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use url::Url;
 
-use super::callback::CallbackServer;
-use super::pkce::Pkce;
+use super::callback::{CallbackCode, CallbackServer, parse_pasted_code};
+use super::pkce::{Pkce, random_hex};
+use super::{LoginChallenge, LoginMode, PendingLogin, login_expiry_ms};
 use crate::error::{AuthError, Result};
-use crate::store::{OAuthCredential, now_ms};
+use crate::store::{AuthProvider, OAuthCredential, now_ms};
 
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const DEFAULT_AUTH_BASE: &str = "https://auth.openai.com";
@@ -21,6 +22,11 @@ const CALLBACK_PORT: u16 = 1455;
 const CALLBACK_PATH: &str = "/auth/callback";
 const REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
 const DEVICE_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
+
+/// How long [`finish_device`] polls before answering [`AuthError::LoginPending`].
+const DEVICE_FINISH_BUDGET: Duration = Duration::from_secs(120);
+/// How long the CLI device login ([`login_device`]) polls in total.
+const DEVICE_LOGIN_BUDGET: Duration = Duration::from_mins(16);
 
 const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
 const JWT_PROFILE_CLAIM: &str = "https://api.openai.com/profile";
@@ -201,9 +207,9 @@ async fn exchange_code(
     })
 }
 
-/// Interactive browser OAuth login for OpenAI Codex (fixed port 1455).
+/// Interactive browser OAuth login for OpenAI Codex (fixed port 1455): [`start_browser`], then
+/// the local callback (or a pasted redirect URL on stdin), then the token exchange.
 pub async fn login_browser(http: &reqwest::Client, auth_base: &str) -> Result<OAuthCredential> {
-    let pkce = Pkce::generate()?;
     let server = CallbackServer::bind(
         CALLBACK_PORT,
         CALLBACK_PATH,
@@ -211,7 +217,20 @@ pub async fn login_browser(http: &reqwest::Client, auth_base: &str) -> Result<OA
         "port 1455 busy; use --device",
     )
     .await?;
+    let (challenge, pending) = start_browser(auth_base)?;
 
+    eprintln!("Open this URL in your browser to sign in to OpenAI Codex:\n");
+    eprintln!("  {}\n", challenge.url);
+    eprintln!("Waiting for callback on {REDIRECT_URI} (or paste redirect URL)...");
+
+    let cb = server.wait(&pending.state).await?;
+    exchange_callback(http, auth_base, &pending, cb).await
+}
+
+/// Starts a browser login without binding a listener: the user opens the challenge URL and
+/// pastes the redirect URL back into [`finish_browser`].
+pub fn start_browser(auth_base: &str) -> Result<(LoginChallenge, PendingLogin)> {
+    let pkce = Pkce::generate()?;
     let mut auth_url = Url::parse(&format!(
         "{}/oauth/authorize",
         auth_base.trim_end_matches('/')
@@ -228,22 +247,84 @@ pub async fn login_browser(http: &reqwest::Client, auth_base: &str) -> Result<OA
         .append_pair("id_token_add_organizations", "true")
         .append_pair("codex_cli_simplified_flow", "true")
         .append_pair("originator", CODEX_ORIGINATOR);
+    let expires_at_ms = login_expiry_ms();
+    let challenge = LoginChallenge {
+        id: random_hex::<16>()?,
+        provider: AuthProvider::OpenAiCodex,
+        mode: LoginMode::Browser,
+        url: auth_url.into(),
+        user_code: None,
+        expires_at_ms,
+    };
+    let pending = PendingLogin {
+        provider: AuthProvider::OpenAiCodex,
+        mode: LoginMode::Browser,
+        verifier: pkce.verifier,
+        state: pkce.state,
+        redirect_uri: REDIRECT_URI.to_owned(),
+        device_auth_id: None,
+        user_code: None,
+        poll_interval_secs: 0,
+        expires_at_ms,
+    };
+    Ok((challenge, pending))
+}
 
-    eprintln!("Open this URL in your browser to sign in to OpenAI Codex:\n");
-    eprintln!("  {auth_url}\n");
-    eprintln!("Waiting for callback on {REDIRECT_URI} (or paste redirect URL)...");
+/// Finishes a login from [`start_browser`] with the pasted redirect URL, query string, or
+/// `code#state`.
+pub async fn finish_browser(
+    http: &reqwest::Client,
+    auth_base: &str,
+    pending: &PendingLogin,
+    pasted: &str,
+) -> Result<OAuthCredential> {
+    let cb =
+        parse_pasted_code(pasted).ok_or_else(|| AuthError::oauth("paste the redirect URL"))??;
+    exchange_callback(http, auth_base, pending, cb).await
+}
 
-    let cb = server.wait(&pkce.state).await?;
+/// Checks the callback's state and exchanges its code for tokens.
+async fn exchange_callback(
+    http: &reqwest::Client,
+    auth_base: &str,
+    pending: &PendingLogin,
+    cb: CallbackCode,
+) -> Result<OAuthCredential> {
     if let Some(st) = cb.state
-        && st != pkce.state
+        && st != pending.state
     {
         return Err(AuthError::oauth("OAuth state mismatch"));
     }
-    exchange_code(http, auth_base, &cb.code, &pkce.verifier, REDIRECT_URI).await
+    exchange_code(
+        http,
+        auth_base,
+        &cb.code,
+        &pending.verifier,
+        &pending.redirect_uri,
+    )
+    .await
 }
 
-/// Headless device-code OAuth login for OpenAI Codex.
+/// Headless device-code OAuth login for OpenAI Codex: [`start_device`], then polling until the
+/// user approves the code (about 16 minutes at most).
 pub async fn login_device(http: &reqwest::Client, auth_base: &str) -> Result<OAuthCredential> {
+    let (challenge, pending) = start_device(http, auth_base).await?;
+    eprintln!("Open {} and enter code:\n", challenge.url);
+    eprintln!("  {}\n", challenge.user_code.as_deref().unwrap_or_default());
+    match poll_device(http, auth_base, &pending, DEVICE_LOGIN_BUDGET).await {
+        Err(AuthError::LoginPending) => Err(AuthError::oauth(
+            "codex device flow timed out; run the login again",
+        )),
+        res => res,
+    }
+}
+
+/// Starts a device login: the user opens the challenge URL and enters its `user_code`, then
+/// [`finish_device`] polls for the approval.
+pub async fn start_device(
+    http: &reqwest::Client,
+    auth_base: &str,
+) -> Result<(LoginChallenge, PendingLogin)> {
     let base = auth_base.trim_end_matches('/');
     let resp = http
         .post(format!("{base}/api/accounts/deviceauth/usercode"))
@@ -265,24 +346,70 @@ pub async fn login_device(http: &reqwest::Client, auth_base: &str) -> Result<OAu
         ));
     }
 
-    eprintln!("Open {base}/codex/device and enter code:\n");
-    eprintln!("  {}\n", dc.user_code);
+    let expires_at_ms = login_expiry_ms();
+    let challenge = LoginChallenge {
+        id: random_hex::<16>()?,
+        provider: AuthProvider::OpenAiCodex,
+        mode: LoginMode::Device,
+        url: format!("{base}/codex/device"),
+        user_code: Some(dc.user_code.clone()),
+        expires_at_ms,
+    };
+    let pending = PendingLogin {
+        provider: AuthProvider::OpenAiCodex,
+        mode: LoginMode::Device,
+        verifier: String::new(),
+        state: String::new(),
+        redirect_uri: DEVICE_REDIRECT_URI.to_owned(),
+        device_auth_id: Some(dc.device_auth_id),
+        user_code: Some(dc.user_code),
+        poll_interval_secs: dc.interval.unwrap_or(5),
+        expires_at_ms,
+    };
+    Ok((challenge, pending))
+}
 
-    let poll_interval = Duration::from_secs(dc.interval.unwrap_or(5) + 3);
+/// Finishes a login from [`start_device`]: polls for up to 120 s, answering
+/// [`AuthError::LoginPending`] while the user has not approved the code yet.
+pub async fn finish_device(
+    http: &reqwest::Client,
+    auth_base: &str,
+    pending: &PendingLogin,
+) -> Result<OAuthCredential> {
+    poll_device(http, auth_base, pending, DEVICE_FINISH_BUDGET).await
+}
+
+/// Polls the device-token endpoint until approval, a failure, or `budget` runs out
+/// ([`AuthError::LoginPending`]).
+async fn poll_device(
+    http: &reqwest::Client,
+    auth_base: &str,
+    pending: &PendingLogin,
+    budget: Duration,
+) -> Result<OAuthCredential> {
+    let (Some(device_auth_id), Some(user_code)) = (
+        pending.device_auth_id.as_deref(),
+        pending.user_code.as_deref(),
+    ) else {
+        return Err(AuthError::oauth("not a device login"));
+    };
+    let base = auth_base.trim_end_matches('/');
+    let poll_interval = Duration::from_secs(pending.poll_interval_secs.saturating_add(3));
     let poll_url = format!("{base}/api/accounts/deviceauth/token");
-    for attempt in 0..120 {
-        let wait = if attempt == 0 {
-            poll_interval.min(Duration::from_secs(5))
-        } else {
-            poll_interval
-        };
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut wait = poll_interval.min(Duration::from_secs(5));
+    loop {
+        if tokio::time::Instant::now() + wait > deadline {
+            return Err(AuthError::LoginPending);
+        }
         tokio::time::sleep(wait).await;
+        wait = poll_interval;
         let resp = http
             .post(&poll_url)
             .timeout(Duration::from_secs(15))
             .json(&json!({
-                "device_auth_id": dc.device_auth_id,
-                "user_code": dc.user_code,
+                "device_auth_id": device_auth_id,
+                "user_code": user_code,
             }))
             .send()
             .await?;
@@ -307,13 +434,10 @@ pub async fn login_device(http: &reqwest::Client, auth_base: &str) -> Result<OAu
             auth_base,
             &polled.authorization_code,
             &polled.code_verifier,
-            DEVICE_REDIRECT_URI,
+            &pending.redirect_uri,
         )
         .await;
     }
-    Err(AuthError::oauth(
-        "codex device flow timed out after 120 polls",
-    ))
 }
 
 /// Refreshes an OpenAI Codex OAuth credential.

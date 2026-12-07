@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::StreamExt as _;
+use futures::stream;
 use http::HeaderMap;
 use http::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
-use noruma_llm::context::{BoxFuture, Ctx, HttpClient, Request};
+use noruma_llm::context::{Body, BoxFuture, Ctx, HttpClient, Request, Response};
 use noruma_llm::error::{HttpStatusError, LlmError};
 use noruma_llm::provider::default_http_client;
 use noruma_llm::sse::SseScanner;
@@ -16,9 +18,11 @@ use noruma_llm::types::RawJson;
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use crate::cache::ResponseCache;
 use crate::error::{McpError, Result};
+use crate::guard::{self, DialGuard};
 use crate::mcp::{Client, ClientConfig};
 use crate::protocol::{
     NegotiatedProtocol, PROTOCOL_VERSION_2_0, ProtocolMode, RequestId, RpcError, SubscriptionEvent,
@@ -49,6 +53,15 @@ pub struct HttpConfig {
     pub http_client: Option<HttpClient>,
     /// Optional proxy URL (`http://`, `https://`, `socks5://`) when `http_client` is `None`.
     pub proxy: Option<String>,
+    /// Refuses loopback (unless allowed), link-local, unspecified, multicast and cloud metadata
+    /// addresses, on the endpoint, as hostnames resolve, and on every redirect; redirects must
+    /// also stay on the endpoint's origin. Incompatible with `proxy`. Ignored when
+    /// `http_client` is set.
+    pub dial_guard: Option<DialGuard>,
+    /// Skips TLS certificate verification. Ignored when `http_client` is set.
+    pub insecure: bool,
+    /// Limit on each whole HTTP exchange, body included. Ignored when `http_client` is set.
+    pub timeout: Option<Duration>,
     /// High-level MCP client configuration (protocol mode, capabilities, caching, elicitation, tasks).
     pub client: ClientConfig,
 }
@@ -72,8 +85,19 @@ pub async fn connect_http(ctx: &Ctx, cfg: HttpConfig) -> Result<Client> {
     }
     // Validate endpoint URL eagerly.
     let _ = Request::new("POST", &cfg.endpoint, Bytes::new())?;
-    let http_client = match cfg.http_client {
-        Some(c) => c,
+    let endpoint_url = || {
+        Url::parse(&cfg.endpoint)
+            .map_err(|e| McpError::Http(format!("mcp http: invalid endpoint URL: {e}")))
+    };
+    if let Some(g) = cfg.dial_guard {
+        guard::check_url_host(&endpoint_url()?, g)
+            .map_err(|e| McpError::Http(format!("mcp http: {e}")))?;
+    }
+    let http_client = match &cfg.http_client {
+        Some(c) => c.clone(),
+        None if cfg.dial_guard.is_some() || cfg.insecure || cfg.timeout.is_some() => {
+            guard::build_http_client(&endpoint_url()?, &cfg)?
+        }
         None => default_http_client(cfg.proxy.as_deref())?,
     };
     let initial_proto = match &cfg.client.protocol_mode {
@@ -217,6 +241,59 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
         .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"))
 }
 
+/// Largest JSON-RPC response body (or SSE response stream) one call reads.
+const MAX_RPC_BYTES: usize = 8 << 20;
+/// Bytes of a non-2xx body kept for the error.
+const MAX_ERROR_BYTES: usize = 2048;
+
+/// Reads the whole body, refusing one larger than [`MAX_RPC_BYTES`].
+async fn read_capped(resp: &mut Response) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.body.next().await {
+        let chunk = chunk?;
+        if out.len() + chunk.len() > MAX_RPC_BYTES {
+            return Err(McpError::Http(format!(
+                "mcp http: response body exceeds {MAX_RPC_BYTES} bytes"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+/// The first [`MAX_ERROR_BYTES`] of the body, read until then or the first error.
+async fn read_error_body(resp: &mut Response) -> Vec<u8> {
+    let mut out = Vec::new();
+    while out.len() < MAX_ERROR_BYTES
+        && let Some(Ok(chunk)) = resp.body.next().await
+    {
+        out.extend_from_slice(&chunk);
+    }
+    out.truncate(MAX_ERROR_BYTES);
+    out
+}
+
+/// `body`, ending with an error once more than [`MAX_RPC_BYTES`] have passed.
+fn cap_stream(body: Body) -> Body {
+    stream::unfold(Some((body, 0usize)), |state| async move {
+        let (mut body, seen) = state?;
+        match body.next().await? {
+            Ok(chunk) => {
+                let seen = seen + chunk.len();
+                if seen > MAX_RPC_BYTES {
+                    let err = LlmError::Message(format!(
+                        "mcp http: response stream exceeds {MAX_RPC_BYTES} bytes"
+                    ));
+                    return Some((Err(err), None));
+                }
+                Some((Ok(chunk), Some((body, seen))))
+            }
+            Err(e) => Some((Err(e), Some((body, seen)))),
+        }
+    })
+    .boxed()
+}
+
 fn decode_http_error(status: u16, headers: HeaderMap, body_bytes: &[u8]) -> McpError {
     // MCP 2.0 returns JSON-RPC error payloads on 400 (-32020, -32022) and 404 (-32601).
     if let Ok(IncomingFrame::Response(rpc)) = parse_frame(body_bytes)
@@ -272,12 +349,12 @@ impl Transport for HttpTransport {
                 return Ok(None);
             }
             if !(200..300).contains(&resp.status) {
-                let bytes = resp.read_all_lossy().await;
+                let bytes = read_error_body(&mut resp).await;
                 return Err(decode_http_error(resp.status, resp.header, &bytes));
             }
 
             if is_event_stream(&resp.header) {
-                let mut scanner = SseScanner::new(resp.body);
+                let mut scanner = SseScanner::new(cap_stream(resp.body));
                 while let Some(frame) = tokio::select! {
                     biased;
                     next = scanner.next() => next?,
@@ -308,7 +385,7 @@ impl Transport for HttpTransport {
                 ));
             }
 
-            let bytes = resp.read_all().await?;
+            let bytes = read_capped(&mut resp).await?;
             if bytes.is_empty() {
                 return Ok(None);
             }
@@ -341,7 +418,7 @@ impl Transport for HttpTransport {
             if (200..300).contains(&resp.status) {
                 return Ok(());
             }
-            let bytes = resp.read_all_lossy().await;
+            let bytes = read_error_body(&mut resp).await;
             Err(decode_http_error(resp.status, resp.header, &bytes))
         })
     }
@@ -372,7 +449,7 @@ impl Transport for HttpTransport {
             };
 
             if !(200..300).contains(&resp.status) {
-                let bytes = resp.read_all_lossy().await;
+                let bytes = read_error_body(&mut resp).await;
                 stream_cancel_fn.cancel();
                 return Err(decode_http_error(resp.status, resp.header, &bytes));
             }
@@ -587,9 +664,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use futures::StreamExt as _;
-    use futures::stream;
-    use noruma_llm::context::{Response, RoundTripper};
+    use noruma_llm::context::RoundTripper;
     use noruma_tool::tool::{ProgressInfo, ToolContext};
     use serde_json::json;
 
@@ -1220,5 +1295,130 @@ mod tests {
         client.close().expect("close");
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(saw_delete.load(Ordering::SeqCst));
+    }
+
+    /// Serves `app` on `127.0.0.1:0`; returns the port.
+    async fn serve(app: impl FnOnce(u16) -> axum::Router) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let app = app(port);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        port
+    }
+
+    /// A minimal MCP 2.0 server: `server/discover` succeeds, everything else is -32601.
+    async fn discover_only(axum::Json(body): axum::Json<Value>) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        let id = body.get("id").cloned().unwrap_or(json!(1));
+        if body.get("method").and_then(Value::as_str) == Some("server/discover") {
+            return axum::Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "resultType": "complete",
+                    "supportedVersions": [PROTOCOL_VERSION_2_0],
+                    "capabilities": { "tools": {} },
+                    "_meta": {
+                        "io.modelcontextprotocol/serverInfo": { "name": "guarded", "version": "1" }
+                    }
+                }
+            }))
+            .into_response();
+        }
+        (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": error_code::METHOD_NOT_FOUND, "message": "not found" }
+            })),
+        )
+            .into_response()
+    }
+
+    fn guarded(port: u16, allow_loopback: bool) -> HttpConfig {
+        HttpConfig {
+            server: "g".into(),
+            endpoint: format!("http://127.0.0.1:{port}/mcp"),
+            dial_guard: Some(DialGuard { allow_loopback }),
+            ..Default::default()
+        }
+    }
+
+    /// `e` and every source below it, joined with `": "`.
+    fn error_chain(e: &dyn std::error::Error) -> String {
+        let mut out = e.to_string();
+        let mut src = e.source();
+        while let Some(s) = src {
+            out.push_str(": ");
+            out.push_str(&s.to_string());
+            src = s.source();
+        }
+        out
+    }
+
+    async fn connect_err(cfg: HttpConfig) -> String {
+        match connect_http(&Ctx::background(), cfg).await {
+            Ok(_) => panic!("connect should fail"),
+            Err(e) => error_chain(&e),
+        }
+    }
+
+    #[tokio::test]
+    async fn dial_guard_refuses_loopback_literal() {
+        let port =
+            serve(|_| axum::Router::new().route("/mcp", axum::routing::post(discover_only))).await;
+        let err = connect_err(guarded(port, false)).await;
+        assert!(err.contains("refusing to dial"), "{err}");
+        let client = connect_http(&Ctx::background(), guarded(port, true))
+            .await
+            .expect("loopback allowed");
+        assert_eq!(client.server_info().expect("server info").name, "guarded");
+    }
+
+    #[tokio::test]
+    async fn dial_guard_refuses_off_origin_redirect() {
+        let port = serve(|port| {
+            axum::Router::new().route(
+                "/mcp",
+                axum::routing::post(move || async move {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(
+                            axum::http::header::LOCATION,
+                            format!("http://127.0.0.2:{port}/mcp"),
+                        )],
+                    )
+                }),
+            )
+        })
+        .await;
+        let err = connect_err(guarded(port, true)).await;
+        assert!(
+            err.contains("refusing a redirect to another origin"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_json_body_is_refused() {
+        let port = serve(|_| {
+            axum::Router::new().route(
+                "/mcp",
+                axum::routing::post(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        vec![b' '; 9 << 20],
+                    )
+                }),
+            )
+        })
+        .await;
+        let err = connect_err(guarded(port, true)).await;
+        assert!(err.contains("exceeds 8388608 bytes"), "{err}");
     }
 }

@@ -14,12 +14,14 @@ use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 use xxhash_rust::xxh64::xxh64;
 
 use super::js_rewrite::{JsEnvMode, preprocess_js, rewrite_js_cell};
-use super::{INTERRUPT_GRACE, MAX_STDERR_BYTES, MAX_TIMEOUT, lock, run_cmd, working_dir};
+use super::{
+    INTERRUPT_GRACE, MAX_STDERR_BYTES, MAX_TIMEOUT, eval_command, lock, run_cmd, working_dir,
+};
 use crate::error::Result;
 use crate::helpers::capture;
 use crate::input::decode;
@@ -114,14 +116,17 @@ pub struct EvalJsHandle {
     pub(crate) kernel: Arc<Mutex<Option<JsKernel>>>,
     pub(crate) live_pid: Arc<AtomicU32>,
     pub(crate) env_mode: Arc<std::sync::Mutex<JsEnvMode>>,
+    /// Command prefix the worker and package installs are started through (see `EvalOptions::launcher`).
+    pub(crate) launcher: Arc<[String]>,
 }
 
 impl EvalJsHandle {
-    pub(crate) fn new(initial_mode: JsEnvMode) -> Self {
+    pub(crate) fn new(initial_mode: JsEnvMode, launcher: &[String]) -> Self {
         Self {
             kernel: Arc::new(Mutex::new(None)),
             live_pid: Arc::new(AtomicU32::new(0)),
             env_mode: Arc::new(std::sync::Mutex::new(initial_mode)),
+            launcher: launcher.into(),
         }
     }
 
@@ -146,7 +151,7 @@ pub fn eval_js_tool(opts: EvalJsOptions) -> Tool {
 /// Builds a standalone `EvalJs` tool together with its [`EvalJsHandle`].
 #[must_use]
 pub fn eval_js_tool_with_handle(opts: EvalJsOptions) -> (Tool, EvalJsHandle) {
-    let handle = EvalJsHandle::new(opts.environment);
+    let handle = EvalJsHandle::new(opts.environment, &[]);
     let h_run = handle.clone();
     let opts_perm = opts.clone();
     let tool = build(Spec {
@@ -296,6 +301,7 @@ fn package_root_for(opts: &EvalJsOptions, mode: JsEnvMode, cwd: &Path) -> PathBu
 async fn ensure_managed_env(
     ctx: &Ctx,
     opts: &EvalJsOptions,
+    launcher: &[String],
     runtime: &JsRuntime,
     mode: JsEnvMode,
     cwd: &Path,
@@ -325,7 +331,7 @@ async fn ensure_managed_env(
             .map_err(|e| sys::path_error("write", &pkg_json, &e))?;
     }
     if !opts.packages.is_empty() && !std::fs::read_to_string(&marker).is_ok_and(|m| m == want) {
-        install_packages(ctx, runtime, &root, &opts.packages).await?;
+        install_packages(ctx, launcher, runtime, &root, &opts.packages).await?;
         std::fs::write(&marker, &want).map_err(|e| sys::path_error("write", &marker, &e))?;
     }
     Ok(root)
@@ -333,6 +339,7 @@ async fn ensure_managed_env(
 
 async fn install_packages(
     ctx: &Ctx,
+    launcher: &[String],
     runtime: &JsRuntime,
     env_root: &Path,
     packages: &[String],
@@ -347,7 +354,7 @@ async fn install_packages(
             .map_err(|e| sys::path_error("write", &pkg_json, &e))?;
     }
     if runtime.kind == JsRuntimeKind::Bun {
-        let mut cmd = Command::new(&runtime.path);
+        let mut cmd = eval_command(launcher, &runtime.path);
         cmd.env("BUN_BE_BUN", "1")
             .args(["add", "--cwd"])
             .arg(env_root)
@@ -355,7 +362,7 @@ async fn install_packages(
             .args(packages);
         run_cmd(ctx, &mut cmd).await
     } else if let Ok(bun) = sys::look_path(&OsSys, "bun") {
-        let mut cmd = Command::new(bun);
+        let mut cmd = eval_command(launcher, bun);
         cmd.env("BUN_BE_BUN", "1")
             .args(["add", "--cwd"])
             .arg(env_root)
@@ -363,7 +370,7 @@ async fn install_packages(
             .args(packages);
         run_cmd(ctx, &mut cmd).await
     } else if let Ok(npm) = sys::look_path(&OsSys, "npm") {
-        let mut cmd = Command::new(npm);
+        let mut cmd = eval_command(launcher, npm);
         cmd.args([
             "install",
             "--no-audit",
@@ -395,6 +402,7 @@ fn fresh_proto_token() -> String {
 }
 
 async fn spawn_js(
+    launcher: &[String],
     runtime: JsRuntime,
     package_root: PathBuf,
     env_mode: JsEnvMode,
@@ -403,7 +411,7 @@ async fn spawn_js(
 ) -> std::result::Result<JsKernel, String> {
     let driver = ensure_driver_script()?;
     let proto_token = fresh_proto_token();
-    let mut cmd = Command::new(&runtime.path);
+    let mut cmd = eval_command(launcher, &runtime.path);
     if runtime.kind == JsRuntimeKind::Bun {
         cmd.env("BUN_BE_BUN", "1").arg("run");
     }
@@ -534,6 +542,7 @@ pub(crate) async fn run_js_eval(
     } else {
         opts.default_timeout
     };
+    let launcher: &[String] = &handle.launcher;
     let wd = working_dir(tc);
     let prep = match preprocess_js(raw_code, &wd) {
         Ok(p) => p,
@@ -586,7 +595,8 @@ pub(crate) async fn run_js_eval(
         Err(e) => return Ok(error_result(e)),
     };
 
-    let pkg_root = match ensure_managed_env(ctx, opts, &runtime, current_mode, &wd).await {
+    let pkg_root = match ensure_managed_env(ctx, opts, launcher, &runtime, current_mode, &wd).await
+    {
         Ok(r) => r,
         Err(e) => return Ok(error_result(format!("Eval (js): {e}"))),
     };
@@ -602,7 +612,7 @@ pub(crate) async fn run_js_eval(
             Ok(g) => g,
             Err(e) => return Ok(error_result(format!("Eval (js): {e}"))),
         };
-        match install_packages(ctx, &runtime, &pkg_root, &prep.packages).await {
+        match install_packages(ctx, launcher, &runtime, &pkg_root, &prep.packages).await {
             Ok(txt) => {
                 if !txt.trim().is_empty() {
                     out.push_str(&txt);
@@ -649,6 +659,7 @@ pub(crate) async fn run_js_eval(
     }
     if guard.is_none() {
         match spawn_js(
+            launcher,
             runtime.clone(),
             pkg_root.clone(),
             current_mode,

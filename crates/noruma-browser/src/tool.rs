@@ -77,10 +77,10 @@ pub(crate) const READ_ACTIONS: [&str; 9] = [
     "wait_for",
 ];
 
-/// Decoded `Browser` tool input.
+/// Decoded `Browser` tool input (also usable directly with [`BrowserManager::dispatch`]).
 #[derive(Deserialize, Default, Debug)]
 #[serde(default)]
-pub(crate) struct BrowserIn {
+pub struct BrowserIn {
     pub action: String,
     pub profile: Option<String>,
     pub timeout: Option<u64>,
