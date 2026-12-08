@@ -7,6 +7,8 @@ Core streaming agent loop coordinating model turns, parallel read-only and seria
 - `query::query`, `QueryInput`, `QueryDeps`, `Settlement`, `StopOutcome`
 - `Event`, `Terminal`, `Compactor`, `HookRunner`, `Recorder`, `SubagentStarter`
 
+`HookRunner::stop_after_tools` (default `false`) ends the loop cleanly after tool results are recorded, for terminal structured-output tools such as `final_output`.
+
 ## Usage
 
 ```rust

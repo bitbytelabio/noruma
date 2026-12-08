@@ -126,8 +126,11 @@ Façade feature flags (all on by default):
 | `auth-sqlite` | `auth` with the SQLite store |
 | `auth-postgres` | `auth` with the PostgreSQL store |
 | `noa-adapter` | `noruma::noa_adapter` (NOA compression as a session `Compactor`) |
+| `browser` | `noruma::browser` (CDP browser tools in agentcore sessions) |
+| `dap` | `noruma::dap` (debugger tools via DAP) |
+| `doc-readers` | PDF/DOCX/… readers in the `read` tool (`noruma-tool/doc-readers`) |
 
-Use `default-features = false` to get only the harness SDK without SQLx.
+Use `default-features = false` for a lean harness SDK without SQLx, browser, DAP, or document readers; re-enable what you need.
 
 Install the gateway binary from source, or download a prebuilt archive from [Releases](https://github.com/bitbytelabio/noruma/releases):
 
