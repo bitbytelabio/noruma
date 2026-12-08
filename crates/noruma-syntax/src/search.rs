@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use ast_grep_core::Pattern;
 use ast_grep_core::tree_sitter::LanguageExt as _;
 
-use crate::{SupportLang, SyntaxError};
+use crate::{Lang, SyntaxError};
 
 /// One pattern match. `path` is empty here; callers fill it in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,7 +19,7 @@ pub struct AstMatch {
     pub text: String,
 }
 
-fn compile(lang: SupportLang, pattern: &str) -> Result<Pattern, SyntaxError> {
+fn compile(lang: Lang, pattern: &str) -> Result<Pattern, SyntaxError> {
     Pattern::try_new(pattern, lang).map_err(|e| SyntaxError::InvalidPattern {
         pattern: pattern.to_owned(),
         message: e.to_string(),
@@ -27,7 +27,7 @@ fn compile(lang: SupportLang, pattern: &str) -> Result<Pattern, SyntaxError> {
 }
 
 /// Every match of `pattern` in `src`, in document order.
-pub fn find_all(lang: SupportLang, src: &str, pattern: &str) -> Result<Vec<AstMatch>, SyntaxError> {
+pub fn find_all(lang: Lang, src: &str, pattern: &str) -> Result<Vec<AstMatch>, SyntaxError> {
     let pat = compile(lang, pattern)?;
     let root = lang.ast_grep(src);
     Ok(root
@@ -84,12 +84,13 @@ pub fn rewrite(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SupportLang;
 
     #[test]
     fn rewrite_console_log() {
         let src = "console.log(a);\nfoo();\nconsole.log(b + 1);\n";
         let (out, n) = rewrite(
-            SupportLang::TypeScript,
+            SupportLang::TypeScript.into(),
             src,
             &[Rewrite {
                 pattern: "console.log($A)".into(),
@@ -104,9 +105,33 @@ mod tests {
     #[test]
     fn find_all_positions() {
         let src = "fn a() {}\nfn b(x: u8) {}\n";
-        let m = find_all(SupportLang::Rust, src, "fn $N($$$A) {}").expect("valid pattern");
+        let m = find_all(SupportLang::Rust.into(), src, "fn $N($$$A) {}").expect("valid pattern");
         assert_eq!(m.len(), 2);
         assert_eq!((m[1].start_line, m[1].start_col), (2, 1));
         assert_eq!(m[1].text, "fn b(x: u8) {}");
+    }
+
+    #[test]
+    fn rhai_find_let() {
+        let src = "fn foo(x) { let y = x + 1; y }\n";
+        // The grammar keeps `;` outside `variable_declaration`.
+        let m = find_all(Lang::Rhai, src, "let $A = $B").expect("valid pattern");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].text, "let y = x + 1");
+    }
+
+    #[test]
+    fn rhai_rewrite_call() {
+        let (out, n) = rewrite(
+            Lang::Rhai,
+            "print(1);\nprint(\"a\");\n",
+            &[Rewrite {
+                pattern: "print($A)".into(),
+                template: "debug($A)".into(),
+            }],
+        )
+        .expect("valid pattern");
+        assert_eq!(n, 2);
+        assert_eq!(out, "debug(1);\ndebug(\"a\");\n");
     }
 }

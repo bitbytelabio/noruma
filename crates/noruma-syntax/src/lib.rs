@@ -6,9 +6,11 @@ use std::path::Path;
 use ast_grep_core::Language as _;
 use ast_grep_core::tree_sitter::LanguageExt as _;
 pub use ast_grep_language::SupportLang;
+pub use lang::Lang;
 pub use tree_sitter;
 use tree_sitter::{Node, Parser, Tree};
 
+pub mod lang;
 pub mod search;
 
 /// Errors returned by structural search and rewrite operations.
@@ -25,20 +27,20 @@ pub enum SyntaxError {
 
 /// Language inferred from a path's extension.
 #[must_use]
-pub fn lang_for_path(path: &Path) -> Option<SupportLang> {
-    SupportLang::from_path(path)
+pub fn lang_for_path(path: &Path) -> Option<Lang> {
+    Lang::from_path(path)
 }
 
 /// Language by name or alias (`rust`, `rs`, `ts`, `py`...), case-insensitive.
 #[must_use]
-pub fn lang_by_name(name: &str) -> Option<SupportLang> {
-    name.trim().parse().ok()
+pub fn lang_by_name(name: &str) -> Option<Lang> {
+    name.parse().ok()
 }
 
 /// Lowercase language name for prompts (e.g. `rust`), when the path maps to one.
 #[must_use]
 pub fn language_name(path: &Path) -> Option<String> {
-    lang_for_path(path).map(|l| l.to_string().to_ascii_lowercase())
+    lang_for_path(path).map(|l| l.to_string())
 }
 
 /// A named syntax node's line span.
@@ -51,11 +53,11 @@ pub struct NodeSpan {
 
 /// Parses `text` with the tree-sitter grammar for `lang`.
 #[must_use]
-pub fn parse_tree(lang: SupportLang, text: &str) -> Option<Tree> {
+pub fn parse_tree(lang: Lang, text: &str) -> Option<Tree> {
     parse(lang, text)
 }
 
-pub(crate) fn parse(lang: SupportLang, text: &str) -> Option<Tree> {
+pub(crate) fn parse(lang: Lang, text: &str) -> Option<Tree> {
     let mut parser = Parser::new();
     parser.set_language(&lang.get_ts_language()).ok()?;
     parser.parse(text, None)
@@ -120,7 +122,7 @@ fn for_each_descendant<'t>(root: Node<'t>, mut f: impl FnMut(Node<'t>)) {
 
 /// Whether `text` parses cleanly in `lang` without syntax error nodes.
 #[must_use]
-pub fn parses_cleanly_lang(lang: SupportLang, text: &str) -> bool {
+pub fn parses_cleanly_lang(lang: Lang, text: &str) -> bool {
     parse(lang, text).is_some_and(|t| !t.root_node().has_error())
 }
 

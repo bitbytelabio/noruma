@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use noruma_llm::context::Ctx;
 use noruma_syntax::search::{Rewrite, find_all, rewrite};
-use noruma_syntax::{SupportLang, lang_by_name, lang_for_path};
+use noruma_syntax::{Lang, lang_by_name, lang_for_path};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -63,7 +63,7 @@ pub fn ast_grep_tool() -> Tool {
                         "path",
                         prop("string", "`;`-separated files, directories, or globs (default working directory); `!glob` excludes."),
                     ),
-                    ("lang", prop("string", "Language override, e.g. rust, typescript, python.")),
+                    ("lang", prop("string", "Language override, e.g. rust, typescript, python, rhai.")),
                     ("skip", prop("integer", "Matches to skip (paging).")),
                 ])),
             ),
@@ -86,7 +86,7 @@ struct GrepIn {
     skip: i64,
 }
 
-fn lang_override(name: &str) -> std::result::Result<Option<SupportLang>, ToolResult> {
+fn lang_override(name: &str) -> std::result::Result<Option<Lang>, ToolResult> {
     if name.trim().is_empty() {
         return Ok(None);
     }

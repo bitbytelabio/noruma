@@ -12,6 +12,7 @@ ast-grep-core.workspace = true
 ast-grep-language.workspace = true
 thiserror.workspace = true
 tree-sitter.workspace = true
+tree-sitter-rhai.workspace = true
 
 [lints]
 workspace = true

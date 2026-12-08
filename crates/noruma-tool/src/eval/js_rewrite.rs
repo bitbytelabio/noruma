@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use noruma_syntax::tree_sitter::Node;
-use noruma_syntax::{SupportLang, parse_tree};
+use noruma_syntax::{Lang, SupportLang, parse_tree};
 use regex::Regex;
 
 /// Package installation environment target for JS/TS eval.
@@ -518,9 +518,9 @@ pub fn rewrite_js_cell(code: &str, typescript: bool) -> String {
         return "(async () => {})()".to_owned();
     }
     let lang = if typescript {
-        SupportLang::TypeScript
+        Lang::Builtin(SupportLang::TypeScript)
     } else {
-        SupportLang::JavaScript
+        Lang::Builtin(SupportLang::JavaScript)
     };
     let Some(tree) = parse_tree(lang, code) else {
         return format!("(async () => {{\n{code}\n}})()");
