@@ -21,3 +21,18 @@ This product includes software derived from third-party open-source projects:
    The multi-account OAuth pool and HTTP gateway (`noruma-auth`,
    `noruma-auth-gateway`) are ported from oh-my-pi. The subagent runtime
    (`noruma-subagent`) adapts oh-my-pi's multi-agent design and prompts.
+
+3. tree-sitter-rhai
+   Source: https://github.com/NotAShelf/tree-sitter-rhai (commit 6003176683811aee72861094ba181e51652060df)
+   License: MIT License
+   Copyright (c) 2026 notashelf
+
+   The Rhai tree-sitter grammar is vendored under `crates/noruma-syntax/grammars/rhai/`.
+
+4. ShardBrowser (`shardx` Rust SDK)
+   Source: https://github.com/ProxyShard/ShardBrowser (via https://github.com/bitbytelabio/shardx commit 831bfa47a8c2c5dbcfcba7091e00a24e34b326ab)
+   License: MIT License
+   Copyright (c) 2026 ShardBrowser
+
+   The standalone Rust SDK (`sdks/rust`) is maintained as `crates/noruma-shardx`
+   with additional CDP-over-pipe, `run_as`, and zip 9 hardening patches.

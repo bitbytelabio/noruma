@@ -98,7 +98,7 @@ impl LanguageExt for Lang {
     fn get_ts_language(&self) -> TSLanguage {
         match self {
             Self::Builtin(l) => l.get_ts_language(),
-            Self::Rhai => tree_sitter_rhai::LANGUAGE.into(),
+            Self::Rhai => crate::rhai::LANGUAGE.into(),
         }
     }
 

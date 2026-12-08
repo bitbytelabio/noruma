@@ -3,7 +3,7 @@ name = "noruma-auth-gateway"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Multi-account OAuth HTTP gateway and CLI for Claude Code Max and OpenAI Codex"
 

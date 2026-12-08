@@ -3,7 +3,7 @@ name = "noruma-noa-adapter"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Adapter wiring the NOA context-compression engine into noruma sessions"
 

@@ -3,7 +3,7 @@ name = "noruma-auth"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Multi-account OAuth pool, quota tracking, ranking, and rotation for Claude Code Max and OpenAI Codex"
 

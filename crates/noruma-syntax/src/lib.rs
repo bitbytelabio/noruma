@@ -11,6 +11,7 @@ pub use tree_sitter;
 use tree_sitter::{Node, Parser, Tree};
 
 pub mod lang;
+mod rhai;
 pub mod search;
 
 /// Errors returned by structural search and rewrite operations.

@@ -7,9 +7,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use noruma_shardx::{GeoInfo, Profile, ProxyCheckResult, ShardX, ShardXOptions};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use shardx::{GeoInfo, Profile, ProxyCheckResult, ShardX, ShardXOptions};
 
 use crate::error::{BrowserError, Result};
 use crate::tls::TrustedCaConfig;

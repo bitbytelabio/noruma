@@ -3,7 +3,7 @@ name = "noruma-tool"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Coding-agent tool set and execution contracts for noruma"
 

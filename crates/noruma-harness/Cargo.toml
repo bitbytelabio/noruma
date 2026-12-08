@@ -3,7 +3,7 @@ name = "noruma-harness"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Core agent execution loop and event streaming harness for noruma"
 

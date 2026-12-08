@@ -3,7 +3,7 @@ name = "noruma-autolearn"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Autolearn controller, prompt-cache-preserving background capture, managed-skills store, and learn/manage_skill tools for noruma"
 

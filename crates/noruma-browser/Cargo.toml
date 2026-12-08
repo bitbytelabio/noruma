@@ -3,13 +3,13 @@ name = "noruma-browser"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Chrome DevTools Protocol client, ShardX anti-detect browser management, and Browser tool for noruma"
 
 [features]
 default = []
-chromiumoxide = ["shardx/control"]
+chromiumoxide = ["noruma-shardx/control"]
 
 [dependencies]
 base64.workspace = true
@@ -24,7 +24,7 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-shardx.workspace = true
+noruma-shardx.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true

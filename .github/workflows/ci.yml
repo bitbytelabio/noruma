@@ -109,6 +109,18 @@ jobs:
       - run: cargo check -p noruma --no-default-features --features auth-postgres --locked
       - run: cargo check -p noruma --no-default-features --features transcript-sqlite --locked
       - run: cargo check -p noruma --no-default-features --features transcript-postgres --locked
+      - run: cargo check -p noruma-shardx --features control --locked
+
+  package:
+    name: publish dry-run
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: python3 scripts/publish-crates.py --check-versions
+      - run: cargo publish --workspace --dry-run --locked
 
   docs:
     name: rustdoc

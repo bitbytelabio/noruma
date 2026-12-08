@@ -11,10 +11,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use noruma_llm::context::Ctx;
 use noruma_llm::types::ContentBlock;
+use noruma_shardx::{BrowserSession, GeoInfo, LaunchOptions, ScreenStrategy, WebRtcMode};
 use noruma_tool::tool::{Tool, ToolContext, ToolResult};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use shardx::{BrowserSession, GeoInfo, LaunchOptions, ScreenStrategy, WebRtcMode};
 use url::Url;
 
 use crate::cdp::{CdpClient, CdpEvent, EventHook};
@@ -61,7 +61,7 @@ pub struct BrowserOptions {
     /// Launch ShardX with CDP over a pipe instead of a TCP port (Unix; default: `false`).
     pub cdp_pipe: bool,
     /// Run the ShardX engine as this user (Unix, needs root; default: `None`).
-    pub run_as: Option<shardx::RunAs>,
+    pub run_as: Option<noruma_shardx::RunAs>,
     /// Extra environment for the engine process (default: empty).
     pub engine_env: Vec<(String, String)>,
 }

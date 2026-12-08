@@ -3,7 +3,7 @@ name = "noruma-syntax"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Tree-sitter and ast-grep helpers for noruma's coding tools"
 
@@ -12,7 +12,10 @@ ast-grep-core.workspace = true
 ast-grep-language.workspace = true
 thiserror.workspace = true
 tree-sitter.workspace = true
-tree-sitter-rhai.workspace = true
+tree-sitter-language.workspace = true
+
+[build-dependencies]
+cc.workspace = true
 
 [lints]
 workspace = true

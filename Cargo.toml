@@ -3,22 +3,26 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
-license-file = "LICENSE"
+license = "Apache-2.0"
 repository = "https://github.com/bitbytelabio/noruma"
 
 [workspace.dependencies]
+anyhow = "1"
 ast-grep-core = "0.51.3"
 ast-grep-language = "0.51.3"
 async-stream = "0.3.6"
 axum = "0.8"
 base64 = "0.23"
 bytes = "1"
+cc = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+chromiumoxide = { version = "0.9", default-features = false }
+chromiumoxide_types = "0.9"
 clap = { version = "4", features = ["derive"] }
-criterion = { version = "0.5", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
+criterion = { version = "0.8", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
 dashmap = "6"
 dirs = "7"
 fastembed = "7"
@@ -42,18 +46,21 @@ oxc_span = "0.162"
 oxc_transformer = "0.162"
 pdf-extract = "0.12.1"
 quick-xml = "0.42.0"
+rand = "0.10"
 regex = "1.13"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "system-proxy", "stream", "socks", "gzip", "json", "form"] }
 rhai = { version = "1.27", features = ["serde"] }
+ring = "0.17"
 rquickjs = { version = "0.15", features = ["futures", "loader"] }
 rustc-hash = "2"
 rustix = "1.1.6"
 rustls = "0.23"
+rustls-pki-types = { version = "1", features = ["std"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 serde_norway = "0.9"
 sha2 = "0.11"
-shardx = { version = "2.1.8", default-features = false }
 similar = "3.2.1"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs"] }
 subtle = "2"
@@ -67,37 +74,39 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tree-sitter = "0.27"
-# Not on crates.io; NotAShelf grammar (MIT, ABI 15).
-tree-sitter-rhai = { git = "https://github.com/NotAShelf/tree-sitter-rhai", rev = "6003176683811aee72861094ba181e51652060df" }
+tree-sitter-language = "0.1"
 unicode-normalization = "0.1.26"
 url = "2"
 uuid = { version = "1", features = ["v4", "v5"] }
+webpki-roots = "1"
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 xxhash-rust = { version = "0.8", features = ["xxh64", "xxh32"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 # internal crates
-noruma-auth = { path = "crates/noruma-auth" }
-noruma-llm = { path = "crates/noruma-llm" }
-noruma-permission = { path = "crates/noruma-permission" }
-noruma-noa = { path = "crates/noruma-noa" }
-noruma-tool = { path = "crates/noruma-tool", default-features = false }
-noruma-syntax = { path = "crates/noruma-syntax" }
-noruma-compaction = { path = "crates/noruma-compaction" }
-noruma-dap = { path = "crates/noruma-dap" }
-noruma-browser = { path = "crates/noruma-browser" }
-noruma-transcript = { path = "crates/noruma-transcript", default-features = false }
-noruma-harness = { path = "crates/noruma-harness" }
-noruma-memory = { path = "crates/noruma-memory" }
-noruma-plan = { path = "crates/noruma-plan" }
-noruma-skill = { path = "crates/noruma-skill" }
-noruma-mcp = { path = "crates/noruma-mcp" }
-noruma-hook = { path = "crates/noruma-hook" }
-noruma-ttsr = { path = "crates/noruma-ttsr" }
-noruma-nemo = { path = "crates/noruma-nemo" }
-noruma-autolearn = { path = "crates/noruma-autolearn" }
-noruma-subagent = { path = "crates/noruma-subagent" }
-noruma-agentcore = { path = "crates/noruma-agentcore", default-features = false }
-noruma-noa-adapter = { path = "crates/noruma-noa-adapter" }
+noruma-auth = { version = "0.2.0", path = "crates/noruma-auth" }
+noruma-llm = { version = "0.2.0", path = "crates/noruma-llm" }
+noruma-permission = { version = "0.2.0", path = "crates/noruma-permission" }
+noruma-noa = { version = "0.2.0", path = "crates/noruma-noa" }
+noruma-shardx = { version = "0.2.0", path = "crates/noruma-shardx", default-features = false }
+noruma-tool = { version = "0.2.0", path = "crates/noruma-tool", default-features = false }
+noruma-syntax = { version = "0.2.0", path = "crates/noruma-syntax" }
+noruma-compaction = { version = "0.2.0", path = "crates/noruma-compaction" }
+noruma-dap = { version = "0.2.0", path = "crates/noruma-dap" }
+noruma-browser = { version = "0.2.0", path = "crates/noruma-browser" }
+noruma-transcript = { version = "0.2.0", path = "crates/noruma-transcript", default-features = false }
+noruma-harness = { version = "0.2.0", path = "crates/noruma-harness" }
+noruma-memory = { version = "0.2.0", path = "crates/noruma-memory" }
+noruma-plan = { version = "0.2.0", path = "crates/noruma-plan" }
+noruma-skill = { version = "0.2.0", path = "crates/noruma-skill" }
+noruma-mcp = { version = "0.2.0", path = "crates/noruma-mcp" }
+noruma-hook = { version = "0.2.0", path = "crates/noruma-hook" }
+noruma-ttsr = { version = "0.2.0", path = "crates/noruma-ttsr" }
+noruma-nemo = { version = "0.2.0", path = "crates/noruma-nemo" }
+noruma-autolearn = { version = "0.2.0", path = "crates/noruma-autolearn" }
+noruma-subagent = { version = "0.2.0", path = "crates/noruma-subagent" }
+noruma-agentcore = { version = "0.2.0", path = "crates/noruma-agentcore", default-features = false }
+noruma-noa-adapter = { version = "0.2.0", path = "crates/noruma-noa-adapter" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -121,7 +130,3 @@ unnecessary_wraps = "warn"
 [profile.release]
 lto = true
 codegen-units = 1
-
-[patch.crates-io]
-# bitbytelabio/shardx fork: zip 9, CDP over a pipe, run_as.
-shardx = { git = "https://github.com/bitbytelabio/shardx", rev = "831bfa47a8c2c5dbcfcba7091e00a24e34b326ab" }

@@ -3,7 +3,7 @@ name = "noruma-nemo"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Dual SQLite/PostgreSQL hybrid & polyphonic long-term memory engine (Nemo) for noruma"
 

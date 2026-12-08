@@ -1,0 +1,53 @@
+[package]
+name = "noruma-shardx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+repository.workspace = true
+readme = "README.md"
+description = "Standalone ShardBrowser anti-detect browser Rust SDK fork for noruma (CDP over pipe, run_as, zip 9)"
+keywords = ["anti-detect", "browser", "fingerprint", "chromium", "automation"]
+categories = ["web-programming", "api-bindings"]
+
+[features]
+# Browser control via CDP (chromiumoxide). Disabled by default so workspace builds
+# stay lean; enable `control` when driving the browser through chromiumoxide.
+default = []
+control = ["dep:chromiumoxide", "dep:futures", "dep:chromiumoxide_types"]
+
+[dependencies]
+anyhow.workspace = true
+chromiumoxide = { workspace = true, optional = true }
+chromiumoxide_types = { workspace = true, optional = true }
+dirs.workspace = true
+futures = { workspace = true, optional = true }
+rand.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+zip.workspace = true
+
+# The engine install's lock and swap ask the OS: host name, live pids, free space.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+# The quickstart drives the browser, which needs the "control" feature.
+[[example]]
+name = "quickstart"
+required-features = ["control"]
+
+# Intentionally does not inherit workspace lints (`unsafe_code = "deny"`):
+# upstream ShardBrowser SDK uses OS-level libc/Win32 FFI calls.
+[lints]

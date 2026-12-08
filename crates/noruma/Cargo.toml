@@ -3,7 +3,7 @@ name = "noruma"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 repository.workspace = true
 description = "Agent core of the RedTeam Platform: pure-Rust agent harness SDK and multi-account OAuth gateway"
 
