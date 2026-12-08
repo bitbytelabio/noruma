@@ -34,10 +34,18 @@ ignore = "0.4.35"
 libc = "0.2"
 lru = "0.19"
 memchr = "2"
+oxc_allocator = "0.162"
+oxc_codegen = "0.162"
+oxc_parser = "0.162"
+oxc_semantic = "0.162"
+oxc_span = "0.162"
+oxc_transformer = "0.162"
 pdf-extract = "0.12.1"
 quick-xml = "0.42.0"
 regex = "1.13"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "system-proxy", "stream", "socks", "gzip", "json", "form"] }
+rhai = { version = "1.27", features = ["serde"] }
+rquickjs = { version = "0.15", features = ["futures", "loader"] }
 rustc-hash = "2"
 rustix = "1.1.6"
 rustls = "0.23"

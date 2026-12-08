@@ -1,10 +1,20 @@
-//! Eval: persistent Python (via uv) and JavaScript/TypeScript (via Bun/Node) kernels.
+//! Eval: persistent Python (uv subprocess), JavaScript/TypeScript (embedded QuickJS) and Rhai
+//! (embedded) kernels whose cells can call other harness tools.
 
+mod cell;
+#[cfg(any(feature = "eval-js", feature = "eval-rhai"))]
+mod engine;
+#[cfg(feature = "eval-js")]
 pub mod js;
+#[cfg(feature = "eval-js")]
 pub mod js_rewrite;
+mod python_port;
+#[cfg(feature = "eval-rhai")]
+mod rhai;
+#[cfg(feature = "eval-js")]
+mod ts_strip;
 
 use std::ffi::OsStr;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -12,7 +22,6 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use noruma_llm::context::Ctx;
-use noruma_llm::types::ContentBlock;
 use noruma_permission::pipeline::{Context as PermissionContext, Decision};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -21,14 +30,11 @@ use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, Buf
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Mutex;
 
-pub use js::{
-    EvalJsHandle, EvalJsOptions, JsRuntime, JsRuntimeKind, detect_runtime, eval_js_tool,
-    eval_js_tool_with_handle,
-};
-pub use js_rewrite::JsEnvMode;
-
+use self::cell::{CellEnd, CellOutcome};
+#[cfg(any(feature = "eval-js", feature = "eval-rhai"))]
+use self::engine::EngineHandle;
+use self::python_port::PythonPort;
 use crate::error::Result;
-use crate::helpers::capture;
 use crate::input::{decode, decode_lenient};
 use crate::process;
 use crate::schema::{Value, any_strings, map, prop, s};
@@ -49,9 +55,11 @@ pub enum EvalLanguage {
     #[default]
     #[serde(alias = "py")]
     Python,
-    /// Persistent JavaScript/TypeScript kernel (Bun preferred, Node >= 20 fallback).
+    /// Persistent JavaScript/TypeScript kernel (embedded QuickJS; feature `eval-js`).
     #[serde(alias = "javascript", alias = "ts", alias = "typescript")]
     Js,
+    /// Persistent Rhai kernel (embedded; feature `eval-rhai`).
+    Rhai,
 }
 
 impl EvalLanguage {
@@ -59,14 +67,23 @@ impl EvalLanguage {
         match raw.trim().to_ascii_lowercase().as_str() {
             "python" | "py" => Ok(Self::Python),
             "js" | "javascript" | "ts" | "typescript" => Ok(Self::Js),
+            "rhai" => Ok(Self::Rhai),
             other => Err(format!(
-                "Eval: unsupported language {other:?} (expected \"python\" or \"js\")"
+                "Eval: unsupported language {other:?} (expected \"python\", \"js\" or \"rhai\")"
             )),
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Python => "python",
+            Self::Js => "js",
+            Self::Rhai => "rhai",
         }
     }
 }
 
-/// Eval configuration (covers both Python and JavaScript/TypeScript persistent kernels).
+/// Eval configuration for the Python, JavaScript/TypeScript and Rhai kernels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EvalOptions {
     /// Explicit Python interpreter; empty resolves one (virtualenv, conda, project venv, managed venv).
@@ -75,14 +92,14 @@ pub struct EvalOptions {
     pub venv_dir: PathBuf,
     /// Python packages preinstalled into the managed venv.
     pub packages: Vec<String>,
-    /// Per-call timeout when the call sets none.
+    /// Per-call timeout (every language) when the call sets none.
     pub default_timeout: Duration,
     /// Default language when `Eval` is called without an explicit `language` parameter.
     pub default_language: EvalLanguage,
-    /// Configuration for the persistent JavaScript/TypeScript kernel (`language: "js"`).
-    pub js: EvalJsOptions,
-    /// Command prefix every Python/JS/package-manager process is started through (e.g. a sandbox
-    /// wrapper); empty runs the program directly.
+    /// Heap limit for the embedded JS engine (bytes; 0 = unlimited).
+    pub js_memory_limit: usize,
+    /// Command prefix for every Python/uv process and every `sh`/`!cmd` subprocess started by the
+    /// embedded JS/Rhai kernels; when set, the embedded file natives are disabled.
     pub launcher: Vec<String>,
 }
 
@@ -94,7 +111,7 @@ impl Default for EvalOptions {
             packages: Vec::new(),
             default_timeout: Duration::from_secs(30),
             default_language: EvalLanguage::Python,
-            js: EvalJsOptions::default(),
+            js_memory_limit: 512 << 20,
             launcher: Vec::new(),
         }
     }
@@ -142,16 +159,24 @@ impl Drop for Kernel {
     }
 }
 
-/// Lifecycle handle for the persistent Python and JavaScript/TypeScript kernels backing `Eval`.
+/// Slot holding one embedded engine.
+#[cfg(any(feature = "eval-js", feature = "eval-rhai"))]
+type EngineSlot = Arc<Mutex<Option<EngineHandle>>>;
+
+/// Lifecycle handle for the persistent kernels backing `Eval`.
 #[derive(Clone)]
 pub struct EvalHandle {
     kernel: Arc<Mutex<Option<Kernel>>>,
     live_pid: Arc<AtomicU32>,
-    js: EvalJsHandle,
+    #[cfg(feature = "eval-js")]
+    js: EngineSlot,
+    #[cfg(feature = "eval-rhai")]
+    rhai: EngineSlot,
 }
 
 impl EvalHandle {
-    /// Terminates any running Python and JS/TS kernel process groups immediately. Safe to call repeatedly.
+    /// Terminates the Python kernel process group and stops the embedded engines immediately.
+    /// Safe to call repeatedly.
     pub fn shutdown(&self) {
         let pid = self.live_pid.swap(0, Ordering::AcqRel);
         if pid != 0 {
@@ -160,11 +185,25 @@ impl EvalHandle {
         if let Ok(mut g) = self.kernel.try_lock() {
             *g = None;
         }
-        self.js.shutdown();
+        #[cfg(feature = "eval-js")]
+        stop_engine(&self.js);
+        #[cfg(feature = "eval-rhai")]
+        stop_engine(&self.rhai);
     }
 }
 
-/// Runs Python or JavaScript/TypeScript in persistent per-language kernels.
+/// Interrupts and drops an idle engine. A busy slot belongs to a running cell, which ends with
+/// its call's context.
+#[cfg(any(feature = "eval-js", feature = "eval-rhai"))]
+fn stop_engine(slot: &EngineSlot) {
+    if let Ok(mut g) = slot.try_lock()
+        && let Some(h) = g.take()
+    {
+        h.kill();
+    }
+}
+
+/// Runs Python, JavaScript/TypeScript, or Rhai in persistent per-language kernels.
 #[must_use]
 pub fn eval_tool(opts: EvalOptions) -> Tool {
     eval_tool_with_handle(opts).0
@@ -173,22 +212,20 @@ pub fn eval_tool(opts: EvalOptions) -> Tool {
 /// Builds the `Eval` tool together with an [`EvalHandle`] for explicit session shutdown.
 #[must_use]
 pub fn eval_tool_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
-    let kernel: Arc<Mutex<Option<Kernel>>> = Arc::new(Mutex::new(None));
-    let live_pid = Arc::new(AtomicU32::new(0));
-    let js_handle = EvalJsHandle::new(opts.js.environment, &opts.launcher);
     let handle = EvalHandle {
-        kernel: Arc::clone(&kernel),
-        live_pid: Arc::clone(&live_pid),
-        js: js_handle.clone(),
+        kernel: Arc::new(Mutex::new(None)),
+        live_pid: Arc::new(AtomicU32::new(0)),
+        #[cfg(feature = "eval-js")]
+        js: Arc::new(Mutex::new(None)),
+        #[cfg(feature = "eval-rhai")]
+        rhai: Arc::new(Mutex::new(None)),
     };
-    let default_lang_name = match opts.default_language {
-        EvalLanguage::Python => "python",
-        EvalLanguage::Js => "js",
-    };
+    let kernels = handle.clone();
+    let default_lang_name = opts.default_language.name();
     let tool = build(Spec {
         name: "Eval".into(),
         description: format!(
-            "Run Python or JavaScript/TypeScript in persistent per-language kernels (state survives across calls; default language: {default_lang_name}). Top-level await works in both languages and the last expression's value is returned. Python: `%pip install <pkgs>` via uv, `!cmd` shell lines. JS/TS (Bun preferred, Node fallback): `%bun add <pkgs>` (--ignore-scripts), `%load <path>`, `%environment managed|project`, `!cmd` shell lines, `displayImage(buf, mime)`."
+            "Run Python, JavaScript/TypeScript, or Rhai in persistent per-language kernels (state survives across calls; default language: {default_lang_name}). Call other tools from code and print only what matters: Python/JS `await tool.<Name>({{...}})` (Python also `tool.<Name>(key=value)` / `tool(\"<name>\", {{...}})`, JS also `tool[\"<name>\"]({{...}})`), Rhai `tool(\"<Name>\", #{{...}})` / `tool_all([[name, #{{...}}], ...])`; a call returns the tool's text and raises/rejects `ToolError` on failure, passes the normal permission checks, runs concurrently under `asyncio.gather` / `Promise.all`, and its time does not count toward `timeout`; Eval cannot call itself. Python (uv subprocess): top-level await, last expression returned, `%pip install <pkgs>`, `!cmd` lines, `display_image(bytes | base64 | matplotlib figure, mime)`. JS/TS (embedded QuickJS, no npm/node: modules): top-level await, last expression returned, `%load <path>`, `!cmd` lines, `sh(cmd)`, `readFile`/`writeFile`, `sleep`/`setTimeout`, `displayImage(bytes, mime)`. Rhai (embedded): variables and `fn` definitions persist, `print`/`debug`, `sh(cmd)`, `read_file`/`write_file`."
         ),
         prompt: String::new(),
         schema: Some(map([
@@ -198,17 +235,20 @@ pub fn eval_tool_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
                 Value::Object(map([
                     (
                         "code",
-                        prop("string", "Python or JavaScript/TypeScript code to run."),
+                        prop(
+                            "string",
+                            "Python, JavaScript/TypeScript, or Rhai code to run.",
+                        ),
                     ),
                     (
                         "language",
                         Value::Object(map([
                             ("type", s("string")),
-                            ("enum", any_strings(&["python", "js"])),
+                            ("enum", any_strings(&["python", "js", "rhai"])),
                             (
                                 "description",
                                 s(&format!(
-                                    "Target kernel: \"python\" (aliases: py) or \"js\" (aliases: javascript, ts, typescript). Defaults to \"{default_lang_name}\"."
+                                    "Target kernel: \"python\" (aliases: py), \"js\" (aliases: javascript, ts, typescript) or \"rhai\". Defaults to \"{default_lang_name}\"."
                                 )),
                             ),
                         ])),
@@ -217,7 +257,7 @@ pub fn eval_tool_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
                         "timeout",
                         prop(
                             "integer",
-                            "Seconds before the cell is interrupted (max 600).",
+                            "Seconds before the cell is interrupted (max 600); time spent waiting on tool calls from the cell is not counted.",
                         ),
                     ),
                     (
@@ -253,25 +293,18 @@ pub fn eval_tool_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
                             );
                             Decision::ask(format!("run Python code with {python}"))
                         }
-                        EvalLanguage::Js => {
-                            let rt = detect_runtime(&opts.js).map_or_else(
-                                || "bun/node".to_owned(),
-                                |r| r.path.display().to_string(),
-                            );
-                            Decision::ask(format!("run JavaScript/TypeScript code with {rt}"))
-                        }
+                        EvalLanguage::Js => Decision::ask(
+                            "run JavaScript/TypeScript code in the embedded QuickJS engine",
+                        ),
+                        EvalLanguage::Rhai => Decision::ask("run Rhai code in the embedded engine"),
                     }
                 },
             ))
         },
         run: run_fn(move |ctx, input, tc| {
-            let kernel = Arc::clone(&kernel);
-            let live_pid = Arc::clone(&live_pid);
-            let js_handle = js_handle.clone();
+            let kernels = kernels.clone();
             let opts = opts.clone();
-            Box::pin(async move {
-                run_eval(&opts, &kernel, &live_pid, &js_handle, ctx, input, tc).await
-            })
+            Box::pin(async move { run_eval(&opts, &kernels, ctx, input, tc).await })
         }),
         raw_input: false,
     });
@@ -656,63 +689,15 @@ async fn pip_install(
     }
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Reply {
-    id: u64,
-    stdout: String,
-    stderr: String,
-    value: Option<String>,
-    error: Option<String>,
-}
-
-enum Outcome {
-    Reply(Reply),
-    /// The kernel died; carries its stderr.
-    Died(String),
-}
-
-async fn read_reply(k: &mut Kernel, id: u64) -> Outcome {
-    loop {
-        match k.stdout.next_line().await {
-            Ok(Some(line)) => {
-                if let Ok(r) = serde_json::from_str::<Reply>(&line)
-                    && r.id == id
-                {
-                    return Outcome::Reply(r);
-                }
-            }
-            _ => {
-                let _ = k.child.wait().await;
-                return Outcome::Died(k.take_stderr());
-            }
-        }
-    }
-}
-
-fn interrupt(k: &Kernel) {
-    if let Some(pid) = k
-        .child
-        .id()
-        .and_then(|p| i32::try_from(p).ok())
-        .and_then(rustix::process::Pid::from_raw)
-        && rustix::process::kill_process_group(pid, rustix::process::Signal::INT).is_err()
-    {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::INT);
-    }
-}
-
 async fn run_eval(
     opts: &EvalOptions,
-    kernel: &Mutex<Option<Kernel>>,
-    live_pid: &Arc<AtomicU32>,
-    js_handle: &EvalJsHandle,
+    kernels: &EvalHandle,
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
 ) -> Result<ToolResult> {
-    if let Some(e) = ctx.err() {
-        return Ok(error_result(format!("Eval canceled: {e}")));
+    if ctx.err().is_some() {
+        return Ok(error_result(cell::canceled(ctx)));
     }
     let r#in: EvalIn = decode(input)?;
     let language = if r#in.language.trim().is_empty() {
@@ -723,40 +708,52 @@ async fn run_eval(
             Err(e) => return Ok(error_result(e)),
         }
     };
-    if language == EvalLanguage::Js {
-        let mut js_opts = opts.js.clone();
-        if js_opts.default_timeout == EvalJsOptions::default().default_timeout
-            && opts.default_timeout != EvalOptions::default().default_timeout
-        {
-            js_opts.default_timeout = opts.default_timeout;
-        }
-        return js::run_js_eval(
-            &js_opts,
-            js_handle,
-            &r#in.code,
-            r#in.timeout,
-            r#in.reset,
-            ctx,
-            tc,
-        )
-        .await;
-    }
     let timeout = if r#in.timeout > 0 {
         Duration::from_secs(u64::try_from(r#in.timeout).unwrap_or(600)).min(MAX_TIMEOUT)
     } else {
         opts.default_timeout
     };
-    let mut guard = tokio::select! {
-        g = kernel.lock() => g,
-        () = ctx.done() => {
-            return Ok(error_result(format!(
-                "Eval canceled: {}",
-                ctx.err()
-                    .map_or_else(|| "context canceled".to_owned(), |e| e.to_string())
-            )));
+    match language {
+        EvalLanguage::Python => {
+            run_python(opts, kernels, &r#in.code, timeout, r#in.reset, ctx, tc).await
         }
+        #[cfg(feature = "eval-js")]
+        EvalLanguage::Js => {
+            Ok(js::run_js_eval(opts, &kernels.js, &r#in.code, timeout, r#in.reset, ctx, tc).await)
+        }
+        #[cfg(feature = "eval-rhai")]
+        EvalLanguage::Rhai => Ok(self::rhai::run_rhai_eval(
+            opts,
+            &kernels.rhai,
+            &r#in.code,
+            timeout,
+            r#in.reset,
+            ctx,
+            tc,
+        )
+        .await),
+        #[allow(unreachable_patterns)]
+        other => Ok(error_result(format!(
+            "Eval: {lang} support is not compiled in (enable the eval-{lang} feature)",
+            lang = other.name()
+        ))),
+    }
+}
+
+async fn run_python(
+    opts: &EvalOptions,
+    kernels: &EvalHandle,
+    code: &str,
+    timeout: Duration,
+    reset: bool,
+    ctx: &Ctx,
+    tc: Option<&ToolContext>,
+) -> Result<ToolResult> {
+    let mut guard = tokio::select! {
+        g = kernels.kernel.lock() => g,
+        () = ctx.done() => return Ok(error_result(cell::canceled(ctx))),
     };
-    if r#in.reset {
+    if reset {
         *guard = None;
     }
     if guard.is_none() {
@@ -764,7 +761,7 @@ async fn run_eval(
             Ok(p) => p,
             Err(e) => return Ok(error_result(e)),
         };
-        match spawn(&opts.launcher, python, Arc::clone(live_pid), tc).await {
+        match spawn(&opts.launcher, python, Arc::clone(&kernels.live_pid), tc).await {
             Ok(k) => *guard = Some(k),
             Err(e) => return Ok(error_result(format!("Eval: {e}"))),
         }
@@ -772,7 +769,7 @@ async fn run_eval(
     let Some(k) = guard.as_mut() else {
         return Ok(error_result("Eval: kernel unavailable"));
     };
-    let (code, pip) = preprocess(&r#in.code);
+    let (code, pip) = preprocess(code);
     let mut out = String::new();
     for args in pip {
         match pip_install(ctx, &opts.launcher, &k.python, &args).await {
@@ -786,107 +783,88 @@ async fn run_eval(
     }
     k.next_id += 1;
     let id = k.next_id;
-    let mut req = serde_json::json!({ "id": id, "code": code }).to_string();
+    let mut req = serde_json::json!({ "type": "run", "id": id, "code": code }).to_string();
     req.push('\n');
-    if let Err(e) = k.stdin.write_all(req.as_bytes()).await {
-        let stderr = k.take_stderr();
-        *guard = None;
-        return Ok(error_result(format!(
-            "Eval: kernel exited ({e}); restarting on the next call\n{stderr}"
-        )));
-    }
-    enum WaitResult {
-        Done(Outcome),
-        TimedOut,
-        Canceled,
-    }
-    let wait = tokio::select! {
-        o = read_reply(k, id) => WaitResult::Done(o),
-        () = tokio::time::sleep(timeout) => WaitResult::TimedOut,
-        () = ctx.done() => WaitResult::Canceled,
+    let run = if k.stdin.write_all(req.as_bytes()).await.is_ok() {
+        let mut port = PythonPort {
+            child: &k.child,
+            stdin: &mut k.stdin,
+            stdout: &mut k.stdout,
+            id,
+        };
+        Some(cell::run_cell(&mut port, timeout, ctx, tc).await)
+    } else {
+        None
     };
-    let outcome = match wait {
-        WaitResult::Done(o) => o,
-        WaitResult::Canceled => {
-            interrupt(k);
+    let Some(run) = run else {
+        return Ok(kernel_died(&mut guard).await);
+    };
+    let lost = |guard: &mut Option<Kernel>, text: String| {
+        if let Some(k) = guard.as_mut() {
             let _ = k.child.start_kill();
-            *guard = None;
-            return Ok(error_result(format!(
-                "Eval canceled: {}",
-                ctx.err()
-                    .map_or_else(|| "context canceled".to_owned(), |e| e.to_string())
-            )));
         }
-        WaitResult::TimedOut => {
-            interrupt(k);
-            tokio::select! {
-                o = read_reply(k, id) => o,
-                () = tokio::time::sleep(INTERRUPT_GRACE) => {
-                    let _ = k.child.start_kill();
-                    *guard = None;
-                    return Ok(error_result(format!(
-                        "Eval timed out after {}s; kernel restarted, state lost",
-                        timeout.as_secs()
-                    )));
-                }
-                () = ctx.done() => {
-                    let _ = k.child.start_kill();
-                    *guard = None;
-                    return Ok(error_result(format!(
-                        "Eval canceled: {}",
-                        ctx.err()
-                            .map_or_else(|| "context canceled".to_owned(), |e| e.to_string())
-                    )));
-                }
-            }
-        }
+        *guard = None;
+        error_result(text)
     };
-    let reply = match outcome {
-        Outcome::Reply(r) => r,
-        Outcome::Died(stderr) => {
-            *guard = None;
-            return Ok(error_result(format!(
-                "Eval: kernel exited unexpectedly; restarting on the next call\n{stderr}"
-            )));
+    Ok(match run.outcome {
+        CellOutcome::Reply(_, CellEnd::Canceled) => {
+            // Stray output of the canceled cell must not surface in the next one.
+            drop(k_stderr(&guard));
+            error_result(cell::canceled(ctx))
         }
-    };
-    out.push_str(&reply.stdout);
-    let mut stderr = reply.stderr;
-    stderr.push_str(&k.take_stderr());
-    if !stderr.is_empty() {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
+        CellOutcome::Reply(r, _) => {
+            let mut stderr = r.stderr;
+            stderr.push_str(&k_stderr(&guard));
+            let text = cell::render(
+                out,
+                &r.stdout,
+                &stderr,
+                r.value.as_deref(),
+                r.error.as_deref(),
+                tc,
+            );
+            cell::finish(text, r.error.is_some(), r.images, run.nested)
         }
-        out.push_str("[stderr]\n");
-        out.push_str(&stderr);
-    }
-    if let Some(v) = &reply.value {
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
-        }
-        let _ = write!(out, "→ {v}");
-    }
-    let body = |mut s: String, extra: &str| {
-        if !extra.is_empty() {
-            if !s.is_empty() && !s.ends_with('\n') {
-                s.push('\n');
-            }
-            s.push_str(extra);
-        }
-        capture(tc, &s)
-    };
-    Ok(match reply.error {
-        Some(e) => error_result(body(out, &e)),
-        None => ToolResult {
-            content: vec![ContentBlock::text(body(out, ""))],
-            ..ToolResult::default()
-        },
+        CellOutcome::Died => kernel_died(&mut guard).await,
+        CellOutcome::Unresponsive(CellEnd::Canceled) => lost(
+            &mut guard,
+            format!("{}; kernel restarted, state lost", cell::canceled(ctx)),
+        ),
+        CellOutcome::Unresponsive(_) => lost(
+            &mut guard,
+            format!(
+                "Eval timed out after {}s; kernel restarted, state lost",
+                timeout.as_secs()
+            ),
+        ),
     })
+}
+
+fn k_stderr(guard: &Option<Kernel>) -> String {
+    guard.as_ref().map(Kernel::take_stderr).unwrap_or_default()
+}
+
+/// Drops a dead kernel and reports its stderr.
+async fn kernel_died(guard: &mut Option<Kernel>) -> ToolResult {
+    let stderr = match guard.as_mut() {
+        Some(k) => {
+            let _ = k.child.wait().await;
+            k.take_stderr()
+        }
+        None => String::new(),
+    };
+    *guard = None;
+    error_result(format!(
+        "Eval: kernel exited unexpectedly; restarting on the next call\n{stderr}"
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noruma_llm::types::ContentBlock;
+
+    use super::cell::test_support::{call_tc, fake_dispatch};
     use crate::edit::test_support::{TestDir, call};
 
     fn test_opts() -> Option<EvalOptions> {
@@ -991,19 +969,10 @@ mod tests {
         assert!(out.flatten().ends_with("→ 1"), "{}", out.flatten());
     }
 
+    #[cfg(feature = "eval-js")]
     #[tokio::test]
     async fn unified_eval_runs_js_alongside_python_independently() {
-        let Some(rt) = detect_runtime(&EvalJsOptions::default()) else {
-            eprintln!("skip: neither bun nor node found");
-            return;
-        };
-        let mut opts = test_opts().unwrap_or_default();
-        opts.js = EvalJsOptions {
-            runtime: rt.path.display().to_string(),
-            env_dir: std::env::temp_dir()
-                .join(format!("noruma-eval-unified-js-{}", std::process::id())),
-            ..EvalJsOptions::default()
-        };
+        let opts = test_opts().unwrap_or_default();
         let d = TestDir::new("eval-unified");
         let (tool, handle) = eval_tool_with_handle(opts);
 
@@ -1034,5 +1003,170 @@ mod tests {
             assert_eq!(py_still.flatten(), "→ 999");
         }
         handle.shutdown();
+    }
+
+    fn loopback_tc(d: &TestDir) -> ToolContext {
+        ToolContext {
+            dispatch: Some(fake_dispatch()),
+            ..d.tc()
+        }
+    }
+
+    #[tokio::test]
+    async fn python_tool_loopback() {
+        let Some(opts) = test_opts() else { return };
+        let d = TestDir::new("eval-py-tools");
+        let tool = eval_tool(opts);
+        let tc = loopback_tc(&d);
+        let bg = Ctx::background();
+        let echo = "→ 'echo:{\"a\":1}'";
+        for code in [
+            "await tool.Echo({\"a\": 1})",
+            "await tool.Echo(a=1)",
+            "await tool(\"Echo\", {\"a\": 1})",
+        ] {
+            let out = call_tc(&tool, &tc, &bg, serde_json::json!({ "code": code })).await;
+            assert_eq!(out.flatten(), echo, "{code}: {out:?}");
+        }
+        let out = call_tc(
+            &tool,
+            &tc,
+            &bg,
+            serde_json::json!({"code": "import asyncio\nrs = await asyncio.gather(tool.Echo({\"i\": 1}), tool.Echo({\"i\": 2}))\nlen(rs)"}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "→ 2", "{out:?}");
+        let out = call_tc(
+            &tool,
+            &tc,
+            &bg,
+            serde_json::json!({"code": "try:\n    await tool.Fail({})\nexcept ToolError as e:\n    print(\"caught\", e)"}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "caught nope\n", "{out:?}");
+        let out = call_tc(
+            &tool,
+            &tc,
+            &bg,
+            serde_json::json!({"code": "await tool.Eval({\"code\": \"1\"})"}),
+        )
+        .await;
+        assert!(out.is_error, "{out:?}");
+        assert!(
+            out.flatten()
+                .contains("Eval cannot be called from inside an Eval cell"),
+            "{}",
+            out.flatten()
+        );
+        let out = call_tc(
+            &tool,
+            &tc,
+            &bg,
+            serde_json::json!({"code": "display_image(b\"\\x89PNG\")\n1"}),
+        )
+        .await;
+        assert_eq!(out.content.len(), 2, "{out:?}");
+        assert!(matches!(out.content[1], ContentBlock::Image { .. }));
+    }
+
+    #[tokio::test]
+    async fn python_tool_time_pauses_timeout() {
+        let Some(opts) = test_opts() else { return };
+        let d = TestDir::new("eval-py-slow");
+        let tool = eval_tool(opts);
+        let out = call_tc(
+            &tool,
+            &loopback_tc(&d),
+            &Ctx::background(),
+            serde_json::json!({"code": "await tool.Slow({})", "timeout": 1}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "→ 'slow-done'", "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn python_tool_loopback_without_dispatch() {
+        let Some(opts) = test_opts() else { return };
+        let d = TestDir::new("eval-py-nodispatch");
+        let tool = eval_tool(opts);
+        let out = call(
+            &tool,
+            &d,
+            serde_json::json!({"code": "await tool.Echo({})"}),
+        )
+        .await;
+        assert!(out.is_error, "{out:?}");
+        assert!(
+            out.flatten().contains("tool calls are unavailable"),
+            "{}",
+            out.flatten()
+        );
+    }
+
+    #[tokio::test]
+    async fn python_cancel_during_tool_call_keeps_state() {
+        let Some(opts) = test_opts() else { return };
+        let d = TestDir::new("eval-py-cancel");
+        let tool = eval_tool(opts);
+        let tc = loopback_tc(&d);
+        let out = call_tc(
+            &tool,
+            &tc,
+            &Ctx::background(),
+            serde_json::json!({"code": "x = 5"}),
+        )
+        .await;
+        assert!(!out.is_error, "{out:?}");
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            cancel.cancel();
+        });
+        let out = call_tc(
+            &tool,
+            &tc,
+            &ctx,
+            serde_json::json!({"code": "await tool.Hang({})"}),
+        )
+        .await;
+        assert!(out.is_error, "{out:?}");
+        assert!(
+            out.flatten().starts_with("Eval canceled"),
+            "{}",
+            out.flatten()
+        );
+        let out = call_tc(
+            &tool,
+            &tc,
+            &Ctx::background(),
+            serde_json::json!({"code": "x"}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "→ 5", "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn python_stdout_streams_progress() {
+        let Some(opts) = test_opts() else { return };
+        let d = TestDir::new("eval-py-progress");
+        let tool = eval_tool(opts);
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&seen);
+        let tc = ToolContext {
+            emit: Some(Arc::new(move |p: crate::tool::ProgressInfo| {
+                sink.lock().expect("progress sink").push(p.message);
+            })),
+            ..d.tc()
+        };
+        let out = call_tc(
+            &tool,
+            &tc,
+            &Ctx::background(),
+            serde_json::json!({"code": "import time\nfor i in range(3):\n    print(i)\n    time.sleep(0.25)"}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "0\n1\n2\n", "{out:?}");
+        let seen = seen.lock().expect("progress sink").concat();
+        assert!(seen.contains('0'), "progress: {seen:?}");
     }
 }

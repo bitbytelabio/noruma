@@ -399,7 +399,7 @@ fn normalize_lines(lines: &[&str], include_depth: bool) -> Vec<String> {
             if trimmed.is_empty() {
                 prefix
             } else {
-                prefix + &normalize_for_fuzzy(trimmed)
+                prefix + normalize_for_fuzzy(trimmed).as_str()
             }
         })
         .collect()

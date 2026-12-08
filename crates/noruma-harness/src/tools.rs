@@ -1,5 +1,8 @@
 //! Resolving, validating, permission-checking, running, and capping one tool call.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use noruma_llm::context::Ctx;
 use noruma_llm::types::{ContentBlock, Message, empty_raw_json};
 use noruma_permission::Behavior;
@@ -7,13 +10,14 @@ use noruma_permission::pipeline as permission;
 use noruma_tool::helpers::{capture_once_with, max_output};
 use noruma_tool::schema::validate_input;
 use noruma_tool::sys::Sys;
-use noruma_tool::tool::{self as tool, EmitFn, ToolContext, ToolResult};
+use noruma_tool::tool::{self as tool, DispatchFn, EmitFn, ToolContext, ToolResult};
+use serde_json::value::RawValue;
 
 use crate::query::{Shared, registry};
 use crate::untrusted::{boundary_cap, boundary_reserve, new_boundary_nonce, wrap_untrusted};
 
 pub(crate) async fn exec_one(
-    sh: &Shared,
+    sh: &Arc<Shared>,
     tool_ctx: &Ctx,
     use_: &ContentBlock,
     emit: Option<EmitFn>,
@@ -30,23 +34,73 @@ pub(crate) async fn exec_one(
             Vec::new(),
         );
     };
-
-    let refuse = |text: String| {
-        (
-            ContentBlock::tool_result_text(tool_use_id.clone(), text, true),
-            Vec::new(),
-        )
+    let res = run_call(
+        Arc::clone(sh),
+        tool_ctx.clone(),
+        tool_use_id.clone(),
+        tool_name.clone(),
+        raw_input.clone().unwrap_or_else(empty_raw_json),
+        emit,
+    )
+    .await;
+    let content = if res.content.is_empty() {
+        vec![ContentBlock::text("(no output)")]
+    } else {
+        res.content
     };
-    let Some(t) = registry(sh).get(tool_name) else {
-        return refuse(format!(
+    let block = ContentBlock::ToolResult {
+        tool_use_id: tool_use_id.clone(),
+        content,
+        is_error: res.is_error,
+    };
+    (block, res.extra)
+}
+
+/// Builds the dispatcher handed to a running tool so it can call other tools through this same
+/// pipeline. Nested calls skip `sh.sem` (the parent already holds a permit) and serialize
+/// non-concurrency-safe calls among themselves.
+fn nested_dispatch(sh: &Arc<Shared>, parent_id: &str, emit: Option<EmitFn>) -> DispatchFn {
+    let sh = Arc::clone(sh);
+    let parent = parent_id.to_owned();
+    let seq = Arc::new(AtomicU64::new(0));
+    let gate = Arc::new(tokio::sync::RwLock::new(()));
+    Arc::new(move |ctx: Ctx, name: String, input: Box<RawValue>| {
+        let sh = Arc::clone(&sh);
+        let id = format!("{parent}.{}", seq.fetch_add(1, Ordering::Relaxed) + 1);
+        let gate = Arc::clone(&gate);
+        let emit = emit.clone();
+        Box::pin(async move {
+            let safe = registry(&sh)
+                .get(&name)
+                .is_some_and(|t| t.is_concurrency_safe(&input));
+            if safe {
+                let _g = gate.read().await;
+                run_call(sh, ctx, id, name, input, emit).await
+            } else {
+                let _g = gate.write().await;
+                run_call(sh, ctx, id, name, input, emit).await
+            }
+        })
+    })
+}
+
+async fn run_call(
+    sh: Arc<Shared>,
+    tool_ctx: Ctx,
+    tool_use_id: String,
+    tool_name: String,
+    mut input: Box<RawValue>,
+    emit: Option<EmitFn>,
+) -> ToolResult {
+    let Some(t) = registry(&sh).get(&tool_name) else {
+        return ToolResult::error(format!(
             "Error: unknown tool {tool_name:?} is not available"
         ));
     };
-    let mut input = raw_input.clone().unwrap_or_else(empty_raw_json);
     if !t.accepts_raw_input()
         && let Err(e) = validate_input(t.input_schema(), input.get())
     {
-        return refuse(format!("Error: invalid tool input: {e}"));
+        return ToolResult::error(format!("Error: invalid tool input: {e}"));
     }
 
     let i = &sh.input;
@@ -89,7 +143,7 @@ pub(crate) async fn exec_one(
         } else {
             &dec.message
         };
-        return refuse(format!("Tool call was not permitted: {msg}"));
+        return ToolResult::error(format!("Tool call was not permitted: {msg}"));
     }
     if let Some(updated) = dec.updated_input
         && !updated.get().is_empty()
@@ -98,9 +152,9 @@ pub(crate) async fn exec_one(
     }
 
     if let Some(hooks) = &i.hooks {
-        let pre = hooks.pre_tool_use(&sh.ctx, tool_name, &input).await;
+        let pre = hooks.pre_tool_use(&sh.ctx, &tool_name, &input).await;
         if pre.block {
-            return refuse(format!("Blocked by hook: {}", pre.message));
+            return ToolResult::error(format!("Blocked by hook: {}", pre.message));
         } else if let Some(updated) = pre.updated
             && !updated.get().is_empty()
         {
@@ -112,12 +166,13 @@ pub(crate) async fn exec_one(
         working_dir: i.working_dir.clone(),
         agent_id: i.agent_id.clone(),
         tool_use_id: tool_use_id.clone(),
-        emit,
+        emit: emit.clone(),
         output_dir: i.tool_output_dir.clone(),
         max_output_chars: i.max_tool_output_chars,
         tasks: i.tasks.clone(),
         env: i.bash_env.clone(),
         sandbox: i.sandbox.clone(),
+        dispatch: Some(nested_dispatch(&sh, &tool_use_id, emit.clone())),
     };
     if i.untrusted_output_boundary {
         tc.max_output_chars = Some(boundary_cap(
@@ -125,7 +180,7 @@ pub(crate) async fn exec_one(
             boundary_reserve(sh.sys.as_ref(), i.tool_output_dir.as_deref()),
         ));
     }
-    let res = match t.call(tool_ctx, &input, Some(&tc)).await {
+    let res = match t.call(&tool_ctx, &input, Some(&tc)).await {
         Ok(res) => res,
         Err(e) => tool::error_result(format!("Error: {e}")),
     };
@@ -134,24 +189,13 @@ pub(crate) async fn exec_one(
     if let Some(hooks) = &i.hooks {
         let raw = serde_json::to_string(&res.flatten()).unwrap_or_default();
         let extra_ctx = hooks
-            .post_tool_use_context(&sh.ctx, tool_name, &input, &raw, res.is_error)
+            .post_tool_use_context(&sh.ctx, &tool_name, &input, &raw, res.is_error)
             .await;
         if !extra_ctx.trim().is_empty() {
             res.extra.push(Message::user_text(extra_ctx));
         }
     }
-
-    let content = if res.content.is_empty() {
-        vec![ContentBlock::text("(no output)")]
-    } else {
-        res.content
-    };
-    let block = ContentBlock::ToolResult {
-        tool_use_id: tool_use_id.clone(),
-        content,
-        is_error: res.is_error,
-    };
-    (block, res.extra)
+    res
 }
 
 pub(crate) fn cap_output(

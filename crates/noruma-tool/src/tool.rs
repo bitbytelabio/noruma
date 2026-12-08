@@ -51,6 +51,8 @@ pub struct ToolContext {
     pub env: Vec<String>,
     /// Optional OS sandbox applied to `Bash`, `Monitor`, and PTY `shell_open`.
     pub sandbox: Option<SandboxConfig>,
+    /// Host tool dispatcher for programmatic (nested) tool calls; `None` when the host provides none.
+    pub dispatch: Option<DispatchFn>,
 }
 
 impl fmt::Debug for ToolContext {
@@ -65,6 +67,7 @@ impl fmt::Debug for ToolContext {
             .field("tasks", &self.tasks.is_some())
             .field("env", &self.env)
             .field("sandbox", &self.sandbox)
+            .field("dispatch", &self.dispatch.is_some())
             .finish()
     }
 }
@@ -193,6 +196,11 @@ pub type RunFn = Arc<
         + Send
         + Sync,
 >;
+
+/// Runs a nested tool call through the host's full pipeline (lookup, schema validation,
+/// permissions, hooks, output cap). Arguments: context, tool name, JSON input.
+pub type DispatchFn =
+    Arc<dyn Fn(Ctx, String, Box<RawValue>) -> BoxFuture<'static, ToolResult> + Send + Sync>;
 
 /// Wraps a closure as a [`RunFn`].
 pub fn run_fn<F>(f: F) -> RunFn

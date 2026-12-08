@@ -13,36 +13,23 @@ use noruma_syntax::tree_sitter::Node;
 use noruma_syntax::{Lang, SupportLang, parse_tree};
 use regex::Regex;
 
-/// Package installation environment target for JS/TS eval.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum JsEnvMode {
-    /// Isolated per-project cache directory under `<cache_dir>/noruma/eval-js/environments/<hash>`.
-    #[default]
-    Managed,
-    /// Project working directory (`package.json` / `node_modules`).
-    Project,
-}
-
 /// Output of magic preprocessing on one JS/TS cell.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JsPreprocessed {
     /// Remaining JS/TS code after extracting magics and rewriting `!shell` lines.
     pub code: String,
-    /// Packages requested via `%bun add ...`.
-    pub packages: Vec<String>,
-    /// Optional environment mode switch via `%environment managed|project`.
-    pub environment: Option<JsEnvMode>,
     /// Optional local script path loaded via `%load <path>`.
     pub loaded_file: Option<PathBuf>,
 }
 
+const UNSUPPORTED: &str =
+    "%bun/%environment/%pip are not supported: the embedded JS kernel has no npm packages";
+
 static STANDALONE_MAGIC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^%(load|pip|bun|environment)(?:[ \t]+([\s\S]*))?$").expect("fixed regex")
 });
-static BUN_ADD_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*%bun\s+add\s+(.+)$").expect("fixed regex"));
-static PIP_LINE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*%pip\b").expect("fixed regex"));
+static PACKAGE_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*%(pip|bun|environment)\b").expect("fixed regex"));
 static SHELL_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(\s*)!([^=].*)$").expect("fixed regex"));
 
@@ -188,93 +175,51 @@ fn is_remote_url(raw: &str) -> bool {
     }
 }
 
-/// Extracts JS/TS magics (`%bun add`, `%environment`, `%load`, `!shell`) while preserving code
-/// inside strings, template literals, and comments.
+/// Extracts JS/TS magics (`%load`, `!shell`) while preserving code inside strings, template
+/// literals, and comments. Package magics (`%bun`, `%environment`, `%pip`) are rejected.
 pub fn preprocess_js(code: &str, cwd: &Path) -> Result<JsPreprocessed, String> {
     let trimmed = code.trim();
     if let Some(caps) = STANDALONE_MAGIC.captures(trimmed) {
         let cmd = &caps[1];
         let rest = caps.get(2).map_or("", |m| m.as_str());
-        if rest.contains(['\n', '\r']) && matches!(cmd, "load" | "environment") {
+        if cmd != "load" {
+            return Err(UNSUPPORTED.to_owned());
+        }
+        if rest.contains(['\n', '\r']) {
             return Err(
-                "Use %load and %environment as standalone cells; run subsequent code in another eval call."
+                "Use %load as a standalone cell; run subsequent code in another eval call."
                     .to_owned(),
             );
         }
-        match cmd {
-            "pip" => {
-                return Err("Use %bun add for JavaScript dependencies.".to_owned());
+        {
+            let words = split_shell_words(rest)?;
+            if words.len() != 1 || words[0].is_empty() {
+                return Err("Usage: %load <script path>. Quote paths containing spaces.".to_owned());
             }
-            "environment" => {
-                let words = split_shell_words(rest)?;
-                if words.len() != 1 {
-                    return Err(
-                        "Usage: %environment managed|project. Project selection permits project dependency changes."
-                            .to_owned(),
-                    );
-                }
-                let mode = match words[0].as_str() {
-                    "managed" => JsEnvMode::Managed,
-                    "project" => JsEnvMode::Project,
-                    _ => {
-                        return Err(
-                            "Usage: %environment managed|project. Project selection permits project dependency changes."
-                                .to_owned(),
-                        );
-                    }
-                };
-                return Ok(JsPreprocessed {
-                    environment: Some(mode),
-                    ..Default::default()
-                });
-            }
-            "load" => {
-                let words = split_shell_words(rest)?;
-                if words.len() != 1 || words[0].is_empty() {
-                    return Err(
-                        "Usage: %load <script path>. Quote paths containing spaces.".to_owned()
-                    );
-                }
-                let raw_target = &words[0];
-                if is_remote_url(raw_target) {
-                    return Err(
+            let raw_target = &words[0];
+            if is_remote_url(raw_target) {
+                return Err(
                         "Eval scripts must be local. Download and inspect remote scripts before executing them."
                             .to_owned(),
                     );
-                }
-                let stripped = raw_target.strip_prefix("file://").unwrap_or(raw_target);
-                let path = {
-                    let p = Path::new(stripped);
-                    if p.is_absolute() {
-                        p.to_path_buf()
-                    } else {
-                        cwd.join(p)
-                    }
-                };
-                let loaded = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("Cannot load eval script {raw_target}: {e}"))?;
-                let mut sub = preprocess_js(&loaded, path.parent().unwrap_or(cwd))?;
-                sub.loaded_file = Some(path);
-                return Ok(sub);
             }
-            "bun" if !rest.contains(['\n', '\r']) => {
-                let words = split_shell_words(rest)?;
-                if words.first().map(String::as_str) != Some("add") || words.len() < 2 {
-                    return Err(
-                        "Usage: %bun add <package requirements...>. Quote requirements containing spaces."
-                            .to_owned(),
-                    );
+            let stripped = raw_target.strip_prefix("file://").unwrap_or(raw_target);
+            let path = {
+                let p = Path::new(stripped);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    cwd.join(p)
                 }
-                return Ok(JsPreprocessed {
-                    packages: words[1..].to_vec(),
-                    ..Default::default()
-                });
-            }
-            _ => {}
+            };
+            let loaded = std::fs::read_to_string(&path)
+                .map_err(|e| format!("Cannot load eval script {raw_target}: {e}"))?;
+            let mut sub = preprocess_js(&loaded, path.parent().unwrap_or(cwd))?;
+            sub.loaded_file = Some(path);
+            return Ok(sub);
         }
     }
 
-    let mut packages = Vec::new();
     let mut out_lines = Vec::new();
     let mut state = LexState::Normal;
     for line in code.split('\n') {
@@ -283,19 +228,8 @@ pub fn preprocess_js(code: &str, cwd: &Path) -> Result<JsPreprocessed, String> {
             out_lines.push(line.to_owned());
             continue;
         }
-        if PIP_LINE.is_match(line) {
-            return Err("Use %bun add for JavaScript dependencies.".to_owned());
-        }
-        if let Some(caps) = BUN_ADD_LINE.captures(line) {
-            let words = split_shell_words(caps[1].trim())?;
-            if words.is_empty() {
-                return Err(
-                    "Usage: %bun add <package requirements...>. Quote requirements containing spaces."
-                        .to_owned(),
-                );
-            }
-            packages.extend(words);
-            continue;
+        if PACKAGE_LINE.is_match(line) {
+            return Err(UNSUPPORTED.to_owned());
         }
         if let Some(caps) = SHELL_LINE.captures(line) {
             let cmd = serde_json::to_string(&caps[2]).unwrap_or_default();
@@ -307,8 +241,6 @@ pub fn preprocess_js(code: &str, cwd: &Path) -> Result<JsPreprocessed, String> {
     }
     Ok(JsPreprocessed {
         code: out_lines.join("\n"),
-        packages,
-        environment: None,
         loaded_file: None,
     })
 }
@@ -573,28 +505,38 @@ mod tests {
 
     #[test]
     fn preprocess_handles_magics_and_ignores_strings() {
-        let wd = Path::new("/tmp");
-        let p = preprocess_js("%bun add zod \"pkg with space\"", wd).unwrap();
-        assert_eq!(p.packages, vec!["zod", "pkg with space"]);
-        assert!(p.code.is_empty());
-
-        let p = preprocess_js("%environment project", wd).unwrap();
-        assert_eq!(p.environment, Some(JsEnvMode::Project));
-
-        assert!(
-            preprocess_js("%pip install requests", wd)
-                .unwrap_err()
-                .contains("%bun add")
-        );
+        let d = std::env::temp_dir().join(format!("noruma-js-pre-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let wd = d.as_path();
+        for magic in [
+            "%bun add zod",
+            "%environment project",
+            "%pip install requests",
+            "const a = 1;\n%bun add zod",
+        ] {
+            assert_eq!(
+                preprocess_js(magic, wd).unwrap_err(),
+                UNSUPPORTED,
+                "{magic}"
+            );
+        }
         assert!(
             preprocess_js("%load https://evil.example/a.js", wd)
                 .unwrap_err()
                 .contains("must be local")
         );
+        std::fs::write(d.join("lib.js"), "const loaded = 1;\n!echo from_load").unwrap();
+        let p = preprocess_js("%load lib.js", wd).unwrap();
+        assert_eq!(p.loaded_file, Some(d.join("lib.js")));
+        assert!(
+            p.code.contains("await __noruma_sh(\"echo from_load\");"),
+            "{}",
+            p.code
+        );
+        let _ = std::fs::remove_dir_all(&d);
 
         let src = "const t = `\n!not_shell\n%bun add nope\n`;\n!echo hi\n";
         let p = preprocess_js(src, wd).unwrap();
-        assert!(p.packages.is_empty());
         assert!(p.code.contains("!not_shell"));
         assert!(p.code.contains("await __noruma_sh(\"echo hi\");"));
     }

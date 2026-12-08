@@ -8,13 +8,15 @@ repository.workspace = true
 description = "Agent core of the RedTeam Platform: pure-Rust agent harness SDK and multi-account OAuth gateway"
 
 [features]
-default = ["auth", "auth-sqlite", "auth-postgres", "browser", "dap", "doc-readers", "nemo", "nemo-sqlite", "nemo-postgres", "noa-adapter", "transcript-sqlite", "transcript-postgres"]
+default = ["auth", "auth-sqlite", "auth-postgres", "browser", "dap", "doc-readers", "eval-js", "eval-rhai", "nemo", "nemo-sqlite", "nemo-postgres", "noa-adapter", "transcript-sqlite", "transcript-postgres"]
 auth = ["auth-sqlite"]
 auth-sqlite = ["dep:noruma-auth", "noruma-auth?/sqlite"]
 auth-postgres = ["dep:noruma-auth", "noruma-auth?/postgres"]
 browser = ["dep:noruma-browser", "noruma-agentcore/browser"]
 dap = ["dep:noruma-dap", "noruma-agentcore/dap"]
 doc-readers = ["noruma-tool/doc-readers", "noruma-agentcore/doc-readers"]
+eval-js = ["noruma-tool/eval-js", "noruma-agentcore/eval-js"]
+eval-rhai = ["noruma-tool/eval-rhai", "noruma-agentcore/eval-rhai"]
 nemo = ["nemo-sqlite"]
 nemo-sqlite = ["dep:noruma-nemo", "noruma-nemo?/sqlite"]
 nemo-postgres = ["dep:noruma-nemo", "noruma-nemo?/postgres"]

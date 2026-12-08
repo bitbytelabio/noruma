@@ -103,6 +103,8 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo check -p noruma --no-default-features --locked
+      - run: cargo check -p noruma --no-default-features --features eval-js --locked
+      - run: cargo check -p noruma --no-default-features --features eval-rhai --locked
       - run: cargo check -p noruma --no-default-features --features auth-sqlite --locked
       - run: cargo check -p noruma --no-default-features --features auth-postgres --locked
       - run: cargo check -p noruma --no-default-features --features transcript-sqlite --locked

@@ -1008,7 +1008,7 @@ mod tests {
 
     #[test]
     fn short_cuts_on_char_boundary() {
-        let out = short(&("x".to_owned() + &"日".repeat(40)));
+        let out = short(&("x".to_owned() + "日".repeat(40).as_str()));
         assert!(out.ends_with("...") && out.len() <= 60 && !out.contains('\u{fffd}'));
         assert_eq!(short("  a\nb  "), "a b");
     }

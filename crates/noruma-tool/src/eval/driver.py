@@ -1,18 +1,28 @@
 import ast
 import asyncio
+import base64
 import contextlib
 import inspect
 import io
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
+import time
 import traceback
 
-# Protocol replies go to a private copy of fd 1; stray fd-1 writes (C extensions,
-# subprocesses) land on stderr, which the host drains separately.
+# Protocol frames go to a private copy of fd 1; stray fd-1 writes (C extensions,
+# subprocesses) land on stderr, which the host drains separately. Requests and tool
+# replies arrive on a private copy of fd 0; cell code sees an empty stdin.
 proto_fd = os.dup(1)
 os.dup2(2, 1)
+proto_in = os.fdopen(os.dup(0), "r", encoding="utf-8")
+_null = os.open(os.devnull, os.O_RDONLY)
+os.dup2(_null, 0)
+os.close(_null)
+sys.stdin = open(os.devnull, encoding="utf-8")
 
 FLAGS = ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
 CELL = "<cell>"
@@ -20,22 +30,168 @@ CELL = "<cell>"
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
+send_lock = threading.Lock()
+requests = queue.Queue()
+pending = {}
+images = []
+current_id = None
+call_seq = 0
+
+
+def send(frame):
+    data = (json.dumps(frame) + "\n").encode("utf-8")
+    view = memoryview(data)
+    with send_lock:
+        written = 0
+        while written < len(data):
+            try:
+                n = os.write(proto_fd, view[written:])
+                if n <= 0:
+                    return
+                written += n
+            except KeyboardInterrupt:
+                continue
+
+
+class ToolError(Exception):
+    pass
+
+
+def _settle(fut, msg):
+    if fut.done():
+        return
+    if msg.get("ok"):
+        fut.set_result(msg.get("text", ""))
+    else:
+        fut.set_exception(ToolError(msg.get("text", "")))
+
+
+def reader():
+    for line in proto_in:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if msg.get("type") == "tool_reply":
+            fut = pending.get(msg.get("call"))
+            if fut is not None:
+                try:
+                    fut.get_loop().call_soon_threadsafe(_settle, fut, msg)
+                except RuntimeError:
+                    pass
+        else:
+            requests.put(msg)
+    requests.put(None)
+
+
+async def call_tool(name, args):
+    global call_seq
+    if current_id is None:
+        raise ToolError("tool calls are only available while a cell runs")
+    call_seq += 1
+    call = call_seq
+    fut = asyncio.get_running_loop().create_future()
+    pending[call] = fut
+    try:
+        send({"type": "tool_call", "id": current_id, "call": call, "name": name, "args": args})
+        return await fut
+    finally:
+        pending.pop(call, None)
+
+
+class Tools:
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return lambda args=None, /, **kw: self(name, args, **kw)
+
+    def __call__(self, name, args=None, /, **kw):
+        merged = dict(args or {})
+        merged.update(kw)
+        return call_tool(name, merged)
+
+
+def display_image(data, media_type="image/png"):
+    if hasattr(data, "savefig"):
+        buf = io.BytesIO()
+        data.savefig(buf, format="png")
+        data, media_type = buf.getvalue(), "image/png"
+    if isinstance(data, str):
+        if data.startswith("data:") and "," in data:
+            data = data.split(",", 1)[1]
+        b64 = data
+    elif isinstance(data, (bytes, bytearray, memoryview)):
+        b64 = base64.b64encode(bytes(data)).decode("ascii")
+    else:
+        raise TypeError("display_image expects bytes, a base64 string, or an object with savefig()")
+    if not b64:
+        raise ValueError("display_image: empty image")
+    images.append({"data": b64, "media_type": str(media_type)})
+
+
+class Out(io.TextIOBase):
+    def __init__(self, stream):
+        self.stream = stream
+        self.parts = []
+        self.unsent = []
+        self.last = 0.0
+
+    def writable(self):
+        return True
+
+    def write(self, s):
+        s = str(s)
+        self.parts.append(s)
+        if self.stream and current_id is not None:
+            self.unsent.append(s)
+            now = time.monotonic()
+            if now - self.last >= 0.2:
+                send({"type": "progress", "id": current_id, "text": "".join(self.unsent)[-2000:]})
+                self.unsent = []
+                self.last = now
+        return len(s)
+
+    def getvalue(self):
+        return "".join(self.parts)
+
 
 def __noruma_sh(cmd):
-    r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-    if r.stdout:
-        print(r.stdout, end="")
-    if r.stderr:
-        print(r.stderr, end="", file=sys.stderr)
+    p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    while True:
+        try:
+            out, err = p.communicate(timeout=0.05)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+        except KeyboardInterrupt:
+            p.kill()
+            raise
+    if out:
+        print(out, end="")
+    if err:
+        print(err, end="", file=sys.stderr)
 
 
-g = {"__name__": "__main__", "__noruma_sh": __noruma_sh}
+g = {
+    "__name__": "__main__",
+    "__noruma_sh": __noruma_sh,
+    "tool": Tools(),
+    "ToolError": ToolError,
+    "display_image": display_image,
+}
 
 
 def run_code(co):
     v = eval(co, g)
     if co.co_flags & inspect.CO_COROUTINE:
-        v = loop.run_until_complete(v)
+        task = loop.create_task(v)
+        try:
+            v = loop.run_until_complete(task)
+        except BaseException:
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                loop.run_until_complete(task)
+            raise
     return v
 
 
@@ -57,34 +213,22 @@ def format_error(e):
     return "".join(traceback.format_exception(type(e), e, tb))
 
 
-def reply(resp):
-    data = (json.dumps(resp) + "\n").encode("utf-8")
-    view = memoryview(data)
-    written = 0
-    while written < len(data):
-        try:
-            n = os.write(proto_fd, view[written:])
-            if n <= 0:
-                return
-            written += n
-        except KeyboardInterrupt:
-            continue
-
-
 def main():
+    global current_id
+    threading.Thread(target=reader, daemon=True).start()
     while True:
         try:
-            line = sys.stdin.readline()
+            req = requests.get()
         except KeyboardInterrupt:
             continue
-        if not line:
+        if req is None:
             return
-        try:
-            req = json.loads(line)
-        except ValueError:
+        if req.get("type") != "run":
             continue
-        out, err = io.StringIO(), io.StringIO()
-        resp = {"id": req.get("id"), "value": None, "error": None}
+        current_id = req.get("id")
+        images.clear()
+        out, err = Out(True), Out(False)
+        resp = {"type": "result", "id": current_id, "value": None, "error": None}
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 v = run(req.get("code", ""))
@@ -94,9 +238,16 @@ def main():
             resp["error"] = "KeyboardInterrupt"
         except BaseException as e:  # noqa: BLE001 - every cell failure is reported
             resp["error"] = format_error(e)
+        finally:
+            current_id = None
+            for fut in pending.values():
+                if not fut.done():
+                    fut.cancel()
+            pending.clear()
         resp["stdout"] = out.getvalue()
         resp["stderr"] = err.getvalue()
-        reply(resp)
+        resp["images"] = list(images)
+        send(resp)
 
 
 main()

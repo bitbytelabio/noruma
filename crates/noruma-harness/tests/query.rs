@@ -926,3 +926,70 @@ async fn progress_emit_surfaces_as_progress_event() {
     assert!(prog < res, "{kinds:?}");
     assert!(matches!(&evs[prog], Event::Progress(msg) if msg == "working"));
 }
+
+// ---- Nested dispatch: tools calling tools through the full pipeline. ----
+
+fn nesting_tools() -> Vec<tool::Tool> {
+    let outer = exec_tool("Outer", false, |ctx, tc| {
+        let dispatch = tc.and_then(|t| t.dispatch.clone()).expect("dispatch");
+        let ctx = ctx.clone();
+        Box::pin(async move {
+            let input = RawValue::from_string("{}".into()).expect("valid json");
+            Ok(dispatch(ctx, "Inner".into(), input).await)
+        })
+    });
+    let inner = exec_tool("Inner", true, |_, _| {
+        Box::pin(async { Ok(text("inner-ok")) })
+    });
+    vec![outer, inner]
+}
+
+fn result_of<'e>(evs: &'e [Event], id: &str) -> (&'e [ContentBlock], bool) {
+    evs.iter()
+        .find_map(|e| match e {
+            Event::ToolResult(ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            }) if tool_use_id == id => Some((content.as_slice(), *is_error)),
+            _ => None,
+        })
+        .expect("tool result for the call")
+}
+
+fn block_text(content: &[ContentBlock]) -> String {
+    content.iter().filter_map(ContentBlock::as_text).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_dispatch_runs_inner_tool() {
+    // `max_concurrency = 1`: the nested call must not wait for the parent's permit.
+    let evs = run_bounded(
+        &Ctx::background(),
+        tool_input_query(nesting_tools(), Some(1)),
+        multi_tool_model(&[("c1", "Outer")]),
+    )
+    .await;
+    let (content, is_error) = result_of(&evs, "c1");
+    assert!(!is_error, "{content:?}");
+    assert_eq!(block_text(content), "inner-ok");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_dispatch_respects_deny_rules() {
+    let evs = run_bounded(
+        &Ctx::background(),
+        QueryInput {
+            disallowed: vec!["Inner".into()],
+            ..tool_input_query(nesting_tools(), None)
+        },
+        multi_tool_model(&[("c1", "Outer")]),
+    )
+    .await;
+    let (content, is_error) = result_of(&evs, "c1");
+    assert!(is_error, "{content:?}");
+    assert_eq!(
+        block_text(content),
+        "Tool call was not permitted: denied: tool 'Inner' is disallowed by policy"
+    );
+}

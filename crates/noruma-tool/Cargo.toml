@@ -8,9 +8,13 @@ repository.workspace = true
 description = "Coding-agent tool set and execution contracts for noruma"
 
 [features]
-default = ["doc-readers"]
+default = ["doc-readers", "eval-js", "eval-rhai"]
 # PDF, DOCX, zip/tar archive and SQLite support in Read.
 doc-readers = ["dep:pdf-extract", "dep:zip", "dep:tar", "dep:flate2", "dep:quick-xml", "dep:sqlx"]
+# Embedded JavaScript/TypeScript (QuickJS + oxc type stripping) for Eval.
+eval-js = ["dep:rquickjs", "dep:oxc_allocator", "dep:oxc_parser", "dep:oxc_span", "dep:oxc_semantic", "dep:oxc_transformer", "dep:oxc_codegen"]
+# Embedded Rhai for Eval.
+eval-rhai = ["dep:rhai"]
 
 [dependencies]
 base64.workspace = true
@@ -23,8 +27,16 @@ grep-searcher.workspace = true
 ignore.workspace = true
 lru.workspace = true
 noruma-syntax.workspace = true
+oxc_allocator = { workspace = true, optional = true }
+oxc_codegen = { workspace = true, optional = true }
+oxc_parser = { workspace = true, optional = true }
+oxc_semantic = { workspace = true, optional = true }
+oxc_span = { workspace = true, optional = true }
+oxc_transformer = { workspace = true, optional = true }
 pdf-extract = { workspace = true, optional = true }
 quick-xml = { workspace = true, optional = true }
+rhai = { workspace = true, optional = true }
+rquickjs = { workspace = true, optional = true }
 similar.workspace = true
 sqlx = { workspace = true, features = ["sqlite"], optional = true }
 tar = { workspace = true, optional = true }

@@ -8,10 +8,12 @@ repository.workspace = true
 description = "High-level agent session SDK entry point for noruma"
 
 [features]
-default = ["browser", "dap", "doc-readers"]
+default = ["browser", "dap", "doc-readers", "eval-js", "eval-rhai"]
 browser = ["dep:noruma-browser"]
 dap = ["dep:noruma-dap"]
 doc-readers = ["noruma-tool/doc-readers"]
+eval-js = ["noruma-tool/eval-js"]
+eval-rhai = ["noruma-tool/eval-rhai"]
 
 [dependencies]
 base64.workspace = true
