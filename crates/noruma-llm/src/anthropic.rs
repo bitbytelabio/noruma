@@ -566,8 +566,13 @@ fn build_request(
             })
     };
 
+    let model = req
+        .model
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&core.cfg.model);
     let body_struct = AnthropicReq {
-        model: &core.cfg.model,
+        model,
         system,
         messages: wire_messages,
         tools,

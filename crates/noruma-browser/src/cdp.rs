@@ -288,8 +288,9 @@ impl CdpClient {
 
         let pipe_err = |e: std::io::Error| BrowserError::Transport(format!("CDP pipe: {e}"));
         let mut sink = pipe::Sender::from_owned_fd(to_browser).map_err(pipe_err)?;
-        let mut source =
-            tokio::io::BufReader::new(pipe::Receiver::from_owned_fd(from_browser).map_err(pipe_err)?);
+        let mut source = tokio::io::BufReader::new(
+            pipe::Receiver::from_owned_fd(from_browser).map_err(pipe_err)?,
+        );
 
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let (events_tx, _) = broadcast::channel::<CdpEvent>(EVENT_BROADCAST_CAPACITY);
@@ -327,7 +328,12 @@ impl CdpClient {
                     Ok(_) if buf.last() == Some(&0) => {
                         buf.pop();
                         if let Ok(text) = std::str::from_utf8(&buf) {
-                            handle_incoming_text(text, &reader_pending, &reader_events, hook.as_ref());
+                            handle_incoming_text(
+                                text,
+                                &reader_pending,
+                                &reader_events,
+                                hook.as_ref(),
+                            );
                         }
                     }
                     Ok(_) if buf.len() > MAX_MESSAGE_BYTES => {
@@ -531,7 +537,11 @@ mod pipe_tests {
     use crate::error::BrowserError;
 
     /// A client wired to a fake browser: the browser's end reads requests and writes replies.
-    fn wired() -> (CdpClient, BufReader<std::io::PipeReader>, std::io::PipeWriter) {
+    fn wired() -> (
+        CdpClient,
+        BufReader<std::io::PipeReader>,
+        std::io::PipeWriter,
+    ) {
         let (to_r, to_w) = std::io::pipe().unwrap();
         let (from_r, from_w) = std::io::pipe().unwrap();
         let client = CdpClient::from_pipe(to_w.into(), from_r.into(), None).unwrap();
@@ -556,7 +566,13 @@ mod pipe_tests {
             (requests, replies)
         });
         let got = client
-            .call(&Ctx::background(), None, "Browser.getVersion", json!({}), Duration::from_secs(5))
+            .call(
+                &Ctx::background(),
+                None,
+                "Browser.getVersion",
+                json!({}),
+                Duration::from_secs(5),
+            )
             .await
             .unwrap();
         assert_eq!(got, json!({ "product": "x" }));
@@ -567,8 +583,13 @@ mod pipe_tests {
     async fn events_reach_subscribers() {
         let (client, _requests, mut replies) = wired();
         let mut events = client.subscribe();
-        replies.write_all(b"{\"method\":\"Target.targetCreated\",\"params\":{}}\0").unwrap();
-        let ev = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+        replies
+            .write_all(b"{\"method\":\"Target.targetCreated\",\"params\":{}}\0")
+            .unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(ev.method, "Target.targetCreated");
     }
 
@@ -581,7 +602,13 @@ mod pipe_tests {
             requests
         });
         let err = client
-            .call(&Ctx::background(), None, "Browser.getVersion", json!({}), Duration::from_secs(5))
+            .call(
+                &Ctx::background(),
+                None,
+                "Browser.getVersion",
+                json!({}),
+                Duration::from_secs(5),
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, BrowserError::Transport(_)), "{err:?}");

@@ -375,6 +375,11 @@ pub trait HookRunner: Send + Sync {
         })
     }
     fn stop<'a>(&'a self, ctx: &'a Ctx, messages: &'a [Message]) -> BoxFuture<'a, StopOutcome>;
+    /// Returns `true` to end the loop cleanly right after tool results are recorded (for
+    /// terminal structured-output tools such as `final_output`).
+    fn stop_after_tools(&self, _messages: &[Message]) -> bool {
+        false
+    }
     fn as_hook_firer(&self) -> Option<&dyn HookFirer> {
         None
     }
@@ -1128,6 +1133,16 @@ impl Loop {
             self.push(results, Usage::default());
             for em in turn.exec.extra_messages() {
                 self.push(em, Usage::default());
+            }
+            if self.ctx_err().is_none()
+                && !turn.aborted
+                && let Some(hooks) = &i.hooks
+                && hooks.stop_after_tools(&self.messages)
+            {
+                self.notify_ttsr_turn_end();
+                return self
+                    .finish(TerminalReason::Completed, None, String::new())
+                    .await;
             }
             self.inject_inbox();
             let mut deferred_prose_names = Vec::new();

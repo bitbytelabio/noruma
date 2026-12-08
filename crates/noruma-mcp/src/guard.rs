@@ -1,8 +1,8 @@
 //! The dial guard of the Streamable HTTP client. A guarded MCP server may not be reached on
 //! loopback (unless allowed), link-local, unspecified, multicast or cloud metadata addresses;
 //! private LAN addresses stay allowed, where self-hosted MCP servers live. Hostnames are checked
-//! as they resolve ([`GuardResolver`]); IP-literal hosts never reach a resolver, so
-//! [`check_url_host`] checks them before connecting and on each redirect.
+//! as they resolve (`GuardResolver`); IP-literal hosts never reach a resolver, so
+//! `check_url_host` checks them before connecting and on each redirect.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;

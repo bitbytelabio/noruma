@@ -8,10 +8,13 @@ repository.workspace = true
 description = "Agent core of the RedTeam Platform: pure-Rust agent harness SDK and multi-account OAuth gateway"
 
 [features]
-default = ["auth", "auth-sqlite", "auth-postgres", "nemo", "nemo-sqlite", "nemo-postgres", "noa-adapter", "transcript-sqlite", "transcript-postgres"]
+default = ["auth", "auth-sqlite", "auth-postgres", "browser", "dap", "doc-readers", "nemo", "nemo-sqlite", "nemo-postgres", "noa-adapter", "transcript-sqlite", "transcript-postgres"]
 auth = ["auth-sqlite"]
 auth-sqlite = ["dep:noruma-auth", "noruma-auth?/sqlite"]
 auth-postgres = ["dep:noruma-auth", "noruma-auth?/postgres"]
+browser = ["dep:noruma-browser", "noruma-agentcore/browser"]
+dap = ["dep:noruma-dap", "noruma-agentcore/dap"]
+doc-readers = ["noruma-tool/doc-readers", "noruma-agentcore/doc-readers"]
 nemo = ["nemo-sqlite"]
 nemo-sqlite = ["dep:noruma-nemo", "noruma-nemo?/sqlite"]
 nemo-postgres = ["dep:noruma-nemo", "noruma-nemo?/postgres"]
@@ -21,12 +24,12 @@ transcript-sqlite = ["noruma-transcript/sqlite"]
 transcript-postgres = ["noruma-transcript/postgres"]
 
 [dependencies]
-noruma-agentcore.workspace = true
+noruma-agentcore = { workspace = true, default-features = false }
 noruma-auth = { workspace = true, default-features = false, optional = true }
 noruma-autolearn.workspace = true
-noruma-browser.workspace = true
+noruma-browser = { workspace = true, optional = true }
 noruma-compaction.workspace = true
-noruma-dap.workspace = true
+noruma-dap = { workspace = true, optional = true }
 noruma-harness.workspace = true
 noruma-hook.workspace = true
 noruma-llm.workspace = true

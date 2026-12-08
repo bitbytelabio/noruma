@@ -7,14 +7,20 @@ license-file.workspace = true
 repository.workspace = true
 description = "High-level agent session SDK entry point for noruma"
 
+[features]
+default = ["browser", "dap", "doc-readers"]
+browser = ["dep:noruma-browser"]
+dap = ["dep:noruma-dap"]
+doc-readers = ["noruma-tool/doc-readers"]
+
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
 futures.workspace = true
 noruma-autolearn.workspace = true
-noruma-browser.workspace = true
+noruma-browser = { workspace = true, optional = true }
 noruma-compaction.workspace = true
-noruma-dap.workspace = true
+noruma-dap = { workspace = true, optional = true }
 noruma-harness.workspace = true
 noruma-llm.workspace = true
 noruma-mcp.workspace = true

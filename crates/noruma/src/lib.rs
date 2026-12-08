@@ -7,8 +7,10 @@ pub use noruma_agentcore as agentcore;
 #[cfg(any(feature = "auth", feature = "auth-sqlite", feature = "auth-postgres"))]
 pub use noruma_auth as auth;
 pub use noruma_autolearn as autolearn;
+#[cfg(feature = "browser")]
 pub use noruma_browser as browser;
 pub use noruma_compaction as compaction;
+#[cfg(feature = "dap")]
 pub use noruma_dap as dap;
 pub use noruma_harness as harness;
 pub use noruma_hook as hook;

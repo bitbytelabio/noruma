@@ -17,6 +17,7 @@ pub enum Error {
     #[error("{0}")]
     Compaction(#[from] noruma_compaction::CompactionError),
 
+    #[cfg(feature = "dap")]
     #[error("{0}")]
     Dap(#[from] noruma_dap::DapError),
 

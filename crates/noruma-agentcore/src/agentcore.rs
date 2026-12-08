@@ -15,9 +15,11 @@ use noruma_autolearn::{
     AutoLearnController, CaptureSnapshot, LiveAutoLearnSettings, ManagedSkillStore,
     RefreshSkillsFn, TurnEndSignal, learn_tool, manage_skill_tool, render_autolearn_guidance,
 };
+#[cfg(feature = "browser")]
 use noruma_browser::{BrowserManager, BrowserOptions};
 use noruma_compaction::compaction::{Compactor as Compaction, Config, PreCompactionContextFn};
 use noruma_compaction::summarizer::provider_summarizer;
+#[cfg(feature = "dap")]
 use noruma_dap::{DebugManager, DebugOptions};
 use noruma_harness::Inbox;
 use noruma_harness::error::HarnessError;
@@ -196,8 +198,10 @@ pub struct Options {
     /// Adds `AskUserQuestion`.
     pub ask_user: Option<AskUserFunc>,
     /// Adds the `Debug` tool (DAP client with IDA symbol-map support).
+    #[cfg(feature = "dap")]
     pub debug: Option<DebugOptions>,
     /// Adds the `Browser` tool (CDP + ShardX multi-profile browser automation).
+    #[cfg(feature = "browser")]
     pub browser: Option<BrowserOptions>,
     /// Dynamic `<system-reminder>` content callback.
     pub system_reminder_func: Option<ReminderFn>,
@@ -479,8 +483,10 @@ pub struct Session {
     /// Messages from other agents.
     inbox: Option<Arc<Inbox>>,
     /// Owner of the Debug tool's adapter processes.
+    #[cfg(feature = "dap")]
     debug: Option<Arc<DebugManager>>,
     /// Owner of the Browser tool's CDP clients and ShardX browser processes.
+    #[cfg(feature = "browser")]
     browser: Option<Arc<BrowserManager>>,
     /// Owner of the Eval tool's persistent Python kernel.
     eval_handle: Option<EvalHandle>,
@@ -868,6 +874,7 @@ impl Session {
         if let Some(ask) = opts.ask_user.take() {
             tools.push(ask_user_question_tool(Some(ask)));
         }
+        #[cfg(feature = "dap")]
         let debug = opts.debug.take().map(|d| {
             let wd = opts
                 .working_dir
@@ -875,10 +882,13 @@ impl Session {
                 .unwrap_or_else(|| std::path::Path::new(""));
             DebugManager::new(d, wd)
         });
+        #[cfg(feature = "dap")]
         if let Some(d) = &debug {
             tools.push(d.tool());
         }
+        #[cfg(feature = "browser")]
         let browser = opts.browser.take().map(BrowserManager::new);
+        #[cfg(feature = "browser")]
         if let Some(b) = &browser {
             tools.push(b.tool());
         }
@@ -1113,7 +1123,9 @@ impl Session {
             link,
             agent_tree,
             inbox,
+            #[cfg(feature = "dap")]
             debug,
+            #[cfg(feature = "browser")]
             browser,
             eval_handle,
             compactor_has_nil_provider,
@@ -1173,9 +1185,11 @@ impl Session {
         if let Some(t) = &self.agent_tree {
             t.shutdown();
         }
+        #[cfg(feature = "dap")]
         if let Some(d) = &self.debug {
             d.shutdown();
         }
+        #[cfg(feature = "browser")]
         if let Some(b) = &self.browser {
             b.shutdown();
         }
@@ -1463,6 +1477,7 @@ impl Session {
     }
 
     /// Browser manager backing the `Browser` tool, if configured on this session.
+    #[cfg(feature = "browser")]
     #[must_use]
     pub fn browser(&self) -> Option<&Arc<BrowserManager>> {
         self.browser.as_ref()
@@ -1479,6 +1494,7 @@ impl Session {
             hf.fire_session_end(&end_ctx).await;
         }
         self.flush_background().await;
+        #[cfg(feature = "browser")]
         if let Some(b) = &self.browser {
             b.shutdown_async().await;
         }
@@ -2739,6 +2755,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "browser")]
     #[test]
     fn browser_option_registers_tool_and_thinking_level_updates() {
         let mut sess = Session::new(Options {
