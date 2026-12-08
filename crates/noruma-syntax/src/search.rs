@@ -56,11 +56,7 @@ pub struct Rewrite {
 }
 
 /// Applies `ops` in order; returns the new text and the replacement count.
-pub fn rewrite(
-    lang: SupportLang,
-    src: &str,
-    ops: &[Rewrite],
-) -> Result<(String, usize), SyntaxError> {
+pub fn rewrite(lang: Lang, src: &str, ops: &[Rewrite]) -> Result<(String, usize), SyntaxError> {
     let mut text = src.to_owned();
     let mut total = 0;
     for op in ops {

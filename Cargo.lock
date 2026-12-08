@@ -3255,6 +3255,7 @@ dependencies = [
  "ast-grep-language",
  "thiserror 2.0.21",
  "tree-sitter",
+ "tree-sitter-rhai",
 ]
 
 [[package]]
@@ -5573,6 +5574,15 @@ name = "tree-sitter-python"
 version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6bf85fd39652e740bf60f46f4cda9492c3a9ad75880575bf14960f775cb74a1c"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
+name = "tree-sitter-rhai"
+version = "0.1.0"
+source = "git+https://github.com/NotAShelf/tree-sitter-rhai?rev=6003176683811aee72861094ba181e51652060df#6003176683811aee72861094ba181e51652060df"
 dependencies = [
  "cc",
  "tree-sitter-language",

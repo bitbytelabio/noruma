@@ -392,4 +392,16 @@ mod tests {
         assert!(out.is_error);
         assert_eq!(out.flatten(), "AstEdit: no matches for any pattern");
     }
+
+    #[tokio::test]
+    async fn grep_infers_rhai() {
+        let d = TestDir::new("ast-rhai");
+        d.write("s.rhai", "let y = x + 1;\n");
+        let grep = ast_grep_tool();
+        let out = call(&grep, &d, serde_json::json!({"pat":"let $A = $B"})).await;
+        assert_eq!(
+            out.flatten(),
+            "s.rhai:1:1: let y = x + 1\n1 matches in 1 files"
+        );
+    }
 }

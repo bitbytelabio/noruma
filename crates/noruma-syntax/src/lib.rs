@@ -319,8 +319,16 @@ mod tests {
 
     #[test]
     fn lang_lookup() {
-        assert_eq!(lang_by_name("Rust"), Some(SupportLang::Rust));
-        assert_eq!(lang_by_name("ts"), Some(SupportLang::TypeScript));
+        assert_eq!(lang_by_name("Rust"), Some(Lang::Builtin(SupportLang::Rust)));
+        assert_eq!(
+            lang_by_name("ts"),
+            Some(Lang::Builtin(SupportLang::TypeScript))
+        );
+        assert_eq!(lang_by_name("RHAI"), Some(Lang::Rhai));
+        assert_eq!(lang_for_path(p("a.rhai")), Some(Lang::Rhai));
+        assert_eq!(language_name(p("a.rhai")).as_deref(), Some("rhai"));
+        assert_eq!(parses_cleanly(p("a.rhai"), "let x = 1;\n"), Some(true));
+        assert_eq!(parses_cleanly(p("a.rhai"), "let = ;\n"), Some(false));
         assert_eq!(language_name(p("x.py")).as_deref(), Some("python"));
     }
 }
