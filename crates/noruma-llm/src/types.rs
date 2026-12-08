@@ -730,6 +730,9 @@ pub enum CacheRetention {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct CompletionRequest {
+    /// Optional per-request model id override (`None` uses the provider's configured model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     /// System prompt segments, joined with blank lines.
     #[serde(alias = "System")]
     pub system: Vec<String>,

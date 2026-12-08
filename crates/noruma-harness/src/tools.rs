@@ -38,7 +38,9 @@ pub(crate) async fn exec_one(
         )
     };
     let Some(t) = registry(sh).get(tool_name) else {
-        return refuse(format!("Error: unknown tool {tool_name:?}"));
+        return refuse(format!(
+            "Error: unknown tool {tool_name:?} is not available"
+        ));
     };
     let mut input = raw_input.clone().unwrap_or_else(empty_raw_json);
     if !t.accepts_raw_input()

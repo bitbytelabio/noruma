@@ -70,7 +70,7 @@ noruma-auth = { path = "crates/noruma-auth" }
 noruma-llm = { path = "crates/noruma-llm" }
 noruma-permission = { path = "crates/noruma-permission" }
 noruma-noa = { path = "crates/noruma-noa" }
-noruma-tool = { path = "crates/noruma-tool" }
+noruma-tool = { path = "crates/noruma-tool", default-features = false }
 noruma-syntax = { path = "crates/noruma-syntax" }
 noruma-compaction = { path = "crates/noruma-compaction" }
 noruma-dap = { path = "crates/noruma-dap" }
@@ -86,7 +86,7 @@ noruma-ttsr = { path = "crates/noruma-ttsr" }
 noruma-nemo = { path = "crates/noruma-nemo" }
 noruma-autolearn = { path = "crates/noruma-autolearn" }
 noruma-subagent = { path = "crates/noruma-subagent" }
-noruma-agentcore = { path = "crates/noruma-agentcore" }
+noruma-agentcore = { path = "crates/noruma-agentcore", default-features = false }
 noruma-noa-adapter = { path = "crates/noruma-noa-adapter" }
 
 [workspace.lints.rust]

@@ -365,7 +365,13 @@ impl BrowserManager {
             if session.is_shardx && session.cdp.ws_url().is_empty() {
                 let _ = session
                     .cdp
-                    .call(&Ctx::background(), None, "Browser.close", json!({}), Duration::from_secs(2))
+                    .call(
+                        &Ctx::background(),
+                        None,
+                        "Browser.close",
+                        json!({}),
+                        Duration::from_secs(2),
+                    )
                     .await;
                 // As `stop` does after a WebSocket `Browser.close`: up to 5 s for the engine to
                 // write the profile out and exit, which closes its end of the pipe. A signal
@@ -880,7 +886,9 @@ impl BrowserManager {
         let connected = match (pipe, &cdp_url) {
             #[cfg(unix)]
             (Some(p), _) => CdpClient::from_pipe(p.to_browser, p.from_browser, Some(hook)),
-            (None, Some(url)) => CdpClient::connect_with_tls(url, timeout, Some(hook), tls_ref).await,
+            (None, Some(url)) => {
+                CdpClient::connect_with_tls(url, timeout, Some(hook), tls_ref).await
+            }
             (None, None) => Err(BrowserError::ShardX(
                 "ShardX launched without a CDP WebSocket URL".into(),
             )),
