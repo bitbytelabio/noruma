@@ -17,8 +17,10 @@ use tokio::io::AsyncWriteExt;
 
 pub const PUB_BASE: &str = "https://pub-e57a7c60f6934eb09a6600bf2fc59cdc.r2.dev";
 pub const CHROMIUM_VERSION: &str = "158.0.8127.88";
-/// This SDK's own version, compared against the manifest's `min_sdk_version`.
-pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The upstream ShardX SDK release this fork tracks (tag v2.1.8). The engine manifest's
+/// `min_sdk_version` is a ShardX version, so it is compared against this, never against the
+/// noruma workspace version this crate is published under.
+pub const SDK_VERSION: &str = "2.1.8";
 /// Version manifest (GitHub raw) — one tiny GET yields every archive's current
 /// etag, so we never poll R2/S3 (no per-archive HEAD).
 pub const MANIFEST_URL: &str =
