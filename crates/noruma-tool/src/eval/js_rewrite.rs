@@ -6,8 +6,14 @@
 //! statement's value from an async IIFE.
 
 use std::fmt::Write as _;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+
+use super::engine::FILES_DISABLED;
+
+/// Maximum nested `%load` expansion depth (guards against cyclic or deeply nested includes).
+const MAX_LOAD_DEPTH: usize = 8;
 
 use noruma_syntax::tree_sitter::Node;
 use noruma_syntax::{Lang, SupportLang, parse_tree};
@@ -178,12 +184,38 @@ fn is_remote_url(raw: &str) -> bool {
 /// Extracts JS/TS magics (`%load`, `!shell`) while preserving code inside strings, template
 /// literals, and comments. Package magics (`%bun`, `%environment`, `%pip`) are rejected.
 pub fn preprocess_js(code: &str, cwd: &Path) -> Result<JsPreprocessed, String> {
+    preprocess_js_with(code, cwd, true)
+}
+
+/// [`preprocess_js`] with explicit control over whether `%load` may read local files from disk.
+pub(crate) fn preprocess_js_with(
+    code: &str,
+    cwd: &Path,
+    allow_load: bool,
+) -> Result<JsPreprocessed, String> {
+    let mut seen = HashSet::new();
+    preprocess_js_inner(code, cwd, allow_load, 0, &mut seen)
+}
+
+fn preprocess_js_inner(
+    code: &str,
+    cwd: &Path,
+    allow_load: bool,
+    depth: usize,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<JsPreprocessed, String> {
     let trimmed = code.trim();
     if let Some(caps) = STANDALONE_MAGIC.captures(trimmed) {
         let cmd = &caps[1];
         let rest = caps.get(2).map_or("", |m| m.as_str());
         if cmd != "load" {
             return Err(UNSUPPORTED.to_owned());
+        }
+        if !allow_load {
+            return Err(FILES_DISABLED.to_owned());
+        }
+        if depth >= MAX_LOAD_DEPTH {
+            return Err(format!("%load nesting exceeds maximum depth ({MAX_LOAD_DEPTH})"));
         }
         if rest.contains(['\n', '\r']) {
             return Err(
@@ -212,9 +244,20 @@ pub fn preprocess_js(code: &str, cwd: &Path) -> Result<JsPreprocessed, String> {
                     cwd.join(p)
                 }
             };
+            let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !seen.insert(canonical.clone()) {
+                return Err(format!("Cyclic %load detected for {raw_target}"));
+            }
             let loaded = std::fs::read_to_string(&path)
                 .map_err(|e| format!("Cannot load eval script {raw_target}: {e}"))?;
-            let mut sub = preprocess_js(&loaded, path.parent().unwrap_or(cwd))?;
+            let mut sub = preprocess_js_inner(
+                &loaded,
+                path.parent().unwrap_or(cwd),
+                allow_load,
+                depth + 1,
+                seen,
+            )?;
+            seen.remove(&canonical);
             sub.loaded_file = Some(path);
             return Ok(sub);
         }
@@ -582,5 +625,24 @@ await inc(x) + a + renamed
         let broken = "const x = ;";
         let out = rewrite_js_cell(broken, true);
         assert!(out.contains(broken));
+    }
+
+    #[test]
+    fn load_disabled_and_cycle_guarded() {
+        let tmp = std::env::temp_dir().join(format!("noruma-load-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let self_file = tmp.join("cycle.js");
+        std::fs::write(&self_file, format!("%load {}\n", self_file.display())).unwrap();
+
+        let err = preprocess_js_with(&format!("%load {}", self_file.display()), &tmp, false)
+            .expect_err("%load must be blocked when allow_load=false");
+        assert!(err.contains("disabled"), "{err}");
+
+        let err = preprocess_js_with(&format!("%load {}", self_file.display()), &tmp, true)
+            .expect_err("self-referencing %load must fail");
+        assert!(err.contains("Cyclic"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -64,6 +64,8 @@ pub struct BrowserOptions {
     pub run_as: Option<noruma_shardx::RunAs>,
     /// Extra environment for the engine process (default: empty).
     pub engine_env: Vec<(String, String)>,
+    /// Clear the inherited environment before applying `engine_env` (default: `false`).
+    pub engine_env_clear: bool,
 }
 
 impl Default for BrowserOptions {
@@ -83,6 +85,7 @@ impl Default for BrowserOptions {
             cdp_pipe: false,
             run_as: None,
             engine_env: Vec::new(),
+            engine_env_clear: false,
         }
     }
 }
@@ -848,6 +851,7 @@ impl BrowserManager {
             lean: false,
             proxy_tls: None,
             extra_args,
+            env_clear: self.opts.engine_env_clear,
             env,
             webrtc,
             webrtc_public_ip: None,

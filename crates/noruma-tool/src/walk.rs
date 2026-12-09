@@ -152,10 +152,11 @@ pub(crate) fn split_delimited_path_entry(
     entry: &str,
 ) -> Option<Vec<String>> {
     let e = normalize_path_like_input(entry);
-    if !has_top_level_delimiter(e) || resolve_path(tc, e).exists() {
+    let check_e = e.strip_prefix('!').map(normalize_path_like_input).unwrap_or(e);
+    if !has_top_level_delimiter(e) || resolve_path(tc, check_e).exists() {
         return None;
     }
-    if !has_glob_chars(e) && part_resolves(tc, e) {
+    if !has_glob_chars(check_e) && part_resolves(tc, check_e) {
         return None;
     }
     try_split(tc, e, SplitMode::Semicolon, Requirement::None)

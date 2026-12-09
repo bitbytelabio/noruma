@@ -24,7 +24,7 @@ use crate::{process, sys};
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 const PROGRESS_TAIL: usize = 2000;
-const FILES_DISABLED: &str =
+pub(crate) const FILES_DISABLED: &str =
     "file access is disabled when Eval runs under a sandbox launcher; use tool.Read / tool.Write";
 
 pub(crate) enum EngineEvent {

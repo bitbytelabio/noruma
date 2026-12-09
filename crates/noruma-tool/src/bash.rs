@@ -49,10 +49,25 @@ pub fn bash_tool() -> Tool {
     bash_tool_with(Arc::new(OsSys), EditEnv::new(EditSettings::default(), None))
 }
 
+/// [`bash_tool`] with the in-process `apply_patch` short-circuit disabled, so every command
+/// executes exclusively through the shell (and any privilege-drop shim installed for it).
+#[must_use]
+pub fn bash_tool_without_apply_patch() -> Tool {
+    bash_tool_opts(
+        Arc::new(OsSys),
+        EditEnv::new(EditSettings::default(), None),
+        false,
+    )
+}
+
 /// [`bash_tool`] reading environment and PATH from `sys`; `apply_patch` invocations are applied
 /// in-process through `env` instead of running a shell.
 #[must_use]
 pub fn bash_tool_with(sys: Arc<dyn Sys>, env: Arc<EditEnv>) -> Tool {
+    bash_tool_opts(sys, env, true)
+}
+
+fn bash_tool_opts(sys: Arc<dyn Sys>, env: Arc<EditEnv>, allow_apply_patch: bool) -> Tool {
     let mut props = map([
         ("command", prop("string", "The shell command to execute.")),
         (
@@ -87,7 +102,9 @@ pub fn bash_tool_with(sys: Arc<dyn Sys>, env: Arc<EditEnv>) -> Tool {
         run: run_fn(move |ctx, input, tc| {
             let sys = Arc::clone(&sys);
             let env = Arc::clone(&env);
-            Box::pin(async move { run_bash(sys.as_ref(), &env, ctx, input, tc).await })
+            Box::pin(async move {
+                run_bash(sys.as_ref(), &env, allow_apply_patch, ctx, input, tc).await
+            })
         }),
         raw_input: false,
     })
@@ -130,6 +147,7 @@ struct BashIn {
 async fn run_bash(
     sys: &dyn Sys,
     env: &EditEnv,
+    allow_apply_patch: bool,
     ctx: &Ctx,
     input: &RawValue,
     tc: Option<&ToolContext>,
@@ -138,7 +156,8 @@ async fn run_bash(
     if r#in.command.trim().is_empty() {
         return Ok(error_result("Error: command is required"));
     }
-    if apply_patch::is_bash_apply_patch(&r#in.command)
+    if allow_apply_patch
+        && apply_patch::is_bash_apply_patch(&r#in.command)
         && let Some(patch) = apply_patch::extract_from_bash(&r#in.command)
     {
         if tc

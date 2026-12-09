@@ -19,7 +19,7 @@ use super::cell::{INTERRUPTED, ToolReply};
 use super::engine::{
     CellCtx, EngineHandle, Job, KernelCtx, read_text, run_embedded, run_sh, write_text,
 };
-use super::js_rewrite::{preprocess_js, rewrite_js_cell};
+use super::js_rewrite::{preprocess_js_with, rewrite_js_cell};
 use super::ts_strip::strip_types;
 use super::{EvalOptions, working_dir};
 use crate::tool::{ToolContext, ToolResult, error_result};
@@ -285,8 +285,10 @@ async fn init(
     let f = Arc::clone(flag);
     rt.set_interrupt_handler(Some(Box::new(move || f.load(Ordering::Acquire))))
         .await;
-    rt.set_loader(PathResolver, ScriptLoader::default().with_extension("mjs"))
-        .await;
+    if kc.launcher.is_empty() {
+        rt.set_loader(PathResolver, ScriptLoader::default().with_extension("mjs"))
+            .await;
+    }
     let ctx = AsyncContext::full(&rt).await.map_err(|e| e.to_string())?;
     let kc = Rc::clone(kc);
     ctx.with(move |ctx| register(&ctx, &kc).map_err(|e| describe(&ctx, &e)))
@@ -365,7 +367,7 @@ pub(crate) async fn run_js_eval(
     tc: Option<&ToolContext>,
 ) -> ToolResult {
     let wd = working_dir(tc);
-    let prep = match preprocess_js(code, &wd) {
+    let prep = match preprocess_js_with(code, &wd, opts.launcher.is_empty()) {
         Ok(p) => p,
         Err(e) => return error_result(e),
     };

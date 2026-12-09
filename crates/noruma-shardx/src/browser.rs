@@ -100,6 +100,8 @@ pub struct LaunchOptions {
     /// A window without the browser's idle pages (spare tab process, Gemini, preloaded popups).
     pub lean: bool,
     pub extra_args: Vec<String>,
+    /// When `true`, clear the inherited parent environment before applying `env`.
+    pub env_clear: bool,
     pub env: Vec<(String, String)>,
     pub webrtc: Option<WebRtcMode>,
     pub webrtc_public_ip: Option<String>,
@@ -480,6 +482,9 @@ impl Browser {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if opts.env_clear {
+            cmd.env_clear();
+        }
         for (k, v) in &opts.env {
             cmd.env(k, v);
         }
@@ -489,6 +494,15 @@ impl Browser {
             hand_over(&udd, who)?;
             // std drops the supplementary groups too when we are root and set none.
             cmd.uid(who.uid).gid(who.gid);
+            #[cfg(target_os = "linux")]
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
         #[cfg(not(unix))]
         if opts.run_as.is_some() {

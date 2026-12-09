@@ -419,9 +419,13 @@ pub(crate) async fn lock(ctx: &Ctx, path: PathBuf) -> std::result::Result<LockFi
         match std::fs::File::create_new(&path) {
             Ok(_) => return Ok(LockFile(path)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = std::fs::metadata(&path)
-                    .and_then(|m| m.modified())
-                    .ok()
+                let meta = std::fs::symlink_metadata(&path).ok();
+                if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
+                    return Err(format!("refusing symlink lock file {}", path.display()));
+                }
+                let stale = meta
+                    .filter(|m| m.is_file())
+                    .and_then(|m| m.modified().ok())
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|age| age > STALE_LOCK);
                 if stale {
@@ -443,7 +447,40 @@ pub(crate) async fn lock(ctx: &Ctx, path: PathBuf) -> std::result::Result<LockFi
     Err(format!("timed out waiting for {}", path.display()))
 }
 
+/// Reads a small regular file without following a final symlink component.
+fn read_marker_nofollow(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        let fd = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .ok()?;
+        let file = std::fs::File::from(fd);
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > 64 * 1024 {
+            return None;
+        }
+        let mut s = String::new();
+        file.take(64 * 1024 + 1).read_to_string(&mut s).ok()?;
+        Some(s)
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > 64 * 1024 {
+            return None;
+        }
+        std::fs::read_to_string(path).ok()
+    }
+}
+
 async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> std::result::Result<PathBuf, String> {
+    static LAUNCHED_VENV_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
     let Some(uv) = uv_path() else {
         return Err(
             "Eval needs uv on PATH (https://docs.astral.sh/uv/) or a project virtualenv (.venv)"
@@ -461,18 +498,41 @@ async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> std::result::Result<Path
     };
     let python = venv_python(&dir);
     let want = opts.packages.join("\n");
+    let has_launcher = !opts.launcher.is_empty();
     let ready = |d: &Path| {
-        venv_python(d).exists() && std::fs::read_to_string(d.join(MARKER)).is_ok_and(|m| m == want)
+        venv_python(d).exists()
+            && read_marker_nofollow(&d.join(MARKER)).is_some_and(|m| m == want)
     };
     if ready(&dir) {
         return Ok(python);
     }
-    if let Some(parent) = dir.parent() {
-        sys::mkdir_all(parent, 0o755).map_err(|e| sys::path_error("mkdir", parent, &e))?;
-    }
-    let mut lock_path = dir.clone().into_os_string();
-    lock_path.push(".lock");
-    let _guard = lock(ctx, PathBuf::from(lock_path)).await?;
+    // Under a sandbox launcher (`opts.launcher`), `dir` lives inside an unprivileged user's cache:
+    // serialize in-process instead of placing a root-created lockfile inside that untrusted dir,
+    // and never call root `mkdir_all` or `std::fs::write` into `dir`.
+    let _inproc_guard = if has_launcher {
+        Some(
+            tokio::select! {
+                g = LAUNCHED_VENV_LOCK.lock() => g,
+                () = ctx.done() => {
+                    return Err(ctx
+                        .err()
+                        .map_or_else(|| "context canceled".to_owned(), |e| e.to_string()));
+                }
+            },
+        )
+    } else {
+        None
+    };
+    let _file_guard = if has_launcher {
+        None
+    } else {
+        if let Some(parent) = dir.parent() {
+            sys::mkdir_all(parent, 0o755).map_err(|e| sys::path_error("mkdir", parent, &e))?;
+        }
+        let mut lock_path = dir.clone().into_os_string();
+        lock_path.push(".lock");
+        Some(lock(ctx, PathBuf::from(lock_path)).await?)
+    };
     if ready(&dir) {
         return Ok(python);
     }
@@ -493,7 +553,22 @@ async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> std::result::Result<Path
         )
         .await?;
     }
-    std::fs::write(dir.join(MARKER), &want).map_err(|e| sys::path_error("write", &dir, &e))?;
+    if has_launcher {
+        run_cmd(
+            ctx,
+            eval_command(&opts.launcher, &python)
+                .args([
+                    "-c",
+                    "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2], encoding='utf-8')",
+                ])
+                .arg(dir.join(MARKER))
+                .arg(&want),
+        )
+        .await?;
+    } else {
+        std::fs::write(dir.join(MARKER), &want)
+            .map_err(|e| sys::path_error("write", &dir, &e))?;
+    }
     Ok(python)
 }
 
