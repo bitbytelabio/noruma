@@ -1,6 +1,5 @@
 //! Embedded Rhai kernel for `Eval`: variables and `fn` definitions persist across cells.
 
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -39,25 +38,25 @@ fn await_call(rx: oneshot::Receiver<ToolReply>) -> RhaiResult<String> {
     }
 }
 
-fn build_engine(kc: &Rc<KernelCtx>, rt: &Rc<tokio::runtime::Runtime>) -> Engine {
+fn build_engine(kc: &Arc<KernelCtx>, rt: &Arc<tokio::runtime::Runtime>) -> Engine {
     let mut engine = Engine::new();
     engine.set_max_operations(0);
-    let k = Rc::clone(kc);
+    let k = Arc::clone(kc);
     engine.on_progress(move |_| k.interrupted().then(|| Dynamic::from("interrupted")));
-    let k = Rc::clone(kc);
+    let k = Arc::clone(kc);
     engine.on_print(move |s| k.out(&format!("{s}\n")));
-    let k = Rc::clone(kc);
+    let k = Arc::clone(kc);
     engine.on_debug(move |s, _, _| k.err(&format!("{s}\n")));
 
-    let k = Rc::clone(kc);
+    let k = Arc::clone(kc);
     engine.register_fn("tool", move |name: &str, args: Map| -> RhaiResult<String> {
         await_call(send_call(&k, name, &args)?)
     });
-    let k = Rc::clone(kc);
+    let k = Arc::clone(kc);
     engine.register_fn("tool", move |name: &str| -> RhaiResult<String> {
         await_call(send_call(&k, name, &Map::new())?)
     });
-    let k = Rc::clone(kc);
+    let k = Arc::clone(kc);
     engine.register_fn("tool_all", move |calls: Array| -> RhaiResult<Array> {
         let mut pending = Vec::with_capacity(calls.len());
         for item in calls {
@@ -79,8 +78,8 @@ fn build_engine(kc: &Rc<KernelCtx>, rt: &Rc<tokio::runtime::Runtime>) -> Engine 
             .map(|rx| await_call(rx).map(Dynamic::from))
             .collect()
     });
-    let k = Rc::clone(kc);
-    let r = Rc::clone(rt);
+    let k = Arc::clone(kc);
+    let r = Arc::clone(rt);
     engine.register_fn("sh", move |cmd: &str| -> RhaiResult<Map> {
         let (cwd, env) = k.cell_env()?;
         let o = r.block_on(run_sh(cmd, &cwd, &env, &k.launcher, &k.interrupt));
@@ -90,12 +89,12 @@ fn build_engine(kc: &Rc<KernelCtx>, rt: &Rc<tokio::runtime::Runtime>) -> Engine 
         m.insert("exit_code".into(), i64::from(o.exit_code).into());
         Ok(m)
     });
-    let k = Rc::clone(kc);
+    let k = Arc::clone(kc);
     engine.register_fn("read_file", move |path: &str| -> RhaiResult<String> {
         let (cwd, _) = k.cell_env()?;
         Ok(read_text(&cwd, &k.launcher, path)?)
     });
-    let k = Rc::clone(kc);
+    let k = Arc::clone(kc);
     engine.register_fn(
         "write_file",
         move |path: &str, text: &str| -> RhaiResult<()> {
@@ -116,7 +115,7 @@ fn engine_main(
         .enable_all()
         .build()
     {
-        Ok(rt) => Rc::new(rt),
+        Ok(rt) => Arc::new(rt),
         Err(e) => {
             if let Some(job) = jobs.blocking_recv() {
                 CellCtx::new(&job)
@@ -125,12 +124,12 @@ fn engine_main(
             return;
         }
     };
-    let kc = Rc::new(KernelCtx::new(flag, launcher));
+    let kc = Arc::new(KernelCtx::new(flag, launcher));
     let engine = build_engine(&kc, &rt);
     let mut scope: Scope<'static> = Scope::new();
     let mut fns = AST::empty();
     while let Some(job) = jobs.blocking_recv() {
-        *kc.cell.borrow_mut() = Some(CellCtx::new(&job));
+        *kc.cell() = Some(CellCtx::new(&job));
         let (value, error) = match engine.compile_with_scope(&scope, &job.code) {
             Err(e) => (None, Some(e.to_string())),
             Ok(ast) => {
@@ -148,7 +147,8 @@ fn engine_main(
                 }
             }
         };
-        if let Some(cell) = kc.cell.borrow_mut().take() {
+        let cell = kc.cell().take();
+        if let Some(cell) = cell {
             cell.finish(value, error);
         }
     }

@@ -1,0 +1,43 @@
+[package]
+name = "noruma-kage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+publish = false
+description = "In-process bridge exposing the kage proxy and attack engines as noruma tools"
+
+[features]
+browser-fingerprint = ["kage-proxy/browser-fingerprint"]
+
+[dependencies]
+getrandom.workspace = true
+http.workspace = true
+kage-api.workspace = true
+kage-diff.workspace = true
+kage-http.workspace = true
+kage-intruder.workspace = true
+kage-oast.workspace = true
+kage-proxy.workspace = true
+kage-rewrite.workspace = true
+kage-scan.workspace = true
+kage-scope.workspace = true
+noruma-llm.workspace = true
+noruma-permission.workspace = true
+noruma-syntax.workspace = true
+noruma-tool.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+
+[lints]
+workspace = true

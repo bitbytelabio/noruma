@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["external"]
 
 [workspace.package]
 version = "0.2.1"
@@ -107,6 +108,17 @@ noruma-autolearn = { version = "0.2.1", path = "crates/noruma-autolearn" }
 noruma-subagent = { version = "0.2.1", path = "crates/noruma-subagent" }
 noruma-agentcore = { version = "0.2.1", path = "crates/noruma-agentcore", default-features = false }
 noruma-noa-adapter = { version = "0.2.1", path = "crates/noruma-noa-adapter" }
+
+# kage (git submodule `external/kage`; unpublished)
+kage-api = { path = "external/kage/crates/kage-api" }
+kage-diff = { path = "external/kage/crates/kage-diff" }
+kage-http = { path = "external/kage/crates/kage-http" }
+kage-intruder = { path = "external/kage/crates/kage-intruder" }
+kage-oast = { path = "external/kage/crates/kage-oast" }
+kage-proxy = { path = "external/kage/crates/kage-proxy" }
+kage-rewrite = { path = "external/kage/crates/kage-rewrite" }
+kage-scan = { path = "external/kage/crates/kage-scan" }
+kage-scope = { path = "external/kage/crates/kage-scope" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

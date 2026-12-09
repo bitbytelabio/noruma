@@ -2,7 +2,6 @@
 //! host and an engine thread, per-cell state the natives write into, and the natives' shell and
 //! file helpers.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -196,9 +195,16 @@ fn tail(s: &str, n: usize) -> &str {
         .map_or(s, |(i, _)| &s[i..])
 }
 
+// Rhai's `sync` feature (enabled by other crates in the graph) requires `Send + Sync` natives.
+#[cfg(feature = "eval-rhai")]
+const _: fn() = || {
+    fn sync<T: Send + Sync>() {}
+    sync::<KernelCtx>();
+};
+
 /// Engine-thread state shared by every native.
 pub(crate) struct KernelCtx {
-    pub(crate) cell: RefCell<Option<CellCtx>>,
+    cell: std::sync::Mutex<Option<CellCtx>>,
     pub(crate) interrupt: Arc<AtomicBool>,
     pub(crate) launcher: Arc<[String]>,
 }
@@ -206,10 +212,18 @@ pub(crate) struct KernelCtx {
 impl KernelCtx {
     pub(crate) fn new(interrupt: Arc<AtomicBool>, launcher: Arc<[String]>) -> Self {
         Self {
-            cell: RefCell::new(None),
+            cell: std::sync::Mutex::new(None),
             interrupt,
             launcher,
         }
+    }
+
+    /// The running cell's state; a poisoned lock still yields it, since natives never leave it
+    /// half-written.
+    pub(crate) fn cell(&self) -> std::sync::MutexGuard<'_, Option<CellCtx>> {
+        self.cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(crate) fn interrupted(&self) -> bool {
@@ -218,28 +232,27 @@ impl KernelCtx {
 
     /// Appends to the cell's stdout and streams it as progress. Output with no cell is dropped.
     pub(crate) fn out(&self, s: &str) {
-        if let Some(c) = self.cell.borrow_mut().as_mut() {
+        if let Some(c) = self.cell().as_mut() {
             c.out(s);
         }
     }
 
     pub(crate) fn err(&self, s: &str) {
-        if let Some(c) = self.cell.borrow_mut().as_mut() {
+        if let Some(c) = self.cell().as_mut() {
             c.stderr.push_str(s);
         }
     }
 
     #[cfg_attr(not(feature = "eval-js"), allow(dead_code))]
     pub(crate) fn image(&self, data: String, media_type: String) {
-        if let Some(c) = self.cell.borrow_mut().as_mut() {
+        if let Some(c) = self.cell().as_mut() {
             c.images.push(CellImage { data, media_type });
         }
     }
 
     /// Working directory and env of the running cell.
     pub(crate) fn cell_env(&self) -> Result<(PathBuf, Vec<String>), String> {
-        self.cell
-            .borrow()
+        self.cell()
             .as_ref()
             .map(|c| (c.cwd.clone(), c.env.clone()))
             .ok_or_else(|| "no Eval cell is running".to_owned())
@@ -260,7 +273,7 @@ impl KernelCtx {
         };
         let args = serde_json::value::to_raw_value(&args)
             .map_err(|_| "tool arguments must be JSON-serializable".to_owned())?;
-        let cell = self.cell.borrow();
+        let cell = self.cell();
         let cell = cell
             .as_ref()
             .ok_or_else(|| "tool calls are only available while a cell runs".to_owned())?;

@@ -1,0 +1,3 @@
+[submodule "external/kage"]
+	path = external/kage
+	url = https://github.com/bitbytelabio/kage.git
