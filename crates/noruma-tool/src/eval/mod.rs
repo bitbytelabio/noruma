@@ -424,7 +424,7 @@ pub(crate) async fn lock(ctx: &Ctx, path: PathBuf) -> std::result::Result<LockFi
                     return Err(format!("refusing symlink lock file {}", path.display()));
                 }
                 let stale = meta
-                    .filter(|m| m.is_file())
+                    .filter(std::fs::Metadata::is_file)
                     .and_then(|m| m.modified().ok())
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|age| age > STALE_LOCK);
