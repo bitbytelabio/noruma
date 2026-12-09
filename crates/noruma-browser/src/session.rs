@@ -266,6 +266,20 @@ impl ProfileSession {
             motion_supported: tab.motion_supported,
         })
     }
+
+    fn pending_dialog(&self, target_id: &str) -> Option<DialogState> {
+        self.lock_runtime()
+            .tabs
+            .get(target_id)
+            .and_then(|t| t.pending_dialog.clone())
+    }
+}
+
+fn dialog_error(d: DialogState) -> BrowserError {
+    BrowserError::DialogOpen {
+        dialog_type: d.dialog_type,
+        message: d.message,
+    }
 }
 
 #[derive(Default)]
@@ -471,10 +485,37 @@ impl BrowserManager {
             .collect())
     }
 
+    /// Actions that need the active page's renderer, which an open JavaScript dialog blocks.
+    const DIALOG_GUARDED_ACTIONS: [&str; 19] = [
+        "navigate",
+        "back",
+        "forward",
+        "reload",
+        "wait_for",
+        "snapshot",
+        "screenshot",
+        "get_text",
+        "get_html",
+        "click",
+        "fill",
+        "type",
+        "press",
+        "drag",
+        "select",
+        "scroll",
+        "touch",
+        "evaluate",
+        "storage",
+    ];
+
     /// Dispatches one decoded `Browser` tool invocation.
     ///
+    /// Page actions fail fast while the active tab has an open JavaScript dialog, and are
+    /// aborted as soon as one opens mid-action; the dialog stays open for `handle_dialog`.
+    ///
     /// # Errors
-    /// Any [`BrowserError`] raised by the requested action.
+    /// [`BrowserError::DialogOpen`] when a dialog blocks the page, otherwise any
+    /// [`BrowserError`] raised by the requested action.
     pub async fn dispatch(
         &self,
         ctx: &Ctx,
@@ -482,57 +523,110 @@ impl BrowserManager {
         input: BrowserIn,
     ) -> Result<ToolResult> {
         let timeout = self.effective_timeout(input.timeout);
+        if !Self::DIALOG_GUARDED_ACTIONS.contains(&input.action.as_str()) {
+            return self.run_action(ctx, tc, &input, timeout).await;
+        }
+        // Without a running session or tab the action reports its own error.
+        let Some((session, target_id)) = self
+            .resolve_running_session(input.profile.as_deref())
+            .ok()
+            .and_then(|s| {
+                let tid = s.active_tab_snapshot().ok()?.target_id;
+                Some((s, tid))
+            })
+        else {
+            return self.run_action(ctx, tc, &input, timeout).await;
+        };
+        if let Some(d) = session.pending_dialog(&target_id) {
+            return Err(dialog_error(d));
+        }
+
+        let mut events = session.cdp.subscribe();
+        let (action_ctx, cancel) = ctx.with_cancel();
+        let action = self.run_action(&action_ctx, tc, &input, timeout);
+        tokio::pin!(action);
+        let res = tokio::select! {
+            res = &mut action => res,
+            () = dialog_opened(&session, &mut events, &target_id) => {
+                // Cancelling makes the in-flight CDP call return `Cancelled`, so the action unwinds.
+                cancel.cancel();
+                action.await
+            }
+        };
+        match (res, session.pending_dialog(&target_id)) {
+            (Err(BrowserError::Cancelled | BrowserError::Timeout { .. }), Some(d))
+                if ctx.err().is_none() =>
+            {
+                Err(dialog_error(d))
+            }
+            // The action took effect (e.g. a click that opened an alert): attach a notice.
+            (Ok(mut out), Some(d)) => {
+                out.content
+                    .push(ContentBlock::text(format!("\n\n[{}]", dialog_error(d))));
+                Ok(out)
+            }
+            (res, _) => res,
+        }
+    }
+
+    async fn run_action(
+        &self,
+        ctx: &Ctx,
+        tc: Option<&ToolContext>,
+        input: &BrowserIn,
+        timeout: Duration,
+    ) -> Result<ToolResult> {
         match input.action.as_str() {
             // ---- Profiles & Proxy ----
-            "list_templates" => self.act_list_templates(&input).await,
-            "create_profile" => self.act_create_profile(tc, &input).await,
+            "list_templates" => self.act_list_templates(input).await,
+            "create_profile" => self.act_create_profile(tc, input).await,
             "list_profiles" => self.act_list_profiles(),
-            "update_profile" => self.act_update_profile(tc, &input),
-            "delete_profile" => self.act_delete_profile(&input),
-            "check_proxy" => self.act_check_proxy(&input).await,
+            "update_profile" => self.act_update_profile(tc, input),
+            "delete_profile" => self.act_delete_profile(input),
+            "check_proxy" => self.act_check_proxy(input).await,
 
             // ---- Session & Tabs ----
-            "launch" => self.act_launch(ctx, tc, &input, timeout).await,
-            "connect" => self.act_connect(ctx, tc, &input, timeout).await,
-            "close" => self.act_close(&input).await,
-            "tabs" => self.act_tabs(ctx, &input, timeout).await,
-            "new_tab" => self.act_new_tab(ctx, &input, timeout).await,
-            "switch_tab" => self.act_switch_tab(ctx, &input, timeout).await,
-            "close_tab" => self.act_close_tab(ctx, &input, timeout).await,
+            "launch" => self.act_launch(ctx, tc, input, timeout).await,
+            "connect" => self.act_connect(ctx, tc, input, timeout).await,
+            "close" => self.act_close(input).await,
+            "tabs" => self.act_tabs(ctx, input, timeout).await,
+            "new_tab" => self.act_new_tab(ctx, input, timeout).await,
+            "switch_tab" => self.act_switch_tab(ctx, input, timeout).await,
+            "close_tab" => self.act_close_tab(ctx, input, timeout).await,
 
             // ---- Navigation & Wait ----
-            "navigate" => self.act_navigate(ctx, &input, timeout).await,
-            "back" => self.act_history(ctx, &input, timeout, -1).await,
-            "forward" => self.act_history(ctx, &input, timeout, 1).await,
-            "reload" => self.act_reload(ctx, &input, timeout).await,
-            "wait_for" => self.act_wait_for(ctx, &input, timeout).await,
+            "navigate" => self.act_navigate(ctx, input, timeout).await,
+            "back" => self.act_history(ctx, input, timeout, -1).await,
+            "forward" => self.act_history(ctx, input, timeout, 1).await,
+            "reload" => self.act_reload(ctx, input, timeout).await,
+            "wait_for" => self.act_wait_for(ctx, input, timeout).await,
 
             // ---- Inspection ----
-            "snapshot" => self.act_snapshot(ctx, &input, timeout).await,
-            "screenshot" => self.act_screenshot(ctx, tc, &input, timeout).await,
-            "get_text" => self.act_get_text(ctx, &input, timeout).await,
-            "get_html" => self.act_get_html(ctx, &input, timeout).await,
-            "console" => self.act_console(&input),
-            "network" => self.act_network(ctx, &input, timeout).await,
+            "snapshot" => self.act_snapshot(ctx, input, timeout).await,
+            "screenshot" => self.act_screenshot(ctx, tc, input, timeout).await,
+            "get_text" => self.act_get_text(ctx, input, timeout).await,
+            "get_html" => self.act_get_html(ctx, input, timeout).await,
+            "console" => self.act_console(input),
+            "network" => self.act_network(ctx, input, timeout).await,
 
             // ---- Interaction ----
-            "click" => self.act_click(ctx, &input, timeout).await,
-            "fill" => self.act_fill(ctx, &input, timeout).await,
-            "type" => self.act_type(ctx, &input, timeout).await,
-            "press" => self.act_press(ctx, &input, timeout).await,
-            "drag" => self.act_drag(ctx, &input, timeout).await,
-            "select" => self.act_select(ctx, &input, timeout).await,
-            "scroll" => self.act_scroll(ctx, &input, timeout).await,
-            "touch" => self.act_touch(ctx, &input, timeout).await,
-            "handle_dialog" => self.act_handle_dialog(ctx, &input, timeout).await,
+            "click" => self.act_click(ctx, input, timeout).await,
+            "fill" => self.act_fill(ctx, input, timeout).await,
+            "type" => self.act_type(ctx, input, timeout).await,
+            "press" => self.act_press(ctx, input, timeout).await,
+            "drag" => self.act_drag(ctx, input, timeout).await,
+            "select" => self.act_select(ctx, input, timeout).await,
+            "scroll" => self.act_scroll(ctx, input, timeout).await,
+            "touch" => self.act_touch(ctx, input, timeout).await,
+            "handle_dialog" => self.act_handle_dialog(ctx, input, timeout).await,
 
             // ---- State & Advanced ----
-            "evaluate" => self.act_evaluate(ctx, &input, timeout).await,
-            "cookies" => self.act_cookies(ctx, tc, &input, timeout).await,
-            "storage" => self.act_storage(ctx, &input, timeout).await,
-            "set_headers" => self.act_set_headers(ctx, &input, timeout).await,
-            "set_viewport" => self.act_set_viewport(ctx, &input, timeout).await,
-            "cdp" => self.act_cdp(ctx, &input, timeout).await,
+            "evaluate" => self.act_evaluate(ctx, input, timeout).await,
+            "cookies" => self.act_cookies(ctx, tc, input, timeout).await,
+            "storage" => self.act_storage(ctx, input, timeout).await,
+            "set_headers" => self.act_set_headers(ctx, input, timeout).await,
+            "set_viewport" => self.act_set_viewport(ctx, input, timeout).await,
+            "cdp" => self.act_cdp(ctx, input, timeout).await,
 
             other => Err(BrowserError::InvalidInput(format!(
                 "unknown Browser action {other:?}"
@@ -2506,6 +2600,8 @@ impl BrowserManager {
         if let Some(ref prompt) = input.text {
             params["promptText"] = json!(prompt);
         }
+        // Chrome emits `Page.javascriptDialogClosed` (which clears the state) before replying.
+        let handled = session.pending_dialog(&tid);
         session
             .cdp
             .call(
@@ -2516,11 +2612,9 @@ impl BrowserManager {
                 timeout,
             )
             .await?;
-        let handled = session
-            .lock_runtime()
-            .tabs
-            .get_mut(&tid)
-            .and_then(|t| t.pending_dialog.take());
+        if let Some(tab) = session.lock_runtime().tabs.get_mut(&tid) {
+            tab.pending_dialog = None;
+        }
         Ok(ToolResult::text(serde_json::to_string_pretty(&json!({
             "accept": accept,
             "handled": handled,
@@ -3561,6 +3655,27 @@ fn format_remote_arg(v: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("undefined")
         .to_owned()
+}
+
+/// Resolves once a JavaScript dialog is open on `target_id`; never resolves after the event stream closes.
+async fn dialog_opened(
+    session: &ProfileSession,
+    events: &mut tokio::sync::broadcast::Receiver<CdpEvent>,
+    target_id: &str,
+) {
+    loop {
+        match events.recv().await {
+            Ok(ev) if ev.method != "Page.javascriptDialogOpening" => {}
+            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                if session.pending_dialog(target_id).is_some() {
+                    return;
+                }
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
 }
 
 async fn wait_for_cdp_event(

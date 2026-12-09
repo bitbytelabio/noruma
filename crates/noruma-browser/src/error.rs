@@ -39,6 +39,12 @@ pub enum BrowserError {
     #[error("{op} timed out after {secs}s")]
     Timeout { op: String, secs: u64 },
 
+    #[error("page blocked by an open JavaScript {dialog_type} dialog (message: {message:?}); call handle_dialog first: accept=true for OK / leave the page, accept=false for Cancel / stay{}", beforeunload_hint(.dialog_type))]
+    DialogOpen {
+        dialog_type: String,
+        message: String,
+    },
+
     #[error("operation cancelled")]
     Cancelled,
 
@@ -53,6 +59,14 @@ pub enum BrowserError {
 
     #[error("invalid URL: {0}")]
     Url(#[from] url::ParseError),
+}
+
+fn beforeunload_hint(dialog_type: &str) -> &'static str {
+    if dialog_type == "beforeunload" {
+        " (beforeunload means the page has unsaved changes: leaving discards them)"
+    } else {
+        ""
+    }
 }
 
 impl BrowserError {

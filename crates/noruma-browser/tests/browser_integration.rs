@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -151,6 +151,19 @@ impl MockCdpServer {
                 tokio::spawn(async move {
                     if delay_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    // Like Chrome, the closed event precedes the handleJavaScriptDialog reply.
+                    if method == "Page.handleJavaScriptDialog"
+                        && let Some(sid) = session_id.as_deref()
+                    {
+                        let _ = out.send(
+                            json!({
+                                "method": "Page.javascriptDialogClosed",
+                                "sessionId": sid,
+                                "params": { "result": params["accept"], "userInput": "" },
+                            })
+                            .to_string(),
+                        );
                     }
                     let resp = handle_mock_cdp(
                         &st_clone,
@@ -1018,6 +1031,101 @@ async fn browser_tool_full_flow_motion_fallback_multimodal_and_isolation() {
     let after = run_tool(&tool, Some(&tc), json!({ "action": "tabs" })).await;
     assert!(after.is_error);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn open_dialog_fails_page_actions_fast_until_handled() {
+    let dir = temp_dir("dialog");
+    let srv = MockCdpServer::start(true).await;
+    let mgr = BrowserManager::new(BrowserOptions {
+        cache_dir: Some(dir.join("cache")),
+        profiles_dir: Some(dir.join("profiles")),
+        allowed_origins: vec!["https://*.example.com".into()],
+        ..BrowserOptions::default()
+    });
+    let tool = mgr.tool();
+    let tc = ToolContext {
+        working_dir: Some(dir.clone()),
+        ..ToolContext::default()
+    };
+
+    let r = run_tool(
+        &tool,
+        Some(&tc),
+        json!({ "action": "connect", "profile": "dlg-sim", "url": srv.ws_url }),
+    )
+    .await;
+    assert!(!r.is_error, "connect failed: {}", r.flatten());
+
+    // A navigation that raises `beforeunload` is aborted when the dialog opens, not at its timeout.
+    srv.state
+        .lock()
+        .unwrap()
+        .delay_ms_by_method
+        .insert("Page.navigate".into(), 10_000);
+    let started = Instant::now();
+    let (nav, ()) = tokio::join!(
+        run_tool(
+            &tool,
+            Some(&tc),
+            json!({ "action": "navigate", "profile": "dlg-sim", "url": "https://app.example.com/logout", "timeout": 30 }),
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            srv.push_event(json!({
+                "method": "Page.javascriptDialogOpening",
+                "sessionId": "S-T1",
+                "params": { "type": "beforeunload", "message": "", "url": "https://app.example.com/edit" }
+            }));
+        }
+    );
+    assert!(nav.is_error, "navigate should fail: {}", nav.flatten());
+    assert!(nav.flatten().contains("beforeunload"), "{}", nav.flatten());
+    assert!(nav.flatten().contains("handle_dialog"), "{}", nav.flatten());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "navigate must abort on dialog open, took {:?}",
+        started.elapsed()
+    );
+
+    // While the dialog is open, page actions fail without sending anything to the page.
+    let blocked = run_tool(
+        &tool,
+        Some(&tc),
+        json!({ "action": "evaluate", "profile": "dlg-sim", "expression": "1 + 41" }),
+    )
+    .await;
+    assert!(blocked.is_error);
+    assert!(blocked.flatten().contains("beforeunload"));
+    assert!(
+        !srv.state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .any(|c| c.params["expression"] == "1 + 41"),
+        "the dialog pre-check must not send the evaluate to the page"
+    );
+
+    let dlg = run_tool(
+        &tool,
+        Some(&tc),
+        json!({ "action": "handle_dialog", "profile": "dlg-sim", "accept": true }),
+    )
+    .await;
+    assert!(!dlg.is_error, "handle_dialog failed: {}", dlg.flatten());
+    assert!(dlg.flatten().contains("beforeunload"), "{}", dlg.flatten());
+
+    let eval_res = run_tool(
+        &tool,
+        Some(&tc),
+        json!({ "action": "evaluate", "profile": "dlg-sim", "expression": "1 + 41" }),
+    )
+    .await;
+    assert_eq!(eval_res.flatten().trim(), "42");
+
+    mgr.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -13,7 +13,7 @@ use url::Url;
 use crate::session::BrowserManager;
 use crate::tls::StringOrVec;
 
-const DESCRIPTION: &str = "Browser automation via Chrome DevTools Protocol (CDP) and ShardX anti-detect engine: manage persistent isolated profiles (220+ fingerprints, per-vector noise, proxies, cookies/storage), run multiple profiles and tabs concurrently, inspect pages via compact @eN accessibility snapshots and screenshots, interact with human-like Motion.* desktop/mobile gestures (with Input.dispatch* fallback), inspect console/network/dialogs, evaluate JS, and send raw CDP commands.";
+const DESCRIPTION: &str = "Browser automation via Chrome DevTools Protocol (CDP) and ShardX anti-detect engine: manage persistent isolated profiles (220+ fingerprints, per-vector noise, proxies, cookies/storage), run multiple profiles and tabs concurrently, inspect pages via compact @eN accessibility snapshots and screenshots, interact with human-like Motion.* desktop/mobile gestures (with Input.dispatch* fallback), inspect console/network/dialogs, evaluate JS, and send raw CDP commands. An open JavaScript dialog (alert/confirm/prompt/beforeunload) blocks its page: page actions fail immediately with an error naming the dialog until handle_dialog closes it.";
 
 const ACTIONS: [&str; 39] = [
     // Profiles & Proxy
