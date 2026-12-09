@@ -35,6 +35,16 @@ pub fn raw_json_or_empty(s: &str) -> RawJson {
     RawValue::from_string(trimmed.to_owned()).unwrap_or_else(|_| empty_raw_json())
 }
 
+/// A process-unique tool-call id for a provider call that came without one.
+pub(crate) fn synth_tool_call_id() -> String {
+    format!("call_{}", synth_suffix())
+}
+
+/// A unique suffix for a synthesized tool-call id, so ids never repeat across turns.
+pub(crate) fn synth_suffix() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
 /// Deserializes `null` as `T::default()`.
 pub(crate) fn de_null_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where

@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::accumulate::Accumulator;
+use crate::boundary::paired_for_wire;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::ResolvedKey;
 use crate::error::Result;
@@ -187,8 +188,9 @@ fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes> {
             ..Default::default()
         });
     }
+    let wire_msgs = paired_for_wire(&req.messages);
     input.extend(to_responses_input(
-        &req.messages,
+        &wire_msgs,
         Some(CODEX_CALL_ID_MAX_LEN),
         true,
     ));

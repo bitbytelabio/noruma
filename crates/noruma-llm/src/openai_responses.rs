@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::anthropic::body_msg;
+use crate::boundary::paired_for_wire;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::ResolvedKey;
 use crate::error::{LlmError, Result};
@@ -141,10 +142,11 @@ fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Byte
         .flatten()
         .map(encode_responses_tool_choice);
     let allow_sampling = profile.supports_sampling_params;
+    let wire_msgs = paired_for_wire(&req.messages);
     let body = OrReq {
         model: &core.cfg.model,
         instructions: join_system(&req.system),
-        input: to_responses_input(&req.messages, None, false),
+        input: to_responses_input(&wire_msgs, None, false),
         tools,
         tool_choice,
         max_output_tokens: req.max_tokens,

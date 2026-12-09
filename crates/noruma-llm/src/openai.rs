@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::anthropic::body_msg;
+use crate::boundary::paired_for_wire;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::ResolvedKey;
 use crate::error::{LlmError, Result};
@@ -21,6 +22,7 @@ use crate::sse::SseScanner;
 use crate::thinking::{
     DisablePolicy, OpenAiChatDialect, ResolvedThinking, ThinkingLevel, ThinkingTagSplitter,
 };
+use crate::types::synth_tool_call_id;
 use crate::types::{
     CompletionRequest, ContentBlock, JsonObject, MaxTokensField, Message, ProviderFormat, Role,
     StreamEvent, ToolChoice, Usage, de_null_default, raw_json_or_empty,
@@ -350,7 +352,7 @@ fn sanitize_openai_messages(mut msgs: Vec<OaMessage>, thinking: bool) -> Vec<OaM
         .flat_map(|m| m.tool_calls.iter().map(|tc| tc.id.clone()))
         .collect();
     msgs.retain(|m| {
-        !(m.role == "tool" && !m.tool_call_id.is_empty() && !surviving.contains(&m.tool_call_id))
+        !(m.role == "tool" && (m.tool_call_id.is_empty() || !surviving.contains(&m.tool_call_id)))
     });
     msgs
 }
@@ -490,8 +492,9 @@ fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Byte
             || !effort_owned.is_empty();
     }
 
+    let wire_msgs = paired_for_wire(&req.messages);
     let msgs = sanitize_openai_messages(
-        to_openai_messages(join_system(&req.system), &req.messages),
+        to_openai_messages(join_system(&req.system), &wire_msgs),
         thinking_active,
     );
     let completion_cap = core.cfg.max_tokens_field == MaxTokensField::MaxCompletionTokens;
@@ -851,7 +854,11 @@ fn parse_response(raw: &[u8]) -> Result<Completion> {
     }
     for tc in &m.tool_calls {
         blocks.push(ContentBlock::ToolUse {
-            id: tc.id.clone(),
+            id: if tc.id.is_empty() {
+                synth_tool_call_id()
+            } else {
+                tc.id.clone()
+            },
             name: tc.function.name.clone(),
             input: Some(raw_json_or_empty(&tc.function.arguments)),
             thought_signature: thought_signature(tc).to_owned(),
@@ -914,7 +921,11 @@ fn parse_frame(data: &str, started: &mut HashMap<usize, bool>) -> Result<ParsedF
             started.insert(tc.index, true);
             out.events.push(StreamEvent::ToolUseStart {
                 index: tc.index,
-                id: tc.id.clone(),
+                id: if tc.id.is_empty() {
+                    synth_tool_call_id()
+                } else {
+                    tc.id.clone()
+                },
                 name: tc.function.name.clone(),
             });
         }
@@ -991,6 +1002,23 @@ mod tests {
         assert_eq!(oa[0].tool_calls.len(), 1);
         assert_eq!(oa[0].reasoning_content, REASONING_ELIDED_PLACEHOLDER);
         assert_eq!(oa.len(), 2, "orphan tool message dropped");
+    }
+
+    #[test]
+    fn summary_between_call_and_result_keeps_tool_message_adjacent() {
+        let msgs = vec![
+            Message::new(Role::Assistant, vec![tool_use("c1")]),
+            Message::user_text("summary"),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::tool_result_text("c1", "ok", false)],
+            ),
+        ];
+        let wire = crate::boundary::paired_for_wire(&msgs);
+        let oa = sanitize_openai_messages(to_openai_messages(String::new(), &wire), false);
+        let roles: Vec<&str> = oa.iter().map(|m| m.role).collect();
+        assert_eq!(roles, ["assistant", "tool", "user"]);
+        assert_eq!(oa[0].tool_calls.len(), 1);
     }
 
     #[test]

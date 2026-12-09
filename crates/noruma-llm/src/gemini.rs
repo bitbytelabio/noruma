@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::anthropic::body_msg;
+use crate::boundary::paired_for_wire;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::ResolvedKey;
 use crate::error::{LlmError, Result};
@@ -27,6 +28,7 @@ use crate::thinking::{
     DisablePolicy, GOOGLE_DEFAULT_BUDGETS, MIN_OUTPUT_TOKENS, ResolvedThinking,
     ThinkingControlMode, ThinkingLevel, adjust_max_tokens_for_thinking, map_google_thinking_level,
 };
+use crate::types::synth_suffix;
 use crate::types::{
     CompletionRequest, ContentBlock, JsonObject, Message, ProviderFormat, Role, StreamEvent,
     ToolChoice, Usage, de_null_default, empty_raw_json, raw_json_or_empty,
@@ -857,7 +859,8 @@ fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes> {
         thinking_config,
     };
     let generation_config = (!gen_cfg.is_empty()).then_some(gen_cfg);
-    let contents = convert_messages(&req.messages, model);
+    let wire_msgs = paired_for_wire(&req.messages);
+    let contents = convert_messages(&wire_msgs, model);
 
     let body = GeminiRequest {
         contents,
@@ -1016,7 +1019,7 @@ impl StreamState {
                 } else {
                     fc.name.as_str()
                 };
-                format!("call_{base}_{idx}")
+                format!("call_{base}_{}", synth_suffix())
             };
             self.seen_tool_ids.insert(id.clone());
             let args_json = match fc.args {
@@ -1087,7 +1090,6 @@ fn parse_complete_response(raw: &[u8]) -> Result<Completion> {
         .unwrap_or_default();
     let mut blocks: Vec<ContentBlock> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
-    let mut next_tool = 0usize;
     let mut saw_tool_use = false;
     let mut stop_reason = String::new();
 
@@ -1103,8 +1105,6 @@ fn parse_complete_response(raw: &[u8]) -> Result<Completion> {
                 }
                 if let Some(fc) = part.function_call {
                     saw_tool_use = true;
-                    let idx = next_tool;
-                    next_tool += 1;
                     let id = if !fc.id.is_empty() && !seen_ids.contains(&fc.id) {
                         fc.id
                     } else {
@@ -1113,7 +1113,7 @@ fn parse_complete_response(raw: &[u8]) -> Result<Completion> {
                         } else {
                             fc.name.as_str()
                         };
-                        format!("call_{base}_{idx}")
+                        format!("call_{base}_{}", synth_suffix())
                     };
                     seen_ids.insert(id.clone());
                     let raw_args = fc

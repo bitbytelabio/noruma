@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use xxhash_rust::xxh64::xxh64;
 
+use crate::boundary::paired_for_wire;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::{ResolvedKey, install_id, is_anthropic_oauth_token, sha256_hex};
 use crate::error::{LlmError, Result};
@@ -516,7 +517,8 @@ fn build_request(
     }
     system.extend(user_system);
 
-    let mut messages = prepare_anthropic_messages(&req.messages, thinking_enabled);
+    let wire_msgs = paired_for_wire(&req.messages);
+    let mut messages = prepare_anthropic_messages(&wire_msgs, thinking_enabled);
     if oauth {
         for m in &mut messages {
             for b in &mut m.content {
