@@ -152,7 +152,10 @@ pub(crate) fn split_delimited_path_entry(
     entry: &str,
 ) -> Option<Vec<String>> {
     let e = normalize_path_like_input(entry);
-    let check_e = e.strip_prefix('!').map(normalize_path_like_input).unwrap_or(e);
+    let check_e = e
+        .strip_prefix('!')
+        .map(normalize_path_like_input)
+        .unwrap_or(e);
     if !has_top_level_delimiter(e) || resolve_path(tc, check_e).exists() {
         return None;
     }

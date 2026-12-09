@@ -5,8 +5,8 @@
 //! static `import` statements to `await __noruma_import__(...)`, and returns the final expression
 //! statement's value from an async IIFE.
 
-use std::fmt::Write as _;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -215,7 +215,9 @@ fn preprocess_js_inner(
             return Err(FILES_DISABLED.to_owned());
         }
         if depth >= MAX_LOAD_DEPTH {
-            return Err(format!("%load nesting exceeds maximum depth ({MAX_LOAD_DEPTH})"));
+            return Err(format!(
+                "%load nesting exceeds maximum depth ({MAX_LOAD_DEPTH})"
+            ));
         }
         if rest.contains(['\n', '\r']) {
             return Err(

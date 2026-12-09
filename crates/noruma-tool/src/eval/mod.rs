@@ -500,8 +500,7 @@ async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> std::result::Result<Path
     let want = opts.packages.join("\n");
     let has_launcher = !opts.launcher.is_empty();
     let ready = |d: &Path| {
-        venv_python(d).exists()
-            && read_marker_nofollow(&d.join(MARKER)).is_some_and(|m| m == want)
+        venv_python(d).exists() && read_marker_nofollow(&d.join(MARKER)).is_some_and(|m| m == want)
     };
     if ready(&dir) {
         return Ok(python);
@@ -510,16 +509,14 @@ async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> std::result::Result<Path
     // serialize in-process instead of placing a root-created lockfile inside that untrusted dir,
     // and never call root `mkdir_all` or `std::fs::write` into `dir`.
     let _inproc_guard = if has_launcher {
-        Some(
-            tokio::select! {
-                g = LAUNCHED_VENV_LOCK.lock() => g,
-                () = ctx.done() => {
-                    return Err(ctx
-                        .err()
-                        .map_or_else(|| "context canceled".to_owned(), |e| e.to_string()));
-                }
-            },
-        )
+        Some(tokio::select! {
+            g = LAUNCHED_VENV_LOCK.lock() => g,
+            () = ctx.done() => {
+                return Err(ctx
+                    .err()
+                    .map_or_else(|| "context canceled".to_owned(), |e| e.to_string()));
+            }
+        })
     } else {
         None
     };
@@ -566,8 +563,7 @@ async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> std::result::Result<Path
         )
         .await?;
     } else {
-        std::fs::write(dir.join(MARKER), &want)
-            .map_err(|e| sys::path_error("write", &dir, &e))?;
+        std::fs::write(dir.join(MARKER), &want).map_err(|e| sys::path_error("write", &dir, &e))?;
     }
     Ok(python)
 }
