@@ -2979,7 +2979,7 @@ checksum = "0676bb32a98c1a483ce53e500a81ad9c3d5b3f7c920c28c24e9cb0980d0b5bc8"
 
 [[package]]
 name = "noruma"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures",
  "noruma-agentcore",
@@ -3010,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-agentcore"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3043,7 +3043,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-auth"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3070,7 +3070,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-auth-gateway"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-stream",
  "axum",
@@ -3100,7 +3100,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-autolearn"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures",
  "noruma-harness",
@@ -3119,7 +3119,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-browser"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.23.1",
  "dirs 7.0.0",
@@ -3143,7 +3143,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-compaction"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures",
  "noruma-llm",
@@ -3155,7 +3155,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-dap"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.23.1",
  "noruma-llm",
@@ -3170,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-harness"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures",
  "getrandom 0.4.3",
@@ -3185,7 +3185,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-hook"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures",
  "noruma-harness",
@@ -3201,7 +3201,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-llm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-stream",
  "base64 0.23.1",
@@ -3228,7 +3228,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "bytes",
@@ -3249,7 +3249,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-memory"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "futures",
@@ -3264,7 +3264,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-nemo"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "criterion",
@@ -3292,7 +3292,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-noa"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "regex",
  "serde",
@@ -3302,7 +3302,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-noa-adapter"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "futures",
@@ -3322,7 +3322,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-permission"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-plan"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "futures",
  "noruma-harness",
@@ -3344,7 +3344,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-shardx"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chromiumoxide",
@@ -3370,7 +3370,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-skill"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dirs 7.0.0",
  "futures",
@@ -3385,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-subagent"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dirs 7.0.0",
  "futures",
@@ -3404,7 +3404,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-syntax"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ast-grep-core",
  "ast-grep-language",
@@ -3416,7 +3416,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-tool"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -3465,7 +3465,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-transcript"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "getrandom 0.4.3",
@@ -3479,7 +3479,7 @@ dependencies = [
 
 [[package]]
 name = "noruma-ttsr"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "criterion",
  "dirs 7.0.0",
