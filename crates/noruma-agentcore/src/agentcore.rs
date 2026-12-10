@@ -276,6 +276,9 @@ pub struct Options {
     pub goal: Option<GoalOptions>,
     /// Enables host-driven conversation + file-snapshot checkpointing and [`Session::rewind`].
     pub checkpoints: Option<CheckpointOptions>,
+    /// Host queue of steering messages, drained into one user message at each prompt start and turn
+    /// boundary. With `subagents` it is also the root inbox `SendMessage` delivers to.
+    pub inbox: Option<Arc<Inbox>>,
 }
 
 /// Plan mode configuration.
@@ -1013,7 +1016,10 @@ impl Session {
         let edit_managed = !host_tools && EDIT_FAMILY.iter().any(|n| registry.get(n).is_some());
 
         let mut agent_tree = None;
-        let mut inbox = link.as_ref().map(|l| Arc::clone(&l.inbox));
+        let mut inbox = link
+            .as_ref()
+            .map(|l| Arc::clone(&l.inbox))
+            .or_else(|| opts.inbox.clone());
         if let Some(sa_opts) = opts.subagents.take() {
             let tree = match &link {
                 Some(l) => l.tree.upgrade(),
@@ -1030,11 +1036,12 @@ impl Session {
                         })
                         .or_else(|| std::env::current_dir().ok())
                         .unwrap_or_default();
-                    let (tree, warnings) = AgentTree::new(
+                    let (tree, warnings) = AgentTree::new_with_inbox(
                         sa_opts,
                         opts.models.keys().cloned().collect(),
                         &cwd,
                         &session_id,
+                        opts.inbox.clone().unwrap_or_default(),
                     );
                     for w in &warnings {
                         warn(&opts, w);

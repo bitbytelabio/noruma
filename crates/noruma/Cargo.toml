@@ -24,6 +24,7 @@ nemo-local-embeddings = ["nemo", "noruma-nemo?/local-embeddings"]
 noa-adapter = ["dep:noruma-noa-adapter"]
 transcript-sqlite = ["noruma-transcript/sqlite"]
 transcript-postgres = ["noruma-transcript/postgres"]
+tui = ["dep:noruma-tui"]
 
 [dependencies]
 noruma-agentcore = { workspace = true, default-features = false }
@@ -48,6 +49,7 @@ noruma-syntax.workspace = true
 noruma-tool.workspace = true
 noruma-transcript.workspace = true
 noruma-ttsr.workspace = true
+noruma-tui = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]

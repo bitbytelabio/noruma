@@ -47,6 +47,10 @@ struct RepeaterIn {
     http_version: Option<String>,
     raw_request: Option<String>,
     timeout_ms: Option<u64>,
+    /// Exact request bytes for `raw_request`, set by the operator's Repeater tab (never by the
+    /// agent), so Latin-1 text from the recorded flow goes back out byte for byte.
+    #[serde(skip)]
+    raw_wire: Option<Vec<u8>>,
 }
 
 pub(crate) fn tool(h: &KageHandle) -> Tool {
@@ -263,7 +267,22 @@ fn apply_hooks(h: &KageHandle, e: Edited) -> Result<Edited> {
     })
 }
 
-async fn run(h: KageHandle, input: RepeaterIn) -> Result<Reply> {
+/// Replays flow `base_id` as the verbatim HTTP/1 `raw` request (operator-approved; same path as
+/// the tool's `raw_request`).
+#[cfg(feature = "tui")]
+pub(crate) async fn replay_raw(h: KageHandle, base_id: String, raw: Vec<u8>) -> Result<Reply> {
+    run(
+        h,
+        RepeaterIn {
+            base_uri: format!("kage://flow/{base_id}"),
+            raw_wire: Some(raw),
+            ..RepeaterIn::default()
+        },
+    )
+    .await
+}
+
+async fn run(h: KageHandle, mut input: RepeaterIn) -> Result<Reply> {
     let id = flow_id(&input.base_uri)?;
     let timeout = bounded("timeout_ms", input.timeout_ms.unwrap_or(15_000), 1..=60_000)?;
     let http_version = match input.http_version.as_deref() {
@@ -274,25 +293,25 @@ async fn run(h: KageHandle, input: RepeaterIn) -> Result<Reply> {
         Some(v) => return Err(KageError::Input(format!("unknown http_version {v:?}"))),
     };
     let orig = view(&h, &id, MAX_REPLAY_BODY).await?;
-    let raw = match &input.raw_request {
-        Some(raw) => {
-            let edits = input.method.is_some()
-                || input.path.is_some()
-                || !input.set_headers.is_empty()
-                || !input.remove_headers.is_empty()
-                || input.body.is_some()
-                || input.body_hex.is_some()
-                || input.replace_old.is_some()
-                || input.replace_new.is_some();
-            if edits {
-                return Err(KageError::Input(
-                    "raw_request replaces the request; only url may accompany it".into(),
-                ));
-            }
-            Some(raw.clone().into_bytes())
+    let raw = input
+        .raw_wire
+        .take()
+        .or_else(|| input.raw_request.take().map(String::into_bytes));
+    if raw.is_some() {
+        let edits = input.method.is_some()
+            || input.path.is_some()
+            || !input.set_headers.is_empty()
+            || !input.remove_headers.is_empty()
+            || input.body.is_some()
+            || input.body_hex.is_some()
+            || input.replace_old.is_some()
+            || input.replace_new.is_some();
+        if edits {
+            return Err(KageError::Input(
+                "raw_request replaces the request; only url may accompany it".into(),
+            ));
         }
-        None => None,
-    };
+    }
     let mut req = edit(
         &input,
         orig.method.clone(),

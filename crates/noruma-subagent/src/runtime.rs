@@ -140,9 +140,22 @@ impl AgentTree {
     #[must_use]
     pub fn new(
         opts: SubagentOptions,
+        models: Vec<String>,
+        cwd: &Path,
+        root_session_id: &str,
+    ) -> (Arc<Self>, Vec<String>) {
+        Self::new_with_inbox(opts, models, cwd, root_session_id, Inbox::new())
+    }
+
+    /// Like [`AgentTree::new`], but `SendMessage` to the root delivers to the host's
+    /// `root_inbox` (e.g. a UI steering queue) instead of a fresh one.
+    #[must_use]
+    pub fn new_with_inbox(
+        opts: SubagentOptions,
         mut models: Vec<String>,
         cwd: &Path,
         root_session_id: &str,
+        root_inbox: Arc<Inbox>,
     ) -> (Arc<Self>, Vec<String>) {
         let mut warnings = Vec::new();
         let mut seen = HashSet::new();
@@ -218,7 +231,7 @@ impl AgentTree {
             registry,
             artifacts_dir,
             root_session_id: Mutex::new(root_session_id.to_owned()),
-            root_inbox: Inbox::new(),
+            root_inbox,
         });
         (tree, warnings)
     }

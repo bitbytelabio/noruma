@@ -696,3 +696,35 @@ async fn slash_skill_injects_manual_skill() {
         "{warned:?}"
     );
 }
+
+#[tokio::test]
+async fn host_inbox_message_reaches_the_model() {
+    let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let model_seen = Arc::clone(&seen);
+    let inner = scripted(vec![text_turn("ok")]);
+    let call_model: CallModelFn = Arc::new(move |ctx, req| {
+        let user_texts = req
+            .messages
+            .iter()
+            .filter(|m| m.role == noruma_llm::types::Role::User)
+            .flat_map(|m| m.content.iter().filter_map(ContentBlock::as_text))
+            .map(str::to_owned)
+            .collect();
+        model_seen.lock().unwrap().push(user_texts);
+        inner(ctx, req)
+    });
+    let inbox = noruma_harness::Inbox::new();
+    let mut s = Session::new(Options {
+        inbox: Some(Arc::clone(&inbox)),
+        ..quiet(call_model)
+    });
+    inbox.push("STEER-1".into());
+    drain(&mut s, "go").await;
+    let seen = seen.lock().unwrap();
+    assert!(
+        seen.first()
+            .is_some_and(|texts| texts.iter().any(|t| t.contains("STEER-1"))),
+        "first request lacks the steering message: {seen:?}"
+    );
+    assert!(inbox.is_empty());
+}

@@ -364,3 +364,158 @@ async fn start_rejects_port_zero() {
     cfg.proxy_addr = "127.0.0.1:0".into();
     assert!(KageRuntime::start(cfg).is_err());
 }
+
+#[cfg(feature = "tui")]
+mod tui {
+    //! The Proxy and Repeater tabs driven like the runner drives them: feeder events pumped into
+    //! the plugins, keys pressed, frames rendered on a test backend.
+
+    use std::time::Instant;
+
+    use noruma_tui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use noruma_tui::ratatui::Terminal;
+    use noruma_tui::ratatui::backend::TestBackend;
+    use noruma_tui::{PluginAction, PluginCtx, PluginEvent, PluginSender, TuiTabPlugin};
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+
+    type Tabs = Vec<Box<dyn TuiTabPlugin>>;
+
+    fn screen(tab: &mut dyn TuiTabPlugin, terminal: &mut Terminal<TestBackend>) -> String {
+        terminal
+            .draw(|f| tab.render(f, f.area(), true))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Feeds plugin events to their tabs until `done` holds, for at most 5 s.
+    async fn pump_until(
+        tabs: &mut Tabs,
+        rx: &mut UnboundedReceiver<PluginEvent>,
+        what: &str,
+        mut done: impl FnMut(&mut Tabs) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(tabs) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(left, rx.recv()).await {
+                Ok(Some(ev)) => {
+                    tabs[ev.tab - 1].on_event(ev.payload);
+                }
+                _ => panic!("timed out waiting for {what}"),
+            }
+        }
+    }
+
+    fn press(tab: &mut dyn TuiTabPlugin, code: KeyCode, modifiers: KeyModifiers) -> PluginCtx {
+        let mut ctx = PluginCtx::new();
+        assert!(
+            tab.on_key(KeyEvent::new(code, modifiers), &mut ctx),
+            "{} ignored {code:?}",
+            tab.title()
+        );
+        ctx
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tui_tabs_end_to_end() {
+        let (target, seen) = target().await;
+        let dir = temp_dir("tui");
+        let (rt, handle) = start(&dir);
+        let h = Harness {
+            tools: tools(&handle),
+        };
+        let flow = record(&h, target, handle.proxy_addr()).await;
+        let id = flow.trim_start_matches("kage://flow/").to_owned();
+
+        let mut tabs = noruma_kage::tui::plugins(&handle);
+        assert_eq!(
+            tabs.iter().map(|t| t.title()).collect::<Vec<_>>(),
+            ["Proxy", "Repeater"]
+        );
+        let (sender, mut rx) = PluginSender::channel();
+        for (i, tab) in tabs.iter_mut().enumerate() {
+            tab.start(sender.for_tab(1 + i));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(140, 30)).expect("test terminal");
+
+        // The flow table lists the recorded request.
+        pump_until(&mut tabs, &mut rx, "the flow table", |t| {
+            screen(t[0].as_mut(), &mut terminal).contains("/hello")
+        })
+        .await;
+
+        // `a` cites the flow in the composer; `r` loads it into Repeater.
+        let ctx = press(tabs[0].as_mut(), KeyCode::Char('a'), KeyModifiers::NONE);
+        assert!(
+            ctx.actions()
+                .contains(&PluginAction::InsertComposer(format!("kage://flow/{id} "))),
+            "{:?}",
+            ctx.actions()
+        );
+        assert!(ctx.actions().contains(&PluginAction::FocusComposer));
+        let ctx = press(tabs[0].as_mut(), KeyCode::Char('r'), KeyModifiers::NONE);
+        assert_eq!(
+            ctx.actions(),
+            [PluginAction::ActivateTab("Repeater".into())]
+        );
+        pump_until(&mut tabs, &mut rx, "the repeater editor", |t| {
+            screen(t[1].as_mut(), &mut terminal).contains("GET /hello")
+        })
+        .await;
+
+        // Ctrl+S replays the edited request against the target.
+        let before = seen.lock().expect("seen lock").len();
+        press(tabs[1].as_mut(), KeyCode::Char('s'), KeyModifiers::CONTROL);
+        pump_until(&mut tabs, &mut rx, "the replay", |t| {
+            screen(t[1].as_mut(), &mut terminal).contains("status=200")
+        })
+        .await;
+        assert_eq!(seen.lock().expect("seen lock").len(), before + 1);
+
+        // `i` holds untagged traffic; `F` forwards the held request.
+        let ctx = press(tabs[0].as_mut(), KeyCode::Char('i'), KeyModifiers::NONE);
+        assert_eq!(ctx.actions(), [PluginAction::Toast("intercept on".into())]);
+        assert!(handle.intercept().config().sources.contains(""));
+        let proxy = handle.proxy_addr();
+        let held = tokio::spawn(async move {
+            reqwest::Client::builder()
+                .proxy(reqwest::Proxy::http(format!("http://{proxy}")).expect("proxy url"))
+                .build()
+                .expect("client")
+                .get(format!("http://{target}/held"))
+                .send()
+                .await
+                .map(|r| r.status())
+        });
+        pump_until(&mut tabs, &mut rx, "the held request", |t| {
+            t[0].badge().is_some_and(|b| b.starts_with("HOLD:1"))
+        })
+        .await;
+        assert!(tabs[0].attention().is_some());
+        assert!(screen(tabs[0].as_mut(), &mut terminal).contains("HOLD #"));
+        press(tabs[0].as_mut(), KeyCode::Char('F'), KeyModifiers::SHIFT);
+        let status = tokio::time::timeout(Duration::from_secs(5), held)
+            .await
+            .expect("forwarded request completes")
+            .expect("request task")
+            .expect("held request succeeds");
+        assert_eq!(status, 200);
+        assert!(tabs[0].badge().is_none());
+
+        drop(tabs);
+        tokio::task::spawn_blocking(move || rt.shutdown())
+            .await
+            .expect("shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

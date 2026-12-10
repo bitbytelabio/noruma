@@ -10,6 +10,7 @@ description = "In-process bridge exposing the kage proxy and attack engines as n
 
 [features]
 browser-fingerprint = ["kage-proxy/browser-fingerprint"]
+tui = ["dep:noruma-tui"]
 
 [dependencies]
 getrandom.workspace = true
@@ -27,6 +28,7 @@ noruma-llm.workspace = true
 noruma-permission.workspace = true
 noruma-syntax.workspace = true
 noruma-tool.workspace = true
+noruma-tui = { workspace = true, optional = true }
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

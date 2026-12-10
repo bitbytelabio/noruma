@@ -10,6 +10,8 @@ mod error;
 mod guard;
 mod runtime;
 mod tools;
+#[cfg(feature = "tui")]
+pub mod tui;
 mod uri;
 
 pub use error::{KageError, Result};

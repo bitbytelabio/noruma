@@ -24,6 +24,7 @@ chromiumoxide = { version = "0.9", default-features = false }
 chromiumoxide_types = "0.9"
 clap = { version = "4", features = ["derive"] }
 criterion = { version = "0.8", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
+crossterm = { version = "0.29", features = ["event-stream"] }
 dashmap = "6"
 dirs = "7"
 fastembed = "7"
@@ -48,6 +49,8 @@ oxc_transformer = "0.162"
 pdf-extract = "0.12.1"
 quick-xml = "0.42.0"
 rand = "0.10"
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
+ratatui-textarea = "0.9"
 regex = "1.13"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "system-proxy", "stream", "socks", "gzip", "json", "form"] }
 rhai = { version = "1.27", features = ["serde"] }
@@ -108,6 +111,7 @@ noruma-autolearn = { version = "0.2.1", path = "crates/noruma-autolearn" }
 noruma-subagent = { version = "0.2.1", path = "crates/noruma-subagent" }
 noruma-agentcore = { version = "0.2.1", path = "crates/noruma-agentcore", default-features = false }
 noruma-noa-adapter = { version = "0.2.1", path = "crates/noruma-noa-adapter" }
+noruma-tui = { version = "0.2.1", path = "crates/noruma-tui" }
 
 # kage (git submodule `external/kage`; unpublished)
 kage-api = { path = "external/kage/crates/kage-api" }

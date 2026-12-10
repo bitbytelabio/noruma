@@ -30,3 +30,5 @@ pub use noruma_syntax as syntax;
 pub use noruma_tool as tool;
 pub use noruma_transcript as transcript;
 pub use noruma_ttsr as ttsr;
+#[cfg(feature = "tui")]
+pub use noruma_tui as tui;
