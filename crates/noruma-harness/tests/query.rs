@@ -137,6 +137,68 @@ async fn tool_turn_without_hooks_or_recorder() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn mis_cased_tool_name_runs_registered_tool() {
+    let bash = tool::build(Spec {
+        name: "Bash".into(),
+        description: String::new(),
+        prompt: String::new(),
+        schema: Some(object_schema()),
+        read_only: None,
+        concurrent: None,
+        permissions: None,
+        run: run_fn(|_, _, _| Box::pin(async { Ok(text("hi\n")) })),
+        raw_input: false,
+    });
+    let model = scripted(
+        vec![
+            vec![
+                tool_start("c1", "bash"),
+                tool_input(r#"{"command":"echo hi"}"#),
+                stop("tool_use", 0),
+            ],
+            vec![StreamEvent::TextDelta("done".into()), stop("end_turn", 0)],
+        ],
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let input = QueryInput {
+        messages: vec![Message::user_text("go")],
+        tools: Some(Arc::new(Registry::new([bash]))),
+        permission_mode: PermissionMode::BypassPermissions,
+        ..QueryInput::default()
+    };
+    let evs = drain(
+        input,
+        QueryDeps {
+            call_model: Some(model),
+            ..QueryDeps::default()
+        },
+    )
+    .await;
+    let kinds: Vec<&str> = evs.iter().map(Event::kind).collect();
+    assert_eq!(kinds, ["tool_use", "tool_result", "text", "result"]);
+    let used = evs.iter().find_map(|e| match e {
+        Event::ToolUse(ContentBlock::ToolUse { name, .. }) => Some(name.as_str()),
+        _ => None,
+    });
+    assert_eq!(used, Some("Bash"));
+    let t = terminal(&evs);
+    let asst = t.messages[1].content.iter().find_map(|b| match b {
+        ContentBlock::ToolUse { name, .. } => Some(name.as_str()),
+        _ => None,
+    });
+    assert_eq!(asst, Some("Bash"));
+    match &t.messages[2].content[0] {
+        ContentBlock::ToolResult {
+            content, is_error, ..
+        } => {
+            assert!(!is_error);
+            assert_eq!(content[0].as_text(), Some("hi\n"));
+        }
+        other => panic!("expected tool_result, got {other:?}"),
+    }
+}
+
 struct EmptyView;
 
 impl Compactor for EmptyView {
