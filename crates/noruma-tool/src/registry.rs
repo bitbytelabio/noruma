@@ -71,6 +71,18 @@ impl Registry {
         self.read().by_name.get(name).cloned()
     }
 
+    /// The registered name equal to `name` ignoring ASCII case, when `name` itself is not
+    /// registered and exactly one registered name matches; `None` otherwise.
+    pub fn case_insensitive_match(&self, name: &str) -> Option<String> {
+        let g = self.read();
+        if g.by_name.contains_key(name) {
+            return None;
+        }
+        let mut hits = g.order.iter().filter(|n| n.eq_ignore_ascii_case(name));
+        let first = hits.next()?;
+        hits.next().is_none().then(|| first.clone())
+    }
+
     /// All registered tools in registration order.
     pub fn list(&self) -> Vec<Tool> {
         let g = self.read();
@@ -135,6 +147,35 @@ mod tests {
         let names: Vec<String> = r.schemas().into_iter().map(|s| s.name).collect();
         assert_eq!(names, ["Read", "Bash"]);
         assert!(r.get("Write").is_none());
+    }
+
+    #[test]
+    fn case_insensitive_match_resolves_unique() {
+        let r = Registry::new(default_tools());
+        assert_eq!(r.case_insensitive_match("bash").as_deref(), Some("Bash"));
+        assert_eq!(r.case_insensitive_match("GREP").as_deref(), Some("Grep"));
+        assert_eq!(r.case_insensitive_match("Bash"), None);
+        assert_eq!(r.case_insensitive_match("nope"), None);
+    }
+
+    #[test]
+    fn case_insensitive_match_ambiguous_is_none() {
+        use crate::tool::{Spec, build, run_fn, text};
+        let tool = |name: &str| {
+            build(Spec {
+                name: name.into(),
+                description: String::new(),
+                prompt: String::new(),
+                schema: None,
+                read_only: None,
+                concurrent: None,
+                permissions: None,
+                run: run_fn(|_, _, _| Box::pin(async { Ok(text("")) })),
+                raw_input: false,
+            })
+        };
+        let r = Registry::new([tool("foo"), tool("FOO")]);
+        assert_eq!(r.case_insensitive_match("Foo"), None);
     }
 
     #[test]

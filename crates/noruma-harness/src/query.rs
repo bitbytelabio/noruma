@@ -625,6 +625,16 @@ pub(crate) fn registry(sh: &Shared) -> &Registry {
     }
 }
 
+/// Rewrites `name` to the registered spelling when the model got only its ASCII case wrong.
+fn canonicalize_tool_name(sh: &Shared, name: &mut String) {
+    // Not `registry()`: with no registry the call must still fail later, at dispatch.
+    if let Some(r) = &sh.input.tools
+        && let Some(c) = r.case_insensitive_match(name)
+    {
+        *name = c;
+    }
+}
+
 #[derive(Default)]
 struct BudgetTracker {
     continuation_count: usize,
@@ -1423,13 +1433,16 @@ impl Loop {
         let mut stream = call(&attempt_ctx, req);
         let mut err = None;
         while let Some(item) = stream.next().await {
-            let ev = match item {
+            let mut ev = match item {
                 Ok(ev) => ev,
                 Err(e) => {
                     err = Some(HarnessError::Llm(e));
                     break;
                 }
             };
+            if let StreamEvent::ToolUseStart { name, .. } = &mut ev {
+                canonicalize_tool_name(&self.sh, name);
+            }
             // Events inside a tool_use block must not finalize it: a signature may arrive before
             // the arguments, and an argument delta after finalizing would be lost.
             if matches!(
@@ -1752,7 +1765,7 @@ impl Loop {
             Some(f) => Arc::clone(f),
             None => panic!("harness: no QueryDeps.call_model_sync and no QueryInput.provider"),
         };
-        let c = match call(&self.ctx, req).await {
+        let mut c = match call(&self.ctx, req).await {
             Ok(c) => c,
             Err(e) => {
                 return Turn {
@@ -1767,6 +1780,11 @@ impl Loop {
                 };
             }
         };
+        for b in &mut c.message.content {
+            if let ContentBlock::ToolUse { name, .. } = b {
+                canonicalize_tool_name(&self.sh, name);
+            }
+        }
         self.usage += c.usage;
         let mut prose_rules = Vec::new();
         let mut tool_reminders = Vec::new();
