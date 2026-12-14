@@ -147,7 +147,9 @@ impl Provider for Pool {
     /// Streams with failover. A member may only be abandoned before it has yielded any event:
     /// once output reached the caller, re-sending the request elsewhere would duplicate it, so
     /// a mid-stream failure is surfaced as is. The failures failover exists for (402, 401, 429,
-    /// 5xx) surface while the request is established, inside that safe window.
+    /// 5xx) surface while the request is established, inside that safe window. A leading
+    /// `MessageStart` carries no output: it is held back until the member yields more, so an
+    /// overload right after it still fails over.
     fn stream(&self, ctx: &Ctx, req: CompletionRequest) -> BoxStream<StreamEvent> {
         let order = self.order(&req);
         let health = Arc::clone(&self.health);
@@ -158,11 +160,18 @@ impl Provider for Pool {
             for (i, m) in order.iter().enumerate() {
                 let attempt = if i + 1 < order.len() { req.clone() } else { mem::take(&mut req) };
                 let mut emitted = false;
+                let mut held: Option<StreamEvent> = None;
                 let mut failed: Option<LlmError> = None;
                 let mut events = m.prov.stream(&ctx, attempt);
                 while let Some(item) = events.next().await {
                     match item {
+                        Ok(ev @ StreamEvent::MessageStart { .. }) if !emitted => {
+                            held = Some(ev);
+                        }
                         Ok(ev) => {
+                            if let Some(start) = held.take() {
+                                yield Ok(start);
+                            }
                             emitted = true;
                             yield Ok(ev);
                         }
@@ -171,12 +180,20 @@ impl Provider for Pool {
                                 failed = Some(e); // safe window: nothing reached the caller
                                 break;
                             }
+                            if let Some(start) = held.take() {
+                                yield Ok(start);
+                            }
                             yield Err(e); // terminal error handed to the caller
                             return;
                         }
                     }
                 }
                 drop(events);
+                if failed.is_none()
+                    && let Some(start) = held.take()
+                {
+                    yield Ok(start);
+                }
                 let Some(err) = failed else {
                     health.record_call(&ctx, &m.id, /* stream= */ true, /* committed= */ false, None);
                     return;

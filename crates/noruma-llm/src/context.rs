@@ -204,6 +204,29 @@ impl Ctx {
         (c, f)
     }
 
+    /// Like [`Ctx::with_cancel`], but the session id, transcript path, working directory and
+    /// extensions come from `values` (e.g. a detached root cancelled by its own owner that must
+    /// still carry a spawning request's metadata).
+    #[must_use]
+    pub fn with_cancel_values_of(&self, values: &Ctx) -> (Self, CancelFn) {
+        let c = Self {
+            inner: Arc::new(CtxInner {
+                token: self.inner.token.child_token(),
+                reason: AtomicU8::new(REASON_ACTIVE),
+                deadline: self.inner.deadline,
+                parent: Some(Arc::clone(&self.inner)),
+                session_id: values.inner.session_id.clone(),
+                transcript_path: values.inner.transcript_path.clone(),
+                working_dir: values.inner.working_dir.clone(),
+                extensions: values.inner.extensions.clone(),
+            }),
+        };
+        let f = CancelFn {
+            inner: Arc::clone(&c.inner),
+        };
+        (c, f)
+    }
+
     /// Derives a child context expiring at the earlier of `deadline` and the parent's deadline.
     #[must_use]
     pub fn with_deadline(&self, deadline: Instant) -> (Self, CancelFn) {
@@ -567,6 +590,28 @@ mod tests {
         assert_eq!(c.session_id(), Some("sess-1"));
         assert_eq!(c.extension::<Sid>(), Some(&Sid("s1")));
         assert_eq!(c.into_error().to_string(), "context canceled");
+    }
+
+    #[test]
+    fn cancel_values_of_takes_metadata_from_values_and_cancel_from_self() {
+        #[derive(Debug, PartialEq)]
+        struct Sid(&'static str);
+
+        let (root, root_cancel) = Ctx::background().with_cancel();
+        let values = Ctx::background()
+            .with_session_id("sess-v")
+            .with_extension(Sid("v"));
+        let (c, _cancel) = root.with_cancel_values_of(&values);
+        assert_eq!(c.extension::<Sid>(), Some(&Sid("v")));
+        assert_eq!(c.session_id(), Some("sess-v"));
+        assert!(root.extension::<Sid>().is_none());
+        root_cancel.cancel();
+        assert_eq!(
+            c.err(),
+            Some(CtxError::Canceled),
+            "cancelling the root reaches the derived context"
+        );
+        assert_eq!(values.err(), None, "values' own cancellation is not linked");
     }
 
     #[test]

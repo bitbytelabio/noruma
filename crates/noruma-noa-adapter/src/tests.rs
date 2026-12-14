@@ -370,6 +370,30 @@ fn enable_wires_one_session_and_fails_cleanly() {
 }
 
 #[test]
+fn enable_keeps_host_boundary_and_puts_compress_in_extra_tools() {
+    let mut opts = AgentOptions {
+        system_prompt: vec!["static".into(), "dynamic".into()],
+        tools: Some(vec![]),
+        dynamic_boundary: Some(1),
+        ..AgentOptions::default()
+    };
+    let sess = enable_with_session(
+        &mut opts,
+        Options {
+            archive_base_dir: tmp_dir("enable-host"),
+            session_id: "s2".into(),
+            config: Some(default_config(20_000)),
+            ..Options::default()
+        },
+    )
+    .expect("enable");
+    assert_eq!(opts.dynamic_boundary, Some(1), "the host boundary stays");
+    assert!(opts.tools.as_ref().is_some_and(Vec::is_empty));
+    assert!(opts.extra_tools.iter().any(|t| t.name() == "Compress"));
+    cleanup(&sess);
+}
+
+#[test]
 fn tool_use_unchanged_keeps_input_and_signature() {
     let raw = r#"{"cmd":"ls"}"#;
     let msgs = vec![

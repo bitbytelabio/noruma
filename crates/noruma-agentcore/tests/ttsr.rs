@@ -398,6 +398,7 @@ async fn compaction_reinjects_triggered_ttsr_rule_inside_live_session() {
             context_window: 16_000,
             max_output_tokens: 1_000,
             keep_recent: 2,
+            ..CompactionConfig::default()
         },
         Some(sum),
     )));

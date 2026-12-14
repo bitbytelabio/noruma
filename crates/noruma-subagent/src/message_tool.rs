@@ -125,6 +125,7 @@ async fn run_send(
         let registered = register_background(
             tasks,
             &tree,
+            ctx,
             &info.id,
             format!("agent {}: resume", info.agent),
             "SendMessage resume".into(),

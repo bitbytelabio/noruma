@@ -16,7 +16,7 @@ use noruma_llm::context::{BoxFuture, BoxStream, Ctx};
 use noruma_llm::failover::{Error, Member, Pool, RANK_HEAD, Registry, State};
 use noruma_llm::{
     Accumulator, Completion, CompletionRequest, CtxError, HttpStatusError, LlmError, Message,
-    Provider, ProviderFormat, StreamEvent,
+    Provider, ProviderFormat, StreamEvent, Usage,
 };
 
 const SECOND: i64 = 1_000_000_000;
@@ -277,6 +277,85 @@ fn no_failover_after_emit() {
         reg.get("1"),
         State::default(),
         "a committed failure is not the member's fault"
+    );
+}
+
+/// A member that opens the message, then fails with `Some(status)` before any output or answers
+/// `text`.
+struct Opening {
+    fail: Option<u16>,
+    text: &'static str,
+    calls: AtomicUsize,
+}
+
+impl Opening {
+    fn new(fail: Option<u16>, text: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            fail,
+            text,
+            calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl Provider for Opening {
+    fn stream(&self, _ctx: &Ctx, _req: CompletionRequest) -> BoxStream<StreamEvent> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let start = Ok(StreamEvent::MessageStart {
+            usage: Usage::default(),
+        });
+        let rest = match self.fail {
+            Some(code) => vec![Err(http_err(code, "anthropic: status 529: overloaded"))],
+            None => vec![
+                Ok(StreamEvent::TextDelta(self.text.to_owned())),
+                Ok(StreamEvent::MessageStop),
+            ],
+        };
+        futures::stream::iter(std::iter::once(start).chain(rest)).boxed()
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _ctx: &'a Ctx,
+        _req: CompletionRequest,
+    ) -> BoxFuture<'a, noruma_llm::Result<Completion>> {
+        Box::pin(async { Err(LlmError::message("unused")) })
+    }
+}
+
+/// A `MessageStart` carries no output: an overload right after it still fails over, and the
+/// caller sees one `MessageStart` (the next member's) followed by that member's text.
+#[test]
+fn message_start_then_overloaded_fails_over() {
+    let (a, b) = (Opening::new(Some(529), ""), Opening::new(None, "from b"));
+    let as_member = |id: &str, rank: i64, prov: &Arc<Opening>| Member {
+        prov: Arc::clone(prov) as Arc<dyn Provider>,
+        ..member(id, id, rank, &ok_prov("unused"))
+    };
+    let reg = Arc::default();
+    let p = pool(vec![as_member("1", 10, &a), as_member("2", 5, &b)], &reg);
+    let mut events = p.stream(&bg(), req());
+    let (starts, text, err) = block_on(async {
+        let (mut starts, mut text, mut err) = (0, String::new(), None);
+        while let Some(item) = events.next().await {
+            match item {
+                Ok(StreamEvent::MessageStart { .. }) => starts += 1,
+                Ok(StreamEvent::TextDelta(t)) => text.push_str(&t),
+                Ok(_) => {}
+                Err(e) => err = Some(e),
+            }
+        }
+        (starts, text, err)
+    });
+    assert!(err.is_none(), "member 2 answered: {err:?}");
+    assert_eq!(starts, 1, "the failed member's start is dropped");
+    assert_eq!(text, "from b");
+    assert_eq!(
+        (
+            a.calls.load(Ordering::SeqCst),
+            b.calls.load(Ordering::SeqCst)
+        ),
+        (1, 1)
     );
 }
 

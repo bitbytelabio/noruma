@@ -367,6 +367,7 @@ async fn compacted_checkpoint_and_memory() {
                     context_window: 16000,
                     max_output_tokens: 1000,
                     keep_recent: 3,
+                    ..Config::default()
                 },
                 Some(sum),
             )))),

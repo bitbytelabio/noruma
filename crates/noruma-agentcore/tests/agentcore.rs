@@ -457,6 +457,7 @@ async fn compaction_without_a_provider_crashes_like_go() {
             context_window: 1500,
             max_output_tokens: 100,
             keep_recent: 1,
+            ..CompactionConfig::default()
         }),
         ..quiet(scripted(vec![text_turn("a1"), text_turn("a2")]))
     });

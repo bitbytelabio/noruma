@@ -69,6 +69,10 @@ pub struct Config {
     /// Recent non-marker messages AutoCompact keeps as the un-summarized tail.
     #[serde(alias = "KeepRecent")]
     pub keep_recent: usize,
+    /// Host tool names MicroCompact may clear on top of the built-in set; a trailing `*`
+    /// matches a name prefix (`mcp__*`).
+    #[serde(skip)]
+    pub extra_compactable_tools: &'static [&'static str],
 }
 
 impl Default for Config {
@@ -77,7 +81,19 @@ impl Default for Config {
             context_window: DEFAULT_CONTEXT_WINDOW,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             keep_recent: DEFAULT_KEEP_RECENT,
+            extra_compactable_tools: &[],
         }
+    }
+}
+
+impl Config {
+    /// Whether MicroCompact may clear `name`'s results.
+    fn compactable(&self, name: &str) -> bool {
+        COMPACTABLE_TOOLS.contains(&name)
+            || self.extra_compactable_tools.iter().any(|e| {
+                e.strip_suffix('*')
+                    .map_or(*e == name, |p| name.starts_with(p))
+            })
     }
 }
 
@@ -252,7 +268,7 @@ impl Compactor {
         }
         // Re-estimate only when MicroCompact changed the array; otherwise the gate count
         // (which prefers the accurate last-response size) still holds.
-        if micro_compact(&mut msgs) {
+        if micro_compact(&self.cfg, &mut msgs) {
             tok = self.count(&msgs, 0);
         }
         if tok >= self.auto_threshold() || self.predictive_over(tok) {
@@ -435,16 +451,12 @@ fn last_n_non_marker_start(msgs: &[Message], keep: usize) -> usize {
 
 /// Clears every compactable tool result except the most recent five, in place; reports whether
 /// anything changed.
-fn micro_compact(msgs: &mut [Message]) -> bool {
+fn micro_compact(cfg: &Config, msgs: &mut [Message]) -> bool {
     let ids: Vec<&str> = msgs
         .iter()
         .flat_map(Message::blocks)
         .filter_map(|b| match b {
-            ContentBlock::ToolUse { id, name, .. }
-                if COMPACTABLE_TOOLS.contains(&name.as_str()) =>
-            {
-                Some(id.as_str())
-            }
+            ContentBlock::ToolUse { id, name, .. } if cfg.compactable(name) => Some(id.as_str()),
             _ => None,
         })
         .collect();
@@ -568,6 +580,7 @@ mod tests {
             context_window: 16_000,
             max_output_tokens: 1_000,
             keep_recent: 2,
+            ..Config::default()
         }
     }
 
@@ -576,6 +589,7 @@ mod tests {
             context_window,
             max_output_tokens,
             keep_recent,
+            ..Config::default()
         }
     }
 
@@ -775,7 +789,7 @@ mod tests {
         let mut msgs: Vec<Message> = (0..MICRO_KEEP_RECENT + 2)
             .flat_map(|i| tool_pair("Read", &format!("r{i}"), &"y".repeat(500)))
             .collect();
-        assert!(micro_compact(&mut msgs));
+        assert!(micro_compact(&Config::default(), &mut msgs));
         assert!(result_text(&msgs[1].blocks()[0]).contains("cleared"));
         assert!(result_text(&msgs[3].blocks()[0]).contains("cleared"));
         assert_eq!(count_cleared(&msgs), 2);
@@ -786,14 +800,41 @@ mod tests {
         let mut msgs: Vec<Message> = (0..MICRO_KEEP_RECENT + 1)
             .flat_map(|i| tool_pair("web_search", &format!("w{i}"), "y"))
             .collect();
-        assert!(micro_compact(&mut msgs));
+        assert!(micro_compact(&Config::default(), &mut msgs));
         assert_eq!(count_cleared(&msgs), 1);
 
         let mut ast_msgs: Vec<Message> = (0..MICRO_KEEP_RECENT + 1)
             .flat_map(|i| tool_pair("AstEdit", &format!("a{i}"), "y"))
             .collect();
-        assert!(micro_compact(&mut ast_msgs));
+        assert!(micro_compact(&Config::default(), &mut ast_msgs));
         assert_eq!(count_cleared(&ast_msgs), 1);
+    }
+
+    #[test]
+    fn micro_compact_clears_host_extra_tools_and_prefixes() {
+        let cfg = Config {
+            extra_compactable_tools: &["traffic_get", "mcp__*"],
+            ..Config::default()
+        };
+        let n = MICRO_KEEP_RECENT + 3;
+        let mut msgs: Vec<Message> = (0..n)
+            .flat_map(|i| tool_pair("traffic_get", &format!("t{i}"), "y"))
+            .collect();
+        assert!(micro_compact(&cfg, &mut msgs));
+        assert_eq!(count_cleared(&msgs), n - MICRO_KEEP_RECENT);
+        assert!(
+            !micro_compact(&Config::default(), &mut tool_pairs("traffic_get", n)),
+            "without extras traffic_get is not compactable"
+        );
+        let mut mcp = tool_pairs("mcp__srv__op", MICRO_KEEP_RECENT + 1);
+        assert!(micro_compact(&cfg, &mut mcp));
+        assert_eq!(count_cleared(&mcp), 1);
+    }
+
+    fn tool_pairs(name: &str, n: usize) -> Vec<Message> {
+        (0..n)
+            .flat_map(|i| tool_pair(name, &format!("{name}{i}"), "y"))
+            .collect()
     }
 
     #[test]
@@ -808,31 +849,31 @@ mod tests {
     fn micro_compact_skips_non_compactable_tools() {
         let mut msgs = tool_pair("Agent", "a0", &"y".repeat(5000)).to_vec();
         msgs.extend((0..=MICRO_KEEP_RECENT).flat_map(|i| tool_pair("Read", &format!("r{i}"), "y")));
-        micro_compact(&mut msgs);
+        micro_compact(&Config::default(), &mut msgs);
         assert!(!result_text(&msgs[1].blocks()[0]).contains("cleared"));
     }
 
     #[test]
     fn micro_window_edges_and_idempotence() {
         let mut exact = many_read_pairs(MICRO_KEEP_RECENT);
-        assert!(!micro_compact(&mut exact));
+        assert!(!micro_compact(&Config::default(), &mut exact));
         assert_eq!(count_cleared(&exact), 0);
         for extra in [1, 3, 7] {
             let mut msgs = many_read_pairs(MICRO_KEEP_RECENT + extra);
-            assert!(micro_compact(&mut msgs));
+            assert!(micro_compact(&Config::default(), &mut msgs));
             assert_eq!(count_cleared(&msgs), extra);
             let last = msgs.last().expect("non-empty");
             assert!(!result_text(&last.blocks()[0]).contains("cleared"));
         }
         let mut msgs = many_read_pairs(MICRO_KEEP_RECENT + 3);
-        assert!(micro_compact(&mut msgs));
+        assert!(micro_compact(&Config::default(), &mut msgs));
         let once = msgs.clone();
-        assert!(!micro_compact(&mut msgs));
+        assert!(!micro_compact(&Config::default(), &mut msgs));
         assert_eq!(msgs, once);
         let mut agents: Vec<Message> = (0..10)
             .flat_map(|i| tool_pair("Agent", &format!("a{i}"), "y"))
             .collect();
-        assert!(!micro_compact(&mut agents));
+        assert!(!micro_compact(&Config::default(), &mut agents));
     }
 
     #[test]
@@ -851,7 +892,7 @@ mod tests {
             ),
         ];
         msgs.extend(many_read_pairs(MICRO_KEEP_RECENT));
-        assert!(micro_compact(&mut msgs));
+        assert!(micro_compact(&Config::default(), &mut msgs));
         assert_eq!(msgs[1].blocks()[0].as_text(), Some("KEEP ME"));
         assert!(result_text(&msgs[1].blocks()[1]).contains("cleared"));
 
@@ -872,7 +913,7 @@ mod tests {
             ),
         ];
         shared.extend(many_read_pairs(MICRO_KEEP_RECENT));
-        assert!(micro_compact(&mut shared));
+        assert!(micro_compact(&Config::default(), &mut shared));
         assert!(
             shared[1]
                 .blocks()
@@ -880,7 +921,7 @@ mod tests {
                 .all(|b| result_text(b).contains("cleared"))
         );
         let mut recent = many_read_pairs(MICRO_KEEP_RECENT + 1);
-        micro_compact(&mut recent);
+        micro_compact(&Config::default(), &mut recent);
         assert!(result_text(&recent[1].blocks()[0]).contains("cleared"));
         for i in 1..=MICRO_KEEP_RECENT {
             assert!(!result_text(&recent[2 * i + 1].blocks()[0]).contains("cleared"));
