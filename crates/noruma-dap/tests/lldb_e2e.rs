@@ -53,6 +53,7 @@ impl Fixture {
                     ..AdapterSpec::default()
                 },
             )]),
+            ..DebugOptions::default()
         };
         let tool = DebugManager::new(opts, &dir).tool();
         Fixture {

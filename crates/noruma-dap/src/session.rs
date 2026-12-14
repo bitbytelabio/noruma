@@ -37,6 +37,11 @@ const PREMATURE_STOP: Duration = Duration::from_secs(1);
 pub struct DebugOptions {
     /// Adapter overrides merged over built-ins and `dap.json` files (per field).
     pub adapters: BTreeMap<String, AdapterSpec>,
+    /// Command prefix every adapter and `runInTerminal` process starts through, e.g. a
+    /// privilege-drop shim; empty = direct.
+    pub launcher: Vec<String>,
+    /// Skip every `dap.json`: built-ins and `adapters` only.
+    pub ignore_config_files: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -446,7 +451,7 @@ impl DebugManager {
             PathBuf::from(working_dir)
         };
         let cwd = nonempty(p.cwd.as_deref()).map_or_else(|| base.clone(), |c| absolutize(&base, c));
-        let loaded = adapters::load(&cwd, &self.opts.adapters);
+        let loaded = adapters::load(&cwd, &self.opts.adapters, !self.opts.ignore_config_files);
         let explicit = p.adapter.as_deref();
         let selected = if p.action == "attach" {
             adapters::select_attach(&loaded.adapters, explicit, &cwd)
@@ -542,12 +547,15 @@ impl DebugManager {
                     None,
                     on_event,
                     output,
-                    env,
-                    cwd.to_path_buf(),
+                    client::SpawnCfg {
+                        env,
+                        cwd: cwd.to_path_buf(),
+                        launcher: Vec::new(),
+                    },
                 ));
             }
         }
-        client::spawn(a, cwd, env, on_event, output).await
+        client::spawn(a, cwd, env, &self.opts.launcher, on_event, output).await
     }
 
     async fn start(
@@ -574,7 +582,7 @@ impl DebugManager {
             adapters: table,
             warnings,
             ..
-        } = adapters::load(&cwd, &self.opts.adapters);
+        } = adapters::load(&cwd, &self.opts.adapters, !self.opts.ignore_config_files);
         let warned = |e: DapError| {
             if warnings.is_empty() {
                 return e;

@@ -58,6 +58,16 @@ pub struct Client {
     reader_task: Mutex<Option<JoinHandle<()>>>,
     spawn_env: Vec<(String, String)>,
     cwd: PathBuf,
+    /// Command prefix for `runInTerminal` processes (see `DebugOptions::launcher`).
+    launcher: Vec<String>,
+}
+
+/// How the adapter was started; `runInTerminal` processes start the same way.
+pub(crate) struct SpawnCfg {
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+    /// Command prefix (see `DebugOptions::launcher`).
+    pub launcher: Vec<String>,
 }
 
 impl Client {
@@ -67,9 +77,13 @@ impl Client {
         mut child: Option<Child>,
         on_event: EventFn,
         output: Arc<OutputBuffer>,
-        spawn_env: Vec<(String, String)>,
-        cwd: PathBuf,
+        spawn: SpawnCfg,
     ) -> Arc<Client> {
+        let SpawnCfg {
+            env: spawn_env,
+            cwd,
+            launcher,
+        } = spawn;
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         let stderr_task = child.as_mut().and_then(|c| c.stderr.take()).map(|stderr| {
             let tail = Arc::clone(&stderr_tail);
@@ -106,6 +120,7 @@ impl Client {
             reader_task: Mutex::new(None),
             spawn_env,
             cwd,
+            launcher,
         });
         let task = tokio::spawn(reader_loop(
             Arc::downgrade(&client),
@@ -295,9 +310,8 @@ impl Client {
         let cwd = self
             .cwd
             .join(arguments.get("cwd").and_then(Value::as_str).unwrap_or("."));
-        let mut cmd = Command::new(prog);
-        cmd.args(rest)
-            .current_dir(cwd)
+        let mut cmd = command_with(&self.launcher, Path::new(prog), rest);
+        cmd.current_dir(cwd)
             .env_clear()
             .envs(self.spawn_env.iter().cloned())
             .process_group(0)
@@ -520,11 +534,26 @@ impl OutputBuffer {
     }
 }
 
+/// `program args…`, or `launcher[0] launcher[1..]… program args…` when `launcher` is set.
+fn command_with(launcher: &[String], program: &Path, args: &[String]) -> Command {
+    let mut cmd = match launcher.split_first() {
+        None => Command::new(program),
+        Some((first, rest)) => {
+            let mut c = Command::new(first);
+            c.args(rest).arg(program);
+            c
+        }
+    };
+    cmd.args(args);
+    cmd
+}
+
 /// Spawns the adapter and connects to it per its `connect_mode`.
 pub(crate) async fn spawn(
     a: &ResolvedAdapter,
     cwd: &Path,
     env: Vec<(String, String)>,
+    launcher: &[String],
     on_event: EventFn,
     output: Arc<OutputBuffer>,
 ) -> Result<Arc<Client>> {
@@ -553,8 +582,7 @@ pub(crate) async fn spawn(
         }
         _ => {}
     }
-    let mut child = Command::new(&a.path)
-        .args(&args)
+    let mut child = command_with(launcher, &a.path, &args)
         .current_dir(cwd)
         .env_clear()
         .envs(env.iter().cloned())
@@ -643,14 +671,32 @@ pub(crate) async fn spawn(
         Some(child),
         on_event,
         output,
-        env,
-        cwd.to_path_buf(),
+        SpawnCfg {
+            env,
+            cwd: cwd.to_path_buf(),
+            launcher: launcher.to_vec(),
+        },
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_with_prefixes_launcher() {
+        let args = ["-x".to_owned(), "y".to_owned()];
+        let direct = command_with(&[], Path::new("/usr/bin/lldb-dap"), &args);
+        assert_eq!(direct.as_std().get_program(), "/usr/bin/lldb-dap");
+        assert_eq!(direct.as_std().get_args().collect::<Vec<_>>(), ["-x", "y"]);
+        let launcher = ["/usr/bin/setpriv".to_owned(), "--reuid=1000".to_owned()];
+        let wrapped = command_with(&launcher, Path::new("/usr/bin/lldb-dap"), &args);
+        assert_eq!(wrapped.as_std().get_program(), "/usr/bin/setpriv");
+        assert_eq!(
+            wrapped.as_std().get_args().collect::<Vec<_>>(),
+            ["--reuid=1000", "/usr/bin/lldb-dap", "-x", "y"]
+        );
+    }
 
     #[test]
     fn output_buffer_caps_at_char_boundary() {

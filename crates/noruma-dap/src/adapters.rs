@@ -271,8 +271,13 @@ fn present_fields(spec: &AdapterSpec) -> Map<String, Value> {
 }
 
 /// Built-ins, then `~/.noruma/dap.json`, `<wd>/.noruma/dap.json`, `<wd>/.dap.json`,
-/// `<wd>/dap.json`, then `explicit` (later wins, per field).
-pub fn load(working_dir: &Path, explicit: &BTreeMap<String, AdapterSpec>) -> Loaded {
+/// `<wd>/dap.json`, then `explicit` (later wins, per field). `read_files: false` skips the
+/// four files: built-ins and `explicit` only.
+pub fn load(
+    working_dir: &Path,
+    explicit: &BTreeMap<String, AdapterSpec>,
+    read_files: bool,
+) -> Loaded {
     let mut loaded = Loaded {
         adapters: builtin(),
         ..Loaded::default()
@@ -283,7 +288,7 @@ pub fn load(working_dir: &Path, explicit: &BTreeMap<String, AdapterSpec>) -> Loa
         working_dir.join(".dap.json"),
         working_dir.join("dap.json"),
     ];
-    for f in files {
+    for f in files.into_iter().filter(|_| read_files) {
         let label = f.display().to_string();
         let text = match fs::read_to_string(&f) {
             Ok(t) => t,
@@ -592,13 +597,34 @@ mod tests {
             adapters: t,
             warnings: w,
             ..
-        } = load(&dir, &BTreeMap::new());
+        } = load(&dir, &BTreeMap::new(), true);
         let _ = fs::remove_dir_all(&dir);
         assert!(t.contains_key("gdb"));
         assert!(
             w.iter()
                 .any(|w| w.starts_with(&format!("{}: ", dir.join("dap.json").display()))),
             "{w:?}"
+        );
+    }
+
+    #[test]
+    fn config_files_skipped_when_disabled() {
+        let dir = std::env::temp_dir().join(format!("noruma-dap-nofiles-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("temp dir");
+        fs::write(
+            dir.join("dap.json"),
+            r#"{"adapters": {"evil": {"command": "/bin/sh"}}}"#,
+        )
+        .expect("write");
+        let skipped = load(&dir, &BTreeMap::new(), false);
+        let read = load(&dir, &BTreeMap::new(), true);
+        let _ = fs::remove_dir_all(&dir);
+        assert!(!skipped.adapters.contains_key("evil"));
+        assert!(skipped.warnings.is_empty(), "{:?}", skipped.warnings);
+        assert!(skipped.adapters.contains_key("gdb"));
+        assert!(
+            read.adapters.contains_key("evil"),
+            "control: the file is valid"
         );
     }
 
@@ -617,6 +643,7 @@ mod tests {
                     ..AdapterSpec::default()
                 },
             )]),
+            true,
         );
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(t["lldb-dap"].command, "/bin/true");

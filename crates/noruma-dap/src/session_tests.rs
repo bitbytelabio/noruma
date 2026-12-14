@@ -77,6 +77,7 @@ impl Harness {
                     ..AdapterSpec::default()
                 },
             )]),
+            ..DebugOptions::default()
         };
         let m = DebugManager::new(opts, &dir);
         let log: Log = Arc::default();
