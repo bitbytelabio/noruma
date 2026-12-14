@@ -234,6 +234,13 @@ pub const BUNDLED_MODELS: &[(AuthProvider, &str, &str, u64, u64)] = &[
     ),
     (
         AuthProvider::OpenAiCodex,
+        "gpt-6.3-astra",
+        "GPT-6.3 Astra",
+        272_000,
+        128_000,
+    ),
+    (
+        AuthProvider::OpenAiCodex,
         "gpt-daybreak-blue-latest",
         "Daybreak Blue",
         272_000,

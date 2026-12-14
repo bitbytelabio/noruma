@@ -14,7 +14,7 @@ use crate::boundary::paired_for_wire;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::ResolvedKey;
 use crate::error::{LlmError, Result};
-use crate::provider::{Completion, Core, Provider, join_system};
+use crate::provider::{Completion, Core, Provider, RequestThinking, join_system};
 use crate::responses_common::{
     ErrMsg, InputItem, OrTool, OrUsage, Reason, ResponsesStreamState, encode_responses_tool_choice,
     to_responses_input,
@@ -62,18 +62,11 @@ struct OrReq<'a> {
 }
 
 fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Bytes> {
-    let profile = core.cfg.resolved_thinking_profile();
-    let unified_level = req.thinking_level.or(core.cfg.thinking_level);
-    let legacy_effort = req
-        .reasoning_effort
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            core.cfg
-                .reasoning_effort
-                .as_deref()
-                .filter(|s| !s.is_empty())
-        });
+    let RequestThinking {
+        profile,
+        unified_level,
+        legacy_effort,
+    } = core.cfg.request_thinking(req)?;
 
     let mut reasoning: Option<Value> = None;
     let mut include: &'static [&'static str] = &[];

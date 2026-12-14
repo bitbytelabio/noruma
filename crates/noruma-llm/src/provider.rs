@@ -110,6 +110,12 @@ impl fmt::Debug for ProviderConfig {
     }
 }
 
+pub(crate) struct RequestThinking<'a> {
+    pub profile: ThinkingProfile,
+    pub unified_level: Option<ThinkingLevel>,
+    pub legacy_effort: Option<&'a str>,
+}
+
 impl ProviderConfig {
     /// Creates a minimal config for `format` and `model`.
     #[must_use]
@@ -160,8 +166,46 @@ impl ProviderConfig {
         self.thinking_type.as_deref().unwrap_or("")
     }
 
-    pub(crate) fn reasoning_effort_str(&self) -> &str {
-        self.reasoning_effort.as_deref().unwrap_or("")
+    /// Check explicit modes before a provider can clamp them or pass raw strings upstream.
+    pub(crate) fn request_thinking<'a>(
+        &'a self,
+        req: &'a CompletionRequest,
+    ) -> Result<RequestThinking<'a>> {
+        let profile = self.resolved_thinking_profile();
+        let unified_level = req.thinking_level.or(self.thinking_level);
+        let legacy_effort = req
+            .reasoning_effort
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.reasoning_effort.as_deref().filter(|s| !s.is_empty()));
+        let persistent = match unified_level {
+            Some(level) => level == ThinkingLevel::Persistent,
+            None => {
+                req.thinking.as_deref() != Some("disabled")
+                    && legacy_effort.is_some_and(|s| s.trim().eq_ignore_ascii_case("persistent"))
+            }
+        };
+        if persistent {
+            if self.format != ProviderFormat::OpenAiCodex
+                || profile.clamp_effort(ThinkingLevel::Persistent).is_none()
+            {
+                return Err(LlmError::message(format!(
+                    "Unsupported thinking effort persistent for {}/{}",
+                    self.format, self.model
+                )));
+            }
+            if profile.wire_effort(ThinkingLevel::Persistent) != "disabled" {
+                return Err(LlmError::message(format!(
+                    "Missing persistent reasoning mapping for {}/{}",
+                    self.format, self.model
+                )));
+            }
+        }
+        Ok(RequestThinking {
+            profile,
+            unified_level,
+            legacy_effort,
+        })
     }
 
     /// Returns the explicit [`ThinkingProfile`] if configured, otherwise infers one from

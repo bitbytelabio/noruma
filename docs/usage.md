@@ -67,6 +67,8 @@ The pool is the provider's credential resolver: each request picks an account by
 
 **Through the Auth Gateway**: start `noruma-auth-gateway serve`, then use the API-key form with `base_url: Some("http://127.0.0.1:4000".into())` and the output of `noruma-auth-gateway token` as `api_key`. Use this when several processes or machines share one pool.
 
+For `openai-codex/gpt-6.3-astra`, opt into persistent reasoning with `thinking_level: Some(noruma::llm::ThinkingLevel::Persistent)` on the Codex request or session. In gateway JSON use `"reasoning": {"effort": "persistent"}` for `/v1/responses` or `"reasoning_effort": "persistent"` for `/v1/chat/completions`. This mode keeps reasoning summaries on by default; it is distinct from `off`.
+
 ## 3. Running a session
 
 ```rust,no_run

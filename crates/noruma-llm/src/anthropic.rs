@@ -16,7 +16,7 @@ use crate::boundary::paired_for_wire;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::{ResolvedKey, install_id, is_anthropic_oauth_token, sha256_hex};
 use crate::error::{LlmError, Result};
-use crate::provider::{Completion, Core, Provider, join_system};
+use crate::provider::{Completion, Core, Provider, RequestThinking, join_system};
 use crate::retry::{BuiltRequest, do_stream};
 use crate::sse::SseScanner;
 use crate::thinking::{
@@ -334,20 +334,13 @@ fn build_request(
         .flatten();
     let forced_tool_choice = matches!(tool_choice, Some(ToolChoice::Any | ToolChoice::Tool(_)));
 
-    let profile = core.cfg.resolved_thinking_profile();
+    let RequestThinking {
+        profile,
+        unified_level,
+        legacy_effort: legacy_effort_raw,
+    } = core.cfg.request_thinking(req)?;
     let raw_req_thinking = req.thinking.as_deref().filter(|s| !s.is_empty());
     let raw_cfg_thinking = core.cfg.thinking_type.as_deref().filter(|s| !s.is_empty());
-    let unified_level = req.thinking_level.or(core.cfg.thinking_level);
-    let legacy_effort_raw = req
-        .reasoning_effort
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            core.cfg
-                .reasoning_effort
-                .as_deref()
-                .filter(|s| !s.is_empty())
-        });
 
     let mut thinking_type_str: Option<String> = None;
     let mut thinking_budget: Option<u32> = None;

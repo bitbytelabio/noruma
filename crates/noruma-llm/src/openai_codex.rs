@@ -16,7 +16,7 @@ use crate::boundary::paired_for_wire;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::ResolvedKey;
 use crate::error::Result;
-use crate::provider::{Completion, Core, Provider};
+use crate::provider::{Completion, Core, Provider, RequestThinking};
 use crate::responses_common::{
     InputItem, OrTool, ResponsesStreamState, encode_responses_tool_choice, to_responses_input,
 };
@@ -123,44 +123,27 @@ struct CodexReq<'a> {
 }
 
 fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes> {
-    let profile = core.cfg.resolved_thinking_profile();
-    let unified_level = req.thinking_level.or(core.cfg.thinking_level);
-    let legacy_effort = req
-        .reasoning_effort
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            core.cfg
-                .reasoning_effort
-                .as_deref()
-                .filter(|s| !s.is_empty())
-        });
-
-    let reasoning_effort_owned: Option<String> = if let Some(level) = unified_level {
-        match profile.resolve(level) {
-            ResolvedThinking::Unsupported => None,
-            ResolvedThinking::Off(DisablePolicy::NoneEffort) => Some("none".to_owned()),
-            ResolvedThinking::Off(_) => None,
-            ResolvedThinking::Enabled { level: clamped, .. } => {
-                Some(profile.wire_effort(clamped).to_owned())
-            }
-        }
+    let RequestThinking {
+        profile,
+        unified_level,
+        legacy_effort,
+    } = core.cfg.request_thinking(req)?;
+    let resolve = |level| match profile.resolve(level) {
+        ResolvedThinking::Off(DisablePolicy::NoneEffort) => Some("none"),
+        ResolvedThinking::Enabled { level, .. } => Some(profile.wire_effort(level)),
+        ResolvedThinking::Unsupported | ResolvedThinking::Off(_) => None,
+    };
+    let reasoning_effort = if let Some(level) = unified_level {
+        resolve(level)
     } else if req.thinking.as_deref() == Some("disabled") {
         None
     } else if let Some(raw_effort) = legacy_effort {
         if raw_effort.eq_ignore_ascii_case("none") {
-            Some("none".to_owned())
+            Some("none")
         } else if let Ok(parsed) = raw_effort.parse::<ThinkingLevel>() {
-            match profile.resolve(parsed) {
-                ResolvedThinking::Unsupported => None,
-                ResolvedThinking::Off(DisablePolicy::NoneEffort) => Some("none".to_owned()),
-                ResolvedThinking::Off(_) => None,
-                ResolvedThinking::Enabled { level: clamped, .. } => {
-                    Some(profile.wire_effort(clamped).to_owned())
-                }
-            }
+            resolve(parsed)
         } else {
-            Some(raw_effort.to_owned())
+            Some(raw_effort)
         }
     } else {
         None
@@ -219,12 +202,10 @@ fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes> {
         input,
         tools,
         tool_choice,
-        reasoning: reasoning_effort_owned
-            .as_deref()
-            .map(|effort| CodexReasoning {
-                effort,
-                summary: (effort != "none" && !req.hide_thinking_summary).then_some("auto"),
-            }),
+        reasoning: reasoning_effort.map(|effort| CodexReasoning {
+            effort,
+            summary: (effort != "none" && !req.hide_thinking_summary).then_some("auto"),
+        }),
         include: &["reasoning.encrypted_content"],
         prompt_cache_key: req.session_id.as_deref().unwrap_or(""),
     };
@@ -702,6 +683,25 @@ mod tests {
             None
         );
         assert_eq!(codex_account_id_from_jwt(&fake_jwt("")), None);
+    }
+
+    #[test]
+    fn persistent_rejects_a_missing_or_incorrect_wire_mapping() {
+        let mut core = core();
+        core.cfg = ProviderConfig::new(ProviderFormat::OpenAiCodex, "gpt-6.3-astra");
+        core.cfg.thinking_level = Some(ThinkingLevel::Persistent);
+        for mapping in [None, Some("none")] {
+            let mut profile = crate::thinking::ThinkingProfile::default();
+            profile.efforts.push(ThinkingLevel::Persistent);
+            if let Some(wire) = mapping {
+                profile
+                    .effort_map
+                    .insert(ThinkingLevel::Persistent, wire.into());
+            }
+            core.cfg.thinking_profile = Some(profile);
+            let err = build_body(&core, &CompletionRequest::default()).unwrap_err();
+            assert!(err.to_string().contains("persistent reasoning mapping"));
+        }
     }
 
     #[test]

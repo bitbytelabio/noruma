@@ -15,7 +15,7 @@ use crate::boundary::paired_for_wire;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::ResolvedKey;
 use crate::error::{LlmError, Result};
-use crate::provider::{Completion, Core, Provider, join_system};
+use crate::provider::{Completion, Core, Provider, RequestThinking, join_system};
 use crate::responses_common::image_source_to_url;
 use crate::retry::{BuiltRequest, backoff_sleep, do_stream};
 use crate::sse::SseScanner;
@@ -371,20 +371,13 @@ pub(crate) fn flatten_text(blocks: &[ContentBlock]) -> String {
 }
 
 fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Bytes> {
-    let profile = core.cfg.resolved_thinking_profile();
-    let unified_level = req.thinking_level.or(core.cfg.thinking_level);
+    let RequestThinking {
+        profile,
+        unified_level,
+        legacy_effort,
+    } = core.cfg.request_thinking(req)?;
     let req_thinking = req.thinking.as_deref().unwrap_or("");
     let cfg_thinking = core.cfg.thinking_type_str();
-    let legacy_effort = req
-        .reasoning_effort
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            core.cfg
-                .reasoning_effort
-                .as_deref()
-                .filter(|s| !s.is_empty())
-        });
 
     let mut thinking_type: Option<String> = None;
     let mut thinking_effort_in_obj: Option<String> = None;

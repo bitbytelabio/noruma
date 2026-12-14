@@ -395,6 +395,57 @@ async fn messages_stream_shapes_oauth_and_decodes_builtin_tool_name() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn codex_persistent_translates_both_openai_request_formats() {
+    let env = spawn_gateway(false).await;
+    for (path, body) in [
+        (
+            "responses",
+            json!({
+                "model": "openai-codex/gpt-6.3-astra", "input": "hi",
+                "reasoning": {"effort": "persistent"}
+            }),
+        ),
+        (
+            "chat/completions",
+            json!({
+                "model": "gpt-6.3-astra", "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "persistent"
+            }),
+        ),
+    ] {
+        let resp = env
+            .http
+            .post(format!("{}/v1/{path}", env.gateway_url))
+            .bearer_auth(&env.gateway_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    let resp = env
+        .http
+        .post(format!("{}/v1/responses", env.gateway_url))
+        .bearer_auth(&env.gateway_token)
+        .json(&json!({
+            "model": "gpt-6.2-astra", "input": "hi", "reasoning": {"effort": "persistent"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let captured = env.upstream.codex_requests.lock().unwrap();
+    assert_eq!(captured.len(), 2);
+    for up in captured.iter() {
+        assert_eq!(up.body["model"], "gpt-6.3-astra");
+        assert_eq!(
+            up.body["reasoning"],
+            json!({"effort": "disabled", "summary": "auto"})
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn responses_codex_sets_store_false_account_id_and_strips_temperature() {
     let env = spawn_gateway(false).await;
     let resp = env

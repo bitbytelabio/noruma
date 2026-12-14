@@ -59,6 +59,84 @@ fn responses_ok() -> &'static [u8] {
 }
 
 #[tokio::test]
+async fn codex_persistent_keeps_summaries_and_is_distinct_from_off() {
+    let (tr, seen) = CaptureTransport::new(
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+    );
+    let provider = ProviderConfig {
+        format: ProviderFormat::OpenAiCodex,
+        model: "gpt-6.3-astra".into(),
+        api_key: Some("k".into()),
+        http_client: Some(HttpClient::new(tr)),
+        reasoning_effort: Some("persistent".into()),
+        ..Default::default()
+    }
+    .build()
+    .unwrap();
+    for (level, hide) in [
+        (None, false),
+        (Some(ThinkingLevel::Off), false),
+        (Some(ThinkingLevel::Persistent), true),
+        (Some(ThinkingLevel::High), false),
+    ] {
+        provider
+            .complete(
+                &Ctx::background(),
+                CompletionRequest {
+                    messages: vec![Message::user_text("hi")],
+                    thinking_level: level,
+                    hide_thinking_summary: hide,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let requests = seen.lock().unwrap();
+    let body = |i: usize| serde_json::from_slice::<Value>(&requests[i].body).unwrap();
+    assert_eq!(
+        body(0)["reasoning"],
+        json!({"effort": "disabled", "summary": "auto"})
+    );
+    assert_eq!(body(0)["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(body(1)["reasoning"], json!({"effort": "none"}));
+    assert_eq!(body(2)["reasoning"], json!({"effort": "disabled"}));
+    assert_eq!(body(3)["reasoning"]["effort"], "high");
+}
+
+#[tokio::test]
+async fn persistent_requires_a_supported_codex_profile_before_sending() {
+    for (format, model) in [
+        (ProviderFormat::OpenAiCodex, "gpt-6.2-astra"),
+        (ProviderFormat::OpenAiResponses, "gpt-6.3-astra"),
+        (ProviderFormat::OpenAi, "gpt-6.3-astra"),
+        (ProviderFormat::Anthropic, "claude-sonnet-4-6"),
+        (ProviderFormat::Gemini, "gemini-3-pro"),
+    ] {
+        let (tr, seen) = CaptureTransport::new("");
+        let provider = ProviderConfig {
+            api_key: Some("k".into()),
+            http_client: Some(HttpClient::new(tr)),
+            ..ProviderConfig::new(format, model)
+        }
+        .build()
+        .unwrap();
+        let err = provider
+            .complete(
+                &Ctx::background(),
+                CompletionRequest {
+                    thinking_level: Some(ThinkingLevel::Persistent),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("persistent"), "{err}");
+        assert!(seen.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn anthropic_adaptive_budget_display_and_off_variants() {
     // 1. Claude Sonnet 4.6: adaptive, Minimal clamps to low, Max clamps to high, adds headroom.
     let (tr, seen) = CaptureTransport::new(anth_ok());

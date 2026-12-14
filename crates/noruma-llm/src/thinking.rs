@@ -28,10 +28,12 @@ pub const MIN_OUTPUT_TOKENS: u32 = 1024;
 
 /// Error returned when parsing an invalid [`ThinkingLevel`] string.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
-#[error("unknown thinking level {0:?} (expected off, minimal, low, medium, high, xhigh, or max)")]
+#[error(
+    "unknown thinking level {0:?} (expected off, minimal, low, medium, high, xhigh, max, or persistent)"
+)]
 pub struct ParseThinkingLevelError(pub String);
 
-/// Vendor-neutral thinking intensity level, ordered least to most intensive.
+/// Ordered thinking depths plus the opt-in Codex `Persistent` mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThinkingLevel {
@@ -44,10 +46,12 @@ pub enum ThinkingLevel {
     High,
     XHigh,
     Max,
+    /// Codex persistent reasoning, not a depth above `Max`.
+    Persistent,
 }
 
 impl ThinkingLevel {
-    /// All active (non-`Off`) effort levels in ascending canonical order.
+    /// Standard depths in ascending order, excluding `Off` and `Persistent`.
     pub const ALL_EFFORTS: [Self; 6] = [
         Self::Minimal,
         Self::Low,
@@ -68,6 +72,7 @@ impl ThinkingLevel {
             Self::High => "high",
             Self::XHigh => "xhigh",
             Self::Max => "max",
+            Self::Persistent => "persistent",
         }
     }
 
@@ -77,11 +82,11 @@ impl ThinkingLevel {
         !matches!(self, Self::Off)
     }
 
-    /// Zero-based index into [`Self::ALL_EFFORTS`], or `None` for [`Self::Off`].
+    /// Zero-based index into [`Self::ALL_EFFORTS`], or `None` for a non-depth.
     #[must_use]
     pub const fn effort_index(self) -> Option<usize> {
         match self {
-            Self::Off => None,
+            Self::Off | Self::Persistent => None,
             Self::Minimal => Some(0),
             Self::Low => Some(1),
             Self::Medium => Some(2),
@@ -110,6 +115,7 @@ impl FromStr for ThinkingLevel {
             "high" | "hi" => Ok(Self::High),
             "xhigh" | "x-high" | "x_high" | "extra_high" | "extra-high" => Ok(Self::XHigh),
             "max" | "maximum" => Ok(Self::Max),
+            "persistent" => Ok(Self::Persistent),
             _ => Err(ParseThinkingLevelError(s.to_owned())),
         }
     }
@@ -128,11 +134,11 @@ pub struct ThinkingBudgets {
 }
 
 impl ThinkingBudgets {
-    /// Looks up the configured budget for `level` (always `None` for [`ThinkingLevel::Off`]).
+    /// Looks up the configured budget for a standard depth.
     #[must_use]
     pub const fn get(&self, level: ThinkingLevel) -> Option<u32> {
         match level {
-            ThinkingLevel::Off => None,
+            ThinkingLevel::Off | ThinkingLevel::Persistent => None,
             ThinkingLevel::Minimal => self.minimal,
             ThinkingLevel::Low => self.low,
             ThinkingLevel::Medium => self.medium,
@@ -142,10 +148,10 @@ impl ThinkingBudgets {
         }
     }
 
-    /// Sets the token budget for `level` (no-op for [`ThinkingLevel::Off`]).
+    /// Sets the token budget for a standard depth.
     pub const fn set(&mut self, level: ThinkingLevel, budget: Option<u32>) {
         match level {
-            ThinkingLevel::Off => {}
+            ThinkingLevel::Off | ThinkingLevel::Persistent => {}
             ThinkingLevel::Minimal => self.minimal = budget,
             ThinkingLevel::Low => self.low = budget,
             ThinkingLevel::Medium => self.medium = budget,
@@ -226,7 +232,7 @@ pub enum OpenAiChatDialect {
 pub struct ThinkingProfile {
     /// Wire mode for this model.
     pub mode: ThinkingControlMode,
-    /// Supported active efforts, ordered least to most intensive. Empty when [`ThinkingControlMode::Unsupported`].
+    /// Supported depths in ascending order, plus any opt-in modes.
     pub efforts: Vec<ThinkingLevel>,
     /// Optional remap from logical level to wire value (or alias to a served effort).
     pub effort_map: BTreeMap<ThinkingLevel, String>,
@@ -333,12 +339,9 @@ impl ThinkingProfile {
     /// Lowest supported effort in canonical order, if any.
     #[must_use]
     pub fn lowest_effort(&self) -> Option<ThinkingLevel> {
-        for e in ThinkingLevel::ALL_EFFORTS {
-            if self.efforts.contains(&e) {
-                return Some(e);
-            }
-        }
-        self.efforts.first().copied()
+        ThinkingLevel::ALL_EFFORTS
+            .into_iter()
+            .find(|e| self.efforts.contains(e))
     }
 
     /// Clamps an active [`ThinkingLevel`] against this profile's supported ladder, matching
@@ -356,10 +359,13 @@ impl ThinkingProfile {
         if self.efforts.contains(&requested) {
             return Some(requested);
         }
+        if requested == ThinkingLevel::Persistent {
+            return None;
+        }
         // Alias lookup: an effort_map entry targeting a served tier takes precedence over step-down.
         if let Some(target_str) = self.effort_map.get(&requested)
             && let Ok(aliased) = target_str.parse::<ThinkingLevel>()
-            && aliased.is_enabled()
+            && aliased.effort_index().is_some()
             && self.efforts.contains(&aliased)
             && self
                 .effort_map
@@ -370,6 +376,9 @@ impl ThinkingProfile {
         }
         let mut clamped: Option<ThinkingLevel> = None;
         for &effort in &self.efforts {
+            if effort == ThinkingLevel::Persistent {
+                continue;
+            }
             if effort > requested {
                 break;
             }
@@ -388,7 +397,10 @@ impl ThinkingProfile {
         if requested == ThinkingLevel::Off {
             if self.requires_effort
                 && !self.suppress_when_off
-                && let Some(floor) = self.default_level.or_else(|| self.lowest_effort())
+                && let Some(floor) = self
+                    .default_level
+                    .filter(|level| level.effort_index().is_some())
+                    .or_else(|| self.lowest_effort())
             {
                 return ResolvedThinking::Enabled {
                     level: floor,
@@ -426,6 +438,9 @@ impl ThinkingProfile {
         cfg_budgets: Option<&ThinkingBudgets>,
         fallback: &[u32; 6],
     ) -> u32 {
+        if level == ThinkingLevel::Persistent {
+            return 0;
+        }
         if let Some(b) = explicit_budget.filter(|&b| b > 0) {
             return b;
         }
@@ -463,6 +478,9 @@ pub fn adjust_max_tokens_for_thinking(
 ///
 /// Mirrors `omp`'s `mapEffortToGoogleThinkingLevel`: `Max` collapses to `"HIGH"` and `XHigh`
 /// serializes lowercase `"xhigh"` per Gemini API documentation.
+///
+/// # Panics
+/// If passed the Codex-only `Persistent` mode instead of a normalized Google level.
 #[must_use]
 pub const fn map_google_thinking_level(level: ThinkingLevel) -> &'static str {
     match level {
@@ -471,6 +489,7 @@ pub const fn map_google_thinking_level(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::Medium => "MEDIUM",
         ThinkingLevel::High | ThinkingLevel::Max => "HIGH",
         ThinkingLevel::XHigh => "xhigh",
+        ThinkingLevel::Persistent => panic!("Google does not support persistent reasoning"),
     }
 }
 
@@ -1082,7 +1101,7 @@ fn infer_openai_responses(model: &str, base_url: &str) -> ThinkingProfile {
 }
 
 fn infer_openai_codex(model: &str) -> ThinkingProfile {
-    infer_openai_family(model).unwrap_or_else(|| ThinkingProfile {
+    let mut profile = infer_openai_family(model).unwrap_or_else(|| ThinkingProfile {
         mode: ThinkingControlMode::Effort,
         efforts: vec![
             ThinkingLevel::Minimal,
@@ -1094,7 +1113,14 @@ fn infer_openai_codex(model: &str) -> ThinkingProfile {
         disable: DisablePolicy::NoneEffort,
         supports_sampling_params: false,
         ..Default::default()
-    })
+    });
+    if matches!(model, "gpt-6.3-astra" | "gpt-6.3-astra-wm") {
+        profile.efforts.push(ThinkingLevel::Persistent);
+        profile
+            .effort_map
+            .insert(ThinkingLevel::Persistent, "disabled".to_owned());
+    }
+    profile
 }
 
 // ---------------------------------------------------------------- in-band thinking tag splitter
@@ -1464,6 +1490,7 @@ mod tests {
             ("x-high", ThinkingLevel::XHigh),
             ("max", ThinkingLevel::Max),
             ("maximum", ThinkingLevel::Max),
+            ("persistent", ThinkingLevel::Persistent),
         ] {
             assert_eq!(raw.parse::<ThinkingLevel>().unwrap(), expected);
         }
@@ -1648,6 +1675,33 @@ mod tests {
         );
         assert_eq!(or.openai_dialect, OpenAiChatDialect::OpenRouter);
         assert_eq!(or.disable, DisablePolicy::OpenRouterDisabled);
+    }
+
+    #[test]
+    fn persistent_is_opt_in_and_never_a_depth() {
+        use ThinkingLevel::{High, Low, Max, Minimal, Off, Persistent};
+
+        assert_eq!(
+            serde_json::to_string(&Persistent).unwrap(),
+            "\"persistent\""
+        );
+        assert_eq!(Persistent.effort_index(), None);
+        for model in ["openai-codex/gpt-6.3-astra", "gpt-6.3-astra-wm"] {
+            let p = ThinkingProfile::infer(ProviderFormat::OpenAiCodex, model);
+            assert_eq!(p.clamp_effort(Persistent), Some(Persistent));
+            assert_eq!(p.wire_effort(Persistent), "disabled");
+            assert_eq!(p.clamp_effort(Minimal), Some(Low));
+            assert_eq!(p.clamp_effort(Max), Some(Max));
+            assert_eq!(
+                p.resolve(Off),
+                ResolvedThinking::Off(DisablePolicy::NoneEffort)
+            );
+        }
+        let mut p = ThinkingProfile::infer(ProviderFormat::OpenAiCodex, "gpt-6.2-astra");
+        assert_eq!(p.resolve(Persistent), ResolvedThinking::Unsupported);
+        p.efforts = vec![Persistent];
+        assert_eq!(p.lowest_effort(), None);
+        assert_eq!(p.clamp_effort(High), None);
     }
 
     #[test]

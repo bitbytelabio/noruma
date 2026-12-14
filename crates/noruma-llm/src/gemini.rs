@@ -21,7 +21,7 @@ use crate::boundary::paired_for_wire;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::ResolvedKey;
 use crate::error::{LlmError, Result};
-use crate::provider::{Completion, Core, Provider, join_system};
+use crate::provider::{Completion, Core, Provider, RequestThinking, join_system};
 use crate::retry::{BuiltRequest, backoff_sleep, do_stream};
 use crate::sse::SseScanner;
 use crate::thinking::{
@@ -412,20 +412,20 @@ fn sanitize_tool_schema(schema: &JsonObject) -> Value {
 fn resolve_gemini_thinking(
     core: &Core,
     req: &CompletionRequest,
+    thinking: RequestThinking<'_>,
 ) -> (Option<GeminiThinkingConfig>, Option<u32>) {
-    let profile = core.cfg.resolved_thinking_profile();
+    let RequestThinking {
+        profile,
+        unified_level,
+        legacy_effort,
+    } = thinking;
     let mut max_output_tokens = req.max_tokens;
-    let unified_level = req.thinking_level.or(core.cfg.thinking_level);
     let thinking_type = req
         .thinking
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| core.cfg.thinking_type_str());
-    let effort_str = req
-        .reasoning_effort
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| core.cfg.reasoning_effort_str());
+    let effort_str = legacy_effort.unwrap_or("");
     let explicit_budget = req.thinking_budget_tokens.filter(|&b| b > 0);
 
     let off_config = |policy: DisablePolicy| -> Option<GeminiThinkingConfig> {
@@ -849,7 +849,8 @@ fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes> {
         None => None,
     };
 
-    let (thinking_config, max_output_tokens) = resolve_gemini_thinking(core, req);
+    let (thinking_config, max_output_tokens) =
+        resolve_gemini_thinking(core, req, core.cfg.request_thinking(req)?);
     let gen_cfg = GeminiGenerationConfig {
         max_output_tokens,
         temperature: req.temperature,
