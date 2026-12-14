@@ -99,7 +99,8 @@ impl SubmitSlot {
                 let r = slot.submit(input);
                 Box::pin(async move { Ok(r) })
             }),
-            raw_input: false,
+            // SubmitSlot owns validation and charges each schema failure to its retry budget.
+raw_input: true,
         })
     }
 

@@ -454,9 +454,9 @@ impl SqliteNemoStore {
         content: Option<&str>,
         importance: Option<f64>,
         updated_at: i64,
-    ) -> Result<bool> {
+    ) -> Result<super::WorkingUpdate> {
         let Some(existing) = self.get_working(bank, id).await? else {
-            return Ok(false);
+            return Ok(Default::default());
         };
         let new_content = content.unwrap_or(&existing.content);
         let new_imp = importance.unwrap_or(existing.importance);
@@ -466,7 +466,7 @@ impl SqliteNemoStore {
             .await
             .with_ctx("begin tx update_working")?;
         let res = sqlx::query(
-            "UPDATE nemo_working_memory SET content = ?1, importance = ?2, updated_at = ?3
+            "UPDATE nemo_working_memory SET consolidated_at = CASE WHEN content <> ?1 THEN NULL ELSE consolidated_at END, content = ?1, importance = ?2, updated_at = ?3
              WHERE bank = ?4 AND id = ?5",
         )
         .bind(new_content)
@@ -478,7 +478,9 @@ impl SqliteNemoStore {
         .await
         .with_ctx("update working memory")?;
 
+        let mut removed_facts = false;
         if content.is_some() {
+            removed_facts = clear_derived(&mut tx, bank, id).await?;
             sqlx::query("DELETE FROM nemo_working_fts WHERE bank = ?1 AND memory_id = ?2")
                 .bind(bank)
                 .bind(id)
@@ -496,7 +498,10 @@ impl SqliteNemoStore {
             .with_ctx("reinsert working fts")?;
         }
         tx.commit().await.with_ctx("commit update_working")?;
-        Ok(res.rows_affected() > 0)
+        Ok(super::WorkingUpdate {
+            updated: res.rows_affected() > 0,
+            removed_facts,
+        })
     }
 
     pub(crate) async fn mark_working_consolidated(
@@ -1542,28 +1547,11 @@ impl SqliteNemoStore {
     }
 }
 
-async fn delete_working_cascade_tx(
+async fn clear_derived(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     bank: &str,
     id: &str,
 ) -> Result<bool> {
-    let res = sqlx::query("DELETE FROM nemo_working_memory WHERE bank = ?1 AND id = ?2")
-        .bind(bank)
-        .bind(id)
-        .execute(&mut **tx)
-        .await
-        .with_ctx("delete working memory")?;
-    if res.rows_affected() == 0 {
-        return Ok(false);
-    }
-
-    sqlx::query("DELETE FROM nemo_working_fts WHERE bank = ?1 AND memory_id = ?2")
-        .bind(bank)
-        .bind(id)
-        .execute(&mut **tx)
-        .await
-        .with_ctx("cascade working fts")?;
-
     sqlx::query(
         "DELETE FROM nemo_memory_embeddings WHERE bank = ?1 AND memory_id = ?2 AND store_kind = 'working'",
     )
@@ -1640,6 +1628,32 @@ async fn delete_working_cascade_tx(
         .execute(&mut **tx)
         .await
         .with_ctx("cascade memory edges")?;
+    Ok(!fact_ids.is_empty())
+}
+
+async fn delete_working_cascade_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    bank: &str,
+    id: &str,
+) -> Result<bool> {
+    let res = sqlx::query("DELETE FROM nemo_working_memory WHERE bank = ?1 AND id = ?2")
+        .bind(bank)
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .with_ctx("delete working memory")?;
+    if res.rows_affected() == 0 {
+        return Ok(false);
+    }
+
+    sqlx::query("DELETE FROM nemo_working_fts WHERE bank = ?1 AND memory_id = ?2")
+        .bind(bank)
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .with_ctx("cascade working fts")?;
+
+    clear_derived(tx, bank, id).await?;
 
     sqlx::query("DELETE FROM nemo_annotations WHERE bank = ?1 AND memory_id = ?2")
         .bind(bank)

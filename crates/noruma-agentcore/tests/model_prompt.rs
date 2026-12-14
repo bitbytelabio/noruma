@@ -104,6 +104,26 @@ fn has_profile(req: &CompletionRequest) -> bool {
 }
 
 #[tokio::test]
+async fn rewound_model_persists() {
+    let dir = scratch();
+    let (a, b) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
+    let mut o = opts(&a, &b, &dir);
+    o.checkpoints = Some(Default::default());
+    let mut s = Session::new(o);
+    prompt(&mut s, "one").await;
+    let cp = s.checkpoint("first").unwrap();
+    s.set_model("b").unwrap();
+    prompt(&mut s, "two").await;
+    s.rewind(&cp.id, noruma_agentcore::RewindMode::Both)
+        .await
+        .unwrap();
+    assert_eq!(s.model(), "a");
+    s.resume("s1").await.unwrap();
+    assert_eq!(s.model(), "a");
+    s.close_async().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[tokio::test]
 async fn model_prompt_follows_switch_and_resume() {
     let dir = scratch();
     let (a, b) = (Arc::new(Rec::default()), Arc::new(Rec::default()));

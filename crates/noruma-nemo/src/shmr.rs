@@ -89,6 +89,9 @@ pub async fn cluster_working_memories<S: BuildHasher + Sync>(
     for (idx, vec) in vecs.into_iter().enumerate() {
         let mut best: Option<(usize, f64)> = None;
         for (ci, cent) in centroids.iter().enumerate() {
+            if rows[clusters[ci][0]].channel != rows[idx].channel {
+                continue;
+            }
             let sim = cosine_similarity(&vec, cent);
             if sim >= CLUSTER_SIMILARITY_THRESHOLD && best.is_none_or(|(_, b)| sim > b) {
                 best = Some((ci, sim));

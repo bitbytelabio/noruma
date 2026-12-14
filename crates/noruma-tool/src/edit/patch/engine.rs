@@ -1482,6 +1482,14 @@ pub fn apply_patch(
     options: &ApplyPatchOptions,
     fs: &mut dyn FileSystem,
 ) -> Result<ApplyPatchResult, PatchError> {
+    apply_input(input, options, fs, false)
+}
+pub(crate) fn apply_input(
+    input: &PatchInput,
+    options: &ApplyPatchOptions,
+    fs: &mut dyn FileSystem,
+    decoded: bool,
+) -> Result<ApplyPatchResult, PatchError> {
     let resolve = |p: &str| resolve_to_cwd(p, &options.cwd);
     let absolute_path = resolve(&input.path);
 
@@ -1517,7 +1525,11 @@ pub fn apply_patch(
                     input.path
                 )));
             }
-            let mut content = normalize_create_content(diff);
+            let mut content = if decoded {
+                diff.to_owned()
+            } else {
+                normalize_create_content(diff)
+            };
             if !content.ends_with('\n') {
                 content.push('\n');
             }

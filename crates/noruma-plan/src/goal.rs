@@ -140,6 +140,7 @@ where
 
 #[derive(Default)]
 struct GoalInner {
+    generation: u64,
     spec: Option<GoalSpec>,
     status: GoalStatus,
     consecutive_nudges: usize,
@@ -210,6 +211,7 @@ impl GoalController {
             spec.defaults.max_verifications = DEFAULT_MAX_VERIFICATIONS;
         }
         let mut g = self.lock();
+        g.generation = g.generation.wrapping_add(1);
         g.spec = Some(spec);
         g.status = GoalStatus::Active;
         g.consecutive_nudges = 0;
@@ -245,7 +247,10 @@ impl GoalController {
     /// Resets the controller to [`GoalStatus::Inactive`] and clears all counters.
     pub fn reset(&self) {
         let mut g = self.lock();
-        *g = GoalInner::default();
+        *g = GoalInner {
+            generation: g.generation.wrapping_add(1),
+            ..Default::default()
+        };
     }
 
     /// Renders the dynamic `<active-goal>` system prompt block while active.
@@ -353,7 +358,7 @@ impl GoalGate for GoalController {
 
                 if !spec.defaults.require_explicit_complete && self.verifier.is_some() {
                     let snap = snapshot_locked(&g, assistant_text.to_owned(), String::new());
-                    (Some((snap, spec)), None)
+                    (Some((snap, spec, g.generation)), None)
                 } else {
                     g.consecutive_nudges = g.consecutive_nudges.saturating_add(1);
                     g.total_nudges = g.total_nudges.saturating_add(1);
@@ -384,12 +389,16 @@ impl GoalGate for GoalController {
                 }
             };
 
-            if let Some((snap, spec)) = auto_verify_snap
+            if let Some((snap, spec, generation)) = auto_verify_snap
                 && let Some(verifier) = &self.verifier
             {
-                match verifier(ctx, &snap).await {
+                let result = verifier(ctx, &snap).await;
+                let mut g = self.lock();
+                if g.generation != generation || !matches!(g.status, GoalStatus::Active) {
+                    return GoalStopDecision::AllowStop;
+                }
+                match result {
                     VerificationOutcome::Passed { notes } => {
-                        let mut g = self.lock();
                         g.status = GoalStatus::Completed {
                             summary: assistant_text.to_owned(),
                             evidence: notes,
@@ -397,7 +406,6 @@ impl GoalGate for GoalController {
                         return GoalStopDecision::AllowStop;
                     }
                     VerificationOutcome::Blocked { reason } => {
-                        let mut g = self.lock();
                         g.status = GoalStatus::Blocked {
                             reason: reason.clone(),
                         };
@@ -409,13 +417,12 @@ impl GoalGate for GoalController {
                         };
                     }
                     VerificationOutcome::Failed { feedback } => {
-                        let mut g = self.lock();
                         g.consecutive_nudges = g.consecutive_nudges.saturating_add(1);
                         g.total_nudges = g.total_nudges.saturating_add(1);
                         g.verifications = g.verifications.saturating_add(1);
                         if g.consecutive_nudges > spec.defaults.max_nudges
                             || g.total_nudges > spec.defaults.max_total_nudges
-                            || g.verifications > spec.defaults.max_verifications
+                            || g.verifications >= spec.defaults.max_verifications
                         {
                             let iter = g.total_nudges;
                             g.status = GoalStatus::Blocked {
@@ -532,7 +539,7 @@ async fn run_complete_goal(
         return Ok(tool::error_result("Error: summary is required"));
     }
 
-    let (active, snap, max_verifications) = {
+    let (generation, snap, max_verifications) = {
         let g = ctrl.lock();
         if !matches!(g.status, GoalStatus::Active) {
             return Ok(tool::text("No active goal; proceeding normally."));
@@ -542,12 +549,14 @@ async fn run_complete_goal(
             .as_ref()
             .map_or(DEFAULT_MAX_VERIFICATIONS, |s| s.defaults.max_verifications);
         let snap = snapshot_locked(&g, args.summary.clone(), args.evidence.clone());
-        (true, snap, max_v)
+        (g.generation, snap, max_v)
     };
-    debug_assert!(active);
 
     if status == "blocked" {
         let mut g = ctrl.lock();
+        if g.generation != generation || !matches!(g.status, GoalStatus::Active) {
+            return Ok(tool::error_result("Goal changed; result ignored."));
+        }
         g.status = GoalStatus::Blocked {
             reason: args.summary.clone(),
         };
@@ -559,9 +568,13 @@ async fn run_complete_goal(
     }
 
     if let Some(verifier) = &ctrl.verifier {
-        match verifier(ctx, &snap).await {
+        let result = verifier(ctx, &snap).await;
+        let mut g = ctrl.lock();
+        if g.generation != generation || !matches!(g.status, GoalStatus::Active) {
+            return Ok(tool::error_result("Goal changed; result ignored."));
+        }
+        match result {
             VerificationOutcome::Passed { notes } => {
-                let mut g = ctrl.lock();
                 g.verifications = g.verifications.saturating_add(1);
                 let evidence = if notes.is_empty() {
                     args.evidence
@@ -582,7 +595,6 @@ async fn run_complete_goal(
                 return Ok(tool::text(msg));
             }
             VerificationOutcome::Failed { feedback } => {
-                let mut g = ctrl.lock();
                 g.verifications = g.verifications.saturating_add(1);
                 if g.verifications >= max_verifications {
                     g.status = GoalStatus::Blocked {
@@ -601,7 +613,6 @@ async fn run_complete_goal(
                 )));
             }
             VerificationOutcome::Blocked { reason } => {
-                let mut g = ctrl.lock();
                 g.status = GoalStatus::Blocked {
                     reason: reason.clone(),
                 };
@@ -614,6 +625,9 @@ async fn run_complete_goal(
     }
 
     let mut g = ctrl.lock();
+    if g.generation != generation || !matches!(g.status, GoalStatus::Active) {
+        return Ok(tool::error_result("Goal changed; result ignored."));
+    }
     g.status = GoalStatus::Completed {
         summary: args.summary,
         evidence: args.evidence,
@@ -636,6 +650,61 @@ mod tests {
         block_on(t.call(&Ctx::background(), &raw, Some(&ToolContext::default()))).unwrap()
     }
 
+    #[test]
+    fn stale_verification() {
+        for explicit in [false, true] {
+            for cancel in [false, true] {
+                let mut spec = GoalSpec::new("A", vec![]);
+                spec.defaults.require_explicit_complete = explicit;
+                let ctrl = Arc::new_cyclic(|weak: &std::sync::Weak<GoalController>| {
+                    let w = weak.clone();
+                    GoalController::active(
+                        spec,
+                        Some(goal_verifier(move |_, _| {
+                            let c = w.upgrade().unwrap();
+                            Box::pin(async move {
+                                if cancel {
+                                    c.cancel();
+                                } else {
+                                    c.activate(GoalSpec::new("B", vec![]));
+                                }
+                                VerificationOutcome::Passed { notes: "A".into() }
+                            })
+                        })),
+                    )
+                });
+                if explicit {
+                    let _ = call(
+                        &complete_goal_tool(&ctrl),
+                        r#"{"status":"completed","summary":"done"}"#,
+                    );
+                } else {
+                    let _ = block_on(ctrl.on_stop_attempt(&Ctx::background(), "done", &[]));
+                }
+                assert_eq!(ctrl.is_active(), !cancel);
+                assert!(!matches!(ctrl.status(), GoalStatus::Completed { .. }));
+                assert_eq!(ctrl.lock().verifications, 0);
+            }
+        }
+    }
+    #[test]
+    fn auto_verification_limit() {
+        let mut spec = GoalSpec::new("A", vec![]);
+        spec.defaults.max_verifications = 1;
+        spec.defaults.require_explicit_complete = false;
+        let ctrl = GoalController::active(
+            spec,
+            Some(goal_verifier(|_, _| {
+                Box::pin(async {
+                    VerificationOutcome::Failed {
+                        feedback: "bad".into(),
+                    }
+                })
+            })),
+        );
+        let _ = block_on(ctrl.on_stop_attempt(&Ctx::background(), "done", &[]));
+        assert!(matches!(ctrl.status(), GoalStatus::Blocked { .. }));
+    }
     #[test]
     fn active_goal_nudges_until_budget_then_exhausts() {
         let mut spec = GoalSpec::new("Fix all tests", vec!["cargo test passes".into()]);

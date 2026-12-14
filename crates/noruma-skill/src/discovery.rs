@@ -185,7 +185,19 @@ pub fn discover(opts: &SkillDiscoveryOptions) -> SkillDiscoveryResult {
     let mut warnings = Vec::new();
     let mut seen_realpaths: HashSet<PathBuf> = HashSet::new();
 
-    // Pass 1: capability providers (excluding managed).
+    // Claim custom realpaths before scanning lower-priority providers.
+    let mut pass2_candidates: Vec<Skill> = Vec::new();
+    for dir in &opts.custom_dirs {
+        scan_dir_skills(
+            dir,
+            SkillProviderKind::Custom,
+            "custom",
+            true,
+            &mut seen_realpaths,
+            &mut pass2_candidates,
+            &mut warnings,
+        );
+    }
     let mut pass1_candidates: Vec<Skill> = Vec::new();
     let provider_dirs =
         build_provider_dirs(&ancestors, &user_dir, home_dir.as_deref(), opts.sources);
@@ -197,20 +209,6 @@ pub fn discover(opts: &SkillDiscoveryOptions) -> SkillDiscoveryResult {
             false,
             &mut seen_realpaths,
             &mut pass1_candidates,
-            &mut warnings,
-        );
-    }
-
-    // Pass 2: custom directories (take precedence over Pass 1 default providers).
-    let mut pass2_candidates: Vec<Skill> = Vec::new();
-    for dir in &opts.custom_dirs {
-        scan_dir_skills(
-            dir,
-            SkillProviderKind::Custom,
-            "custom",
-            true,
-            &mut seen_realpaths,
-            &mut pass2_candidates,
             &mut warnings,
         );
     }
@@ -453,7 +451,7 @@ fn scan_dir_skills(
         };
 
         let canonical = fs::canonicalize(&file_path).unwrap_or_else(|_| file_path.clone());
-        if !seen_realpaths.insert(canonical) {
+        if seen_realpaths.contains(&canonical) {
             continue;
         }
         let Ok(text) = fs::read_to_string(&file_path) else {
@@ -471,6 +469,7 @@ fn scan_dir_skills(
             ));
             continue;
         }
+        seen_realpaths.insert(canonical);
         skill.dir = skill_dir;
         skill.source = SkillSourceMeta {
             provider,
@@ -545,6 +544,34 @@ mod tests {
         .expect("write SKILL.md");
     }
 
+    #[test]
+    fn custom_overlapping_user() {
+        let root = mk_temp("overlap");
+        let project = root.join("project");
+        let user = root.join("user");
+        write_skill(
+            &project.join(".noruma/skills"),
+            "deploy",
+            "project",
+            "project",
+        );
+        write_skill(&user.join("skills"), "deploy", "user", "user");
+        let res = discover(&SkillDiscoveryOptions {
+            enabled: true,
+            cwd: project,
+            user_dir: Some(user.clone()),
+            home_dir: Some(root.join("home")),
+            managed_dir: None,
+            sources: SkillDiscoverySources::all(),
+            custom_dirs: vec![user.join("skills")],
+            manual_skills: vec![],
+        });
+        assert_eq!(res.skills.len(), 2);
+        assert_eq!(res.skills[0].name, "deploy");
+        assert_eq!(res.skills[0].instructions, "user");
+        assert_eq!(res.skills[1].name, "native/deploy");
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn three_pass_precedence_and_managed_dead_last() {
         let root = mk_temp("3pass");

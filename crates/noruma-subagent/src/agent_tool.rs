@@ -481,7 +481,14 @@ async fn run_agent(
         }
     }
 
-    let reports = join_all(foreground).await;
+    let mut reports = join_all(foreground).await;
+    for report in &mut reports {
+        if report.status == AgentStatus::Idle
+            && let Some(status) = tree.registry.status(&report.id)
+        {
+            report.status = status;
+        }
+    }
     let max = tree.opts.max_result_chars();
     let mut out = Vec::new();
     if !started.is_empty() {

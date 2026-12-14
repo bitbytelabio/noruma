@@ -351,6 +351,101 @@ async fn send_message_resumes_idle_agent() {
 }
 
 #[tokio::test]
+async fn submitted_schema_retry_budget() {
+    let routes = Arc::new(vec![
+        route(
+            "",
+            vec![
+                tool_turn(
+                    "t",
+                    "Agent",
+                    r#"{"tasks":[{"agent":"a","task":"x","output_schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}]}"#,
+                ),
+                text_turn("done"),
+            ],
+        ),
+        route(
+            "ROLE-A",
+            vec![
+                tool_turn("s1", "SubmitResult", r#"{"data":{"ok":1}}"#),
+                tool_turn("s2", "SubmitResult", r#"{"data":{"ok":1}}"#),
+                tool_turn("s3", "SubmitResult", r#"{"data":{"ok":1}}"#),
+                text_turn("end"),
+            ],
+        ),
+    ]);
+    go(opts(&routes, vec![def("a", "ROLE-A")], "schema-retry")).await;
+    let result = routes[0].text(1);
+    assert!(
+        result.contains("exhausted its schema-retry budget") && result.contains("\"ok\": 1"),
+        "{result}"
+    );
+}
+#[tokio::test]
+async fn idle_eviction_and_background_permits() {
+    for evict in [false, true] {
+        let mut turns = vec![tool_turn(
+            "t",
+            "Agent",
+            r#"{"tasks":[{"agent":"a","name":"first","task":"x"},{"agent":"b","name":"second","task":"y"}]}"#,
+        )];
+        if !evict {
+            turns.extend([
+                tool_turn(
+                    "m1",
+                    "SendMessage",
+                    r#"{"to":"first","message":"again","run_in_background":true}"#,
+                ),
+                tool_turn(
+                    "m2",
+                    "SendMessage",
+                    r#"{"to":"second","message":"again","run_in_background":true}"#,
+                ),
+            ]);
+        }
+        turns.push(text_turn("done"));
+        let routes = Arc::new(vec![
+            route("", turns),
+            route("ROLE-A", vec![text_turn("a")]),
+            route("ROLE-B", vec![text_turn("b")]),
+        ]);
+        let mut o = opts(
+            &routes,
+            vec![def("a", "ROLE-A"), def("b", "ROLE-B")],
+            "idle",
+        );
+        o.disable_background_tasks = false;
+        let sa = o.subagents.as_mut().unwrap();
+        sa.max_idle_agents = Some(if evict { 1 } else { 2 });
+        sa.max_concurrency = Some(1);
+        let model = o.deps.call_model.take().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        o.deps.call_model = Some(Arc::new(move |ctx, req| {
+            let child = req.system.iter().any(|p| p.contains("ROLE-"));
+            let inner = model(ctx, req);
+            let a = active.clone();
+            futures::stream::once(async move {
+                if child {
+                    assert_eq!(a.fetch_add(1, Ordering::SeqCst), 0);
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    a.fetch_sub(1, Ordering::SeqCst);
+                }
+                inner
+            })
+            .flatten()
+            .boxed()
+        }));
+        go(o).await;
+        if evict {
+            let r = routes[0].text(1);
+            assert_eq!(r.matches("resumable=\"true\"").count(), 1, "{r}");
+            assert!(r.contains("resumable=\"false\""));
+        } else {
+            assert_eq!((routes[1].calls(), routes[2].calls()), (2, 2));
+        }
+    }
+}
+#[tokio::test]
 async fn structured_output_and_missing_submit() {
     let schema = r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#;
     let routes = Arc::new(vec![

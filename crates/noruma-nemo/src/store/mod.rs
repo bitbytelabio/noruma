@@ -22,6 +22,11 @@ use crate::types::{
     ExtractedBundle, FactRow, GistRow, GraphEdgeRow, ScratchpadEntry, StoreKind, WorkingMemoryRow,
 };
 
+#[derive(Default)]
+pub(crate) struct WorkingUpdate {
+    pub updated: bool,
+    pub removed_facts: bool,
+}
 /// Tables audited by `diagnose()`.
 pub const REQUIRED_TABLES: &[&str] = &[
     "nemo_schema_version",
@@ -310,6 +315,19 @@ impl NemoStore {
         importance: Option<f64>,
         updated_at: i64,
     ) -> Result<bool> {
+        Ok(self
+            .update_with_facts(bank, id, content, importance, updated_at)
+            .await?
+            .updated)
+    }
+    pub(crate) async fn update_with_facts(
+        &self,
+        bank: &str,
+        id: &str,
+        content: Option<&str>,
+        importance: Option<f64>,
+        updated_at: i64,
+    ) -> Result<WorkingUpdate> {
         match self {
             #[cfg(feature = "sqlite")]
             NemoStore::Sqlite(s) => {

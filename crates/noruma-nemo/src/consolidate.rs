@@ -51,7 +51,19 @@ pub async fn consolidate_bank(
     let cutoff = (!force)
         .then_some(now.saturating_sub(i64::try_from(age_gate_hours).unwrap_or(12) * MS_PER_HOUR));
 
-    let candidates = store.list_unconsolidated_working(bank, cutoff).await?;
+    let mut candidates = store.list_unconsolidated_working(bank, cutoff).await?;
+    // Rejected sources must age out without contributing to an episode.
+    let rejected: Vec<_> = candidates
+        .iter()
+        .filter(|r| r.veracity == Veracity::False)
+        .map(|r| r.id.clone())
+        .collect();
+    if !rejected.is_empty() {
+        store
+            .mark_working_consolidated(bank, &rejected, now)
+            .await?;
+    }
+    candidates.retain(|r| r.veracity != Veracity::False);
     let mut report = SleepReport {
         bank: bank.to_owned(),
         ..SleepReport::default()

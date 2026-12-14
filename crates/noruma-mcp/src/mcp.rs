@@ -625,10 +625,15 @@ impl Client {
                 scope = CacheScope::Private;
             }
             all.extend(page.tools);
-            match page.next_cursor {
-                Some(next) if !next.is_empty() => cursor = Some(next),
-                _ => break,
+            cursor = page.next_cursor.filter(|v| !v.is_empty());
+            if cursor.is_none() {
+                break;
             }
+        }
+        if cursor.is_some() || self.inner.cfg.max_pages == 0 {
+            return Err(McpError::Protocol(
+                "mcp: max_pages reached before end of list".into(),
+            ));
         }
         self.inner
             .cache
@@ -710,10 +715,15 @@ impl Client {
                 scope = CacheScope::Private;
             }
             all.extend(page.resources);
-            match page.next_cursor {
-                Some(next) if !next.is_empty() => cursor = Some(next),
-                _ => break,
+            cursor = page.next_cursor.filter(|v| !v.is_empty());
+            if cursor.is_none() {
+                break;
             }
+        }
+        if cursor.is_some() || self.inner.cfg.max_pages == 0 {
+            return Err(McpError::Protocol(
+                "mcp: max_pages reached before end of list".into(),
+            ));
         }
         self.inner
             .cache
@@ -758,10 +768,15 @@ impl Client {
                 scope = CacheScope::Private;
             }
             all.extend(page.resource_templates);
-            match page.next_cursor {
-                Some(next) if !next.is_empty() => cursor = Some(next),
-                _ => break,
+            cursor = page.next_cursor.filter(|v| !v.is_empty());
+            if cursor.is_none() {
+                break;
             }
+        }
+        if cursor.is_some() || self.inner.cfg.max_pages == 0 {
+            return Err(McpError::Protocol(
+                "mcp: max_pages reached before end of list".into(),
+            ));
         }
         self.inner
             .cache
@@ -838,10 +853,15 @@ impl Client {
                 scope = CacheScope::Private;
             }
             all.extend(page.prompts);
-            match page.next_cursor {
-                Some(next) if !next.is_empty() => cursor = Some(next),
-                _ => break,
+            cursor = page.next_cursor.filter(|v| !v.is_empty());
+            if cursor.is_none() {
+                break;
             }
+        }
+        if cursor.is_some() || self.inner.cfg.max_pages == 0 {
+            return Err(McpError::Protocol(
+                "mcp: max_pages reached before end of list".into(),
+            ));
         }
         self.inner
             .cache

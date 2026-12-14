@@ -201,9 +201,14 @@ pub fn normalize_diff(diff: &str) -> String {
     if lines.last().is_some_and(|l| is_patch_wrapper_line(trim(l))) {
         lines.pop();
     }
+    let mut in_hunk = false;
     lines
         .into_iter()
         .filter(|line| {
+            in_hunk |= line.starts_with("@@") || is_diff_content_line(line);
+            if in_hunk && line.starts_with(['+', '-']) {
+                return true;
+            }
             is_diff_content_line(line) || !matches_prefix(trim(line), &DIFF_METADATA_PREFIXES)
         })
         .collect::<Vec<_>>()

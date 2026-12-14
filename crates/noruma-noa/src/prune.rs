@@ -86,7 +86,9 @@ fn prune(mut io: NodeIO, _: &PipelineContext) -> NodeIO {
             index_of.entry(m.id.as_str()).or_insert(i);
         }
     }
-    let first_user = msgs.iter().position(|m| m.role == NoaRole::User);
+    let first_user = msgs
+        .iter()
+        .position(|m| m.role == NoaRole::User && !is_rendered_summary_message(m));
 
     struct Anchor<'a> {
         insert_at: usize,
@@ -703,6 +705,16 @@ mod tests {
         assert_eq!(out, msgs);
     }
 
+    #[test]
+    fn prune_twice_keeps_first_user() {
+        let blocks = vec![block("b1", Tier::T1, true, &["u", "a"])];
+        let once = run_prune(
+            vec![user("u", "q"), asst("a", "x"), user("v", "v")],
+            blocks.clone(),
+        );
+        assert_eq!(ids(&once), ["noa_summary_b1", "u", "v"]);
+        assert_eq!(run_prune(once.clone(), blocks), once);
+    }
     #[test]
     fn prune_keeps_first_user() {
         let out = run_prune(

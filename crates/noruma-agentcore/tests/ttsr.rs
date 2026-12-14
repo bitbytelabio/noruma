@@ -245,6 +245,144 @@ Don't reach for Box::leak in production code paths; use Arc<str> instead."#,
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn continuation_and_cumulative_usage() {
+    let mut first = text_turn("Hello ");
+    first[1] = StreamEvent::MessageDelta {
+        stop_reason: Some("max_tokens".into()),
+        usage: Usage::default(),
+    };
+    let (model, _) = recording_script(vec![first, text_turn("world")]);
+    let (answer, err) = noruma_agentcore::run(
+        &Ctx::background(),
+        Options {
+            tools: Some(vec![]),
+            escalate_max_tokens: false,
+            deps: QueryDeps {
+                call_model: Some(model),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        "go",
+    )
+    .await;
+    assert!(err.is_none());
+    assert_eq!(answer, "Hello world");
+    let root = temp_dir("usage");
+    let turns = [10, 20].map(|n| {
+        vec![
+            StreamEvent::TextDelta("reply".into()),
+            StreamEvent::MessageDelta {
+                stop_reason: Some("end_turn".into()),
+                usage: Usage {
+                    input_tokens: n,
+                    ..Default::default()
+                },
+            },
+            StreamEvent::MessageStop,
+        ]
+    });
+    let (model, _) = recording_script(turns.into());
+    let mut s = Session::new(Options {
+        tools: Some(vec![]),
+        transcript: Some(Arc::new(TranscriptStore::open(&root))),
+        session_id: Some("usage".into()),
+        checkpoints: Some(Default::default()),
+        deps: QueryDeps {
+            call_model: Some(model),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    for n in [10, 20] {
+        let mut stream = s.prompt(&Ctx::background(), "go").await;
+        while let Some(ev) = stream.next().await {
+            if let Event::Result(t) = ev {
+                assert_eq!(t.usage.input_tokens, n);
+            }
+        }
+    }
+    assert_eq!(s.usage().input_tokens, 30);
+    assert_eq!(s.checkpoint("end").unwrap().usage.input_tokens, 30);
+    s.resume("usage").await.unwrap();
+    assert_eq!(s.usage().input_tokens, 30);
+    s.close_async().await;
+    fs::remove_dir_all(root).unwrap();
+}
+#[tokio::test]
+async fn text_block_isolation() {
+    for split in [false, true] {
+        let mut events = vec![StreamEvent::TextDelta("back".into())];
+        if split {
+            events.push(StreamEvent::ThinkingDelta("reasoning".into()));
+        }
+        events.extend(text_turn("ground"));
+        let (model, reqs) = recording_script(vec![events, text_turn("retry")]);
+        let mut s = Session::new(Options {
+            tools: Some(vec![]),
+            disable_background_tasks: true,
+            ttsr: Some(TtsrOptions {
+                rules: Some(vec![noruma_ttsr::Rule::ttsr("match", "background", "stop")]),
+                ..Default::default()
+            }),
+            deps: QueryDeps {
+                call_model: Some(model),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let _ = run_prompt(&mut s, "go").await;
+        assert_eq!(reqs.lock().unwrap().len(), if split { 1 } else { 2 });
+    }
+}
+#[tokio::test]
+async fn discarded_tokens_persist() {
+    let root = temp_dir("discard");
+    let n = AtomicUsize::new(0);
+    let model = noruma_harness::query::call_model_sync_fn(move |_, _| {
+        let first = n.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            Ok(noruma_llm::provider::Completion {
+                message: noruma_llm::types::Message::assistant_text(if first {
+                    "discarded"
+                } else {
+                    "ok"
+                }),
+                stop_reason: "end_turn".into(),
+                usage: Usage {
+                    input_tokens: if first { 100 } else { 120 },
+                    output_tokens: if first { 10 } else { 5 },
+                    ..Default::default()
+                },
+            })
+        })
+    });
+    let mut s = Session::new(Options {
+        tools: Some(vec![]),
+        disable_background_tasks: true,
+        non_streaming: true,
+        transcript: Some(Arc::new(TranscriptStore::open(&root))),
+        session_id: Some("discard".into()),
+        ttsr: Some(TtsrOptions {
+            rules: Some(vec![noruma_ttsr::Rule::ttsr("match", "discarded", "stop")]),
+            ..Default::default()
+        }),
+        deps: QueryDeps {
+            call_model_sync: Some(model),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    assert_eq!(run_prompt(&mut s, "go").await.1, "ok");
+    let u = s.usage();
+    assert_eq!((u.input_tokens, u.output_tokens), (220, 15));
+    s.resume("discard").await.unwrap();
+    assert_eq!(s.usage(), u);
+    assert!(!s.messages().iter().any(|m| m.text() == "discarded"));
+    s.close_async().await;
+    fs::remove_dir_all(root).unwrap();
+}
+#[tokio::test]
 async fn compaction_reinjects_triggered_ttsr_rule_inside_live_session() {
     use noruma_agentcore::BuiltinCompactor;
     use noruma_compaction::compaction::summarizer;

@@ -771,6 +771,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn max_pages_does_not_cache_incomplete_lists() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let (client,_transport)=spawn_scripted(move|r,mut w|{for line in BufReader::new(r).lines(){let Ok(line)=line else{return;};let req:Value=serde_json::from_str(&line).unwrap();let Some(id)=req.get("id")else{continue;};let result=match req["method"].as_str().unwrap(){"server/discover"=>json!({"resultType":"complete","supportedVersions":[PROTOCOL_VERSION_2_0],"capabilities":{"tools":{},"resources":{},"prompts":{}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"pages","version":"1"}}}),method=>{let field=match method{"tools/list"=>"tools","resources/list"=>"resources","resources/templates/list"=>"resourceTemplates","prompts/list"=>"prompts",_=>panic!("{method}")};let mut v=json!({"resultType":"complete",(field):[],"ttlMs":60000,"cacheScope":"public"});if count.fetch_add(1,Ordering::SeqCst)%2==0{v["nextCursor"]=json!("next");if field=="tools"{v["tools"]=json!([{"name":"a","inputSchema":{"type":"object"}}]);}}v}};write_json(&mut w,&json!({"jsonrpc":"2.0","id":id,"result":result}));}},ClientConfig{max_pages:1,..Default::default()}).await.unwrap();
+        let ctx = Ctx::background();
+        macro_rules! check {
+            ($method:ident) => {
+                assert!(client.$method(&ctx).await.is_err());
+                assert!(client.$method(&ctx).await.unwrap().is_empty());
+            };
+        }
+        check!(list_tools);
+        check!(list_resources);
+        check!(list_resource_templates);
+        check!(list_prompts);
+        assert_eq!(calls.load(Ordering::SeqCst), 8);
+    }
+    #[tokio::test]
     async fn v2_stdio_discover_tools_progress_resources_prompts_completions() {
         let list_calls = Arc::new(AtomicUsize::new(0));
         let list_calls_s = Arc::clone(&list_calls);

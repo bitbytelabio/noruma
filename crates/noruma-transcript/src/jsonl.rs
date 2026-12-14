@@ -19,7 +19,7 @@ use crate::transcript::{
     Record, RecordKind, Resumed, RewindMode, SessionInfo, lock, preview_of, push_rules,
 };
 
-const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 const TAIL_CHUNK: usize = 64 * 1024;
 
 /// Directory of JSONL session transcripts.
@@ -32,6 +32,7 @@ pub struct JsonlStore {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct RewindProbe {
+    reset: bool,
     mode: RewindMode,
 }
 
@@ -247,6 +248,10 @@ impl JsonlStore {
                 Err(e) => return Err(corrupt_line(e)),
             };
             s.records += 1;
+            if p.rewind.as_ref().is_some_and(|rw| rw.reset) {
+                s.usage = Usage::default();
+                s.injected_rules.clear();
+            }
             if let Some(u) = p.usage {
                 s.usage += u;
             }

@@ -204,6 +204,199 @@ async fn veracity_and_tier_weights_rank_correctly() {
 }
 
 #[tokio::test]
+async fn edited_memory_and_channels_survive_ttl() {
+    edited_memory_and_channels_survive_ttl_in(memory_cfg()).await;
+    #[cfg(feature = "postgres")]
+    if let Ok(dsn) = std::env::var("NORUMA_TEST_PG_DSN") {
+        let mut cfg = memory_cfg();
+        cfg.database = DatabaseConfig::postgres_url(
+            dsn,
+            Some(format!("regression_207_{}", std::process::id())),
+        );
+        edited_memory_and_channels_survive_ttl_in(cfg).await;
+    }
+}
+async fn edited_memory_and_channels_survive_ttl_in(mut cfg: NemoConfig) {
+    let ctx = Ctx::background();
+
+    cfg.working_memory_ttl_hours = 24;
+    let nemo = Nemo::open(cfg).await.unwrap();
+    let beam = nemo.beam();
+    let t = 1_700_000_000_000;
+    let hour = 3600000;
+    let id = nemo
+        .remember(
+            &ctx,
+            "Redis deployment",
+            RememberOptions {
+                created_at_ms: Some(t),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    nemo.flush_extractions().await;
+    beam.sleep_bank(&ctx, None, false, Some(t + 13 * hour))
+        .await
+        .unwrap();
+    beam.edit_in_banks(
+        &ctx,
+        &["default".into()],
+        EditRequest {
+            op: EditOp::Update,
+            id,
+            content: Some("Valkey migration".into()),
+            importance: None,
+            replacement_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    for (i, channel) in ["retain", "learned"].into_iter().enumerate() {
+        nemo.remember(
+            &ctx,
+            "Redis cache tuning",
+            RememberOptions {
+                channel: channel.into(),
+                created_at_ms: Some(t + i as i64 * 1000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    nemo.flush_extractions().await;
+    beam.sleep_bank(&ctx, None, false, Some(t + 25 * hour))
+        .await
+        .unwrap();
+    for (q, channel) in [
+        ("Valkey", None),
+        ("Redis", Some("retain")),
+        ("Redis", Some("learned")),
+    ] {
+        let hits = beam
+            .recall(
+                &ctx,
+                q,
+                RecallOptions {
+                    channel: channel.map(String::from),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            hits.iter().any(|h| h.content.contains(q)),
+            "{q} {channel:?} {hits:?}"
+        );
+    }
+}
+#[tokio::test]
+async fn rejected_claims_stay_rejected() {
+    rejected_claims_stay_rejected_in(memory_cfg()).await;
+    #[cfg(feature = "postgres")]
+    if let Ok(dsn) = std::env::var("NORUMA_TEST_PG_DSN") {
+        let mut cfg = memory_cfg();
+        cfg.database = DatabaseConfig::postgres_url(
+            dsn,
+            Some(format!("regression_283_{}", std::process::id())),
+        );
+        rejected_claims_stay_rejected_in(cfg).await;
+    }
+}
+async fn rejected_claims_stay_rejected_in(cfg: NemoConfig) {
+    let ctx = Ctx::background();
+    let nemo = Nemo::open(cfg).await.unwrap();
+    let beam = nemo.beam();
+    let id = nemo
+        .remember(
+            &ctx,
+            "Redis is our production database",
+            RememberOptions {
+                veracity: Veracity::False,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    nemo.flush_extractions().await;
+    for force in [false, true] {
+        if force {
+            beam.sleep_bank(&ctx, None, true, None).await.unwrap();
+        }
+        assert!(
+            beam.recall(&ctx, "Redis", Default::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let report = beam
+        .sleep_bank(&ctx, None, false, Some(2_000_000_000_000))
+        .await
+        .unwrap();
+    assert_eq!(report.trimmed_working, 1);
+    assert!(nemo.read_uri(&id, &["default".into()]).await.is_err());
+}
+#[tokio::test]
+async fn edit_invalidates_old_facts() {
+    edit_invalidates_old_facts_in(memory_cfg()).await;
+    #[cfg(feature = "postgres")]
+    if let Ok(dsn) = std::env::var("NORUMA_TEST_PG_DSN") {
+        let mut cfg = memory_cfg();
+        cfg.database = DatabaseConfig::postgres_url(
+            dsn,
+            Some(format!("regression_311_{}", std::process::id())),
+        );
+        edit_invalidates_old_facts_in(cfg).await;
+    }
+}
+async fn edit_invalidates_old_facts_in(cfg: NemoConfig) {
+    let ctx = Ctx::background();
+    let nemo = Nemo::open(cfg).await.unwrap();
+    let beam = nemo.beam();
+    let id = nemo
+        .remember(
+            &ctx,
+            "Redis cache tuning",
+            RememberOptions {
+                extract_facts: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    nemo.flush_extractions().await;
+    beam.edit_in_banks(
+        &ctx,
+        &["default".into()],
+        EditRequest {
+            op: EditOp::Update,
+            id: id.clone(),
+            content: Some("Banana bread recipe".into()),
+            importance: None,
+            replacement_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    nemo.flush_extractions().await;
+    for (q, want) in [("Redis", false), ("Banana", true)] {
+        let hits = beam
+            .recall_enhanced(
+                &ctx,
+                q,
+                RecallOptions {
+                    include_facts: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits.iter().any(|h| h.id == id), want, "{hits:?}");
+    }
+}
+#[tokio::test]
 async fn sleep_consolidates_populates_graph_preserves_imported_and_polyphonic_recalls() {
     let ctx = Ctx::background();
     let mut cfg = memory_cfg();

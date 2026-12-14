@@ -399,7 +399,10 @@ impl StreamState {
                 }
                 self.usage.merge_echo(*usage);
             }
-            StreamEvent::MessageStop => self.complete = true,
+            StreamEvent::MessageStop if !self.complete => {
+                self.complete = true;
+                report_stop(&self.ctx, &self.stop_reason);
+            }
             _ => {}
         }
     }
@@ -508,7 +511,9 @@ impl Provider for Recorder {
                 }
             }
             if let Some(st) = guard.take() {
-                report_stop(&st.ctx, &st.stop_reason);
+                if !st.complete {
+                    report_stop(&st.ctx, &st.stop_reason);
+                }
                 st.finish_async(None).await;
             }
         })
@@ -665,6 +670,27 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stop_reported_once_even_on_drop() {
+        for drain in [true, false] {
+            let sink = Arc::new(VecSink::default());
+            let rec = recorder(Arc::new(FixedStream), &sink);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let c = calls.clone();
+            let ctx = with_stop_sink(
+                &Ctx::background(),
+                Arc::new(move |s| c.lock().unwrap().push(s)),
+            );
+            let mut stream = rec.stream(&ctx, CompletionRequest::default());
+            while let Some(ev) = stream.next().await {
+                if matches!(ev.unwrap(), StreamEvent::MessageStop) && !drain {
+                    break;
+                }
+            }
+            drop(stream);
+            assert_eq!(*calls.lock().unwrap(), ["end_turn"]);
+        }
+    }
     #[tokio::test]
     async fn stream_records_completed_call() {
         let sink = Arc::new(VecSink::default());

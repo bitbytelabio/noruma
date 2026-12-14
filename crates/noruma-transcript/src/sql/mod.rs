@@ -29,6 +29,7 @@ const INSERT_CHUNK: usize = 500;
 
 /// One record ready for insertion plus what the chain summary needs from it.
 pub(crate) struct Row {
+    pub(crate) reset: bool,
     pub(crate) boundary: bool,
     pub(crate) uuid: String,
     pub(crate) payload: String,
@@ -135,6 +136,10 @@ impl Head {
                 self.created_at_ms = row.ts_ms;
             }
             self.updated_at_ms = row.ts_ms;
+            if row.reset {
+                self.usage = Usage::default();
+                self.rules.clear();
+            }
             if row.boundary {
                 self.boundary_seq = seq;
             }
@@ -256,6 +261,7 @@ impl SqlStore {
                 preview_sent = !preview.is_empty();
             }
             rows.push(Row {
+                reset: r.rewind.as_ref().is_some_and(|rw| rw.reset),
                 boundary: r.kind == RecordKind::Boundary
                     || (r.kind == RecordKind::Rewind
                         && r.rewind

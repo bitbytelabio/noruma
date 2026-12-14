@@ -216,6 +216,9 @@ impl Session {
                 out = reassemble(&view, msgs, &sc, tagging(&mut s.state));
             }
         }
+        if s.last_truncated_count > 0 {
+            crate::project::restore_tool_results(&mut view, msgs, &sc);
+        }
         s.sidecar = Some(sc);
         s.last_view = view;
         s.last_sent_tokens = estimate_messages(&out);

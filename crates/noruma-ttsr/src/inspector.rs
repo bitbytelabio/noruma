@@ -603,6 +603,13 @@ fn extract_partial_json_string_array(raw: &str, key: &str) -> Vec<String> {
     out
 }
 
+fn read_hex_unit(chars: &mut impl Iterator<Item = (usize, char)>) -> Option<u32> {
+    let mut n = 0;
+    for _ in 0..4 {
+        n = n * 16 + chars.next()?.1.to_digit(16)?;
+    }
+    Some(n)
+}
 fn decode_json_string(raw: &str, start_quote: usize) -> (String, usize, bool) {
     let mut out = String::new();
     let mut chars = raw[start_quote + 1..].char_indices().peekable();
@@ -619,18 +626,29 @@ fn decode_json_string(raw: &str, start_quote: usize) -> (String, usize, bool) {
                 Some((_, 'r')) => out.push('\r'),
                 Some((_, 't')) => out.push('\t'),
                 Some((_, 'u')) => {
-                    let mut hex = String::with_capacity(4);
-                    for _ in 0..4 {
-                        if let Some((_, h)) = chars.next() {
-                            hex.push(h);
+                    let Some(high) = read_hex_unit(&mut chars) else {
+                        break;
+                    };
+                    let code = if (0xd800..=0xdbff).contains(&high) {
+                        if chars.next().map(|p| p.1) != Some('\\')
+                            || chars.next().map(|p| p.1) != Some('u')
+                        {
+                            break;
                         }
-                    }
-                    if hex.len() == 4
-                        && let Ok(code) = u32::from_str_radix(&hex, 16)
-                        && let Some(c) = char::from_u32(code)
-                    {
-                        out.push(c);
-                    }
+                        let Some(low) = read_hex_unit(&mut chars) else {
+                            break;
+                        };
+                        if !(0xdc00..=0xdfff).contains(&low) {
+                            break;
+                        }
+                        0x10000 + ((high - 0xd800) << 10) + low - 0xdc00
+                    } else {
+                        high
+                    };
+                    let Some(c) = char::from_u32(code) else {
+                        break;
+                    };
+                    out.push(c);
                 }
                 Some((_, other)) => out.push(other),
                 None => return (out, raw.len(), false),
@@ -643,6 +661,18 @@ fn decode_json_string(raw: &str, start_quote: usize) -> (String, usize, bool) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn partial_surrogates() {
+        let s = r#"{"file_path":"a.txt","content":"A\uD834\uDD1EB"}"#;
+        let split = s.find(r"\uDD1E").unwrap();
+        assert_eq!(
+            inspect_tool_partial("Write", &s[..split]).entries[0].digest,
+            "A"
+        );
+        assert_eq!(inspect_tool_partial("Write", s).entries[0].digest, "A𝄞B");
+    }
+
     use super::*;
 
     #[test]

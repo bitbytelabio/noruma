@@ -116,6 +116,11 @@ pub struct CheckpointRecord {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RewindRecord {
+    /// Snapshot paths still pending after a failed restore.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped_files: Vec<String>,
+    /// A session reset discards the previous checkpoint chain.
+    pub reset: bool,
     /// Target checkpoint id rewound to.
     pub checkpoint_id: String,
     /// What was restored.
@@ -604,6 +609,14 @@ impl Store {
 /// checkpoints or clear restored file deltas according to [`RewindMode`].
 #[must_use]
 pub fn reconstruct_checkpoints(recs: &[Record]) -> Vec<CheckpointRecord> {
+    reconstruct_checkpoints_bounded(recs, None)
+}
+/// Replay the live retention policy before each rewind, so evicted checkpoints stay evicted.
+#[must_use]
+pub fn reconstruct_checkpoints_bounded(
+    recs: &[Record],
+    max: Option<usize>,
+) -> Vec<CheckpointRecord> {
     let mut out: Vec<CheckpointRecord> = Vec::new();
     for r in recs {
         match r.kind {
@@ -616,26 +629,35 @@ pub fn reconstruct_checkpoints(recs: &[Record]) -> Vec<CheckpointRecord> {
                         }
                     }
                 } else {
+                    if max.is_some_and(|cap| cap > 0 && out.len() == cap) {
+                        out.remove(0);
+                    }
                     out.push(cp.clone());
                 }
             }
             RecordKind::Rewind => {
                 let Some(rw) = &r.rewind else { continue };
+                if rw.reset {
+                    out.clear();
+                    continue;
+                }
                 let Some(pos) = out.iter().position(|e| e.id == rw.checkpoint_id) else {
                     continue;
                 };
-                match rw.mode {
-                    RewindMode::ConversationOnly => {
-                        out.truncate(pos + 1);
+                if rw.mode != RewindMode::ConversationOnly {
+                    for entry in &mut out[pos..] {
+                        entry.files.retain(|f| rw.skipped_files.contains(&f.path));
                     }
-                    RewindMode::FilesOnly => {
-                        for cp in &mut out[pos..] {
-                            cp.files.clear();
+                }
+                if rw.mode != RewindMode::FilesOnly {
+                    let later = out.split_off(pos + 1);
+                    let files = &mut out[pos].files;
+                    for entry in later {
+                        for f in entry.files {
+                            if !files.iter().any(|old| old.path == f.path) {
+                                files.push(f);
+                            }
                         }
-                    }
-                    RewindMode::Both => {
-                        out.truncate(pos + 1);
-                        out[pos].files.clear();
                     }
                 }
             }
@@ -651,16 +673,15 @@ pub fn messages(recs: &[Record]) -> (Vec<Message>, Usage) {
     let mut msgs = Vec::with_capacity(recs.len());
     let mut total = Usage::default();
     for r in recs {
-        if matches!(
-            r.kind,
-            RecordKind::Boundary | RecordKind::Checkpoint | RecordKind::Rewind
-        ) {
-            continue;
+        if r.rewind.as_ref().is_some_and(|rw| rw.reset) {
+            total = Usage::default();
+            msgs.clear();
         }
-        let Some(m) = &r.message else { continue };
-        msgs.push(m.clone());
         if let Some(u) = r.usage {
             total += u;
+        }
+        if let Some(m) = &r.message {
+            msgs.push(m.clone());
         }
     }
     (msgs, total)
@@ -678,6 +699,9 @@ pub fn last_uuid(recs: &[Record]) -> Option<&str> {
 pub fn injected_ttsr_rules(recs: &[Record]) -> Vec<String> {
     let mut out = Vec::new();
     for r in recs {
+        if r.rewind.as_ref().is_some_and(|rw| rw.reset) {
+            out.clear();
+        }
         if r.kind == RecordKind::TtsrInjection {
             push_rules(&mut out, &r.injected_rules);
         }
@@ -710,6 +734,7 @@ enum Sink {
 }
 
 enum Item<'a> {
+    Usage(Usage),
     Message(&'a Message, Usage),
     Boundary(&'a BoundaryMeta),
     Ttsr(&'a [String]),
@@ -815,6 +840,7 @@ impl Writer {
                 rewind: None,
             };
             match item {
+                Item::Usage(u) => rec.usage = Some(u),
                 Item::Message(m, u) => {
                     rec.message = Some(m);
                     rec.usage = (u != Usage::default()).then_some(u);
@@ -842,8 +868,17 @@ impl Writer {
             }
             match &self.sink {
                 Sink::Jsonl { .. } => {
+                    let start = st.buf.len();
                     encoded = serde_json::to_writer(&mut st.buf, &rec);
                     st.buf.push(b'\n');
+                    if st.buf.len() - start > crate::jsonl::MAX_LINE_BYTES {
+                        latch(
+                            &self.err,
+                            TranscriptError::Message("transcript: line too long".into()),
+                        );
+                        st.buf.clear();
+                        return;
+                    }
                 }
                 #[cfg(any(feature = "sqlite", feature = "postgres"))]
                 Sink::Sql(_) => match serde_json::to_string(&rec) {
@@ -857,6 +892,7 @@ impl Writer {
                             st.preview_sent = !preview.is_empty();
                         }
                         rows.push(Row {
+                            reset: rec.rewind.is_some_and(|rw| rw.reset),
                             boundary: rec.kind == RecordKind::Boundary
                                 || (rec.kind == RecordKind::Rewind
                                     && rec
@@ -910,7 +946,13 @@ impl Writer {
         }
     }
 
-    /// Persists a message record with optional non-zero usage.
+    /// Persists usage without adding discarded content to the conversation.
+    pub fn record_usage(&self, usage: Usage) {
+        if usage != Usage::default() {
+            self.write([Item::Usage(usage)]);
+        }
+    }
+    /// Persists a conversation message.
     pub fn record_message(&self, m: &Message, usage: Usage) {
         self.write([Item::Message(m, usage)]);
     }

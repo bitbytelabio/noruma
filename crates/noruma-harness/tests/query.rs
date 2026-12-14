@@ -54,6 +54,156 @@ fn scripted(turns: Vec<Vec<StreamEvent>>, calls: Arc<AtomicUsize>) -> CallModelF
     })
 }
 
+#[tokio::test]
+async fn interleaved_inputs_match_events_execution_and_history() {
+    let tool = tool::build(Spec {
+        name: "Lookup".into(),
+        description: String::new(),
+        prompt: String::new(),
+        schema: Some(object_schema()),
+        read_only: None,
+        concurrent: None,
+        permissions: None,
+        run: run_fn(|_, raw, _| Box::pin(async move { Ok(text(raw.get())) })),
+        raw_input: false,
+    });
+    let a = r#"{"city":"Paris"}"#;
+    let b = r#"{"city":"Tokyo"}"#;
+    let model = scripted(
+        vec![
+            vec![
+                tool_start("a", "Lookup"),
+                StreamEvent::ToolUseStart {
+                    index: 1,
+                    id: "b".into(),
+                    name: "Lookup".into(),
+                },
+                tool_input(a),
+                StreamEvent::ToolInputJson {
+                    index: 1,
+                    partial_json: b.into(),
+                },
+                stop("tool_use", 0),
+            ],
+            vec![stop("end_turn", 0)],
+        ],
+        Arc::default(),
+    );
+    let evs = drain(tool_input_query(vec![tool], None), deps_with(model)).await;
+    for (key, want) in [("a", a), ("b", b)] {
+        let matches = |block: &ContentBlock| matches!(block,ContentBlock::ToolUse{id,input:Some(raw),..} if id==key && raw.get()==want);
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e,Event::ToolUse(b) if matches(b)))
+        );
+        assert!(
+            terminal(&evs)
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .any(matches)
+        );
+        assert_eq!(block_text(result_of(&evs, key).0), want);
+    }
+}
+#[tokio::test]
+async fn cancel_does_not_dispatch_incomplete_tools() {
+    let (ctx, cancel) = Ctx::background().with_cancel();
+    let tool = exec_tool("Lookup", false, |_, _| panic!("cancelled tool ran"));
+    let model: CallModelFn = Arc::new(move |_, _| {
+        let c = cancel.clone();
+        futures::stream::iter([Ok(tool_start("X", "Lookup")), Ok(tool_input("{"))])
+            .chain(futures::stream::once(async move {
+                c.cancel();
+                Err(LlmError::message("cancelled"))
+            }))
+            .boxed()
+    });
+    let evs: Vec<_> = query(&ctx, tool_input_query(vec![tool], None), deps_with(model))
+        .collect()
+        .await;
+    assert_eq!(terminal(&evs).reason, TerminalReason::AbortedStreaming);
+    assert!(!evs.iter().any(|ev| matches!(ev, Event::ToolUse(_))));
+}
+#[tokio::test]
+async fn cancel_buffered_text() {
+    let (ctx, cancel) = Ctx::background().with_cancel();
+    let mut s = query(
+        &ctx,
+        QueryInput::default(),
+        deps_with(scripted(
+            vec![vec![
+                StreamEvent::TextDelta("A".into()),
+                StreamEvent::TextDelta("B".into()),
+                stop("end_turn", 0),
+            ]],
+            Arc::default(),
+        )),
+    );
+    assert!(matches!(s.next().await,Some(Event::Text(t)) if t=="A"));
+    cancel.cancel();
+    let rest: Vec<_> = s.collect().await;
+    assert!(!rest.iter().any(|e| matches!(e, Event::Text(_))));
+    assert_eq!(terminal(&rest).reason, TerminalReason::AbortedStreaming);
+    assert!(terminal(&rest).err.is_some());
+}
+#[tokio::test]
+async fn recover_text() {
+    let evs = drain(
+        QueryInput {
+            escalate_max_tokens: false,
+            ..Default::default()
+        },
+        deps_with(scripted(
+            vec![
+                vec![
+                    StreamEvent::TextDelta("Hello ".into()),
+                    stop("max_tokens", 1),
+                ],
+                vec![StreamEvent::TextDelta("world".into()), stop("end_turn", 1)],
+            ],
+            Arc::default(),
+        )),
+    )
+    .await;
+    assert_eq!(terminal(&evs).text, "Hello world");
+}
+#[tokio::test]
+async fn deadline_precedes_token_budget() {
+    for settle in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let model: CallModelFn = Arc::new(move |_, req| {
+            let n = c.fetch_add(1, Ordering::SeqCst);
+            if n > 0 {
+                assert_eq!(req.messages.last().unwrap().text(), "wrap up");
+            }
+            futures::stream::once(async move {
+                if n == 0 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                Ok(StreamEvent::TextDelta("done".into()))
+            })
+            .chain(futures::stream::iter([Ok(stop("end_turn", 500))]))
+            .boxed()
+        });
+        let evs = drain(
+            QueryInput {
+                settlement: settle.then(|| noruma_harness::query::Settlement {
+                    prompt: "wrap up".into(),
+                    ..Default::default()
+                }),
+                max_duration: Some(Duration::from_millis(100)),
+                token_budget: Some(1000),
+                ..Default::default()
+            },
+            deps_with(model),
+        )
+        .await;
+        assert_eq!(terminal(&evs).reason, TerminalReason::Timeout);
+        assert_eq!(calls.load(Ordering::SeqCst), if settle { 2 } else { 1 });
+    }
+}
 fn object_schema() -> Schema {
     map([("type", s("object"))])
 }

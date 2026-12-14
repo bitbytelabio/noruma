@@ -153,7 +153,9 @@ fn markdown_section(text: &str, line: usize) -> Option<BlockSpan> {
     for (i, raw) in lines.iter().enumerate() {
         let n = i + 1;
         let fenced_line = match (open_fence, fence(raw)) {
-            (Some((c, len)), Some((fc, flen))) if fc == c && flen >= len => {
+            (Some((c, len)), Some((fc, flen)))
+                if fc == c && flen >= len && raw.trim().len() == flen =>
+            {
                 open_fence = None;
                 true
             }

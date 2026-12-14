@@ -151,6 +151,18 @@ fn project_block(
     }
 }
 
+pub(crate) fn restore_tool_results(view: &mut [CoreMessage], msgs: &[Message], sc: &Sidecar) {
+    let msgs = after_boundary(msgs);
+    for m in view {
+        if m.content_type == NoaContentType::ToolResult
+            && let Some(origin) = sc.origins.get(&m.id)
+            && let ContentBlock::ToolResult { content, .. } =
+                &msgs[origin.msg_idx].blocks()[origin.blk_idx]
+        {
+            m.text = strip_ref_tag(&flatten_tool_result(content));
+        }
+    }
+}
 fn flatten_tool_result(blocks: &[ContentBlock]) -> String {
     let parts: Vec<&str> = blocks
         .iter()

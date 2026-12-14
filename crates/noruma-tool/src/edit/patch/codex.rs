@@ -18,7 +18,7 @@
 
 use super::diff::{ParseError, PatchError};
 use super::engine::{
-    ApplyPatchOptions, ApplyPatchResult, FileSystem, Operation, PatchInput, apply_patch,
+    ApplyPatchOptions, ApplyPatchResult, FileSystem, Operation, PatchInput, apply_input,
 };
 use super::normalize::trim;
 
@@ -198,7 +198,7 @@ pub fn apply_codex_patch(
     let mut results = Vec::with_capacity(hunks.len());
     let mut affected = AffectedFiles::default();
     for hunk in &hunks {
-        results.push(apply_patch(hunk, options, fs)?);
+        results.push(apply_input(hunk, options, fs, true)?);
         affected.record(hunk);
     }
     Ok(ApplyCodexPatchResult { results, affected })

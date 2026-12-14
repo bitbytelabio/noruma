@@ -285,7 +285,16 @@ impl Compactor {
     /// `tail_start` begins the preserved recent tail.
     fn working_bounds(&self, msgs: &[Message]) -> (usize, usize) {
         let start = boundary::last_boundary_index(msgs).map_or(0, |i| i + 1);
-        let tail_start = last_n_non_marker_start(msgs, self.cfg.keep_recent).max(start);
+        let mut tail_start = last_n_non_marker_start(msgs, self.cfg.keep_recent).max(start);
+        while tail_start > start
+            && tail_start < msgs.len()
+            && msgs[tail_start]
+                .content
+                .iter()
+                .any(ContentBlock::is_tool_result)
+        {
+            tail_start -= 1;
+        }
         (start, tail_start)
     }
 
@@ -1177,6 +1186,29 @@ mod tests {
         assert_eq!(boundary_count(&pre(&mut c, small, 200_000)), 0);
     }
 
+    #[test]
+    fn keep_result_with_call() {
+        let mut msgs = vec![big_msg(Role::User, 40000)];
+        msgs.extend(tool_pair("Read", "X", "unique"));
+        for preflight in [true, false] {
+            let (s, _) = rec("short");
+            let mut c = Compactor::new(cfg(10000, 1000, 1), Some(s));
+            let out = if preflight {
+                pre(&mut c, msgs.clone(), 20000)
+            } else {
+                reactive(&mut c, &msgs).unwrap()
+            };
+            assert_eq!(boundary_count(&out), 1);
+            let api = boundary::messages_for_api(&out);
+            assert!(
+                api.last()
+                    .unwrap()
+                    .content
+                    .iter()
+                    .any(|b| result_text(b) == "unique")
+            );
+        }
+    }
     #[test]
     fn reactive_edges() {
         let three = || {

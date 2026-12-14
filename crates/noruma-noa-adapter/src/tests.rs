@@ -232,6 +232,33 @@ fn failed_attempts_climb_the_ladder() {
 }
 
 #[test]
+fn archive_keeps_original() {
+    let mut cfg = default_config(10000);
+    cfg.compress.min_compress_range = 0;
+
+    let sess = new_session(Options {
+        archive_base_dir: tmp_dir("original"),
+        session_id: "s".into(),
+        config: Some(cfg),
+        ..Default::default()
+    })
+    .unwrap();
+    let body = format!("{}UNIQUE_MIDDLE{}", "x".repeat(14994), "x".repeat(14993));
+    let mut msgs = vec![
+        Message::user_text("task"),
+        Message::new(Role::Assistant, vec![tool_use("X", "Read")]),
+        tool_result("X", &body),
+    ];
+    msgs.extend((0..6).map(|_| Message::user_text("recent. ".repeat(500))));
+    let sent = sess.view(&msgs);
+    assert!(!format!("{sent:?}").contains("UNIQUE_MIDDLE"));
+    let r = run_compress(&sess, &compress_args("m00002", "m00003"), None);
+    assert!(!r.is_error, "{r:?}");
+    let archive = std::fs::read_to_string(&sess.state().blocks()[0].archive_path).unwrap();
+    assert!(archive.contains(&body));
+    cleanup(&sess);
+}
+#[test]
 fn compress_without_a_tool_context_records_no_call_id() {
     let (sess, msgs) = pressure_session("niltc");
     let _ = sess.view(&msgs);

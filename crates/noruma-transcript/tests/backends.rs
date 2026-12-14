@@ -485,6 +485,7 @@ async fn checkpoint_and_rewind_parity() {
                     restored_files: vec!["/repo/a.rs".into()],
                     deleted_files: Vec::new(),
                     truncated_messages: 0,
+                    ..Default::default()
                 },
                 None,
             );
@@ -505,6 +506,7 @@ async fn checkpoint_and_rewind_parity() {
                     restored_files: vec!["/repo/a.rs".into()],
                     deleted_files: vec!["/repo/new.rs".into()],
                     truncated_messages: 2,
+                    ..Default::default()
                 },
                 Some(&snap),
             );

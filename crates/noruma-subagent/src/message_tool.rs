@@ -152,7 +152,7 @@ async fn run_send(
         };
         let tree2 = Arc::clone(&tree);
         tokio::spawn(async move {
-            drive(&tree2, &cctx, d).await;
+            drive_resume(&sa, &tree2, &cctx, d).await;
         });
         return Ok(ToolResult::text(format!(
             "Resumed {} in background; it reports with a <task-notification>.",
@@ -172,12 +172,7 @@ async fn run_send(
     };
     let (fctx, cancel) = ctx.with_cancel();
     tree.registry.set_cancel(&info.id, cancel);
-    let permit = tokio::select! {
-        p = sa.permits.acquire() => p.ok(),
-        () = ctx.done() => None,
-    };
-    let report = drive(&tree, &fctx, d).await;
-    drop(permit);
+    let report = drive_resume(&sa, &tree, &fctx, d).await;
     let body = report.render(tree.opts.max_result_chars());
     Ok(if report.status == AgentStatus::Failed {
         ToolResult::error(body)
@@ -186,6 +181,15 @@ async fn run_send(
     })
 }
 
+async fn drive_resume(
+    sa: &Subagents,
+    tree: &AgentTree,
+    ctx: &Ctx,
+    d: Drive,
+) -> super::run::AgentReport {
+    let _permit = tokio::select! {p=sa.permits.acquire()=>p.ok(),()=ctx.done()=>None,};
+    drive(tree, ctx, d).await
+}
 #[cfg(test)]
 mod tests {
     use noruma_harness::Inbox;

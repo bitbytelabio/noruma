@@ -148,18 +148,28 @@ impl BeamMemory {
         self.store.insert_working(&row).await?;
         self.cache.invalidate_bank(&bank);
 
-        // Schedule background extraction + embedding + optional proactive graph linking.
+        self.schedule_extraction(ctx, bank, &id, trimmed, opts.extract_facts)
+            .await;
+        Ok(id)
+    }
+    async fn schedule_extraction(
+        &self,
+        ctx: &Ctx,
+        bank: String,
+        id: &str,
+        trimmed: &str,
+        extract_facts: bool,
+    ) {
         let proactive = self.cfg.effective_proactive_linking();
-        if opts.extract_facts || self.embedder.is_some() || proactive {
+        if extract_facts || self.embedder.is_some() || proactive {
             let store = self.store.clone();
             let llm = self.llm.clone();
             let embedder = self.embedder.clone();
             let ext_prompt = self.cfg.extraction_prompt.clone();
             let bg_ctx = ctx.clone();
-            let bg_id = id.clone();
+            let bg_id = id.to_owned();
             let bg_bank = bank;
             let bg_content = trimmed.to_owned();
-            let extract_facts = opts.extract_facts;
 
             let handle = tokio::spawn(async move {
                 let mut vec_opt: Option<Vec<f32>> = None;
@@ -226,8 +236,6 @@ impl BeamMemory {
 
             self.push_bg_task(handle).await;
         }
-
-        Ok(id)
     }
 
     /// Stores a batch of memories, returning created IDs in order.
@@ -484,42 +492,21 @@ impl BeamMemory {
                         }
                         let clamped_imp = req.importance.map(|v| v.clamp(0.0, 1.0));
                         let ts = now_ms();
-                        self.store
-                            .update_working(bank, &id, cleaned.as_deref(), clamped_imp, ts)
+                        if cleaned.is_some() {
+                            self.flush_extractions().await;
+                        }
+                        let update = self
+                            .store
+                            .update_with_facts(bank, &id, cleaned.as_deref(), clamped_imp, ts)
                             .await?;
+                        if !update.updated {
+                            continue;
+                        }
+                        let refresh = update.removed_facts;
                         self.cache.invalidate_bank(bank);
-                        if let Some(new_body) = cleaned
-                            && let Some(emb) = self.embedder.clone()
-                        {
-                            let store = self.store.clone();
-                            let bg_bank = bank.clone();
-                            let bg_id = id.clone();
-                            let bg_ctx = ctx.clone();
-                            let h = tokio::spawn(async move {
-                                if let Ok(mut vecs) = emb
-                                    .embed_batch(
-                                        &bg_ctx,
-                                        std::slice::from_ref(&new_body),
-                                        EmbedInputKind::Passage,
-                                    )
-                                    .await
-                                    && let Some(v) = vecs.pop()
-                                {
-                                    let dims = i32::try_from(v.len()).unwrap_or(0);
-                                    let _ = store
-                                        .upsert_embedding(&EmbeddingRow {
-                                            bank: bg_bank,
-                                            memory_id: bg_id,
-                                            store_kind: StoreKind::Working,
-                                            model: emb.model_name().to_owned(),
-                                            dims,
-                                            vector: v,
-                                            updated_at: now_ms(),
-                                        })
-                                        .await;
-                                }
-                            });
-                            self.push_bg_task(h).await;
+                        if let Some(body) = cleaned {
+                            self.schedule_extraction(ctx, bank.clone(), &id, &body, refresh)
+                                .await;
                         }
                         return Ok(EditResult {
                             status: EditStatus::Updated,

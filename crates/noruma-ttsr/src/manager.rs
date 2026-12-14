@@ -531,6 +531,7 @@ impl TtsrRunner for TtsrManager {
             return None;
         }
         let mut g = self.lock();
+        g.buffers.remove(ctx.stream_key);
         if !g.core.is_active() {
             return None;
         }

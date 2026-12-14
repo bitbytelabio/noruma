@@ -269,7 +269,7 @@ async fn main() -> Result<(), BoxError> {
     let mut session = agent.session(backend, &model).await?;
 
     if !one_shot.is_empty() {
-        run_turn(
+        let result = run_turn(
             &mut session,
             &one_shot,
             &agent.turn_abort,
@@ -280,7 +280,7 @@ async fn main() -> Result<(), BoxError> {
         if let Some(ida) = &agent.ida {
             let _ = ida.client.close();
         }
-        return Ok(());
+        return result;
     }
 
     let mut current = backend.name;
@@ -329,13 +329,16 @@ async fn main() -> Result<(), BoxError> {
                 }
             }
             _ => {
-                run_turn(
+                if let Err(e) = run_turn(
                     &mut session,
                     input,
                     &agent.turn_abort,
                     &agent.turn_cancelled,
                 )
-                .await;
+                .await
+                {
+                    eprintln!("error: {e}");
+                }
             }
         }
     }
@@ -419,7 +422,7 @@ async fn run_turn(
     input: &str,
     turn_abort: &Arc<Notify>,
     turn_cancelled: &Arc<AtomicBool>,
-) {
+) -> Result<(), BoxError> {
     turn_cancelled.store(false, Ordering::Release);
     let (ctx, cancel) = Ctx::background().with_cancel();
     let abort_sig = Arc::clone(turn_abort);
@@ -432,6 +435,7 @@ async fn run_turn(
         }
     });
 
+    let mut result = Ok(());
     let mut events = session.prompt(&ctx, input).await;
     while let Some(ev) = events.next().await {
         match ev {
@@ -467,7 +471,7 @@ async fn run_turn(
                     t.reason, t.turns, t.usage.input_tokens, t.usage.output_tokens
                 );
                 if let Some(e) = &t.err {
-                    eprintln!("error: {e}");
+                    result = Err(e.to_string().into());
                 }
             }
             _ => {}
@@ -477,9 +481,47 @@ async fn run_turn(
     turn_cancelled.store(true, Ordering::Release);
     turn_abort.notify_waiters();
     on_ctrl_c.abort();
+    result
 }
 
 /// Returns at most `max` chars of `s` on one line (newlines shown as `⏎`), with `…` when cut.
+#[cfg(test)]
+#[tokio::test]
+async fn turn_propagates_model_error_then_accepts_next_prompt() {
+    let first = AtomicBool::new(true);
+    let mut s = Session::new(Options {
+        tools: Some(vec![]),
+        deps: noruma::harness::QueryDeps {
+            call_model: Some(Arc::new(move |_, _| {
+                let item = if first.swap(false, Ordering::SeqCst) {
+                    Err(llm::LlmError::message("provider failed"))
+                } else {
+                    Ok(llm::types::StreamEvent::TextDelta("recovered".into()))
+                };
+                futures::stream::iter([item]).boxed()
+            })),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let notify = Arc::new(Notify::new());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let failed = run_turn(&mut s, "first", &notify, &cancel).await;
+    assert!(
+        failed
+            .as_ref()
+            .unwrap_err()
+            .to_string()
+            .contains("provider failed")
+    );
+    assert_eq!(
+        std::process::Termination::report(failed),
+        std::process::ExitCode::FAILURE
+    );
+    run_turn(&mut s, "retry", &notify, &cancel).await.unwrap();
+    s.close_async().await;
+}
+
 fn trunc(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max).collect();
     if s.chars().nth(max).is_some() {

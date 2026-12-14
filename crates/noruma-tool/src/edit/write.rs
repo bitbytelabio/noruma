@@ -73,11 +73,23 @@ fn path_io(op: &'static str, path: &Path, source: std::io::Error) -> ToolError {
     }
 }
 
-fn write_one(w: &PlannedWrite, text: &str) -> Result<()> {
-    if let Some(parent) = w.path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        sys::mkdir_all(parent, 0o755).map_err(|e| path_io("mkdir", parent, e))?;
+fn create_parents(dir: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        create_parents(parent, created)?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => created.push(dir.to_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+        Err(e) => return Err(path_io("mkdir", dir, e)),
+    }
+    Ok(())
+}
+fn write_one(w: &PlannedWrite, text: &str, created_dirs: &mut Vec<PathBuf>) -> Result<()> {
+    if let Some(parent) = w.path.parent() {
+        create_parents(parent, created_dirs)?;
     }
     // Existing files keep their mode: `write_file` applies `perm` only on create.
     sys::write_file(&w.path, w.encode(text).as_bytes(), 0o644)
@@ -93,12 +105,52 @@ fn write_raw(path: &Path, bytes: &[u8]) -> Result<()> {
     sys::write_file(path, bytes, 0o644).map_err(|e| path_io("write", path, e))
 }
 
-fn restore_raw(path: &Path, orig: Option<&[u8]>) {
-    match orig {
-        Some(bytes) => {
-            let _ = write_raw(path, bytes);
+fn rollback(
+    log: &[RollbackEntry],
+    touched: &HashSet<PathBuf>,
+    created_dirs: &[PathBuf],
+    cause: ToolError,
+) -> ToolError {
+    let mut failures = Vec::new();
+    for entry in log {
+        if entry.orig.is_none()
+            && touched.contains(&entry.path)
+            && let Err(e) = std::fs::remove_file(&entry.path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            failures.push(path_io("remove", &entry.path, e).to_string());
         }
-        None => sys::remove(path),
+    }
+    for dir in created_dirs.iter().rev() {
+        if let Err(e) = std::fs::remove_dir(dir)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            failures.push(path_io("rmdir", dir, e).to_string());
+        }
+    }
+    for entry in log {
+        if let Some(bytes) = &entry.orig
+            && touched.contains(&entry.path)
+        {
+            if let Err(e) = write_raw(&entry.path, bytes) {
+                failures.push(e.to_string());
+                continue;
+            }
+            #[cfg(unix)]
+            if let Some(mode) = entry.mode {
+                use std::os::unix::fs::PermissionsExt as _;
+                if let Err(e) =
+                    std::fs::set_permissions(&entry.path, std::fs::Permissions::from_mode(mode))
+                {
+                    failures.push(path_io("chmod", &entry.path, e).to_string());
+                }
+            }
+        }
+    }
+    if failures.is_empty() {
+        cause
+    } else {
+        ToolError::message(format!("{cause}; rollback: {}", failures.join("; ")))
     }
 }
 
@@ -205,21 +257,14 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
         }
     }
 
-    let rollback = |log: &[RollbackEntry], touched: &HashSet<PathBuf>| {
-        for entry in log.iter().rev() {
-            if touched.contains(&entry.path) {
-                restore_raw(&entry.path, entry.orig.as_deref());
-            }
-        }
-    };
+    let mut created_dirs = Vec::new();
 
     let mut touched: HashSet<PathBuf> = HashSet::new();
     // Phase 1: execute pure deletions first (so replacing a file `f` with `f/child` succeeds).
     for w in files.iter().filter(|w| w.after.is_none()) {
         let clean = sys::clean(&w.path);
         if let Err(e) = std::fs::remove_file(&w.path).map_err(|e| path_io("remove", &w.path, e)) {
-            rollback(&rollback_log, &touched);
-            return Err(e);
+            return Err(rollback(&rollback_log, &touched, &created_dirs, e));
         }
         touched.insert(clean);
     }
@@ -239,8 +284,7 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
                 && !sys::stat(d).is_ok_and(|info| info.is_dir)
             {
                 if let Err(e) = std::fs::remove_file(d).map_err(|e| path_io("remove", d, e)) {
-                    rollback(&rollback_log, &touched);
-                    return Err(e);
+                    return Err(rollback(&rollback_log, &touched, &created_dirs, e));
                 }
                 touched.insert(clean_d.clone());
                 removed_move_sources.insert(clean_d);
@@ -248,9 +292,8 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
             dir = d.parent();
         }
         let text = w.after.as_deref().expect("filtered to Some");
-        if let Err(e) = write_one(w, text) {
-            rollback(&rollback_log, &touched);
-            return Err(e);
+        if let Err(e) = write_one(w, text, &mut created_dirs) {
+            return Err(rollback(&rollback_log, &touched, &created_dirs, e));
         }
         touched.insert(sys::clean(&w.path));
     }
@@ -267,8 +310,7 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
                 continue;
             }
             if let Err(e) = std::fs::remove_file(src).map_err(|e| path_io("remove", src, e)) {
-                rollback(&rollback_log, &touched);
-                return Err(e);
+                return Err(rollback(&rollback_log, &touched, &created_dirs, e));
             }
             touched.insert(clean_src.clone());
             removed_move_sources.insert(clean_src);
@@ -371,6 +413,30 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&a).expect("a"), "from-b\n");
         assert_eq!(std::fs::read_to_string(&b).expect("b"), "from-a\n");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_nested_create_restores_file() {
+        for child in ["item", "deep/item"] {
+            let dir = std::env::temp_dir().join(format!("noruma-rollback-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("notes");
+            std::fs::write(&p, "original\n").unwrap();
+            let env = EditEnv::new(EditSettings::default(), None);
+            assert!(
+                commit(
+                    &env,
+                    vec![
+                        PlannedWrite::new(p.clone(), Some("original\n".into()), None),
+                        PlannedWrite::new(p.join(child), None, Some("hi".into())),
+                        PlannedWrite::new(p.join(child).join("detail"), None, Some("bad".into()))
+                    ]
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&p).unwrap(), b"original\n");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

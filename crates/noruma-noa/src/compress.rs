@@ -655,16 +655,29 @@ fn build_block(
 
     // (5) The soft protected zone.
     let protected_refs = compute_protected_refs(msgs, state, cfg);
+    let mut recent_pairs = HashSet::new();
+    for m in msgs {
+        if !m.tool_call_id.is_empty()
+            && state
+                .message_refs
+                .by_raw
+                .get(&m.id)
+                .is_some_and(|r| protected_refs.contains(r))
+        {
+            recent_pairs.insert(m.tool_call_id.as_str());
+        }
+    }
     let mut hit: Vec<&str> = Vec::new();
     let soft: Vec<&str> = direct
         .iter()
         .copied()
         .filter(|id| {
-            state
-                .message_refs
-                .by_raw
-                .get(*id)
-                .is_some_and(|ref_str| protected_refs.contains(ref_str.as_str()))
+            find_message(msgs, id).is_some_and(|m| recent_pairs.contains(m.tool_call_id.as_str()))
+                || state
+                    .message_refs
+                    .by_raw
+                    .get(*id)
+                    .is_some_and(|ref_str| protected_refs.contains(ref_str.as_str()))
         })
         .collect();
     for id in soft {
@@ -1455,6 +1468,32 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn preserve_result_keeps_call() {
+        let mut c = cfg();
+        c.compress.min_compress_range = 0;
+        c.preserve_recent_messages = 1;
+        let (msgs, st) = view(
+            &[
+                user("u", "q"),
+                call("a", "X", "Report", "{}"),
+                result("r", "X", "Report", &"x".repeat(5200)),
+            ],
+            CompressionState::default(),
+            &c,
+        );
+        let r = apply(
+            vec![rng("m00003", "m00003")],
+            msgs.clone(),
+            st,
+            c.clone(),
+            &Arc::default(),
+        );
+        assert!(first_error(&r).contains("protected zone"));
+        assert!(r.blocks_created.is_empty());
+        let (after, _) = view(&msgs, r.state, &c);
+        assert_eq!(after, msgs);
+    }
     #[test]
     fn protected_zone() {
         let mut c = cfg();

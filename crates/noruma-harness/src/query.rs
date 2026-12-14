@@ -238,7 +238,9 @@ pub trait Recorder: Send + Sync {
     fn record_message(&self, m: &Message, usage: Usage);
     /// Records a boundary compaction snapshot (marker, summary, re-injections, kept tail).
     fn record_compaction(&self, meta: &BoundaryMeta, snapshot: &[Message]);
-    /// Records injected TTSR rule names so suppression survives compaction and resume.
+    /// Accounts for discarded attempts without persisting their content.
+    fn record_discarded_usage(&self, _usage: Usage) {}
+    /// Records injected rule names.
     fn record_ttsr_injection(&self, _rule_names: &[String]) {}
 }
 
@@ -853,12 +855,26 @@ impl Loop {
         } else {
             None
         };
+        let mut continuation = String::new();
         let mut iterations: usize = 0;
         loop {
             if let Some(err) = self.ctx_err() {
                 return self
                     .finish(TerminalReason::AbortedStreaming, Some(err), String::new())
                     .await;
+            }
+            if iterations > 0
+                && !self.settling
+                && max_duration.is_some_and(|d| self.start_time.elapsed() >= d)
+            {
+                if self.begin_settlement(TerminalReason::Timeout, &mut schemas) {
+                    sh.set_tool_ctx(self.ctx.clone());
+                    self.last_continue = ContinueReason::NextTurn;
+                } else {
+                    return self
+                        .finish(TerminalReason::Timeout, None, String::new())
+                        .await;
+                }
             }
             iterations += 1;
             if iterations > MAX_LOOP_ITERATIONS {
@@ -894,6 +910,7 @@ impl Loop {
                     discarded: outcome.discard_context,
                 }))
                 .await;
+                let mut recorded = false;
                 if !outcome.discard_context {
                     let emitted = turn.exec.emitted_tool_ids();
                     let kept: Vec<ContentBlock> = turn
@@ -910,6 +927,7 @@ impl Loop {
                         .collect();
                     if !kept.is_empty() {
                         self.push(Message::new(Role::Assistant, kept), turn_usage);
+                        recorded = true;
                         if turn.exec.has_tools() {
                             const SIBLING_MSG: &str = "TTSR interrupt on another tool call";
                             turn.exec.drain_synthetic_with(&self.co, SIBLING_MSG).await;
@@ -918,6 +936,9 @@ impl Loop {
                             self.push(results, Usage::default());
                         }
                     }
+                }
+                if !recorded && let Some(r) = &i.recorder {
+                    r.record_discarded_usage(turn_usage);
                 }
                 if !outcome.rendered.is_empty() {
                     self.push(Message::user_text(outcome.rendered), Usage::default());
@@ -968,8 +989,15 @@ impl Loop {
                 .saturating_add(turn_usage.output_tokens);
             let tool_uses = asst.tool_uses().count();
             let final_text = if tool_uses == 0 {
-                asst.text()
+                let text = asst.text();
+                if continuation.is_empty() {
+                    text
+                } else {
+                    continuation.push_str(&text);
+                    mem::take(&mut continuation)
+                }
             } else {
+                continuation.clear();
                 String::new()
             };
             self.push(asst, turn_usage);
@@ -977,8 +1005,18 @@ impl Loop {
                 self.emit(Event::Usage(self.usage)).await;
             }
 
+            if tool_uses == 0
+                && let Some(err) = self.ctx_err()
+            {
+                return self
+                    .finish(TerminalReason::AbortedStreaming, Some(err), final_text)
+                    .await;
+            }
             if turn.stop_reason == "max_tokens" && tool_uses == 0 {
                 if self.handle_max_output_tokens() {
+                    if matches!(self.last_continue, ContinueReason::MaxOutputTokensRecovery) {
+                        continuation = final_text;
+                    }
                     continue;
                 }
             } else {
@@ -1127,8 +1165,18 @@ impl Loop {
                         }
                     }
                 }
-                if i.token_budget.is_some_and(|b| b > 0) && self.check_budget_continue() {
+                if let Some(nudge) = self.budget_continuation() {
                     self.notify_ttsr_turn_end();
+                    if turn.aborted || max_duration.is_some_and(|d| self.start_time.elapsed() >= d)
+                    {
+                        if self.begin_settlement(TerminalReason::Timeout, &mut schemas) {
+                            sh.set_tool_ctx(self.ctx.clone());
+                            self.last_continue = ContinueReason::NextTurn;
+                            continue;
+                        }
+                        return self.finish(TerminalReason::Timeout, None, final_text).await;
+                    }
+                    self.push(Message::user_text(nudge), Usage::default());
                     self.last_continue = ContinueReason::TokenBudget;
                     continue;
                 }
@@ -1306,12 +1354,10 @@ impl Loop {
         false
     }
 
-    fn check_budget_continue(&mut self) -> bool {
-        let Some(budget) = self.sh.input.token_budget.filter(|&b| b > 0) else {
-            return false;
-        };
+    fn budget_continuation(&mut self) -> Option<String> {
+        let budget = self.sh.input.token_budget.filter(|&b| b > 0)?;
         if !self.sh.input.agent_id.is_empty() {
-            return false;
+            return None;
         }
         let turn_tokens = self.usage.output_tokens;
         let delta = turn_tokens.saturating_sub(self.budget.last_global_turn_tokens);
@@ -1328,10 +1374,9 @@ impl Loop {
             let nudge = format!(
                 "You have used {pct}% of your token budget for this task ({turn_tokens}/{budget} output tokens). Keep going and finish the task; wrap up before the budget is exhausted."
             );
-            self.push(Message::user_text(nudge), Usage::default());
-            return true;
+            return Some(nudge);
         }
-        false
+        None
     }
 
     fn todo_turns_since_write(&self) -> usize {
@@ -1420,7 +1465,7 @@ impl Loop {
         let (attempt_tool_ctx, cancel_attempt_tools) = self.sh.tool_ctx().with_cancel();
         let exec = StreamExec::new(Arc::clone(&self.sh), attempt_tool_ctx, can_interrupt);
         let mut acc = Accumulator::new();
-        let mut cur = ToolBlock::default();
+        let mut pending = std::collections::VecDeque::<ToolBlock>::new();
         let mut open_text = String::new();
         let mut open_thinking = String::new();
         let mut prose_rules = Vec::new();
@@ -1432,7 +1477,13 @@ impl Loop {
         };
         let mut stream = call(&attempt_ctx, req);
         let mut err = None;
-        while let Some(item) = stream.next().await {
+        let cancelled = self.ctx.done();
+        tokio::pin!(cancelled);
+        loop {
+            let item = tokio::select! {biased;()=&mut cancelled=>{err=self.ctx_err();break;},item=stream.next()=>item,};
+            let Some(item) = item else {
+                break;
+            };
             let mut ev = match item {
                 Ok(ev) => ev,
                 Err(e) => {
@@ -1450,9 +1501,14 @@ impl Loop {
                 StreamEvent::ToolInputJson { .. } | StreamEvent::ToolUseSignature { .. }
             ) {
                 if let StreamEvent::ToolInputJson {
-                    ref partial_json, ..
+                    index,
+                    ref partial_json,
                 } = ev
-                    && cur.building
+                    && let Some(slot) = pending
+                        .iter()
+                        .rposition(|b| b.index == index)
+                        .or_else(|| pending.len().checked_sub(1))
+                    && let Some(cur) = pending.get_mut(slot)
                 {
                     cur.input.push_str(partial_json);
                     if can_interrupt
@@ -1477,11 +1533,20 @@ impl Loop {
                 acc.add_owned(ev);
                 continue;
             }
-            if let Some(out) = self
-                .finalize_tool(&mut cur, &exec, can_interrupt, &mut tool_reminders)
-                .await
+            while pending
+                .front()
+                .is_some_and(|b| !b.input.is_empty() && json_valid(&b.input))
             {
-                ttsr_interrupt = Some(out);
+                let cur = pending.pop_front().unwrap();
+                if let Some(out) = self
+                    .finalize_tool(cur, &exec, can_interrupt, &mut tool_reminders)
+                    .await
+                {
+                    ttsr_interrupt = Some(out);
+                    break;
+                }
+            }
+            if ttsr_interrupt.is_some() {
                 break;
             }
             match &ev {
@@ -1547,7 +1612,7 @@ impl Loop {
                     }
                     self.emit(Event::Thinking(thinking.clone())).await;
                 }
-                StreamEvent::ToolUseStart { id, name, .. } => {
+                StreamEvent::ToolUseStart { index, id, name } => {
                     if let Some(out) = self
                         .flush_prose_ttsr(
                             &mut open_text,
@@ -1569,9 +1634,12 @@ impl Loop {
                         ttsr_interrupt = Some(out);
                         break;
                     }
-                    cur.id.clone_from(id);
-                    cur.name.clone_from(name);
-                    cur.building = true;
+                    pending.push_back(ToolBlock {
+                        index: *index,
+                        id: id.clone(),
+                        name: name.clone(),
+                        input: String::new(),
+                    });
                 }
                 _ => {}
             }
@@ -1596,9 +1664,7 @@ impl Loop {
         }
         drop(stream);
         if err.is_some() {
-            let _ = self
-                .finalize_tool(&mut cur, &exec, false, &mut tool_reminders)
-                .await;
+            cancel_attempt_tools.cancel();
             let (asst, stop_reason, usage) = acc.finish();
             self.usage += usage;
             return Turn {
@@ -1612,9 +1678,16 @@ impl Loop {
                 ttsr_tool_reminders: Vec::new(),
             };
         }
-        if let Some(out) = self
-            .finalize_tool(&mut cur, &exec, can_interrupt, &mut tool_reminders)
-            .await
+        for cur in pending {
+            if let Some(out) = self
+                .finalize_tool(cur, &exec, can_interrupt, &mut tool_reminders)
+                .await
+            {
+                ttsr_interrupt = Some(out);
+                break;
+            }
+        }
+        if let Some(out) = ttsr_interrupt
             .or_else(|| {
                 self.flush_prose_ttsr(
                     &mut open_text,
@@ -1697,24 +1770,20 @@ impl Loop {
 
     async fn finalize_tool(
         &self,
-        cur: &mut ToolBlock,
+        cur: ToolBlock,
         exec: &StreamExec,
         can_interrupt: bool,
         tool_reminders: &mut Vec<TtsrRuleInfo>,
     ) -> Option<TtsrMatchOutcome> {
-        if !cur.building {
-            return None;
-        }
-        cur.building = false;
-        let input = mem::take(&mut cur.input);
+        let input = cur.input;
         let raw = if json_valid(&input) {
             raw_json_or_empty(&input)
         } else {
             empty_raw_json()
         };
         let block = ContentBlock::ToolUse {
-            id: cur.id.clone(),
-            name: cur.name.clone(),
+            id: cur.id,
+            name: cur.name,
             input: Some(raw),
             thought_signature: String::new(),
         };
@@ -1929,7 +1998,7 @@ fn dedup_rules(rules: Vec<TtsrRuleInfo>) -> (Vec<TtsrRuleInfo>, Vec<String>) {
 
 #[derive(Default)]
 struct ToolBlock {
-    building: bool,
+    index: usize,
     id: String,
     name: String,
     input: String,

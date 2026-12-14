@@ -326,7 +326,14 @@ pub(crate) struct Drive {
 /// the run in the registry.
 pub(crate) async fn drive(tree: &AgentTree, ctx: &Ctx, mut d: Drive) -> AgentReport {
     let observer = observer(d.log.clone(), d.emit.clone(), &d.id);
-    let mut outcome = d.session.run(ctx, d.input, Arc::clone(&observer)).await;
+    let mut outcome = if ctx.err().is_some() {
+        ChildOutcome {
+            reason: TerminalReason::AbortedStreaming,
+            ..Default::default()
+        }
+    } else {
+        d.session.run(ctx, d.input, Arc::clone(&observer)).await
+    };
     if let Some(slot) = &d.slot {
         let mut n = 0;
         while n < MAX_SUBMIT_REMINDERS

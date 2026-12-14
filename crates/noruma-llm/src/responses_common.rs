@@ -285,6 +285,15 @@ pub(crate) struct Reason {
     #[serde(deserialize_with = "de_null_default")]
     pub(crate) reason: String,
 }
+pub(crate) fn response_stop(status: &str, details: Option<&Reason>, tool: bool) -> &'static str {
+    match (status, details.map(|d| d.reason.as_str())) {
+        ("cancelled", _) => "cancelled",
+        (_, Some("max_output_tokens")) => "max_tokens",
+        (_, Some("content_filter")) => "content_filter",
+        _ if tool => "tool_use",
+        _ => "end_turn",
+    }
+}
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -494,22 +503,11 @@ impl ResponsesStreamState {
                         .unwrap_or_else(|| "response failed".to_owned());
                     return Err(LlmError::provider(err_prefix, msg));
                 }
-                let reason = f
-                    .response
-                    .incomplete_details
-                    .as_ref()
-                    .map_or("", |d| d.reason.as_str());
-                let stop_reason = if f.response.status == "cancelled" {
-                    "cancelled"
-                } else if reason == "max_output_tokens" {
-                    "max_tokens"
-                } else if reason == "content_filter" {
-                    "content_filter"
-                } else if self.seen_tool_call {
-                    "tool_use"
-                } else {
-                    "end_turn"
-                };
+                let stop_reason = response_stop(
+                    &f.response.status,
+                    f.response.incomplete_details.as_ref(),
+                    self.seen_tool_call,
+                );
                 Ok(vec![
                     StreamEvent::MessageDelta {
                         stop_reason: Some(stop_reason.to_owned()),

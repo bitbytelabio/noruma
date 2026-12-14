@@ -105,6 +105,306 @@ fn temp_ws(tag: &str) -> PathBuf {
 }
 
 #[tokio::test]
+async fn rewind_directory_and_retry() {
+    for (obstruct, child) in [(true, "item"), (false, "item"), (false, "deep/item")] {
+        let ws = temp_ws("directory");
+        let file = ws.join("notes");
+        std::fs::write(&file, "original\n").unwrap();
+        let opts = Options {
+            provider: Some(ScriptedProvider::new(vec![vec![tool_call(
+                "p",
+                "apply_patch",
+                &json!({"input":format!("*** Begin Patch\n*** Delete File: notes\n*** Add File: notes/{child}\n+new\n*** End Patch")}),
+            )]])),
+            working_dir: Some(ws.clone()),
+            permission_mode: PermissionMode::BypassPermissions,
+            edit: EditSettings {
+                mode: EditMode::ApplyPatch,
+                ..Default::default()
+            },
+            transcript: Some(Arc::new(TranscriptStore::open(ws.join("log")))),
+            session_id: Some("directory".into()),
+            checkpoints: Some(Default::default()),
+            disable_background_tasks: true,
+            ..Default::default()
+        };
+        let mut s = Session::new(opts);
+        drain_prompt(&mut s, "change").await;
+        assert_eq!(std::fs::read(file.join(child)).unwrap(), b"new\n");
+        let id = s.checkpoints()[0].id.clone();
+        if obstruct {
+            std::fs::write(file.join("other"), "keep").unwrap();
+            let r = s.rewind(&id, RewindMode::Both).await.unwrap();
+            assert_eq!(r.skipped_files[0].0, file);
+            s.resume("directory").await.unwrap();
+            std::fs::remove_file(file.join("other")).unwrap();
+        }
+        let r = s.rewind(&id, RewindMode::Both).await.unwrap();
+        assert!(r.skipped_files.is_empty());
+        assert_eq!(std::fs::read(file).unwrap(), b"original\n");
+        s.close_async().await;
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+}
+async fn drain_prompt(s: &mut Session, p: &str) {
+    let mut stream = s.prompt(&Ctx::background(), p).await;
+    while stream.next().await.is_some() {}
+}
+#[tokio::test]
+async fn rewind_chat_preserves_files() {
+    for resume in [false, true] {
+        let ws = temp_ws("chat");
+        std::fs::write(ws.join("x"), "v0").unwrap();
+        let mut s = Session::new(Options {
+            provider: Some(ScriptedProvider::new(vec![
+                vec![ContentBlock::text("ok")],
+                vec![tool_call(
+                    "w",
+                    "Write",
+                    &json!({"file_path":"x","content":"v1"}),
+                )],
+            ])),
+            working_dir: Some(ws.clone()),
+            permission_mode: PermissionMode::BypassPermissions,
+            transcript: Some(Arc::new(TranscriptStore::open(ws.join("log")))),
+            session_id: Some("chat".into()),
+            checkpoints: Some(Default::default()),
+            disable_background_tasks: true,
+            ..Default::default()
+        });
+        drain_prompt(&mut s, "a").await;
+        drain_prompt(&mut s, "b").await;
+        let id = s.checkpoints()[0].id.clone();
+        s.rewind(&id, RewindMode::ConversationOnly).await.unwrap();
+        assert_eq!(std::fs::read(ws.join("x")).unwrap(), b"v1");
+        if resume {
+            s.resume("chat").await.unwrap();
+        }
+        s.rewind(&id, RewindMode::FilesOnly).await.unwrap();
+        assert_eq!(std::fs::read(ws.join("x")).unwrap(), b"v0");
+        s.close_async().await;
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+}
+#[tokio::test]
+async fn large_delta_roundtrip() {
+    let ws = temp_ws("large");
+    let store = Arc::new(TranscriptStore::open(ws.join("log")));
+    let mut writes = Vec::new();
+    for i in 0..5u8 {
+        let name = format!("file{i}");
+        std::fs::write(ws.join(&name), vec![b'a' + i; 10 * 1024 * 1024]).unwrap();
+        writes.push(tool_call(
+            &format!("w{i}"),
+            "Write",
+            &json!({"file_path":name,"content":"v1"}),
+        ));
+    }
+    let mut s = Session::new(Options {
+        provider: Some(ScriptedProvider::new(vec![writes])),
+        working_dir: Some(ws.clone()),
+        permission_mode: PermissionMode::BypassPermissions,
+        transcript: Some(store.clone()),
+        session_id: Some("large".into()),
+        checkpoints: Some(Default::default()),
+        disable_background_tasks: true,
+        ..Default::default()
+    });
+    drain_prompt(&mut s, "write").await;
+    s.resume("large").await.unwrap();
+    assert_eq!(store.list_sessions(None).await.unwrap().len(), 1);
+    let cp = &s.checkpoints()[0];
+    assert_eq!(cp.touched_files.len(), 5);
+    let r = s.rewind(&cp.id, RewindMode::Both).await.unwrap();
+    assert_eq!(r.restored_files.len(), 5);
+    for i in 0..5u8 {
+        let data = std::fs::read(ws.join(format!("file{i}"))).unwrap();
+        assert!(data.len() == 10 * 1024 * 1024 && data.iter().all(|&b| b == b'a' + i));
+    }
+    s.close_async().await;
+    std::fs::remove_dir_all(ws).unwrap();
+}
+#[tokio::test]
+async fn evicted_before_rewind_stays_evicted() {
+    let ws = temp_ws("cap");
+    let mut s = Session::new(Options {
+        session_id: Some("cap".into()),
+        transcript: Some(Arc::new(TranscriptStore::open(ws.join("log")))),
+        checkpoints: Some(CheckpointOptions {
+            max_checkpoints: Some(2),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    s.checkpoint("A").unwrap();
+    let b = s.checkpoint("B").unwrap();
+    s.checkpoint("C").unwrap();
+    s.rewind(&b.id, RewindMode::ConversationOnly).await.unwrap();
+    s.resume("cap").await.unwrap();
+    let cps = s.checkpoints();
+    assert_eq!(cps.len(), 1);
+    assert_eq!(cps[0].id, b.id);
+    s.close_async().await;
+    std::fs::remove_dir_all(ws).unwrap();
+}
+#[tokio::test]
+async fn file_recovery_survives_transcript_failure() {
+    let ws = temp_ws("failedlog");
+    let file = ws.join("x");
+    std::fs::write(&file, "v0").unwrap();
+    let mut s = Session::new(Options {
+        working_dir: Some(ws.clone()),
+        permission_mode: PermissionMode::BypassPermissions,
+        provider: Some(ScriptedProvider::new(vec![vec![tool_call(
+            "w",
+            "Write",
+            &json!({"file_path":"x","content":"v1"}),
+        )]])),
+        transcript: Some(Arc::new(TranscriptStore::open(&file))),
+        checkpoints: Some(Default::default()),
+        ..Default::default()
+    });
+    drain_prompt(&mut s, "update").await;
+    assert_eq!(std::fs::read(&file).unwrap(), b"v1");
+    let cp = s.checkpoints()[0].id.clone();
+    s.rewind(&cp, RewindMode::FilesOnly).await.unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), b"v0");
+    s.close_async().await;
+    std::fs::remove_dir_all(ws).unwrap();
+}
+#[tokio::test]
+async fn reset_cap_and_usage() {
+    for sql in [false, true] {
+        let ws = temp_ws("reset");
+        let store = if sql {
+            TranscriptStore::open_sqlite(ws.join("db")).await.unwrap()
+        } else {
+            TranscriptStore::open(ws.join("log"))
+        };
+        let mut s = Session::new(Options {
+            provider: Some(ScriptedProvider::new(vec![])),
+            transcript: Some(Arc::new(store)),
+            session_id: Some("reset".into()),
+            checkpoints: Some(CheckpointOptions {
+                max_checkpoints: Some(1),
+                ..Default::default()
+            }),
+            disable_background_tasks: true,
+            ..Default::default()
+        });
+        drain_prompt(&mut s, "A").await;
+        s.reset();
+        drain_prompt(&mut s, "B").await;
+        s.resume("reset").await.unwrap();
+        assert_eq!(s.messages()[0].text(), "B");
+        assert_eq!(s.usage().input_tokens, 10);
+        drain_prompt(&mut s, "C").await;
+        let last = s.checkpoints();
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].usage.input_tokens, 10);
+        assert_eq!(s.usage().input_tokens, 20);
+        s.resume("reset").await.unwrap();
+        assert_eq!(s.usage().input_tokens, 20);
+        assert_eq!(s.checkpoints().len(), 1);
+        assert_eq!(s.checkpoints()[0].id, last[0].id);
+        s.close_async().await;
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+}
+#[tokio::test]
+async fn compacted_checkpoint_and_memory() {
+    use noruma_agentcore::{BuiltinCompactor, MemoryOptions};
+    use noruma_compaction::{Compactor, Config, compaction::summarizer};
+    use noruma_memory::*;
+    #[derive(Default)]
+    struct Spy(Mutex<Vec<Vec<Message>>>);
+    impl MemoryBackend for Spy {
+        fn kind(&self) -> &'static str {
+            "spy"
+        }
+        fn before_agent_start<'a>(
+            &'a self,
+            _: &'a Ctx,
+            _: &'a [Message],
+            _: &'a str,
+            _: bool,
+        ) -> BoxFuture<'a, Result<Option<String>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn on_turn_complete<'a>(
+            &'a self,
+            _: &'a Ctx,
+            msgs: Vec<Message>,
+        ) -> BoxFuture<'a, Result<()>> {
+            self.0.lock().unwrap().push(msgs);
+            Box::pin(async { Ok(()) })
+        }
+        fn save_learned_lesson<'a>(
+            &'a self,
+            _: &'a Ctx,
+            _: LearnedLessonRequest,
+        ) -> BoxFuture<'a, Result<LearnedLessonOutcome>> {
+            unreachable!()
+        }
+    }
+    for resume in [true, false] {
+        let ws = temp_ws("compact");
+        let spy = Arc::new(Spy::default());
+        let sum = summarizer(|_, _| Box::pin(async { Ok("SUMMARY".into()) }));
+        let mut s = Session::new(Options {
+            tools: Some(vec![]),
+            provider: Some(ScriptedProvider::new(
+                (1..=4)
+                    .map(|n| vec![ContentBlock::text(format!("a{n}"))])
+                    .collect(),
+            )),
+            memory: Some(MemoryOptions {
+                backend: Some(spy.clone()),
+                ..Default::default()
+            }),
+            compactor: Some(Arc::new(BuiltinCompactor::new(Compactor::new(
+                Config {
+                    context_window: 16000,
+                    max_output_tokens: 1000,
+                    keep_recent: 3,
+                },
+                Some(sum),
+            )))),
+            transcript: Some(Arc::new(TranscriptStore::open(ws.join("log")))),
+            session_id: Some("compact".into()),
+            checkpoints: Some(Default::default()),
+            disable_background_tasks: true,
+            ..Default::default()
+        });
+        for p in ["u1", "u2", "u3"] {
+            drain_prompt(&mut s, p).await;
+        }
+        let before = s.messages().to_vec();
+        let cp = s.checkpoint("before").unwrap();
+        let u4 = "u4".repeat(50000);
+        drain_prompt(&mut s, &u4).await;
+        s.flush_background().await;
+        assert!(
+            s.messages()
+                .iter()
+                .any(noruma_llm::boundary::is_boundary_marker)
+        );
+        let delta = spy.0.lock().unwrap().last().unwrap().clone();
+        assert_eq!(delta.len(), 2);
+        assert_eq!(delta[0].text(), u4);
+        assert_eq!(delta[1].text(), "a4");
+        if resume {
+            s.resume("compact").await.unwrap();
+        }
+        s.rewind(&cp.id, RewindMode::ConversationOnly)
+            .await
+            .unwrap();
+        assert_eq!(s.messages(), before);
+        s.close_async().await;
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+}
+#[tokio::test]
 async fn checkpoint_and_rewind_modes_restore_files_and_conversation() {
     let ws = temp_ws("modes");
     let foo = ws.join("foo.txt");

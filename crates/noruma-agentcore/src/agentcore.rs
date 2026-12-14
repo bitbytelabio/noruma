@@ -1393,10 +1393,8 @@ impl Session {
         let Some(ck) = &self.checkpoints else {
             return Err(AgentError::CheckpointsDisabled);
         };
-        if let Some(w) = &self.writer
-            && let Some(delta) = ck.take_unflushed_delta()
-        {
-            w.record_checkpoint(&delta);
+        if let Some(w) = &self.writer {
+            ck.flush_files(w);
         }
         let (summary, record) =
             ck.create(label.into(), self.messages.len(), self.model(), self.usage);
@@ -1421,14 +1419,47 @@ impl Session {
         let Some(ck) = self.checkpoints.clone() else {
             return Err(AgentError::CheckpointsDisabled);
         };
+        if let Some(w) = &self.writer {
+            ck.flush_files(w);
+        }
+        let persisted = if mode != RewindMode::FilesOnly && ck.persisted(checkpoint_id) {
+            let store = self.store.as_ref().ok_or(AgentError::TranscriptRequired)?;
+            let records = store.load(&self.session_id, "").await?;
+            let mut history = Vec::new();
+            for rec in records {
+                if rec
+                    .checkpoint
+                    .as_ref()
+                    .is_some_and(|cp| cp.id == checkpoint_id)
+                {
+                    break;
+                }
+                if rec.kind == noruma_transcript::RecordKind::Boundary
+                    || rec
+                        .rewind
+                        .is_some_and(|rw| rw.mode != RewindMode::FilesOnly)
+                {
+                    history.clear();
+                }
+                history.extend(rec.message);
+            }
+            Some(clean_resumed(history))
+        } else {
+            None
+        };
         let plan = ck.rewind(checkpoint_id, mode, self.messages.len())?;
 
         if mode != RewindMode::ConversationOnly {
             self.edit_env.clear_snapshots();
         }
         if mode != RewindMode::FilesOnly {
-            self.messages.truncate(plan.message_count);
-            self.usage = plan.usage;
+            if let Some(history) = persisted {
+                self.messages = history;
+            } else if let Some(base) = plan.base {
+                self.messages = base[..plan.message_count].to_vec();
+            } else {
+                self.messages.truncate(plan.message_count);
+            }
             if !plan.model.is_empty()
                 && plan.model != self.model()
                 && self.set_model(&plan.model).is_err()
@@ -1446,8 +1477,12 @@ impl Session {
                 ctrl.reset_turn();
             }
         }
+        if mode != RewindMode::FilesOnly {
+            self.record_model_if_changed();
+        }
         if let Some(w) = &self.writer {
             let snapshot = (mode != RewindMode::FilesOnly).then_some(self.messages.as_slice());
+
             w.record_rewind(&plan.record, snapshot);
             if let Err(e) = w.flush().await {
                 log_warn!("transcript: {e}");
@@ -1507,7 +1542,16 @@ impl Session {
         &self.messages
     }
 
-    /// Token usage of the latest completed prompt (or of the resumed transcript).
+    fn record_model_if_changed(&mut self) {
+        let cur = self.model();
+        if cur != self.recorded_model
+            && let Some(w) = &self.writer
+        {
+            w.record_model(&cur);
+            self.recorded_model = cur;
+        }
+    }
+    /// Cumulative usage since session start or reset. Terminal usage is per prompt.
     #[must_use]
     pub fn usage(&self) -> Usage {
         self.usage
@@ -1515,6 +1559,16 @@ impl Session {
 
     /// Clears the conversation.
     pub fn reset(&mut self) {
+        if let Some(w) = &self.writer {
+            w.record_rewind(
+                &noruma_transcript::RewindRecord {
+                    mode: RewindMode::Both,
+                    reset: true,
+                    ..Default::default()
+                },
+                Some(&[]),
+            );
+        }
         self.messages = Vec::new();
         self.usage = Usage::default();
         self.edit_env.reset();
@@ -1703,8 +1757,8 @@ impl Session {
             mgr.restore_injected(&r.injected_rules);
         }
         if let Some(ck) = &self.checkpoints {
-            let cps = store.checkpoints(session_id).await?;
-            ck.hydrate(cps);
+            let records = store.load(session_id, "").await?;
+            ck.hydrate(&records);
         }
         Ok(())
     }
@@ -1813,10 +1867,8 @@ impl Session {
         if let Some(ck) = &self.checkpoints
             && ck.auto_checkpoint()
         {
-            if let Some(w) = &self.writer
-                && let Some(delta) = ck.take_unflushed_delta()
-            {
-                w.record_checkpoint(&delta);
+            if let Some(w) = &self.writer {
+                ck.flush_files(w);
             }
             let (_, record) = ck.create(
                 prompt_checkpoint_label(&input),
@@ -1886,13 +1938,9 @@ impl Session {
             }
             self.messages.push(m);
         }
+        self.record_model_if_changed();
         let user_msg = Message::user_text(input);
         if let Some(w) = &self.writer {
-            let cur = self.model();
-            if cur != self.recorded_model {
-                w.record_model(&cur);
-                self.recorded_model = cur;
-            }
             w.record_message(&user_msg, Usage::default());
         }
         self.messages.push(user_msg);
@@ -1912,6 +1960,15 @@ impl Session {
         }
 
         let o = &self.opts;
+        let recorder = (self.writer.is_some() || self.memory_backend.is_some()).then(|| {
+            Arc::new(TurnRecorder {
+                writer: self.writer.clone().map(TranscriptRecorder),
+                delta: self
+                    .memory_backend
+                    .as_ref()
+                    .map(|_| Mutex::new(self.messages[prev_msg_len..].to_vec())),
+            })
+        });
         let q_input = QueryInput {
             provider: o.provider.clone(),
             system: system_snapshot.clone(),
@@ -1943,10 +2000,7 @@ impl Session {
             token_budget: o.token_budget,
             escalate_max_tokens: o.escalate_max_tokens,
             non_streaming: o.non_streaming,
-            recorder: self
-                .writer
-                .as_ref()
-                .map(|w| Arc::new(TranscriptRecorder(Arc::clone(w))) as Arc<dyn Recorder>),
+            recorder: recorder.clone().map(|r| r as Arc<dyn Recorder>),
             permission_mode_func: self.plan_ctrl.as_ref().map(|c| {
                 let c = Arc::clone(c);
                 Arc::new(move || c.mode()) as ModeFn
@@ -2001,17 +2055,23 @@ impl Session {
                         }
                     }
                     Event::Result(t) => {
-                        *messages = t.messages.clone();
-                        *usage = t.usage;
+                        let old = std::mem::replace(messages, t.messages.clone());
+                        if let Some(ck) = &bg_checkpoints
+                            && noruma_llm::boundary::last_boundary_index(&old)
+                                != noruma_llm::boundary::last_boundary_index(messages)
+                        {
+                            ck.freeze(old);
+                        }
+                        *usage += t.usage;
 
                         let is_aborted = t.reason.is_aborted();
 
                         if !is_aborted
                             && let Some(mb) = &bg_memory
-                            && t.messages.len() > prev_msg_len
+                            && let Some(delta) = recorder.as_ref().and_then(|r| r.delta.as_ref())
                             && tokio::runtime::Handle::try_current().is_ok()
                         {
-                            let delta = t.messages[prev_msg_len..].to_vec();
+                            let delta = std::mem::take(&mut *delta.lock().expect("turn messages"));
                             let mb = Arc::clone(mb);
                             let r_ctx = bg_ctx.clone();
                             let h = tokio::spawn(async move {
@@ -2057,10 +2117,8 @@ impl Session {
                 }
                 // Persist any new checkpoint file snapshots and surface transcript errors.
                 let flush = if matches!(&ev, Event::Result(_)) {
-                    if let (Some(w), Some(ck)) = (&bg_writer, &bg_checkpoints)
-                        && let Some(delta) = ck.take_unflushed_delta()
-                    {
-                        w.record_checkpoint(&delta);
+                    if let (Some(w), Some(ck)) = (&bg_writer, &bg_checkpoints) {
+                        ck.flush_files(w);
                     }
                     bg_writer.clone()
                 } else {
@@ -2358,7 +2416,39 @@ pub fn build_system_reminder_at(extra: &str, now: &DateTime<Local>) -> String {
 /// The transcript writer as the loop's [`Recorder`].
 pub struct TranscriptRecorder(pub Arc<Writer>);
 
+struct TurnRecorder {
+    writer: Option<TranscriptRecorder>,
+    delta: Option<Mutex<Vec<Message>>>,
+}
+impl Recorder for TurnRecorder {
+    fn record_message(&self, m: &Message, u: Usage) {
+        if let Some(w) = &self.writer {
+            w.record_message(m, u);
+        }
+        if let Some(d) = &self.delta {
+            d.lock().expect("turn messages").push(m.clone());
+        }
+    }
+    fn record_compaction(&self, meta: &BoundaryMeta, snapshot: &[Message]) {
+        if let Some(w) = &self.writer {
+            w.record_compaction(meta, snapshot);
+        }
+    }
+    fn record_discarded_usage(&self, u: Usage) {
+        if let Some(w) = &self.writer {
+            w.record_discarded_usage(u);
+        }
+    }
+    fn record_ttsr_injection(&self, names: &[String]) {
+        if let Some(w) = &self.writer {
+            w.record_ttsr_injection(names);
+        }
+    }
+}
 impl Recorder for TranscriptRecorder {
+    fn record_discarded_usage(&self, usage: Usage) {
+        self.0.record_usage(usage);
+    }
     fn record_message(&self, m: &Message, usage: Usage) {
         self.0.record_message(m, usage);
     }

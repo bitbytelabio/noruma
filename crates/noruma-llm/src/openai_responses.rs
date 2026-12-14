@@ -300,6 +300,8 @@ struct OutputItem {
 #[serde(default)]
 struct OrResponse {
     #[serde(deserialize_with = "de_null_default")]
+    status: String,
+    #[serde(deserialize_with = "de_null_default")]
     output: Vec<OutputItem>,
     incomplete_details: Option<Reason>,
     usage: Option<OrUsage>,
@@ -358,16 +360,11 @@ fn parse_response(raw: &[u8]) -> Result<Completion> {
             _ => {}
         }
     }
-    let mut stop = if has_tool_call {
-        "tool_use"
-    } else {
-        "end_turn"
-    };
-    if r.incomplete_details
-        .is_some_and(|d| d.reason == "max_output_tokens")
-    {
-        stop = "max_tokens";
-    }
+    let stop = crate::responses_common::response_stop(
+        &r.status,
+        r.incomplete_details.as_ref(),
+        has_tool_call,
+    );
     Ok(Completion {
         message: Message::new(Role::Assistant, blocks),
         stop_reason: stop.to_owned(),
@@ -377,6 +374,24 @@ fn parse_response(raw: &[u8]) -> Result<Completion> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn response_stop_status() {
+        for (status, reason, want) in [
+            ("incomplete", "content_filter", "content_filter"),
+            ("cancelled", "", "cancelled"),
+            ("incomplete", "max_output_tokens", "max_tokens"),
+        ] {
+            let raw = serde_json::json!({"status":status,"incomplete_details":{"reason":reason}});
+            assert_eq!(
+                parse_response(raw.to_string().as_bytes())
+                    .unwrap()
+                    .stop_reason,
+                want
+            );
+        }
+    }
+
     use super::*;
     use crate::provider::ProviderConfig;
 

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
-use noruma_llm::types::Usage;
+use noruma_llm::types::{Message, Usage};
 use noruma_tool::edit::PreWriteFn;
 use noruma_transcript::{
     CheckpointRecord, FileSnapshotEntry, RewindMode, RewindRecord, generate_session_id,
@@ -95,6 +95,8 @@ struct TrackedFile {
 
 #[derive(Clone, Debug)]
 struct CheckpointEntry {
+    base: Option<Arc<Vec<Message>>>,
+    persisted: bool,
     id: String,
     label: String,
     index: usize,
@@ -131,7 +133,7 @@ struct CheckpointState {
 pub(crate) struct RewindPlan {
     pub(crate) message_count: usize,
     pub(crate) model: String,
-    pub(crate) usage: Usage,
+    pub(crate) base: Option<Arc<Vec<Message>>>,
     pub(crate) report: RewindReport,
     pub(crate) record: RewindRecord,
 }
@@ -241,6 +243,8 @@ impl CheckpointManager {
         st.next_index = st.next_index.saturating_add(1);
         let id = format!("cp_{index}_{}", &generate_session_id()[..8]);
         let entry = CheckpointEntry {
+            base: None,
+            persisted: false,
             id: id.clone(),
             label: label.clone(),
             index,
@@ -262,12 +266,8 @@ impl CheckpointManager {
             files: Vec::new(),
         };
         st.entries.push(entry);
-        if let Some(cap) = self.cfg.max_checkpoints.filter(|&n| n > 0)
-            && st.entries.len() > cap
-        {
-            let drop_n = st.entries.len() - cap;
-            st.entries.drain(..drop_n);
-        }
+        let drop_n = self.first_retained(st.entries.len());
+        st.entries.drain(..drop_n);
         (summary, record)
     }
 
@@ -281,8 +281,9 @@ impl CheckpointManager {
             return None;
         }
         let inline = self.cfg.blob_dir.is_none();
-        let mut files = Vec::with_capacity(total - flushed);
-        for f in &st.entries[active_idx].files[flushed..] {
+        let end = if inline { flushed + 1 } else { total };
+        let mut files = Vec::with_capacity(end - flushed);
+        for f in &st.entries[active_idx].files[flushed..end] {
             let content_b64 = if inline
                 && let Some(digest) = &f.sha256
                 && let Some(bytes) = st.blobs.get(digest)
@@ -298,7 +299,7 @@ impl CheckpointManager {
                 mode: f.mode,
             });
         }
-        st.entries[active_idx].flushed_files = total;
+        st.entries[active_idx].flushed_files = end;
         let active = &st.entries[active_idx];
         Some(CheckpointRecord {
             id: active.id.clone(),
@@ -325,10 +326,43 @@ impl CheckpointManager {
         st.next_index = 0;
     }
 
-    /// Rebuilds checkpoint state from persisted transcript records on `Session::resume`.
-    pub(crate) fn hydrate(&self, records: Vec<CheckpointRecord>) {
+    /// Share the pre-compaction conversation across checkpoints whose offsets refer to it.
+    pub(crate) fn freeze(&self, old: Vec<Message>) {
+        let mut st = self.state.lock().expect("checkpoint state lock");
+        let base = Arc::new(old);
+        for entry in &mut st.entries {
+            if !entry.persisted && entry.base.is_none() {
+                entry.base = Some(Arc::clone(&base));
+            }
+        }
+    }
+    pub(crate) fn persisted(&self, id: &str) -> bool {
+        self.state
+            .lock()
+            .expect("checkpoint state lock")
+            .entries
+            .iter()
+            .any(|e| e.id == id && e.persisted)
+    }
+    fn first_retained(&self, len: usize) -> usize {
+        self.cfg
+            .max_checkpoints
+            .filter(|&n| n > 0)
+            .map_or(0, |cap| len.saturating_sub(cap))
+    }
+    pub(crate) fn flush_files(&self, w: &noruma_transcript::Writer) {
+        while let Some(delta) = self.take_unflushed_delta() {
+            w.record_checkpoint(&delta);
+        }
+    }
+    pub(crate) fn hydrate(&self, log: &[noruma_transcript::Record]) {
+        let records = noruma_transcript::transcript::reconstruct_checkpoints_bounded(
+            log,
+            self.cfg.max_checkpoints,
+        );
         let mut st = self.state.lock().expect("checkpoint state lock");
         st.entries.clear();
+        st.blobs.clear();
         let mut max_next = 0usize;
         for rec in records {
             max_next = max_next.max(rec.index.saturating_add(1));
@@ -348,6 +382,8 @@ impl CheckpointManager {
             }
             let flushed_files = files.len();
             st.entries.push(CheckpointEntry {
+                base: None,
+                persisted: true,
                 id: rec.id,
                 label: rec.label,
                 index: rec.index,
@@ -376,7 +412,7 @@ impl CheckpointManager {
         };
         let target_message_count = st.entries[pos].message_count;
         let target_model = st.entries[pos].model.clone();
-        let target_usage = st.entries[pos].usage;
+        let base = st.entries[pos].base.clone();
 
         let mut restored_files = Vec::new();
         let mut deleted_files = Vec::new();
@@ -391,64 +427,100 @@ impl CheckpointManager {
                     desired.insert(f.path.clone(), (f.sha256.clone(), f.mode));
                 }
             }
-            for (path, (digest_opt, file_mode)) in desired {
-                match digest_opt {
-                    Some(digest) => {
-                        let bytes = match st.blobs.get(&digest) {
-                            Some(b) => Some(b.clone()),
-                            None => self
-                                .cfg
-                                .blob_dir
-                                .as_deref()
-                                .and_then(|dir| read_blob(dir, &digest).ok()),
-                        };
-                        let Some(bytes) = bytes else {
-                            skipped_files.push((path, format!("snapshot blob {digest} missing")));
-                            continue;
-                        };
-                        if let Some(parent) = path.parent()
-                            && !parent.as_os_str().is_empty()
-                            && let Err(e) = fs::create_dir_all(parent)
-                        {
-                            skipped_files.push((path, format!("mkdir failed: {e}")));
-                            continue;
-                        }
-                        if let Err(e) = fs::write(&path, &bytes) {
-                            skipped_files.push((path, format!("write failed: {e}")));
-                            continue;
-                        }
-                        if let Some(m) = file_mode {
-                            apply_unix_mode(&path, m);
-                        }
-                        restored_files.push(path);
+            // Remove descendants before restoring a file at an ancestor. Never recursively
+            // remove a directory: untracked entries must cause a retryable skip.
+            for (path, (digest, _)) in desired.iter().rev() {
+                if digest.is_some() {
+                    continue;
+                }
+                match fs::remove_file(path) {
+                    Ok(()) => deleted_files.push(path.clone()),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(e) => {
+                        skipped_files.push((path.clone(), format!("remove failed: {e}")));
+                        continue;
                     }
-                    None => {
-                        if fs::symlink_metadata(&path).is_ok() {
-                            match fs::remove_file(&path) {
-                                Ok(()) => deleted_files.push(path),
-                                Err(e) => skipped_files.push((path, format!("remove failed: {e}"))),
-                            }
+                }
+                if let Some(root) = path
+                    .ancestors()
+                    .skip(1)
+                    .find(|p| desired.get(*p).is_some_and(|(d, _)| d.is_some()))
+                {
+                    for parent in path.ancestors().skip(1) {
+                        if parent == root {
+                            break;
+                        }
+                        if fs::remove_dir(parent).is_err() {
+                            break;
                         }
                     }
                 }
+            }
+            for (path, (digest, file_mode)) in desired {
+                let Some(digest) = digest else {
+                    continue;
+                };
+                let disk;
+                let bytes = if let Some(bytes) = st.blobs.get(&digest) {
+                    Some(bytes.as_slice())
+                } else {
+                    disk = self
+                        .cfg
+                        .blob_dir
+                        .as_deref()
+                        .and_then(|dir| read_blob(dir, &digest).ok());
+                    disk.as_deref()
+                };
+                let Some(bytes) = bytes else {
+                    skipped_files.push((path, format!("snapshot blob {digest} missing")));
+                    continue;
+                };
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                    && let Err(e) = fs::create_dir_all(parent)
+                {
+                    skipped_files.push((path, format!("mkdir failed: {e}")));
+                    continue;
+                }
+                if path.is_dir()
+                    && let Err(e) = fs::remove_dir(&path)
+                {
+                    skipped_files.push((path, format!("remove directory failed: {e}")));
+                    continue;
+                }
+                if let Err(e) = fs::write(&path, bytes) {
+                    skipped_files.push((path, format!("write failed: {e}")));
+                    continue;
+                }
+                if let Some(m) = file_mode {
+                    apply_unix_mode(&path, m);
+                }
+                restored_files.push(path);
             }
         }
 
-        match mode {
-            RewindMode::ConversationOnly => {
-                st.entries.truncate(pos + 1);
+        if mode != RewindMode::ConversationOnly {
+            for cp in &mut st.entries[pos..] {
+                cp.files
+                    .retain(|f| skipped_files.iter().any(|(p, _)| *p == f.path));
+                cp.flushed_files = cp.files.len();
             }
-            RewindMode::FilesOnly => {
-                for cp in &mut st.entries[pos..] {
-                    cp.files.clear();
-                    cp.flushed_files = 0;
+        }
+        if mode != RewindMode::FilesOnly {
+            let later = st.entries.split_off(pos + 1);
+            let target = &mut st.entries[pos];
+            for cp in later {
+                for f in cp.files {
+                    if !target.files.iter().any(|old| old.path == f.path) {
+                        target.files.push(f);
+                    }
                 }
             }
-            RewindMode::Both => {
-                st.entries.truncate(pos + 1);
-                st.entries[pos].files.clear();
-                st.entries[pos].flushed_files = 0;
-            }
+            target.flushed_files = target.files.len();
         }
 
         let truncated_messages = if mode == RewindMode::FilesOnly {
@@ -457,6 +529,11 @@ impl CheckpointManager {
             current_msg_len.saturating_sub(target_message_count)
         };
         let record = RewindRecord {
+            reset: false,
+            skipped_files: skipped_files
+                .iter()
+                .map(|(p, _)| p.to_string_lossy().into_owned())
+                .collect(),
             checkpoint_id: checkpoint_id.to_owned(),
             mode,
             restored_files: restored_files
@@ -480,7 +557,7 @@ impl CheckpointManager {
         Ok(RewindPlan {
             message_count: target_message_count,
             model: target_model,
-            usage: target_usage,
+            base,
             report,
             record,
         })

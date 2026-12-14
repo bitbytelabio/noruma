@@ -16,7 +16,7 @@ use super::env::EditEnv;
 use super::normalize::Decoded;
 use super::patch::{
     AffectedFiles, ApplyPatchOptions, FileSystem, OsFileSystem, PatchError, PatchInput,
-    apply_patch, format_apply_codex_patch_summary, parse_apply_patch,
+    format_apply_codex_patch_summary, parse_apply_patch,
 };
 use super::write::{PlannedWrite, commit};
 use crate::error::{Result, ToolError};
@@ -277,7 +277,7 @@ pub async fn run_patch(
     let mut warnings = Vec::new();
     let mut affected = AffectedFiles::default();
     for (i, hunk) in hunks.iter().enumerate() {
-        match apply_patch(hunk, &options, &mut overlay) {
+        match super::patch::engine::apply_input(hunk, &options, &mut overlay, true) {
             Ok(result) => {
                 if let Some(dest) = result.change.new_path {
                     moves.push((result.change.path, dest));
@@ -410,7 +410,7 @@ pub async fn run_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::edit::patch::{MemoryFileSystem, Operation};
+    use crate::edit::patch::{MemoryFileSystem, Operation, apply_patch};
     use crate::edit::settings::EditSettings;
     use crate::edit::test_support::{TestDir, call};
 
@@ -477,6 +477,23 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn patch_literal_prefixes() {
+        let d = TestDir::new("literal");
+        d.write(
+            "x.js",
+            "let count = 0;\ncount += 2;\nconsole.log(count);\n-- count;\n",
+        );
+        let env = EditEnv::new(EditSettings::default(), None);
+        let tool = &crate::edit::tools::apply_patch_tools(&env)[0];
+        let patch = "*** Begin Patch\n*** Add File: fruit.md\n++ apple\n++ pear\n*** Update File: x.js\n@@\n let count = 0;\n-count += 2;\n+++ count;\n console.log(count);\n--- count;\n*** End Patch";
+        call(tool, &d, serde_json::json!({"input":patch})).await;
+        assert_eq!(d.read("fruit.md"), "+ apple\n+ pear\n");
+        assert_eq!(
+            d.read("x.js"),
+            "let count = 0;\n++ count;\nconsole.log(count);\n"
+        );
+    }
     #[tokio::test]
     async fn tool_add_update_delete_move() {
         let d = TestDir::new("patch-all");

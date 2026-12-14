@@ -436,13 +436,14 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         content: Option<&str>,
         importance: Option<f64>,
         updated_at: i64,
-    ) -> Result<bool> {
+    ) -> Result<super::WorkingUpdate> {
         let Some(existing) = self.get_working(bank, id).await? else {
-            return Ok(false);
+            return Ok(Default::default());
         };
         let tbl = self.q("nemo_working_memory");
+        let mut tx = self.pool.begin().await.with_ctx("pg begin update")?;
         let res = sqlx::query(AssertSqlSafe(format!(
-            "UPDATE {tbl} SET content = $1, importance = $2, updated_at = $3
+            "UPDATE {tbl} SET consolidated_at = CASE WHEN content <> $1 THEN NULL ELSE consolidated_at END, content = $1, importance = $2, updated_at = $3
              WHERE bank = $4 AND id = $5"
         )))
         .bind(content.unwrap_or(&existing.content))
@@ -450,10 +451,19 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .bind(updated_at)
         .bind(bank)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .with_ctx("pg update working")?;
-        Ok(res.rows_affected() > 0)
+        let removed_facts = if content.is_some() {
+            self.clear_derived(&mut tx, bank, id).await?
+        } else {
+            false
+        };
+        tx.commit().await.with_ctx("pg commit update")?;
+        Ok(super::WorkingUpdate {
+            updated: res.rows_affected() > 0,
+            removed_facts,
+        })
     }
 
     pub(crate) async fn mark_working_consolidated(
@@ -540,25 +550,12 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         Ok(removed)
     }
 
-    async fn delete_working_cascade_tx(
+    async fn clear_derived(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         bank: &str,
         id: &str,
     ) -> Result<bool> {
-        let tbl_w = self.q("nemo_working_memory");
-        let res = sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM {tbl_w} WHERE bank = $1 AND id = $2"
-        )))
-        .bind(bank)
-        .bind(id)
-        .execute(&mut **tx)
-        .await
-        .with_ctx("pg delete working")?;
-        if res.rows_affected() == 0 {
-            return Ok(false);
-        }
-
         let tbl_emb = self.q("nemo_memory_embeddings");
         sqlx::query(AssertSqlSafe(format!(
             "DELETE FROM {tbl_emb} WHERE bank = $1 AND memory_id = $2 AND store_kind = 'working'"
@@ -569,6 +566,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .await
         .with_ctx("pg cascade embeddings")?;
 
+        let mut removed_facts = false;
         for tname in [
             "nemo_facts",
             "nemo_consolidated_facts",
@@ -579,7 +577,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             "nemo_kg",
         ] {
             let tbl = self.q(tname);
-            sqlx::query(AssertSqlSafe(format!(
+            let deleted = sqlx::query(AssertSqlSafe(format!(
                 "DELETE FROM {tbl} WHERE bank = $1 AND source_memory_id = $2"
             )))
             .bind(bank)
@@ -587,6 +585,9 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
             .execute(&mut **tx)
             .await
             .with_ctx(format!("pg cascade {tname}"))?;
+            if tname == "nemo_facts" {
+                removed_facts = deleted.rows_affected() > 0;
+            }
         }
 
         let tbl_gists = self.q("nemo_gists");
@@ -626,6 +627,29 @@ CREATE TABLE IF NOT EXISTS \"{s}\".nemo_scratchpad (
         .execute(&mut **tx)
         .await
         .with_ctx("pg cascade memory edges")?;
+        Ok(removed_facts)
+    }
+
+    async fn delete_working_cascade_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        bank: &str,
+        id: &str,
+    ) -> Result<bool> {
+        let tbl_w = self.q("nemo_working_memory");
+        let res = sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {tbl_w} WHERE bank = $1 AND id = $2"
+        )))
+        .bind(bank)
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .with_ctx("pg delete working")?;
+        if res.rows_affected() == 0 {
+            return Ok(false);
+        }
+
+        self.clear_derived(tx, bank, id).await?;
 
         let tbl_ann = self.q("nemo_annotations");
         sqlx::query(AssertSqlSafe(format!(

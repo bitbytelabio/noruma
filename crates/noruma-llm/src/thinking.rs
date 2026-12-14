@@ -1415,7 +1415,7 @@ fn trailing_prefix_len(buf: &str, targets: &[&str]) -> usize {
         .map(|t| t.len().saturating_sub(1))
         .max()
         .unwrap_or(0);
-    let start = buf.len().saturating_sub(max_hold);
+    let start = buf.ceil_char_boundary(buf.len().saturating_sub(max_hold));
     let mut best = 0usize;
     for (idx, _) in buf[start..].char_indices() {
         let abs = start + idx;
@@ -1665,6 +1665,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn split_multibyte_thought() {
+        let mut s = ThinkingTagSplitter::new();
+        let mut v = s.feed("<think>é123456");
+        v.extend(s.feed("</think>answer"));
+        v.extend(s.finish());
+        assert!(
+            matches!(&v[..],[StreamEvent::ThinkingDelta(t),StreamEvent::TextDelta(a)] if t=="é123456" && a=="answer")
+        );
+    }
     #[test]
     fn thinking_tag_splitter_handles_split_tags_and_ignores_code() {
         let mut sp = ThinkingTagSplitter::new();

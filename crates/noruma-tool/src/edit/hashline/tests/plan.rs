@@ -213,6 +213,13 @@ fn empty_put_body_is_a_cut() {
 }
 
 #[test]
+fn markdown_fence_requires_empty_suffix() {
+    let (fs, store, tags) = setup(&[("doc.md", "## A\n~~~text\n~~~js\n~~~\n## B\nkeep\n")]);
+    let edit = format!("[doc.md#{}]\nPUT 1*:\n+## A\n+new", tags[0]);
+    apply(&fs, &store, &mut Clipboard::default(), &edit).unwrap();
+    assert_eq!(fs.get("doc.md").as_deref(), Some("## A\nnew\n## B\nkeep\n"));
+}
+#[test]
 fn markdown_heading_block_replaces_whole_section() {
     let doc = "# T\n\n## A\n\ntext a\n\n### A1\n\nmore\n\n## B\n\ntext b\n";
     let (fs, store, tags) = setup(&[("doc.md", doc)]);
