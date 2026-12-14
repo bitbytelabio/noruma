@@ -256,15 +256,13 @@ pub fn enable_with_session(opts: &mut AgentOptions, mut o: Options) -> Result<Ar
     }
     let sess = Arc::new(new_session(o)?);
     opts.compactor = Some(Arc::new(Compactor::new(Arc::clone(&sess))));
-    let compress = compress_tool(Arc::clone(&sess));
-    if let Some(tools) = &mut opts.tools {
-        tools.push(compress);
-    } else {
-        opts.extra_tools.push(compress);
-    }
+    // `extra_tools`, never `tools`: subagents strip `Compress` from `extra_tools` only.
+    opts.extra_tools.push(compress_tool(Arc::clone(&sess)));
     opts.append_system_prompt
         .push(build_system_prompt(&Sections::default()));
-    opts.dynamic_boundary = Some(opts.system_prompt.len() + opts.append_system_prompt.len());
+    // A host-set boundary stays: it marks the host's own cacheable prefix.
+    let boundary = opts.system_prompt.len() + opts.append_system_prompt.len();
+    opts.dynamic_boundary.get_or_insert(boundary);
     Ok(sess)
 }
 

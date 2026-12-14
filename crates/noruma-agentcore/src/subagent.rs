@@ -2,9 +2,11 @@
 //! [`Session`] derived from its spawning session's [`Options`].
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::StreamExt as _;
+use noruma_compaction::compaction::Config;
 use noruma_harness::{Event, Inbox};
 use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::types::ContentBlock;
@@ -16,8 +18,37 @@ use noruma_subagent::{
 use noruma_tool::deferred::UnlockSet;
 use noruma_tool::sys::OsSys;
 use noruma_tool::todo::TodoStore;
+use noruma_tool::tool::Tool;
 
-use crate::agentcore::{LiveModel, McpRuntime, Options, Session, lock_model};
+use crate::agentcore::{LiveModel, McpRuntime, Options, Session, lock_model, model_compaction};
+
+/// What a [`SubagentToolsFn`] knows about the child it builds a toolset for.
+pub struct SubagentToolRequest<'a> {
+    /// The definition's name (`scout`, `task`, ...).
+    pub name: &'a str,
+    /// The child's agent id.
+    pub agent_id: &'a str,
+    /// The child's depth in the agent tree.
+    pub depth: usize,
+    /// Tool names the definition declares (empty = none declared).
+    pub declared: &'a [String],
+    /// The child's working directory, when known.
+    pub working_dir: Option<&'a Path>,
+}
+
+/// A child's own toolset, replacing the spawning session's tools.
+pub struct SubagentToolset {
+    /// Built-in tools registered for the child (`Options::tools`).
+    pub tools: Vec<Tool>,
+    /// Deferred tool names (`Options::deferred_tools`).
+    pub deferred: Vec<String>,
+    /// Unlock gate for `deferred` (`Options::unlock_set`).
+    pub unlock: Option<Arc<UnlockSet>>,
+}
+
+/// Builds a subagent's own toolset; `None` inherits the spawning session's tools.
+pub type SubagentToolsFn =
+    Arc<dyn Fn(&SubagentToolRequest<'_>) -> Option<SubagentToolset> + Send + Sync>;
 
 /// What a child session knows about its place in the tree.
 pub(crate) struct ChildLink {
@@ -120,7 +151,24 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
     o.system_prompt.clone_from(&spec.system_prompt);
     o.append_system_prompt = Vec::new();
     o.dynamic_boundary = None;
-    if !def.tools.is_empty() {
+    let own_tools = base.subagent_tools.as_ref().and_then(|make| {
+        make(&SubagentToolRequest {
+            name: &def.name,
+            agent_id: &spec.agent_id,
+            depth: spec.depth,
+            declared: &def.tools,
+            working_dir: spec.working_dir.as_deref().or(base.working_dir.as_deref()),
+        })
+    });
+    let has_own_tools = own_tools.is_some();
+    if let Some(ts) = own_tools {
+        // The host built this child's toolset: it replaces (and may widen) the parent's.
+        o.tools = Some(ts.tools);
+        o.extra_tools.clear();
+        o.deferred_tools = ts.deferred;
+        o.unlock_set = ts.unlock;
+        o.tool_allowlist = (!def.tools.is_empty()).then(|| def.tools.clone());
+    } else if !def.tools.is_empty() {
         // A definition narrows the spawning session's allowlist; it never widens it.
         let tools = match &base.tool_allowlist {
             Some(allowed) => {
@@ -163,11 +211,14 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
     // Preserve deferred-tool gating: when the parent had both deferred tools and an explicit
     // unlock set, give the child an isolated empty UnlockSet instead of `None` (which would
     // auto-unlock every deferred tool in `Session::build`).
-    o.unlock_set = if !base.deferred_tools.is_empty() && base.unlock_set.is_some() {
-        Some(UnlockSet::new(&[] as &[&str]))
-    } else {
-        None
-    };
+    if !has_own_tools {
+        o.unlock_set = if !base.deferred_tools.is_empty() && base.unlock_set.is_some() {
+            Some(UnlockSet::new(&[] as &[&str]))
+        } else {
+            None
+        };
+    }
+    o.subagent_tools = None;
     o.token_budget = None;
     if let Some(turns) = spec.max_turns.filter(|&n| n > 0) {
         o.max_turns = Some(turns);
@@ -189,9 +240,17 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
         o.compaction = None;
         o.extra_tools.retain(|t| t.name() != "Compress");
     } else if base.compactor.is_some() {
-        // A host compactor holds per-conversation state; the child gets the built-in one.
+        // A host compactor holds per-conversation state; the child gets the built-in one, sized
+        // by the host's `compaction`, else the child's model window, else the defaults.
         o.compactor = None;
-        o.compaction = Some(base.compaction.unwrap_or_default());
+        o.compaction = base
+            .compaction
+            .or_else(|| {
+                o.provider
+                    .as_deref()
+                    .and_then(|p| model_compaction(p, base.extended_context))
+            })
+            .or_else(|| Some(Config::default()));
         o.extra_tools.retain(|t| t.name() != "Compress");
     }
     o
@@ -240,7 +299,6 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use noruma_compaction::compaction::Config;
     use noruma_harness::Compactor;
     use noruma_llm::context::BoxStream;
     use noruma_llm::error::LlmError;
@@ -250,6 +308,7 @@ mod tests {
     use noruma_permission::PermissionMode;
     use noruma_subagent::{AgentDefinition, SubagentOptions};
     use noruma_tool::deferred::UnlockSet;
+    use noruma_tool::tool::{Spec, build, run_fn, text};
     use noruma_ttsr::{Settings as TtsrSettings, TtsrManager};
 
     use super::*;
@@ -552,6 +611,109 @@ mod tests {
         let o = child_options(&factory(Options::default(), true), &s, &plain);
         assert!(o.compactor.is_none());
         assert!(o.compaction.is_none());
+    }
+
+    fn named_tool(name: &str) -> Tool {
+        build(Spec {
+            name: name.into(),
+            description: String::new(),
+            prompt: String::new(),
+            schema: None,
+            read_only: None,
+            concurrent: None,
+            permissions: None,
+            run: run_fn(|_, _, _| Box::pin(async { Ok(text("ok")) })),
+            raw_input: false,
+        })
+    }
+
+    #[test]
+    fn subagent_tools_factory_widens_beyond_parent() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        let make: SubagentToolsFn = Arc::new(move |r: &SubagentToolRequest<'_>| {
+            seen_c
+                .lock()
+                .unwrap()
+                .push((r.name.to_owned(), r.declared.to_vec()));
+            (r.name == "scout").then(|| SubagentToolset {
+                tools: vec![named_tool("Read")],
+                deferred: Vec::new(),
+                unlock: None,
+            })
+        });
+        let base = Options {
+            tools: Some(vec![]),
+            extra_tools: vec![named_tool("ParentOnly")],
+            deferred_tools: vec!["mcp__a__op".into()],
+            unlock_set: Some(UnlockSet::new(&["mcp__a__op"])),
+            subagent_tools: Some(make),
+            ..Options::default()
+        };
+        let t = tree(SubagentOptions::default());
+        let f = factory(base, true);
+        let o = child_options(&f, &spec(def("scout", &["Read"])), &t);
+        let names: Vec<String> = o
+            .tools
+            .as_ref()
+            .expect("own tools")
+            .iter()
+            .map(|t| t.name().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["Read"],
+            "the factory widens the parent's empty toolset"
+        );
+        assert!(o.extra_tools.is_empty(), "parent extras are not inherited");
+        assert!(o.deferred_tools.is_empty() && o.unlock_set.is_none());
+        assert_eq!(o.tool_allowlist, Some(vec!["Read".to_owned()]));
+        assert!(
+            o.subagent_tools.is_none(),
+            "the child never builds grandchildren's tools"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [("scout".to_owned(), vec!["Read".to_owned()])]
+        );
+
+        let o = child_options(&f, &spec(def("other", &[])), &t);
+        assert!(
+            o.tools.as_ref().is_some_and(Vec::is_empty),
+            "a `None` answer inherits the parent's tools"
+        );
+        assert_eq!(o.extra_tools.len(), 1);
+        assert!(
+            o.unlock_set.as_ref().is_some_and(|u| u.list().is_empty()),
+            "inherited deferred tools stay gated"
+        );
+    }
+
+    #[test]
+    fn host_compaction_sizes_the_child_builtin_compactor() {
+        let base = Options {
+            compactor: Some(Arc::new(NoopCompactor)),
+            compaction: Some(Config {
+                context_window: 64_000,
+                ..Config::default()
+            }),
+            extra_tools: vec![named_tool("Compress")],
+            ..Options::default()
+        };
+        let o = child_options(
+            &factory(base, true),
+            &spec(def("scout", &[])),
+            &tree(SubagentOptions::default()),
+        );
+        assert!(o.compactor.is_none());
+        assert_eq!(
+            o.compaction.expect("built-in fallback").context_window,
+            64_000
+        );
+        assert!(
+            o.extra_tools.iter().all(|t| t.name() != "Compress"),
+            "the host's Compress tool drives the host compactor only"
+        );
     }
 
     struct Stub;

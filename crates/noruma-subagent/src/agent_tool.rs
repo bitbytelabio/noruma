@@ -432,7 +432,7 @@ async fn run_agent(
             let agent = launch.def.name.clone();
             let command = format!("agent {agent}: {}", head(&launch.task, 80));
             let description = first_line(&launch.task).to_owned();
-            match register_background(tasks, &tree, &id, command, description) {
+            match register_background(tasks, &tree, ctx, &id, command, description) {
                 Ok((cctx, ext)) => {
                     let launch = Launch {
                         ext: Some(ext),

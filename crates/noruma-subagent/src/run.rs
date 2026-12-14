@@ -544,15 +544,17 @@ fn write_result(log: Option<&Path>, r: &AgentReport) {
 
 /// Registers `id` as a background task whose cancel function the registry also holds. The run
 /// must get the returned context and hand the [`ExternalTask`] to [`settle`] through its
-/// `Launch` or `Drive`.
+/// `Launch` or `Drive`. The context is cancelled with the task manager's root but carries
+/// `parent`'s session metadata and extensions.
 pub(crate) fn register_background(
     tasks: &Manager,
     tree: &AgentTree,
+    parent: &Ctx,
     id: &str,
     command: String,
     description: String,
 ) -> Result<(Ctx, ExternalTask)> {
-    let (cctx, cancel) = tasks.root_ctx().with_cancel();
+    let (cctx, cancel) = tasks.root_ctx().with_cancel_values_of(parent);
     let ext = tasks.register_external(ExternalSpec {
         id: id.to_owned(),
         kind: KIND_AGENT.into(),

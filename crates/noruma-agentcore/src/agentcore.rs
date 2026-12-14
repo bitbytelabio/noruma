@@ -87,7 +87,7 @@ use crate::checkpoint::{
     CheckpointManager, CheckpointOptions, CheckpointSummary, RewindReport, prompt_checkpoint_label,
 };
 use crate::error::{AgentError, Result};
-use crate::subagent::{ChildLink, SessionFactory};
+use crate::subagent::{ChildLink, SessionFactory, SubagentToolsFn};
 
 const DEFAULT_MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -141,6 +141,7 @@ pub struct Options {
     /// Select the larger model window for automatic compaction (`None` defaults to true).
     pub extended_context: Option<bool>,
     /// Explicit built-in context management. Overrides model windows; `compactor` wins over both.
+    /// With `compactor`, used only as the subagent built-in fallback.
     pub compaction: Option<Config>,
     /// Host-managed context; wins over `compaction`.
     pub compactor: Option<Arc<dyn Compactor>>,
@@ -245,6 +246,9 @@ pub struct Options {
     pub deps: QueryDeps,
     /// Enables subagents: the `Agent`, `SendMessage` and (with background tasks) `Wait` tools.
     pub subagents: Option<SubagentOptions>,
+    /// Builds a subagent's own toolset instead of inheriting this session's tools (`None` or a
+    /// `None` result inherits). Never passed on to the child.
+    pub subagent_tools: Option<SubagentToolsFn>,
     /// Per-request reasoning effort (`None` = provider's configured effort).
     pub reasoning_effort: Option<String>,
     /// Unified cross-provider thinking level (`None` = provider default / legacy fields).
@@ -631,16 +635,8 @@ impl Session {
             opts.compaction
         };
         let compactor = match (opts.compactor.take(), cfg) {
-            (Some(c), cfg) => {
-                if cfg.is_some() {
-                    warn(
-                        &opts,
-                        "both Compactor and Compaction are set — Compaction is IGNORED. \
-                         They are mutually exclusive context managers; set only one.",
-                    );
-                }
-                Some(c)
-            }
+            // With a host compactor, `compaction` only seeds the subagents' built-in fallback.
+            (Some(c), _) => Some(c),
             (None, Some(cfg)) => {
                 compactor_has_nil_provider = opts.provider.is_none();
                 let p = opts
@@ -2513,7 +2509,7 @@ impl Compactor for BuiltinCompactor {
     }
 }
 
-fn model_compaction(provider: &dyn Provider, extended: Option<bool>) -> Option<Config> {
+pub(crate) fn model_compaction(provider: &dyn Provider, extended: Option<bool>) -> Option<Config> {
     Some(Config {
         context_window: provider.context_window(extended.unwrap_or(true))?,
         ..Config::default()
@@ -2688,11 +2684,13 @@ mod tests {
         let got = s.compactor.as_ref().expect("a compactor is installed");
         assert!(
             Arc::ptr_eq(got, &host),
-            "the host compactor must win, Compaction is ignored"
+            "the host compactor must win over Compaction"
         );
         let warns = warns.lock().expect("test lock");
-        assert_eq!(warns.len(), 1, "one warning for the clash: {warns:?}");
-        assert!(warns[0].starts_with("agentcore: ") && warns[0].contains("Compaction is IGNORED"));
+        assert!(
+            warns.is_empty(),
+            "compaction next to a compactor is the subagent fallback, not a clash: {warns:?}"
+        );
         let silent = Session::new(Options {
             compactor: Some(Arc::clone(&host)),
             compaction: Some(Config::default()),
