@@ -315,7 +315,7 @@ async fn serve(
         }
     };
     while let Some(job) = jobs.recv().await {
-        *kc.cell.borrow_mut() = Some(CellCtx::new(&job));
+        *kc.cell() = Some(CellCtx::new(&job));
         let cwd = job.cwd.display().to_string();
         let src = job.code;
         let fut = ctx.async_with(async move |ctx| -> Result<String, String> {
@@ -350,7 +350,8 @@ async fn serve(
             Err(_) if kc.interrupted() => (None, Some("Interrupted".to_owned())),
             Err(e) => (None, Some(e)),
         };
-        if let Some(cell) = kc.cell.borrow_mut().take() {
+        let cell = kc.cell().take();
+        if let Some(cell) = cell {
             cell.finish(value, error);
         }
     }
