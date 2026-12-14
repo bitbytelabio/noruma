@@ -318,6 +318,11 @@ pub struct Completion {
 
 /// Streamed or one-shot model completion provider.
 pub trait Provider: Send + Sync {
+    /// Model-specific input window for automatic compaction, if known.
+    fn context_window(&self, _extended: bool) -> Option<u64> {
+        None
+    }
+
     /// Lazy stream of normalized events; a terminal error is yielded as the last item.
     fn stream(&self, ctx: &Ctx, req: CompletionRequest) -> BoxStream<StreamEvent>;
 

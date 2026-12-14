@@ -138,7 +138,9 @@ pub struct Options {
     /// Lifecycle hooks; a runner answering [`HookRunner::as_hook_firer`] also gets
     /// `SessionStart` and `UserPromptSubmit`.
     pub hooks: Option<Arc<dyn HookRunner>>,
-    /// Built-in context management, summarizing with `provider`; ignored when `compactor` is set.
+    /// Select the larger model window for automatic compaction (`None` defaults to true).
+    pub extended_context: Option<bool>,
+    /// Explicit built-in context management. Overrides model windows; `compactor` wins over both.
     pub compaction: Option<Config>,
     /// Host-managed context; wins over `compaction`.
     pub compactor: Option<Arc<dyn Compactor>>,
@@ -492,6 +494,7 @@ pub struct Session {
     eval_handle: Option<EvalHandle>,
     /// True when the built-in compactor was created with a `NilProvider` fallback.
     compactor_has_nil_provider: bool,
+    automatic_context: bool,
     /// Current model, shared with the subagent factory so an inheriting child follows a runtime
     /// switch.
     model: Arc<Mutex<LiveModel>>,
@@ -619,7 +622,15 @@ impl Session {
 
         // Exactly one context manager: a host Compactor wins over the built-in Compaction.
         let mut compactor_has_nil_provider = false;
-        let compactor = match (opts.compactor.take(), opts.compaction) {
+        let automatic_context = opts.compactor.is_none() && opts.compaction.is_none();
+        let cfg = if automatic_context {
+            opts.provider
+                .as_deref()
+                .and_then(|p| model_compaction(p, opts.extended_context))
+        } else {
+            opts.compaction
+        };
+        let compactor = match (opts.compactor.take(), cfg) {
             (Some(c), cfg) => {
                 if cfg.is_some() {
                     warn(
@@ -1129,6 +1140,7 @@ impl Session {
             browser,
             eval_handle,
             compactor_has_nil_provider,
+            automatic_context,
             model,
             recorded_model: String::new(),
             edit_env,
@@ -1674,8 +1686,8 @@ impl Session {
     }
 
     /// Switches to `key` of `Options.models` from the next prompt on: its provider and prompt
-    /// segments. The built-in compaction summarizer keeps the provider it was built with (unless
-    /// the session started with no provider).
+    /// segments. Automatic compaction follows the model; explicit compaction keeps its summarizer
+    /// unless the session started with no provider.
     pub fn set_model(&mut self, key: &str) -> Result<()> {
         let Some(e) = self.opts.models.get(key) else {
             return Err(AgentError::UnknownModel(key.to_owned()));
@@ -1704,16 +1716,20 @@ impl Session {
                 self.registry.add(find_tool(Arc::clone(&prov), f.clone()));
             }
         }
-        if self.compactor_has_nil_provider
-            && let Some(cfg) = self.opts.compaction
-        {
-            self.compactor = Some(build_builtin_compactor(
-                cfg,
-                prov,
-                self.opts.max_tokens,
-                self.opts.non_streaming,
-                self.memory_backend.as_ref(),
-            ));
+        if self.automatic_context || self.compactor_has_nil_provider {
+            let cfg = self
+                .opts
+                .compaction
+                .or_else(|| model_compaction(prov.as_ref(), self.opts.extended_context));
+            self.compactor = cfg.map(|cfg| {
+                build_builtin_compactor(
+                    cfg,
+                    prov,
+                    self.opts.max_tokens,
+                    self.opts.non_streaming,
+                    self.memory_backend.as_ref(),
+                )
+            });
             self.compactor_has_nil_provider = false;
         }
         self.sync_edit_tools();
@@ -2497,6 +2513,13 @@ impl Compactor for BuiltinCompactor {
     }
 }
 
+fn model_compaction(provider: &dyn Provider, extended: Option<bool>) -> Option<Config> {
+    Some(Config {
+        context_window: provider.context_window(extended.unwrap_or(true))?,
+        ..Config::default()
+    })
+}
+
 fn build_builtin_compactor(
     cfg: Config,
     provider: Arc<dyn Provider>,
@@ -2610,6 +2633,44 @@ mod tests {
             },
             warns,
         )
+    }
+
+    #[test]
+    fn codex_context_follows_the_selected_provider() {
+        use noruma_llm::{ProviderConfig, ProviderFormat};
+
+        let provider = ProviderConfig::new(ProviderFormat::OpenAiCodex, "gpt-6.3-astra")
+            .build()
+            .unwrap();
+        for (flag, window) in [(None, 922_000), (Some(false), 272_000)] {
+            let cfg = model_compaction(provider.as_ref(), flag).unwrap();
+            assert_eq!(cfg.context_window, window);
+        }
+        let mut session = Session::new(Options {
+            provider: Some(provider.clone()),
+            models: HashMap::from([
+                (
+                    "astra".into(),
+                    ModelEntry {
+                        provider,
+                        prompt: vec![],
+                    },
+                ),
+                (
+                    "other".into(),
+                    ModelEntry {
+                        provider: Arc::new(NilProvider),
+                        prompt: vec![],
+                    },
+                ),
+            ]),
+            ..quiet()
+        });
+        assert!(session.compactor.is_some());
+        session.set_model("other").unwrap();
+        assert!(session.compactor.is_none());
+        session.set_model("astra").unwrap();
+        assert!(session.compactor.is_some());
     }
 
     #[test]

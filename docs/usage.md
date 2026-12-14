@@ -71,6 +71,8 @@ For `openai-codex/gpt-6.3-astra`, opt into persistent reasoning with `thinking_l
 
 ## 3. Running a session
 
+Extended context is on by default for Codex GPT-6/6.2/6.3 Astra, GPT-6.1/6.2 Sol and GPT-6.1 Terra. Sessions automatically compact against a 922,000-token input window. Set `Options.extended_context` to `Some(false)` for the standard window (272,000 for Astra, 500,000 for Sol/Terra). An explicit `compaction` config or host `compactor` takes precedence. For the gateway's `/v1/models` listing, set `extended_context = false` at the top of `gateway.toml` to advertise standard windows.
+
 ```rust,no_run
 use futures::StreamExt as _;
 use noruma::agentcore::{Options, Session};

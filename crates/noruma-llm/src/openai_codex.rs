@@ -35,6 +35,18 @@ pub const CODEX_CLIENT_VERSION: &str = "0.172.0";
 const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
 const CODEX_CALL_ID_MAX_LEN: usize = 64;
 
+/// Input window for Codex models with distinct standard and extended tiers.
+#[must_use]
+pub fn context_window(model: &str, extended: bool) -> Option<u64> {
+    let id = model.strip_prefix("openai-codex/").unwrap_or(model);
+    let standard = match id.strip_suffix("-wm").unwrap_or(id) {
+        "gpt-6-astra" | "gpt-6.2-astra" | "gpt-6.3-astra" => 272_000,
+        "gpt-6.1-sol" | "gpt-6.1-terra" | "gpt-6.2-sol" => 500_000,
+        _ => return None,
+    };
+    Some(if extended { 922_000 } else { standard })
+}
+
 pub(crate) struct OpenAiCodexProvider(Arc<Core>);
 
 impl OpenAiCodexProvider {
@@ -291,6 +303,10 @@ fn build_headers(core: &Core, req: &CompletionRequest, key: &ResolvedKey) -> Hea
 }
 
 impl Provider for OpenAiCodexProvider {
+    fn context_window(&self, extended: bool) -> Option<u64> {
+        context_window(&self.0.cfg.model, extended)
+    }
+
     fn stream(&self, ctx: &Ctx, req: CompletionRequest) -> BoxStream<StreamEvent> {
         let (core, ctx) = (Arc::clone(&self.0), ctx.clone());
         Box::pin(async_stream::stream! {

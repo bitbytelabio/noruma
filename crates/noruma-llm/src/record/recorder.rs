@@ -475,6 +475,10 @@ impl Drop for StreamFinishGuard {
 }
 
 impl Provider for Recorder {
+    fn context_window(&self, extended: bool) -> Option<u64> {
+        self.inner.context_window(extended)
+    }
+
     fn stream(&self, ctx: &Ctx, req: CompletionRequest) -> BoxStream<StreamEvent> {
         let prep = self.prepare(ctx, &req);
         let inner = Arc::clone(&self.inner);

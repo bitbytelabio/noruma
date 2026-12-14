@@ -156,6 +156,9 @@ fn model(slug: &str, display_name: Option<&str>, context: Option<u64>) -> Discov
     if GPT_5_6_1M_SLUGS.contains(&slug) {
         context_window = context_window.max(1_000_000);
     }
+    if let Some(maximum) = noruma_llm::openai_codex::context_window(slug, true) {
+        context_window = context_window.max(maximum);
+    }
     DiscoveredModel {
         id: slug.to_owned(),
         display_name: display_name.to_owned(),

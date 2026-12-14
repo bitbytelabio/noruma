@@ -153,6 +153,10 @@ struct RateLimitedProvider {
 }
 
 impl Provider for RateLimitedProvider {
+    fn context_window(&self, extended: bool) -> Option<u64> {
+        self.p.context_window(extended)
+    }
+
     fn stream(&self, ctx: &Ctx, req: CompletionRequest) -> BoxStream<StreamEvent> {
         let (p, l, ctx) = (Arc::clone(&self.p), Arc::clone(&self.l), ctx.clone());
         Box::pin(async_stream::stream! {

@@ -311,7 +311,11 @@ pub fn bundled(provider: AuthProvider) -> Vec<DiscoveredModel> {
         .map(|&(_, id, name, ctx, max)| DiscoveredModel {
             id: id.to_owned(),
             display_name: name.to_owned(),
-            context_window: ctx,
+            context_window: if provider == AuthProvider::OpenAiCodex {
+                noruma_llm::openai_codex::context_window(id, true).unwrap_or(ctx)
+            } else {
+                ctx
+            },
             max_output_tokens: max,
         })
         .collect()

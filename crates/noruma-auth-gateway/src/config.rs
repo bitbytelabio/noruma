@@ -20,13 +20,25 @@ use crate::error::{GatewayError, Result};
 pub const GATEWAY_CONFIG_FILE: &str = "gateway.toml";
 
 /// Parsed contents of `$NORUMA_HOME/gateway.toml`.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
 pub struct GatewayConfig {
+    /// Advertise extended model windows by default.
+    pub extended_context: bool,
     /// Database backend settings (`sqlite` or `postgres`).
     pub database: DatabaseConfig,
     /// Optional per-provider model allowlists (`anthropic`, `openai-codex`).
     pub models: HashMap<String, Vec<String>>,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            extended_context: true,
+            database: DatabaseConfig::default(),
+            models: HashMap::new(),
+        }
+    }
 }
 
 impl GatewayConfig {

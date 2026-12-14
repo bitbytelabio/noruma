@@ -77,6 +77,7 @@ pub fn provider_format(provider: &str) -> Option<ProviderFormat> {
 /// Configured model catalog (bundled defaults optionally overridden by `$NORUMA_HOME/gateway.toml`).
 #[derive(Clone, Debug)]
 pub struct ModelCatalog {
+    extended_context: bool,
     entries: Vec<ModelEntry>,
     /// Providers listed in `[models]` of gateway.toml.
     overridden: HashSet<AuthProvider>,
@@ -104,12 +105,16 @@ impl ModelCatalog {
     /// Builds a catalog from a parsed [`GatewayConfig`].
     #[must_use]
     pub fn from_config(cfg: &GatewayConfig) -> ModelCatalog {
-        Self::from_overrides(&cfg.models)
+        Self::build(&cfg.models, cfg.extended_context)
     }
 
     /// Builds a catalog replacing each provider listed in `overrides`.
     #[must_use]
     pub fn from_overrides(overrides: &HashMap<String, Vec<String>>) -> ModelCatalog {
+        Self::build(overrides, true)
+    }
+
+    fn build(overrides: &HashMap<String, Vec<String>>, extended_context: bool) -> ModelCatalog {
         let mut defaults_by_key: HashMap<(AuthProvider, &str), (&str, u64, u64)> = HashMap::new();
         for &(prov, id, name, ctx, max) in BUNDLED_MODELS {
             defaults_by_key.insert((prov, id), (name, ctx, max));
@@ -136,7 +141,12 @@ impl ModelCatalog {
                         provider,
                         id: trimmed.to_owned(),
                         display_name: display_name.to_owned(),
-                        context_length,
+                        context_length: Self::window(
+                            extended_context,
+                            provider,
+                            trimmed,
+                            context_length,
+                        ),
                         max_output_tokens,
                     });
                 }
@@ -147,7 +157,7 @@ impl ModelCatalog {
                             provider: prov,
                             id: id.to_owned(),
                             display_name: name.to_owned(),
-                            context_length: ctx,
+                            context_length: Self::window(extended_context, provider, id, ctx),
                             max_output_tokens: max,
                         });
                     }
@@ -155,9 +165,23 @@ impl ModelCatalog {
             }
         }
         ModelCatalog {
+            extended_context,
             entries,
             overridden,
         }
+    }
+
+    fn window(extended: bool, provider: AuthProvider, id: &str, fallback: u64) -> u64 {
+        if provider == AuthProvider::OpenAiCodex
+            && let Some(window) = noruma_llm::openai_codex::context_window(id, extended)
+        {
+            return if extended {
+                window.max(fallback)
+            } else {
+                window
+            };
+        }
+        fallback
     }
 
     /// Whether `[models]` of gateway.toml lists `provider` explicitly.
@@ -180,7 +204,12 @@ impl ModelCatalog {
                     provider,
                     id: m.id.clone(),
                     display_name: m.display_name.clone(),
-                    context_length: m.context_window,
+                    context_length: Self::window(
+                        self.extended_context,
+                        provider,
+                        &m.id,
+                        m.context_window,
+                    ),
                     max_output_tokens: m.max_output_tokens,
                 })),
                 None => entries.extend(
@@ -192,6 +221,7 @@ impl ModelCatalog {
             }
         }
         ModelCatalog {
+            extended_context: self.extended_context,
             entries,
             overridden: self.overridden.clone(),
         }
@@ -253,7 +283,7 @@ impl ModelCatalog {
                 provider,
                 id: id.to_owned(),
                 display_name: id.to_owned(),
-                context_length,
+                context_length: Self::window(self.extended_context, provider, id, context_length),
                 max_output_tokens,
             });
         }
@@ -275,7 +305,7 @@ impl ModelCatalog {
             provider: inferred,
             id: trimmed.to_owned(),
             display_name: trimmed.to_owned(),
-            context_length,
+            context_length: Self::window(self.extended_context, inferred, trimmed, context_length),
             max_output_tokens,
         })
     }
@@ -311,6 +341,27 @@ pub fn parse_gateway_toml_models(input: &str) -> HashMap<String, Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_context_defaults_on_and_applies_to_worker_ids() {
+        let enabled = HashSet::from([AuthProvider::OpenAiCodex]);
+        for (toml, astra, sol) in [
+            ("", 922_000, 922_000),
+            ("extended_context = false", 272_000, 500_000),
+        ] {
+            let catalog = ModelCatalog::from_config(&GatewayConfig::parse(toml).unwrap());
+            for (id, window) in [
+                ("gpt-6.3-astra", astra),
+                ("openai-codex/gpt-6.3-astra-wm", astra),
+                ("gpt-6.2-sol", sol),
+                ("gpt-6-luna", 272_000),
+            ] {
+                let entry = catalog.resolve(id, &enabled, |_, _| true).unwrap();
+                assert_eq!(entry.context_length, window);
+                assert_eq!(entry.max_output_tokens, 128_000);
+            }
+        }
+    }
 
     #[test]
     fn resolves_explicit_bare_and_prefix_models() {
