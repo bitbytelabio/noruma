@@ -431,7 +431,7 @@ async fn compaction_reinjects_triggered_ttsr_rule_inside_live_session() {
         ..Options::default()
     });
 
-    let (k1, _) = run_prompt(&mut s, "First prompt").await;
+    let (k1, _) = run_prompt(&mut s, &"First prompt".repeat(100)).await;
     assert!(k1.contains(&"ttsr"));
 
     let (_, final2) = run_prompt(&mut s, &"z".repeat(40_000)).await;

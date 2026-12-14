@@ -41,6 +41,7 @@ struct Inner {
     sh: Arc<Shared>,
     tool_ctx: Ctx,
     mutating_released: AtomicBool,
+    closed: AtomicBool,
     tools: Mutex<Vec<Tracked>>,
     notify: Notify,
 }
@@ -57,6 +58,7 @@ impl StreamExec {
                 sh,
                 tool_ctx,
                 mutating_released: AtomicBool::new(!defer_mutating),
+                closed: AtomicBool::new(false),
                 tools: Mutex::new(Vec::new()),
                 notify: Notify::new(),
             }),
@@ -94,6 +96,10 @@ impl StreamExec {
         if !self.inner.mutating_released.swap(true, Ordering::AcqRel) {
             Inner::process_queue(&self.inner);
         }
+    }
+
+    pub(crate) fn close(&self) {
+        self.inner.closed.store(true, Ordering::Release);
     }
 
     pub(crate) fn has_tools(&self) -> bool {
@@ -217,6 +223,12 @@ impl StreamExec {
     }
 }
 
+impl Drop for StreamExec {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 struct CrashOnPanic;
 
 impl Drop for CrashOnPanic {
@@ -232,6 +244,9 @@ impl Inner {
         let mutating_released = this.mutating_released.load(Ordering::Acquire);
         let start = {
             let mut ts = lock(&this.tools);
+            if this.closed.load(Ordering::Acquire) || this.tool_ctx.err().is_some() {
+                return;
+            }
             let mut start = Vec::new();
             for i in 0..ts.len() {
                 if ts[i].status != Status::Queued {
@@ -262,6 +277,9 @@ impl Inner {
     async fn run(self: Arc<Self>, i: usize) {
         let _crash = CrashOnPanic;
         let _permit = self.sh.sem.acquire().await;
+        if self.closed.load(Ordering::Acquire) || self.tool_ctx.err().is_some() {
+            return;
+        }
         let block = lock(&self.tools)[i].block.clone();
         let me = Arc::clone(&self);
         let emit: EmitFn = Arc::new(move |p: ProgressInfo| {
@@ -271,6 +289,9 @@ impl Inner {
         let (result, extra) = exec_one(&self.sh, &self.tool_ctx, &block, Some(emit)).await;
         {
             let mut ts = lock(&self.tools);
+            if ts[i].status == Status::Yielded {
+                return;
+            }
             ts[i].result = Some(result);
             ts[i].extra = extra;
             ts[i].status = Status::Completed;

@@ -121,18 +121,26 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
     let base = &f.base;
     let def = &spec.definition;
     let mut o = base.clone();
-    let (inherited, switched) = {
+    let (inherited, switched, default_provider) = {
         let live = lock_model(&f.model);
-        (live.key.clone(), live.switched)
+        (
+            live.key.clone(),
+            live.switched,
+            live.default_provider.clone(),
+        )
     };
     let spec_model = spec.model.as_deref().filter(|s| !s.is_empty());
     let key = spec_model.unwrap_or(inherited.as_str());
     let base_model = base.model.as_deref().unwrap_or("");
     // `base` is the build-time snapshot: after a switch its provider and call_model are stale.
     if (key != base_model || switched)
-        && let Some(e) = base.models.get(key)
+        && let Some(provider) = if key.is_empty() {
+            default_provider
+        } else {
+            base.models.get(key).map(|e| e.provider.clone())
+        }
     {
-        o.provider = Some(Arc::clone(&e.provider));
+        o.provider = Some(provider);
         // An injected call_model would bypass the selected provider.
         o.deps.call_model = None;
         o.deps.call_model_sync = None;
@@ -343,6 +351,7 @@ mod tests {
         SessionFactory {
             model: Arc::new(Mutex::new(LiveModel {
                 key: base.model.clone().unwrap_or_default(),
+                default_provider: base.provider.clone(),
                 switched: false,
             })),
             base,
@@ -749,6 +758,7 @@ mod tests {
         let f = factory(base, true);
         *f.model.lock().unwrap() = LiveModel {
             key: "b".into(),
+            default_provider: None,
             switched: true,
         };
         let t = tree(SubagentOptions::default());

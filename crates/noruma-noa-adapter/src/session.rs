@@ -12,8 +12,8 @@ use noruma_noa::types::{COMPRESS_TOOL_NAME, NUDGE_MESSAGE_ID};
 use noruma_noa::{
     ApplyInput, ApplyResult, Archiver, CompressRange, CompressionState, Config, CoreMessage,
     NoaContentType, NoaRole, NudgeSections, ProcessTurnInput, RebuildInput, active_blocks,
-    create_initial_state, default_config, nudge_growth_floor, process_turn, projected_token_count,
-    rebuild_state_from_log, render_nudge_text, run_prune_only, validate_config,
+    create_initial_state, default_config, nudge_growth_floor, rebuild_state_from_log,
+    render_nudge_text, run_prune_only, validate_config,
 };
 
 use crate::compactor::estimate_messages;
@@ -34,7 +34,7 @@ pub type NowFn = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 pub struct Options {
     /// Directory where archives and state live. Required.
     pub archive_base_dir: PathBuf,
-    /// Subdirectory under `archive_base_dir`.
+    /// Subdirectory under `archive_base_dir`; enable defaults to the agent session ID.
     pub session_id: String,
     /// Overrides the defaults (`None` uses `default_config(model_context_limit)`).
     pub config: Option<Config>,
@@ -65,6 +65,10 @@ struct Inner {
     dead_range: DeadRangeTracker,
     last_compress_at: u64,
     provider_tokens_at: u64,
+    sent_generation: u64,
+    sent_len: usize,
+    previous_nudge: noruma_noa::types::NudgeState,
+    migrate_legacy: bool,
 }
 
 /// State shared between the harness [`crate::Compactor`] and the `Compress` tool.
@@ -74,6 +78,7 @@ pub struct Session {
     store: StateStore,
     archiver: Arc<dyn Archiver + Send + Sync>,
     root: String,
+    session_id: String,
     now: NowFn,
     on_warn: Option<OnWarn>,
 }
@@ -90,6 +95,13 @@ pub(crate) fn new_session(o: Options) -> Result<Session> {
     if o.archive_base_dir.as_os_str().is_empty() {
         return Err(NoaAdapterError::NoArchiveDir);
     }
+    let valid_id =
+        |id: &str| !id.trim().is_empty() && id != "." && id != ".." && !id.contains(['/', '\\']);
+    if !valid_id(&o.session_id) || o.parent_session_ids.iter().any(|id| !valid_id(id)) {
+        return Err(NoaAdapterError::Store(
+            "expected a nonempty single-component session ID".into(),
+        ));
+    }
     let mut cfg = o
         .config
         .unwrap_or_else(|| default_config(o.model_context_limit.unwrap_or(0)));
@@ -103,6 +115,7 @@ pub(crate) fn new_session(o: Options) -> Result<Session> {
         store: StateStore::new(&root),
         archiver: new_file_archiver(&root),
         root: root.clone(),
+        session_id: o.session_id.clone(),
         now,
         on_warn: o.on_warn,
         cfg,
@@ -117,7 +130,9 @@ pub(crate) fn new_session(o: Options) -> Result<Session> {
             create_initial_state(&o.session_id, &root)
         }
     };
-    if st.blocks().is_empty()
+    let migrate_legacy = st.message_refs.by_raw.keys().any(|id| id.starts_with("h_"));
+    if !s.store.exists()
+        && st.blocks().is_empty()
         && !o.parent_session_ids.is_empty()
         && let Some((inherited, from)) = inherit_state(&InheritOptions {
             archive_base_dir: o.archive_base_dir,
@@ -131,11 +146,31 @@ pub(crate) fn new_session(o: Options) -> Result<Session> {
         ));
         st = inherited;
     }
+    s.lock().migrate_legacy = migrate_legacy;
     s.lock().state = st;
     Ok(s)
 }
 
 impl Session {
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub(crate) fn reset(&self) {
+        let mut s = self.lock();
+        let mut state = create_initial_state(&self.session_id, &self.root);
+        state.next_block_id = s.state.next_block_id;
+        let saved = self.store.save(&state);
+        *s = Inner {
+            state,
+            ..Default::default()
+        };
+        drop(s);
+        if let Err(e) = saved {
+            self.warn(&format!("state reset failed: {e}"));
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.mu
             .lock()
@@ -167,23 +202,60 @@ impl Session {
     #[must_use]
     pub fn view(&self, msgs: &[Message]) -> Vec<Message> {
         let mut guard = self.lock();
-        let s = &mut *guard;
+        self.render(&mut guard, msgs)
+    }
+
+    pub(crate) fn preview_tokens(&self, msgs: &[Message]) -> u64 {
+        let mut s = self.lock();
+        // The rejected request was not answered. Restore its nudge cadence,
+        // then run the candidate exclusively on disposable state.
+        s.state.nudge = s.previous_nudge.clone();
+        s.nudged_last_turn = false;
+        let mut preview = Inner {
+            state: s.state.clone(),
+            attempts: s.attempts,
+            suppressed_at_tokens: s.suppressed_at_tokens,
+            emergency_floor: s.emergency_floor,
+            provider_tokens: s.provider_tokens,
+            provider_tokens_at: s.provider_tokens_at,
+            last_compress_at: s.last_compress_at,
+            sent_len: s.sent_len,
+            ..Default::default()
+        };
+        drop(s);
+        self.render(&mut preview, msgs);
+        preview.last_sent_tokens
+    }
+
+    fn render(&self, s: &mut Inner, msgs: &[Message]) -> Vec<Message> {
         let (cores, sc) = project(msgs);
-        let tokens = self.resolve_token_count(s, &cores);
-        s.last_token_count = tokens;
-        self.note_prior_turn_outcome(s, msgs);
+        if mem::take(&mut s.migrate_legacy) {
+            migrate_replayed_prefix(&mut s.state, &cores);
+        }
+        let anchor = if s.provider_tokens_at < s.last_compress_at {
+            0
+        } else {
+            s.provider_tokens
+        };
+        s.sent_generation = s.state.stats.compression_count;
+        s.previous_nudge = s.state.nudge.clone();
 
         let mut cfg = self.cfg.clone();
         if s.emergency_floor > 0 {
             cfg.model_context_limit = s.emergency_floor;
         }
-        let res = process_turn(ProcessTurnInput {
+        let (res, tokens) = noruma_noa::pipeline::process_turn_sized(ProcessTurnInput {
             messages: cores,
             state: mem::take(&mut s.state),
             config: cfg.clone(),
-            token_count: tokens,
+            token_count: anchor,
             count_tokens: None,
         });
+        s.last_token_count = tokens;
+        if msgs.len() > s.sent_len {
+            self.note_prior_turn_outcome(s, msgs);
+        }
+        s.sent_len = msgs.len();
         s.state = res.state;
         s.last_truncated_count = res.truncated_count;
 
@@ -205,23 +277,49 @@ impl Session {
         let mut out = reassemble(&view, msgs, &sc, tagging(&mut s.state));
         let limit = cfg.model_context_limit;
         let target = limit.saturating_mul(7) / 10;
-        if limit > 0 && estimate_messages(&out) > target {
-            let state = &mut s.state;
-            let (bounded, trimmed) = bound_tool_copies(view, target, |v| {
-                estimate_messages(&reassemble(v, msgs, &sc, tagging(&mut *state)))
+        let mut size = estimate_messages(&out);
+        if limit > 0 && size > target {
+            let state = &s.state;
+            // Only tagged text changes. Images and other non-text costs stay in size.
+            let (bounded, trimmed) = bound_tool_copies(view, target, size, |m| {
+                let suffix = state
+                    .message_refs
+                    .by_raw
+                    .get(&m.id)
+                    .and_then(|r| {
+                        state
+                            .token_snapshot
+                            .get(r)
+                            .map(|&n| 1 + crate::identity::ref_tag(r, m, n).len())
+                    })
+                    .unwrap_or_default();
+                ((m.text.len() + suffix) / 4) as u64
             });
             view = bounded;
             if trimmed > 0 {
                 s.last_truncated_count += trimmed;
                 out = reassemble(&view, msgs, &sc, tagging(&mut s.state));
+                size = estimate_messages(&out);
             }
+        }
+        // A request-only nudge is neither archivable history nor reclaimed context.
+        if s.nudged_last_turn {
+            view.pop();
         }
         if s.last_truncated_count > 0 {
             crate::project::restore_tool_results(&mut view, msgs, &sc);
         }
+        if !s
+            .last_view
+            .iter()
+            .map(|m| &m.id)
+            .eq(view.iter().map(|m| &m.id))
+        {
+            s.dead_range.reset();
+        }
         s.sidecar = Some(sc);
         s.last_view = view;
-        s.last_sent_tokens = estimate_messages(&out);
+        s.last_sent_tokens = size;
         out
     }
 
@@ -253,19 +351,12 @@ impl Session {
         }
     }
 
-    /// Pruned view's size, raised to the provider's figure unless that predates the latest
-    /// compression.
-    fn resolve_token_count(&self, s: &Inner, cores: &[CoreMessage]) -> u64 {
-        let est = estimate_projected_tokens(cores, &s.state, &self.cfg);
-        let p = s.provider_tokens;
-        if p == 0 || s.provider_tokens_at < s.last_compress_at {
-            return est;
-        }
-        est.max(p)
-    }
-
     /// Applies one `Compress` call against the shared state.
-    pub(crate) fn apply_compression(&self, ranges: &[CompressRange], call_id: &str) -> ApplyResult {
+    pub(crate) fn apply_compression(
+        &self,
+        ranges: &[CompressRange],
+        call_id: &str,
+    ) -> Result<(ApplyResult, u64, u64)> {
         let mut s = self.lock();
         let now = (self.now)();
         let res = noruma_noa::apply_compression(ApplyInput {
@@ -279,25 +370,64 @@ impl Session {
             now: now.timestamp(),
             count_tokens: None,
         });
+        let before: u64 = s
+            .last_view
+            .iter()
+            .map(|m| noruma_noa::default_count_tokens(&m.text))
+            .sum();
+        let mut after = before;
         if !res.blocks_created.is_empty() {
+            if let Err(e) = self.store.save(&res.state) {
+                for block in &res.blocks_created {
+                    let _ = self.archiver.remove(&block.archive_path);
+                }
+                return Err(e);
+            }
+            let removed: std::collections::HashSet<_> = res
+                .blocks_created
+                .iter()
+                .flat_map(|b| {
+                    b.direct_message_ids.iter().cloned().chain(
+                        b.direct_block_ids
+                            .iter()
+                            .map(|id| noruma_noa::refs::summary_message_id(id)),
+                    )
+                })
+                .collect();
+            after = s
+                .last_view
+                .iter()
+                .filter(|m| !removed.contains(&m.id))
+                .map(|m| noruma_noa::default_count_tokens(&m.text))
+                .sum::<u64>()
+                + res
+                    .blocks_created
+                    .iter()
+                    .map(|b| {
+                        noruma_noa::default_count_tokens(
+                            &noruma_noa::render_summary_message(b).text,
+                        )
+                    })
+                    .sum::<u64>();
             s.state = res.state.clone();
             s.attempts = 0;
             s.suppressed_at_tokens = 0;
             s.last_compress_at = s.state.stats.compression_count;
             s.dead_range.reset();
-            if let Err(e) = self.store.save(&s.state) {
-                self.warn(&format!("state save failed: {e}"));
-            }
         } else {
             self.note_failed_attempt(&mut s);
-            s.dead_range.record(ranges);
+            if unresolved(ranges, &s) {
+                s.dead_range.record(ranges);
+            }
         }
-        res
+        Ok((res, before, after))
     }
 
     pub(crate) fn check_dead_range(&self, ranges: &[CompressRange]) -> Option<String> {
         let s = self.lock();
-        s.dead_range.check(ranges, &s.state)
+        s.dead_range
+            .check(ranges, &s.state)
+            .filter(|_| unresolved(ranges, &s))
     }
 
     pub(crate) fn record_parse_failure(&self) {
@@ -315,13 +445,14 @@ impl Session {
     pub(crate) fn note_provider_tokens(&self, n: u64) {
         let mut s = self.lock();
         s.provider_tokens = n;
-        s.provider_tokens_at = s.state.stats.compression_count;
+        s.provider_tokens_at = s.sent_generation;
     }
 
     pub(crate) fn set_emergency_floor(&self, n: u64) {
         self.lock().emergency_floor = n;
     }
 
+    #[cfg(test)]
     pub(crate) fn tokens_before(&self) -> u64 {
         self.lock().last_token_count
     }
@@ -346,8 +477,62 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn resolve_for_test(&self, cores: &[CoreMessage]) -> u64 {
         let s = self.lock();
-        self.resolve_token_count(&s, cores)
+        let est = estimate_projected_tokens(cores, &s.state, &self.cfg);
+        if s.provider_tokens_at < s.last_compress_at {
+            est
+        } else {
+            est.max(s.provider_tokens)
+        }
     }
+}
+
+/// Upgrade legacy same-session refs only along the contiguous replayed prefix.
+/// Never infer inheritance from isolated content matches on another branch.
+fn migrate_replayed_prefix(state: &mut CompressionState, cores: &[CoreMessage]) {
+    use crate::identity::{ClusterCounter, derive_message_id};
+    let mut counter = ClusterCounter::new();
+    let mut remap = std::collections::HashMap::new();
+    for (m, (r, old)) in cores.iter().zip(&mut state.message_refs.by_ref) {
+        let expected = counter.next(&derive_message_id(
+            m.role,
+            m.content_type,
+            &m.text,
+            &m.tool_call_id,
+            &m.tool_name,
+        ));
+        if expected != *old {
+            break;
+        }
+        state.message_refs.by_raw.remove(old);
+        state.message_refs.by_raw.insert(m.id.clone(), r.clone());
+        remap.insert(mem::replace(old, m.id.clone()), &m.id);
+    }
+    for block in &mut state.blocks {
+        for id in block
+            .direct_message_ids
+            .iter_mut()
+            .chain(&mut block.effective_message_ids)
+        {
+            if let Some(new) = remap.get(id) {
+                id.clone_from(new);
+            }
+        }
+    }
+}
+
+fn unresolved(ranges: &[CompressRange], s: &Inner) -> bool {
+    !ranges.is_empty()
+        && ranges.iter().all(|r| {
+            matches!(
+                noruma_noa::boundaries::resolve_boundaries(
+                    &r.start_ref,
+                    &r.end_ref,
+                    &s.last_view,
+                    &s.state
+                ),
+                Err(noruma_noa::NoaError::BoundaryNotFound { .. })
+            )
+        })
 }
 
 /// View reassembly options: ref tags on, first sightings frozen into `st`.
@@ -381,12 +566,13 @@ pub(crate) fn last_assistant_called_compress(msgs: &[Message]) -> bool {
 }
 
 /// Size of the view that will be sent.
+#[cfg(test)]
 pub(crate) fn estimate_projected_tokens(
     cores: &[CoreMessage],
     state: &CompressionState,
     cfg: &Config,
 ) -> u64 {
-    projected_token_count(cores, state, cfg, None)
+    noruma_noa::projected_token_count(cores, state, cfg, None)
 }
 
 /// Applies a session's compression state to `msgs` so the session can go on with NOA off (no ref
@@ -402,11 +588,14 @@ pub fn materialize(
         Ok(s) => s,
         Err(e) => return Err((msgs, e)),
     };
-    let state = sess.state();
+    let mut state = sess.state();
     if active_blocks(&state).is_empty() {
         return Ok(msgs);
     }
     let (cores, sc) = project(&msgs);
+    if sess.lock().migrate_legacy {
+        migrate_replayed_prefix(&mut state, &cores);
+    }
     let (pruned, _) = run_prune_only(&cores, state, sess.config());
     Ok(reassemble(
         &pruned,
@@ -436,10 +625,8 @@ pub fn rebuild_from_history(msgs: &[Message], o: Options) -> Result<Session> {
     for w in &res.warnings {
         sess.warn(&format!("rebuild: {w}"));
     }
-    sess.lock().state = res.state.clone();
-    if let Err(e) = sess.store.save(&res.state) {
-        sess.warn(&format!("rebuild: state save failed: {e}"));
-    }
+    sess.store.save(&res.state)?;
+    sess.lock().state = res.state;
     Ok(sess)
 }
 

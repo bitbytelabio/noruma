@@ -18,7 +18,7 @@ use noruma_autolearn::{
 #[cfg(feature = "browser")]
 use noruma_browser::{BrowserManager, BrowserOptions};
 use noruma_compaction::compaction::{Compactor as Compaction, Config, PreCompactionContextFn};
-use noruma_compaction::summarizer::provider_summarizer;
+use noruma_compaction::summarizer::metered_summarizer;
 #[cfg(feature = "dap")]
 use noruma_dap::{DebugManager, DebugOptions};
 use noruma_harness::Inbox;
@@ -29,12 +29,17 @@ use noruma_harness::query::{
     TtsrRunner, query,
 };
 use noruma_llm::boundary::{BoundaryMeta, pair_tool_blocks};
-use noruma_llm::context::{BoxFuture, BoxStream, Ctx};
+use noruma_llm::context::{BoxFuture, Ctx};
+#[cfg(test)]
 use noruma_llm::error::LlmError;
-use noruma_llm::provider::{Completion, ModelEntry, Provider};
+use noruma_llm::provider::{ModelEntry, Provider};
 use noruma_llm::thinking::{ThinkingBudgets, ThinkingLevel};
-use noruma_llm::types::{
-    CacheRetention, CompletionRequest, ContentBlock, Message, Role, StreamEvent, Usage,
+use noruma_llm::types::{CacheRetention, ContentBlock, Message, Role, Usage};
+#[cfg(test)]
+use noruma_llm::{
+    context::BoxStream,
+    provider::Completion,
+    types::{CompletionRequest, StreamEvent},
 };
 use noruma_mcp::{
     Client as McpClient, HttpConfig as McpHttpConfig, InProcessServer, InProcessTool,
@@ -464,7 +469,8 @@ pub struct Session {
     pub(crate) compactor: Option<Arc<dyn Compactor>>,
     plan_ctrl: Option<Arc<Controller>>,
     goal_ctrl: Option<Arc<GoalController>>,
-    messages: Vec<Message>,
+    configured_goal: Option<GoalSpec>,
+    messages: Arc<Vec<Message>>,
     usage: Usage,
     session_id: String,
     store: Option<Arc<TranscriptStore>>,
@@ -496,8 +502,8 @@ pub struct Session {
     browser: Option<Arc<BrowserManager>>,
     /// Owner of the Eval tool's persistent Python kernel.
     eval_handle: Option<EvalHandle>,
-    /// True when the built-in compactor was created with a `NilProvider` fallback.
-    compactor_has_nil_provider: bool,
+    default_provider: Option<Arc<dyn Provider>>,
+    missing_summary_provider: bool,
     automatic_context: bool,
     /// Current model, shared with the subagent factory so an inheriting child follows a runtime
     /// switch.
@@ -539,6 +545,7 @@ impl Session {
 
     /// Builds a root session (`link` = `None`) or a subagent child.
     pub(crate) fn build(mut opts: Options, sys: &dyn Sys, link: Option<ChildLink>) -> Session {
+        let default_provider = opts.provider.clone();
         // Before the compactor: the built-in summarizer captures `opts.provider`.
         if let Some(model_key) = opts.model.as_deref().filter(|s| !s.is_empty()) {
             match opts.models.get(model_key) {
@@ -561,6 +568,7 @@ impl Session {
         let initial_model = opts.model.clone().unwrap_or_default();
         let model = Arc::new(Mutex::new(LiveModel {
             key: initial_model.clone(),
+            default_provider: default_provider.clone(),
             switched: false,
         }));
         let repair_provider = if opts.edit.auto_repair.enabled {
@@ -625,7 +633,7 @@ impl Session {
         });
 
         // Exactly one context manager: a host Compactor wins over the built-in Compaction.
-        let mut compactor_has_nil_provider = false;
+        let mut missing_summary_provider = false;
         let automatic_context = opts.compactor.is_none() && opts.compaction.is_none();
         let cfg = if automatic_context {
             opts.provider
@@ -637,35 +645,36 @@ impl Session {
         let compactor = match (opts.compactor.take(), cfg) {
             // With a host compactor, `compaction` only seeds the subagents' built-in fallback.
             (Some(c), _) => Some(c),
-            (None, Some(cfg)) => {
-                compactor_has_nil_provider = opts.provider.is_none();
-                let p = opts
-                    .provider
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(NilProvider));
-                Some(build_builtin_compactor(
-                    cfg,
-                    p,
-                    opts.max_tokens,
-                    opts.non_streaming,
-                    memory_backend.as_ref(),
-                ))
+            (None, Some(cfg)) if cfg.context_window != 0 => {
+                missing_summary_provider = opts.provider.is_none();
+                opts.provider.clone().map(|p| {
+                    build_builtin_compactor(
+                        cfg,
+                        p,
+                        opts.max_tokens,
+                        opts.non_streaming,
+                        memory_backend.as_ref(),
+                    )
+                })
             }
-            (None, None) => None,
+            (None, _) => None,
         };
 
         let want_goal =
             opts.goal.is_some() || opts.plan.as_ref().is_some_and(|p| p.enter_goal_on_exit);
+        let mut configured_goal = None;
         let (goal_ctrl, goal_defaults) = if want_goal {
             let g_opts = opts.goal.take().unwrap_or_default();
             let defaults = g_opts.defaults();
             let ctrl = Arc::new(GoalController::new(g_opts.verifier));
             if let Some(obj) = g_opts.objective.filter(|s| !s.trim().is_empty()) {
-                ctrl.activate(GoalSpec {
+                let spec = GoalSpec {
                     objective: obj,
                     criteria: g_opts.criteria,
                     defaults,
-                });
+                };
+                ctrl.activate(spec.clone());
+                configured_goal = Some(spec);
             }
             tools.push(complete_goal_tool(&ctrl));
             (Some(ctrl), defaults)
@@ -1109,7 +1118,8 @@ impl Session {
             compactor,
             plan_ctrl,
             goal_ctrl,
-            messages: Vec::new(),
+            configured_goal,
+            messages: Arc::default(),
             usage: Usage::default(),
             session_id,
             store,
@@ -1135,7 +1145,8 @@ impl Session {
             #[cfg(feature = "browser")]
             browser,
             eval_handle,
-            compactor_has_nil_provider,
+            default_provider,
+            missing_summary_provider,
             automatic_context,
             model,
             recorded_model: String::new(),
@@ -1462,16 +1473,13 @@ impl Session {
         }
         if mode != RewindMode::FilesOnly {
             if let Some(history) = persisted {
-                self.messages = history;
+                self.messages = Arc::new(history);
             } else if let Some(base) = plan.base {
-                self.messages = base[..plan.message_count].to_vec();
+                self.messages = Arc::new(base[..plan.message_count].to_vec());
             } else {
-                self.messages.truncate(plan.message_count);
+                Arc::make_mut(&mut self.messages).truncate(plan.message_count);
             }
-            if !plan.model.is_empty()
-                && plan.model != self.model()
-                && self.set_model(&plan.model).is_err()
-            {
+            if plan.model != self.model() && self.set_model(&plan.model).is_err() {
                 warn(
                     &self.opts,
                     &format!(
@@ -1577,8 +1585,11 @@ impl Session {
                 Some(&[]),
             );
         }
-        self.messages = Vec::new();
+        self.messages = Arc::default();
         self.usage = Usage::default();
+        if let Some(c) = &self.compactor {
+            c.reset();
+        }
         self.edit_env.reset();
         if let Some(mgr) = &self.ttsr_manager {
             mgr.reset_session();
@@ -1685,10 +1696,12 @@ impl Session {
     /// segments. Automatic compaction follows the model; explicit compaction keeps its summarizer
     /// unless the session started with no provider.
     pub fn set_model(&mut self, key: &str) -> Result<()> {
-        let Some(e) = self.opts.models.get(key) else {
-            return Err(AgentError::UnknownModel(key.to_owned()));
-        };
-        let prov = Arc::clone(&e.provider);
+        let prov = if key.is_empty() {
+            self.default_provider.clone()
+        } else {
+            self.opts.models.get(key).map(|e| Arc::clone(&e.provider))
+        }
+        .ok_or_else(|| AgentError::UnknownModel(key.to_owned()))?;
         self.opts.provider = Some(Arc::clone(&prov));
         // An injected call_model would bypass the selected provider.
         self.opts.deps.call_model = None;
@@ -1712,7 +1725,7 @@ impl Session {
                 self.registry.add(find_tool(Arc::clone(&prov), f.clone()));
             }
         }
-        if self.automatic_context || self.compactor_has_nil_provider {
+        if self.automatic_context || self.missing_summary_provider {
             let cfg = self
                 .opts
                 .compaction
@@ -1726,7 +1739,7 @@ impl Session {
                     self.memory_backend.as_ref(),
                 )
             });
-            self.compactor_has_nil_provider = false;
+            self.missing_summary_provider = false;
         }
         self.sync_edit_tools();
         Ok(())
@@ -1737,14 +1750,42 @@ impl Session {
     /// rules cover the whole chain. The last recorded model is restored when it is still in
     /// `Options.models`; otherwise the current one is kept.
     pub async fn resume(&mut self, session_id: &str) -> Result<()> {
+        if self
+            .compactor
+            .as_ref()
+            .and_then(|c| c.bound_session())
+            .is_some_and(|id| id != session_id)
+        {
+            return Err(AgentError::CompactorSessionMismatch);
+        }
         if let Some(w) = &self.writer {
-            let _ = w.flush().await;
+            if let Some(ck) = &self.checkpoints {
+                ck.flush_files(w);
+            }
+            w.flush().await.map_err(AgentError::Flush)?;
         }
         let Some(store) = self.store.clone() else {
             return Err(AgentError::TranscriptRequired);
         };
-        let r = store.resume(session_id).await?;
-        self.messages = clean_resumed(r.messages);
+        let r = if let Some(ck) = &self.checkpoints {
+            store
+                .resume_with_checkpoints(session_id, ck.limit())
+                .await?
+        } else {
+            store.resume(session_id).await?
+        };
+        if self.session_id != session_id {
+            if let Some(g) = &self.goal_ctrl {
+                g.reset();
+                if let Some(spec) = &self.configured_goal {
+                    g.activate(spec.clone());
+                }
+            }
+            if let Some(c) = &self.compactor {
+                c.reset();
+            }
+        }
+        self.messages = Arc::new(clean_resumed(r.messages));
         self.usage = r.usage;
         self.session_id = session_id.to_owned();
         if let Some(t) = &self.agent_tree {
@@ -1753,7 +1794,10 @@ impl Session {
         self.writer = Some(Arc::new(store.resume_writer(session_id, &r.last_uuid)));
         self.recorded_model.clone_from(&r.model);
         // An unchanged key keeps a host-injected call_model.
-        if !r.model.is_empty() && r.model != self.model() && self.set_model(&r.model).is_err() {
+        if (!r.model.is_empty() || r.model_recorded)
+            && r.model != self.model()
+            && self.set_model(&r.model).is_err()
+        {
             // The next prompt records the kept model, as it differs from `recorded_model`.
             warn(
                 &self.opts,
@@ -1769,8 +1813,7 @@ impl Session {
             mgr.restore_injected(&r.injected_rules);
         }
         if let Some(ck) = &self.checkpoints {
-            let records = store.load(session_id, "").await?;
-            ck.hydrate(&records);
+            ck.hydrate(r.checkpoints);
         }
         Ok(())
     }
@@ -1858,6 +1901,16 @@ impl Session {
     /// Appends the user message (after memory injection, hooks, and pending task notifications)
     /// and returns the loop's event stream.
     pub async fn prompt<'s>(&'s mut self, ctx: &Ctx, input: impl Into<String>) -> PromptStream<'s> {
+        if self.missing_summary_provider {
+            return futures::stream::once(async {
+                Event::Result(Box::new(Terminal {
+                    reason: TerminalReason::ModelError,
+                    err: Some(HarnessError::MissingSummaryProvider),
+                    ..Default::default()
+                }))
+            })
+            .boxed();
+        }
         if self
             .mcp_runtime
             .as_ref()
@@ -1931,7 +1984,7 @@ impl Session {
                 if let Some(w) = &self.writer {
                     w.record_message(&nm, Usage::default());
                 }
-                self.messages.push(nm);
+                Arc::make_mut(&mut self.messages).push(nm);
             }
         }
         if let Some(inbox) = &self.inbox {
@@ -1941,21 +1994,21 @@ impl Session {
                 if let Some(w) = &self.writer {
                     w.record_message(&im, Usage::default());
                 }
-                self.messages.push(im);
+                Arc::make_mut(&mut self.messages).push(im);
             }
         }
         if let Some(m) = skill_msg {
             if let Some(w) = &self.writer {
                 w.record_message(&m, Usage::default());
             }
-            self.messages.push(m);
+            Arc::make_mut(&mut self.messages).push(m);
         }
         self.record_model_if_changed();
         let user_msg = Message::user_text(input);
         if let Some(w) = &self.writer {
             w.record_message(&user_msg, Usage::default());
         }
-        self.messages.push(user_msg);
+        Arc::make_mut(&mut self.messages).push(user_msg);
         let extra = self
             .opts
             .system_reminder_func
@@ -1981,11 +2034,24 @@ impl Session {
                     .map(|_| Mutex::new(self.messages[prev_msg_len..].to_vec())),
             })
         });
+        // Keep the hidden prefix in the session until the attempt commits. A
+        // dropped stream leaves the original history (including the prompt) intact.
+        let offset = if o.hooks.is_none()
+            && self.goal_ctrl.is_none()
+            && self
+                .compactor
+                .as_ref()
+                .is_none_or(|c| c.active_suffix_only())
+        {
+            noruma_llm::boundary::last_boundary_index(&self.messages).unwrap_or(0)
+        } else {
+            0
+        };
         let q_input = QueryInput {
             provider: o.provider.clone(),
             system: system_snapshot.clone(),
             dynamic_boundary: boundary,
-            messages: self.messages.clone(),
+            messages: self.messages[offset..].to_vec(),
             system_reminder: reminder_snapshot.clone(),
             tools: Some(Arc::clone(&self.registry)),
             deferred_tools: o.deferred_tools.clone(),
@@ -2059,20 +2125,32 @@ impl Session {
 
         let (messages, usage) = (&mut self.messages, &mut self.usage);
         inner
-            .then(move |ev| {
-                match &ev {
+            .then(move |mut ev| {
+                match &mut ev {
                     Event::ToolResult(_) => {
+                        if let (Some(w), Some(ck)) = (&bg_writer, &bg_checkpoints) {
+                            ck.flush_files(w);
+                        }
                         if let Some(ctrl) = &bg_autolearn {
                             ctrl.on_tool_result();
                         }
                     }
                     Event::Result(t) => {
-                        let old = std::mem::replace(messages, t.messages.clone());
-                        if let Some(ck) = &bg_checkpoints
-                            && noruma_llm::boundary::last_boundary_index(&old)
-                                != noruma_llm::boundary::last_boundary_index(messages)
+                        let prior = noruma_llm::boundary::last_boundary_index(messages);
+                        let current = noruma_llm::boundary::last_boundary_index(&t.messages)
+                            .map(|i| i + offset);
+                        if prior != current
+                            && let Some(ck) = &bg_checkpoints
                         {
-                            ck.freeze(old);
+                            ck.freeze(messages);
+                        }
+                        if offset == 0 {
+                            *messages = Arc::clone(&t.messages);
+                        } else {
+                            let history = Arc::make_mut(messages);
+                            history.truncate(offset);
+                            history.append(Arc::make_mut(&mut t.messages));
+                            t.messages = Arc::clone(messages);
                         }
                         *usage += t.usage;
 
@@ -2108,7 +2186,7 @@ impl Session {
                                 system: system_snapshot.clone(),
                                 dynamic_boundary: bg_dynamic_boundary,
                                 system_reminder: reminder_snapshot.clone(),
-                                messages: t.messages.clone(),
+                                messages: t.messages.as_ref().clone(),
                                 primary_registry: Arc::clone(&bg_registry),
                                 deferred_tools: bg_deferred.clone(),
                                 max_tokens: bg_max_tokens,
@@ -2151,6 +2229,7 @@ impl Session {
 
 /// A session's current model.
 pub(crate) struct LiveModel {
+    pub default_provider: Option<Arc<dyn Provider>>,
     /// Key of `Options.models`; `""` = `Options.provider`.
     pub key: String,
     /// Set by [`Session::set_model`]: the build-time provider and injected call_model no longer
@@ -2487,6 +2566,40 @@ impl BuiltinCompactor {
 }
 
 impl Compactor for BuiltinCompactor {
+    fn active_suffix_only(&self) -> bool {
+        true
+    }
+    fn reset(&self) {
+        if let Ok(mut c) = self.0.try_lock() {
+            c.reset();
+        }
+    }
+    fn view(&self, _: &Ctx, msgs: &[Message]) -> Option<Vec<Message>> {
+        self.0.try_lock().ok()?.view(msgs)
+    }
+    fn prepare<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        msgs: Vec<Message>,
+        measured: u64,
+        extent: usize,
+        overhead: u64,
+    ) -> BoxFuture<'a, Vec<Message>> {
+        Box::pin(async move {
+            let measured = if measured == 0 {
+                0
+            } else {
+                measured.saturating_add(
+                    noruma_compaction::estimate_tokens(&msgs[extent..]).saturating_mul(4) / 3,
+                )
+            };
+            self.0
+                .lock()
+                .await
+                .prepare(ctx, msgs, measured, overhead)
+                .await
+        })
+    }
     fn pre<'a>(
         &'a self,
         ctx: &'a Ctx,
@@ -2523,7 +2636,20 @@ fn build_builtin_compactor(
     non_streaming: bool,
     memory_backend: Option<&Arc<dyn MemoryBackend>>,
 ) -> Arc<dyn Compactor> {
-    let sum = provider_summarizer(provider, max_tokens, non_streaming);
+    let mut cfg = cfg;
+    let cap = if cfg.max_output_tokens == 0 {
+        20_000
+    } else {
+        cfg.max_output_tokens.min(20_000) as u32
+    };
+    let cap = max_tokens.filter(|&n| n != 0).map_or(cap, |n| n.min(cap));
+    cfg.max_output_tokens = u64::from(cap);
+    let sum = metered_summarizer(
+        provider,
+        Some(cap),
+        non_streaming,
+        noruma_harness::query::AuxiliaryUsage::record,
+    );
     let mut c = Compaction::new(cfg, Some(sum));
     if let Some(mb) = memory_backend {
         let mb = Arc::clone(mb);
@@ -2553,15 +2679,13 @@ fn resolve_model_provider(opts: &Options, key: &str, setting: &str) -> Option<Ar
     }
 }
 
-/// Sentinel provider handed to `provider_summarizer` when `Options::provider` is unset: invoking
-/// it panics when a summary is actually needed.
+#[cfg(test)]
 struct NilProvider;
 
-const NIL_DEREF: &str = "runtime error: invalid memory address or nil pointer dereference";
-
+#[cfg(test)]
 impl Provider for NilProvider {
     fn stream(&self, _ctx: &Ctx, _req: CompletionRequest) -> BoxStream<StreamEvent> {
-        panic!("{NIL_DEREF}")
+        unreachable!("test provider must not be called")
     }
 
     fn complete<'a>(
@@ -2569,7 +2693,7 @@ impl Provider for NilProvider {
         _ctx: &'a Ctx,
         _req: CompletionRequest,
     ) -> BoxFuture<'a, std::result::Result<Completion, LlmError>> {
-        panic!("{NIL_DEREF}")
+        unreachable!("test provider must not be called")
     }
 }
 
@@ -2719,6 +2843,7 @@ mod tests {
             (
                 "compaction only",
                 Options {
+                    provider: Some(Arc::new(NilProvider)),
                     compaction: Some(Config {
                         context_window: 200_000,
                         ..Config::default()

@@ -152,7 +152,10 @@ async fn run_call(
     }
 
     if let Some(hooks) = &i.hooks {
-        let pre = hooks.pre_tool_use(&sh.ctx, &tool_name, &input).await;
+        if tool_ctx.err().is_some() {
+            return ToolResult::error("tool execution interrupted");
+        }
+        let pre = hooks.pre_tool_use(&tool_ctx, &tool_name, &input).await;
         if pre.block {
             return ToolResult::error(format!("Blocked by hook: {}", pre.message));
         } else if let Some(updated) = pre.updated
@@ -179,6 +182,9 @@ async fn run_call(
             max_output(Some(&tc)),
             boundary_reserve(sh.sys.as_ref(), i.tool_output_dir.as_deref()),
         ));
+    }
+    if tool_ctx.err().is_some() {
+        return ToolResult::error("tool execution interrupted");
     }
     let res = match t.call(&tool_ctx, &input, Some(&tc)).await {
         Ok(res) => res,

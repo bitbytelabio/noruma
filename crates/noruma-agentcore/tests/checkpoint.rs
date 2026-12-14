@@ -105,6 +105,128 @@ fn temp_ws(tag: &str) -> PathBuf {
 }
 
 #[tokio::test]
+async fn overflow_retries_preserve_usage_and_terminal_reason() {
+    use noruma_harness::{Event, TerminalReason};
+    for (enabled, retry_ok) in [(true, true), (true, false), (false, false)] {
+        let ws = temp_ws("overflow");
+        let mut opts = Options {
+            provider: Some(ScriptedProvider::new(vec![vec![ContentBlock::text(
+                "digest",
+            )]])),
+            session_id: Some("usage".into()),
+            transcript: Some(Arc::new(TranscriptStore::open(&ws))),
+            compaction: Some(noruma_compaction::Config {
+                context_window: if enabled { 200_000 } else { 0 },
+                keep_recent: 1,
+                ..Default::default()
+            }),
+            tools: Some(vec![]),
+            disable_background_tasks: true,
+            ..Default::default()
+        };
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        opts.deps.call_model = Some(Arc::new(move |_, req| {
+            let n = seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut stream = vec![Ok(StreamEvent::MessageStart {
+                usage: Usage {
+                    input_tokens: 100,
+                    ..Default::default()
+                },
+            })];
+            if n == 2 {
+                assert!(req.messages.iter().any(|m| m.text().contains("digest")));
+            }
+            if n == 0 || (n == 2 && retry_ok) {
+                stream.push(Ok(StreamEvent::TextDelta("ok".into())));
+                stream.push(Ok(StreamEvent::MessageStop));
+            } else {
+                stream.push(Err(noruma_llm::LlmError::message(
+                    "context_window_exceeded",
+                )));
+            }
+            futures::stream::iter(stream).boxed()
+        }));
+        let mut s = Session::new(opts);
+        drain_prompt(&mut s, &"a".repeat(2000)).await;
+        let ev = s
+            .prompt(&Ctx::background(), "next")
+            .await
+            .filter_map(|e| futures::future::ready(matches!(e, Event::Result(_)).then_some(e)))
+            .next()
+            .await
+            .unwrap();
+        let expected = if !enabled {
+            TerminalReason::ModelError
+        } else if retry_ok {
+            TerminalReason::Completed
+        } else {
+            TerminalReason::PromptTooLong
+        };
+        assert!(matches!(ev, Event::Result(t) if t.reason==expected));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            if enabled { 3 } else { 2 }
+        );
+        let usage = s.usage();
+        assert_eq!(usage.input_tokens, if enabled { 310 } else { 200 });
+        assert_eq!(usage.output_tokens, if enabled { 5 } else { 0 });
+        s.resume("usage").await.unwrap();
+        assert_eq!(s.usage(), usage);
+        s.close_async().await;
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn drop_after_successful_write_retains_undo() {
+    for existing in [true, false] {
+        let ws = temp_ws("drop-write");
+        let path = ws.join("file.txt");
+        if existing {
+            std::fs::write(&path, b"original").unwrap();
+        }
+        let mut s = Session::new(Options {
+            provider: Some(ScriptedProvider::new(vec![vec![tool_call(
+                "w",
+                "Write",
+                &json!({"file_path":"file.txt","content":"replacement"}),
+            )]])),
+            session_id: Some("drop".into()),
+            transcript: Some(Arc::new(TranscriptStore::open(ws.join("log")))),
+            working_dir: Some(ws.clone()),
+            permission_mode: PermissionMode::BypassPermissions,
+            checkpoints: Some(Default::default()),
+            disable_background_tasks: true,
+            ..Default::default()
+        });
+        {
+            let mut stream = s.prompt(&Ctx::background(), "write").await;
+            loop {
+                if let noruma_harness::Event::ToolResult(ContentBlock::ToolResult {
+                    is_error: false,
+                    ..
+                }) = stream.next().await.unwrap()
+                {
+                    break;
+                }
+            }
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        s.resume("drop").await.unwrap();
+        let id = s.checkpoints()[0].id.clone();
+        s.rewind(&id, RewindMode::Both).await.unwrap();
+        if existing {
+            assert_eq!(std::fs::read(path).unwrap(), b"original");
+        } else {
+            assert!(!path.exists());
+        }
+        s.close_async().await;
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn rewind_directory_and_retry() {
     for (obstruct, child) in [(true, "item"), (false, "item"), (false, "deep/item")] {
         let ws = temp_ws("directory");
@@ -377,7 +499,7 @@ async fn compacted_checkpoint_and_memory() {
             disable_background_tasks: true,
             ..Default::default()
         });
-        for p in ["u1", "u2", "u3"] {
+        for p in [&"u1".repeat(500)[..], "u2", "u3"] {
             drain_prompt(&mut s, p).await;
         }
         let before = s.messages().to_vec();

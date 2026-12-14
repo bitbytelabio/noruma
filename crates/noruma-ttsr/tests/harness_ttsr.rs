@@ -262,12 +262,16 @@ async fn tool_interrupt_prevents_side_effects_and_ghost_writes() {
     rule.scope = Some(vec!["tool:edit(*.ts)".into()]);
     assert!(mgr.add_rule(rule));
 
-    let (model, _) = recording_model(vec![
+    let mut soft = Rule::ttsr("soft", "SOFT_MATCH", "Keep the original spelling.");
+    soft.scope = Some(vec!["tool:edit(*.ts)".into()]);
+    soft.interrupt_mode = Some(InterruptMode::Never);
+    assert!(mgr.add_rule(soft));
+    let (model, requests) = recording_model(vec![
         // Attempt 1: Edit #1 is clean, Edit #2 violates `no-any` mid-stream!
         // Because `defer_mutating` holds Edit #1 until stream EOF, NEITHER Edit #1 nor Edit #2 runs!
         vec![
             tool_start("c1", "Edit"),
-            tool_input(r#"{"file_path":"src/a.ts","old_string":"a","new_string":"b"}"#),
+            tool_input(r#"{"file_path":"src/a.ts","old_string":"a","new_string":"SOFT_MATCH"}"#),
             tool_start("c2", "Edit"),
             tool_input(r#"{"file_path":"src/b.ts","old_string":"x","#),
             tool_input(r#""new_string":"const v = y as any;"}"#),
@@ -277,7 +281,7 @@ async fn tool_interrupt_prevents_side_effects_and_ghost_writes() {
         vec![
             tool_start("c3", "Edit"),
             tool_input(
-                r#"{"file_path":"src/b.ts","old_string":"x","new_string":"const v: unknown = y;"}"#,
+                r#"{"file_path":"src/b.ts","old_string":"x","new_string":"const v: unknown = y; // SOFT_MATCH"}"#,
             ),
             stop("tool_use"),
         ],
@@ -310,6 +314,15 @@ async fn tool_interrupt_prevents_side_effects_and_ghost_writes() {
     );
     assert!(ran[0].contains("unknown"));
     assert_eq!(terminal(&evs).text, "All clean.");
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .flat_map(|req| &req.messages)
+            .filter(|m| m.text().contains("Keep the original spelling."))
+            .count(),
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -390,6 +403,63 @@ async fn non_interrupting_tool_reminder_preserves_tool_result_and_appends_guidan
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn alternating_always_rules_end_after_two_followups() {
+    for sync in [false, true] {
+        let mgr = Arc::new(TtsrManager::new(Settings {
+            interrupt_mode: InterruptMode::Never,
+            ..Default::default()
+        }));
+        for name in ["ALPHA", "BETA"] {
+            let mut rule = Rule::ttsr(name, name, "guide");
+            rule.repeat_mode = Some(RepeatMode::Always);
+            assert!(mgr.add_rule(rule));
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let next = {
+            let calls = calls.clone();
+            move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                assert!(n < 3);
+                if n == 0 { "ALPHA" } else { "ALPHA BETA" }
+            }
+        };
+        let mut deps = QueryDeps::default();
+        if sync {
+            deps.call_model_sync = Some(call_model_sync_fn(move |_, _| {
+                let text = next();
+                Box::pin(async move {
+                    Ok(Completion {
+                        message: Message::assistant_text(text),
+                        stop_reason: "end_turn".into(),
+                        usage: Usage::default(),
+                    })
+                })
+            }));
+        } else {
+            deps.call_model = Some(Arc::new(move |_, _| {
+                futures::stream::iter([
+                    Ok(StreamEvent::TextDelta(next().into())),
+                    Ok(stop("end_turn")),
+                ])
+                .boxed()
+            }));
+        }
+        let evs = drain(
+            QueryInput {
+                non_streaming: sync,
+                ttsr: Some(mgr),
+                messages: vec![Message::user_text("go")],
+                ..Default::default()
+            },
+            deps,
+        )
+        .await;
+        assert_eq!(terminal(&evs).reason, TerminalReason::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+}
+
+#[tokio::test]
 async fn non_interrupting_prose_notice_runs_followup_and_always_does_not_loop() {
     let mgr = Arc::new(TtsrManager::new(Settings {
         interrupt_mode: InterruptMode::Never,

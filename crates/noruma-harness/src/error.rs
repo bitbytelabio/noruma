@@ -10,6 +10,8 @@ pub type Result<T, E = HarnessError> = std::result::Result<T, E>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum HarnessError {
+    #[error("built-in compaction requires a provider or a custom compactor")]
+    MissingSummaryProvider,
     /// Upstream LLM provider error.
     #[error("{0}")]
     Llm(#[from] LlmError),

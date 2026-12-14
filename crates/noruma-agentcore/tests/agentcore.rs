@@ -450,19 +450,249 @@ async fn web_fetch_options_reach_the_tool() {
 }
 
 #[tokio::test]
-#[should_panic(expected = "nil pointer dereference")]
-async fn compaction_without_a_provider_crashes_like_go() {
-    let mut s = Session::new(Options {
-        compaction: Some(CompactionConfig {
-            context_window: 1500,
-            max_output_tokens: 100,
-            keep_recent: 1,
-            ..CompactionConfig::default()
-        }),
-        ..quiet(scripted(vec![text_turn("a1"), text_turn("a2")]))
-    });
-    drain(&mut s, &"x".repeat(8000)).await;
-    drain(&mut s, "again").await;
+async fn goal_verdict_events_and_cancellation_are_prompt_scoped() {
+    use noruma_harness::event::{GoalEventKind, TerminalReason};
+    use noruma_plan::goal::{VerificationOutcome, goal_verifier};
+    for mode in ["auto", "explicit", "blocked", "cancel", "pending"] {
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        let turns = match mode {
+            "explicit" => vec![
+                tool_turn(
+                    "complete",
+                    "CompleteGoal",
+                    r#"{"status":"completed","summary":"done"}"#,
+                ),
+                text_turn("done"),
+            ],
+            "blocked" => vec![
+                tool_turn(
+                    "block",
+                    "CompleteGoal",
+                    r#"{"status":"blocked","summary":"blocked"}"#,
+                ),
+                text_turn("plain"),
+            ],
+            _ => vec![text_turn("done")],
+        };
+        let mut s = Session::new(Options {
+            max_turns: (mode == "blocked").then_some(1),
+            goal: Some(noruma_agentcore::GoalOptions {
+                objective: Some("finish".into()),
+                require_explicit_complete: Some(mode == "explicit" || mode == "blocked"),
+                verifier: Some(goal_verifier(move |ctx, _| {
+                    let c = cancel.clone();
+                    Box::pin(async move {
+                        if matches!(mode, "cancel" | "pending") {
+                            c.cancel();
+                            ctx.done().await;
+                            if mode == "pending" {
+                                std::future::pending::<()>().await;
+                            }
+                            VerificationOutcome::Blocked {
+                                reason: "late".into(),
+                            }
+                        } else {
+                            VerificationOutcome::Passed {
+                                notes: "checked".into(),
+                            }
+                        }
+                    })
+                })),
+                ..Default::default()
+            }),
+            ..quiet(scripted(turns))
+        });
+        let evs = tokio::time::timeout(
+            Duration::from_secs(2),
+            s.prompt(&ctx, "start").await.collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        let completed = |events: &[Event]| {
+            events
+                .iter()
+                .filter(|e| matches!(e,Event::Goal(g) if g.kind==GoalEventKind::Completed))
+                .count()
+        };
+        assert_eq!(
+            completed(&evs),
+            usize::from(matches!(mode, "auto" | "explicit")),
+            "{mode}"
+        );
+        if matches!(mode, "cancel" | "pending") {
+            assert!(matches!(evs.last(),Some(Event::Result(t)) if t.reason.is_aborted()));
+            assert!(s.goal().unwrap().is_active());
+            continue;
+        }
+        if mode == "blocked" {
+            assert!(
+                matches!(evs.last(),Some(Event::Result(t)) if t.reason==TerminalReason::MaxTurns)
+            );
+        }
+        let next = s.prompt(&ctx, "continue").await.collect::<Vec<_>>().await;
+        assert_eq!(completed(&next), 0);
+        assert!(
+            matches!(next.last(),Some(Event::Result(t)) if t.reason==TerminalReason::Completed)
+        );
+    }
+}
+
+#[tokio::test]
+async fn micro_only_rewind_preserves_results_live_and_resumed() {
+    for resume in [false, true] {
+        let dir = std::env::temp_dir().join(noruma_transcript::generate_session_id());
+        let tool = tool::build(Spec {
+            name: "Read".into(),
+            description: String::new(),
+            prompt: String::new(),
+            schema: Some(map([("type", s("object"))])),
+            read_only: None,
+            concurrent: None,
+            permissions: None,
+            raw_input: false,
+            run: run_fn(|_, _, _| Box::pin(async { Ok(text("original".repeat(2000))) })),
+        });
+        let mut turns = Vec::new();
+        for i in 0..6 {
+            turns.extend([tool_turn(&format!("r{i}"), "Read", "{}"), text_turn("ok")]);
+        }
+        let mut sess = Session::new(Options {
+            tools: Some(vec![tool]),
+            session_id: Some("micro".into()),
+            transcript: Some(Arc::new(noruma_transcript::Store::open(&dir))),
+            checkpoints: Some(Default::default()),
+            compactor: Some(Arc::new(noruma_agentcore::BuiltinCompactor::new(
+                noruma_compaction::Compactor::new(
+                    CompactionConfig {
+                        context_window: 40000,
+                        max_output_tokens: 1000,
+                        ..Default::default()
+                    },
+                    None,
+                ),
+            ))),
+            ..quiet(scripted(turns))
+        });
+        for _ in 0..5 {
+            drain(&mut sess, "read").await;
+        }
+        let before = sess.messages().to_vec();
+        assert!(format!("{before:?}").contains("originaloriginal"));
+        let cp = sess.checkpoint("five").unwrap();
+        drain(&mut sess, "sixth").await;
+        if resume {
+            sess.resume("micro").await.unwrap();
+        }
+        sess.rewind(&cp.id, noruma_agentcore::RewindMode::Both)
+            .await
+            .unwrap();
+        assert_eq!(sess.messages(), before);
+        sess.close_async().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn proactive_compaction_accounts_for_system_schema_and_tool_growth() {
+    for source in ["system", "schema", "result"] {
+        let mut o = quiet(scripted(vec![text_turn("unused")]));
+        let body = "x".repeat(120000);
+        if source == "system" {
+            o.system_prompt = vec![body.clone()];
+        }
+        let tool = tool::build(Spec {
+            name: "Bulk".into(),
+            description: if source == "schema" {
+                body.clone()
+            } else {
+                String::new()
+            },
+            prompt: String::new(),
+            schema: Some(map([("type", s("object"))])),
+            read_only: None,
+            concurrent: None,
+            permissions: None,
+            raw_input: false,
+            run: run_fn(move |_, _, _| {
+                let body = body.clone();
+                Box::pin(async move { Ok(text(body)) })
+            }),
+        });
+        o.tools = Some(vec![tool]);
+        o.max_tool_output_chars = Some(200000);
+        o.compactor = Some(Arc::new(noruma_agentcore::BuiltinCompactor::new(
+            noruma_compaction::Compactor::new(
+                CompactionConfig {
+                    context_window: 40000,
+                    keep_recent: 1,
+                    max_output_tokens: 1000,
+                    ..Default::default()
+                },
+                Some(noruma_compaction::summarizer(|_, _| {
+                    Box::pin(async { Ok("condensed".into()) })
+                })),
+            ),
+        )));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        o.deps.call_model = Some(Arc::new(move |_, req| {
+            let n = seen.fetch_add(1, Ordering::SeqCst);
+            let events = if n == 0 {
+                text_turn("ready")
+            } else if source == "result" && n == 1 {
+                let mut ev = tool_turn("bulk", "Bulk", "{}");
+                ev.insert(
+                    0,
+                    StreamEvent::MessageStart {
+                        usage: Usage {
+                            input_tokens: 1000,
+                            ..Default::default()
+                        },
+                    },
+                );
+                ev
+            } else {
+                assert!(
+                    req.messages.iter().any(|m| m.text().contains("condensed")),
+                    "{source}"
+                );
+                text_turn("done")
+            };
+            futures::stream::iter(events.into_iter().map(Ok)).boxed()
+        }));
+        let mut sess = Session::new(o);
+        drain(&mut sess, &"q".repeat(2000)).await;
+        drain(&mut sess, "next").await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            if source == "result" { 3 } else { 2 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_summary_provider_is_a_configuration_error() {
+    for non_streaming in [false, true] {
+        let mut s = Session::new(Options {
+            non_streaming,
+            compaction: Some(CompactionConfig {
+                context_window: 1500,
+                max_output_tokens: 100,
+                keep_recent: 1,
+                ..CompactionConfig::default()
+            }),
+            ..quiet(scripted(vec![text_turn("a1"), text_turn("a2")]))
+        });
+        let ev = s
+            .prompt(&Ctx::background(), "first")
+            .await
+            .next()
+            .await
+            .unwrap();
+        assert!(
+            matches!(ev, Event::Result(t) if matches!(t.err, Some(noruma_harness::HarnessError::MissingSummaryProvider)))
+        );
+    }
 }
 
 #[tokio::test]

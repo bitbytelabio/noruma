@@ -8,7 +8,8 @@ use noruma_noa::types::{NUDGE_MESSAGE_ID, SUMMARY_ID_PREFIX, TRUNCATION_MARKER};
 use noruma_noa::{CompressionState, CoreMessage, NoaContentType, NoaRole};
 use serde_json::value::RawValue;
 
-use crate::identity::{ClusterCounter, derive_message_id, strip_ref_tag, tagged};
+use crate::identity::{derive_message_id, strip_ref_tag, tagged};
+use sha2::{Digest as _, Sha256};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Origin {
@@ -35,28 +36,55 @@ fn after_boundary(msgs: &[Message]) -> &[Message] {
 pub fn project(msgs: &[Message]) -> (Vec<CoreMessage>, Sidecar) {
     let msgs = after_boundary(msgs);
     let mut sc = Sidecar::default();
-    let mut cc = ClusterCounter::new();
+    let mut prefix = Sha256::new();
     let mut out = Vec::new();
 
     let mut tool_names: HashMap<&str, &str> = HashMap::new();
-    for b in msgs.iter().flat_map(Message::blocks) {
-        if let ContentBlock::ToolUse { id, name, .. } = b {
-            tool_names.insert(id.as_str(), name.as_str());
-        }
-    }
-
     for (mi, m) in msgs.iter().enumerate() {
+        if m.role.is_assistant() {
+            tool_names.clear();
+            for b in m.blocks() {
+                if let ContentBlock::ToolUse { id, name, .. } = b {
+                    tool_names.insert(id.as_str(), name.as_str());
+                }
+            }
+        }
         for (bi, b) in m.blocks().iter().enumerate() {
             let Some(mut core) = project_block(&m.role, b, &tool_names) else {
                 continue;
             };
-            core.id = cc.next(&derive_message_id(
+            prefix.update(derive_message_id(
                 core.role,
                 core.content_type,
                 &core.text,
                 &core.tool_call_id,
                 &core.tool_name,
             ));
+            prefix.update((mi as u64).to_le_bytes());
+            prefix.update((bi as u64).to_le_bytes());
+            match b {
+                ContentBlock::Image { .. } => {
+                    prefix.update(serde_json::to_vec(b).expect("image JSON"))
+                }
+                ContentBlock::ToolResult {
+                    content, is_error, ..
+                } => {
+                    prefix.update([u8::from(*is_error)]);
+                    for item in content
+                        .iter()
+                        .filter(|b| !matches!(b, ContentBlock::Text { .. }))
+                    {
+                        prefix.update(serde_json::to_vec(item).expect("tool output JSON"));
+                    }
+                }
+                _ => {}
+            }
+            // Identical text on a divergent branch must not inherit coverage.
+            let digest = prefix.clone().finalize();
+            core.id = format!(
+                "p_{:016x}",
+                u64::from_be_bytes(digest[..8].try_into().unwrap())
+            );
             sc.origins.insert(
                 core.id.clone(),
                 Origin {
@@ -178,6 +206,9 @@ pub struct ReassembleOptions<'a> {
     pub tag: bool,
 }
 
+#[cfg(test)]
+thread_local! {pub(crate) static REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}
+
 /// Rebuilds host messages from a projected, pruned view.
 #[must_use]
 pub fn reassemble(
@@ -186,6 +217,8 @@ pub fn reassemble(
     sc: &Sidecar,
     mut opts: ReassembleOptions<'_>,
 ) -> Vec<Message> {
+    #[cfg(test)]
+    crate::project::REBUILDS.set(crate::project::REBUILDS.get() + 1);
     let originals = after_boundary(originals);
     let mut out = Vec::new();
     let mut i = 0;

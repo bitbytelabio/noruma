@@ -90,12 +90,14 @@ pub fn messages_after_boundary(msgs: &[Message]) -> &[Message] {
 /// Working message slice with boundary markers removed and unpaired tool blocks dropped.
 #[must_use]
 pub fn messages_for_api(msgs: &[Message]) -> Vec<Message> {
-    let out: Vec<Message> = messages_after_boundary(msgs)
-        .iter()
-        .filter(|m| !is_boundary_marker(m))
-        .cloned()
-        .collect();
-    pair_tool_blocks(&out)
+    api_view(msgs).into_owned()
+}
+
+/// Borrow the active suffix unless tool adjacency needs repair.
+#[must_use]
+pub fn api_view(msgs: &[Message]) -> Cow<'_, [Message]> {
+    let start = last_boundary_index(msgs).map_or(0, |i| i + 1);
+    paired_for_wire(&msgs[start..])
 }
 
 /// Pairs each assistant turn's `tool_use` blocks with their results, placing the results first
@@ -214,6 +216,9 @@ fn push_without_results(out: &mut Vec<Message>, m: &Message, mut lead: Vec<Conte
 pub fn tool_blocks_paired(msgs: &[Message]) -> bool {
     for (i, m) in msgs.iter().enumerate() {
         let blocks = m.blocks();
+        if blocks.is_empty() {
+            return false;
+        }
         if m.role == Role::Assistant {
             let mut calls = 0;
             for (k, b) in blocks.iter().enumerate() {

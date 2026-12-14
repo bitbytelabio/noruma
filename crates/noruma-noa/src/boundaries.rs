@@ -167,7 +167,15 @@ pub(crate) struct ResolveContext<'a> {
     block_anchor: HashMap<&'a str, usize>,
 }
 
+#[cfg(test)]
+thread_local! {pub(crate) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };}
+
 impl<'a> ResolveContext<'a> {
+    pub(crate) fn position(&self, id: &str) -> Option<usize> {
+        #[cfg(test)]
+        LOOKUPS.set(LOOKUPS.get() + 1);
+        self.index_of.get(id).copied()
+    }
     pub(crate) fn new(messages: &'a [CoreMessage], state: &'a CompressionState) -> Self {
         let mut index_of = HashMap::with_capacity(messages.len());
         for (i, m) in messages.iter().enumerate() {
@@ -295,9 +303,22 @@ pub fn resolve_boundaries(
     messages: &[CoreMessage],
     state: &CompressionState,
 ) -> Result<ResolvedRange> {
+    resolve_indexed(
+        start_ref,
+        end_ref,
+        messages,
+        &ResolveContext::new(messages, state),
+    )
+}
+
+pub(crate) fn resolve_indexed(
+    start_ref: &str,
+    end_ref: &str,
+    messages: &[CoreMessage],
+    rc: &ResolveContext<'_>,
+) -> Result<ResolvedRange> {
     let start = parse_boundary(start_ref).ok_or_else(|| invalid_boundary(start_ref))?;
     let end = parse_boundary(end_ref).ok_or_else(|| invalid_boundary(end_ref))?;
-    let rc = ResolveContext::new(messages, state);
     let mut warnings = Vec::new();
     let (mut si, w1) = rc.resolve_anchor_index(&start)?;
     if let Some(w) = w1 {
@@ -320,7 +341,7 @@ pub fn resolve_boundaries(
         end_index: ei,
         kind,
         message_ids: range_message_ids(messages, si, ei),
-        nested_block_ids: nested_active_blocks(&rc, si, ei),
+        nested_block_ids: nested_active_blocks(rc, si, ei),
         warnings,
     })
 }
@@ -630,7 +651,12 @@ pub(crate) fn withdraw_in(msgs: &[CoreMessage], set: &mut impl IdSet) -> Vec<Str
         if g.reasoning_idx.is_empty() {
             continue;
         }
-        if !g.reasoning_idx.iter().any(|&i| set.has(&msgs[i].id)) {
+        if !g
+            .reasoning_idx
+            .iter()
+            .chain(&g.act_idx)
+            .any(|&i| set.has(&msgs[i].id))
+        {
             continue;
         }
         let call_visible = g.act_idx.iter().any(|&i| {

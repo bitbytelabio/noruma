@@ -284,9 +284,10 @@ fn sync_blocks(mut io: NodeIO, _: &PipelineContext) -> NodeIO {
     for b in &mut state.blocks {
         b.active = !consumed.contains(&b.block_id)
             && (present.contains(summary_message_id(&b.block_id).as_str())
-                || b.effective_message_ids
-                    .iter()
-                    .any(|id| present.contains(id.as_str())));
+                || (!b.effective_message_ids.is_empty()
+                    && b.effective_message_ids
+                        .iter()
+                        .all(|id| present.contains(id.as_str()))));
     }
     io
 }

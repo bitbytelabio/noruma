@@ -10,7 +10,7 @@
 //! - **Reactive** forces one AutoCompact after a prompt-too-long error.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::slice;
@@ -145,7 +145,8 @@ const MAX_RULE_REINJECT_TOTAL_TOKENS: u64 = 10_000;
 
 static OVERFLOW_RE: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
-        r"(?i)too long",
+        r"(?i)\b(prompt|input|request|context|messages?) (is |was )?too long\b",
+        r"(?i)context_window_exceeded|input exceeds (the )?context window",
         r"(?i)context length",
         r"(?i)context_length",
         r"(?i)maximum context",
@@ -163,6 +164,7 @@ pub struct Compactor {
     pre_compaction_context: Option<PreCompactionContextFn>,
     failures: u32,
     tripped: bool,
+    micro: bool,
 }
 
 impl fmt::Debug for Compactor {
@@ -190,6 +192,7 @@ impl Compactor {
             pre_compaction_context: None,
             failures: 0,
             tripped: false,
+            micro: false,
         }
     }
 
@@ -247,7 +250,23 @@ impl Compactor {
         if last_input_tokens > 0 {
             return last_input_tokens;
         }
-        estimate_tokens(&boundary::messages_for_api(msgs)).saturating_mul(4) / 3
+        estimate_tokens(&boundary::api_view(msgs)).saturating_mul(4) / 3
+    }
+
+    /// A new conversation gets a fresh failure budget.
+    pub fn reset(&mut self) {
+        self.failures = 0;
+        self.tripped = false;
+        self.micro = false;
+    }
+
+    /// MicroCompact is a wire-only transformation. Never overwrite checkpoint payloads.
+    pub fn view(&self, msgs: &[Message]) -> Option<Vec<Message>> {
+        self.micro.then(|| {
+            let mut view = boundary::messages_for_api(msgs);
+            micro_compact(&self.cfg, &mut view);
+            view
+        })
     }
 
     /// Conditions `msgs` before a model request (MicroCompact, then AutoCompact at the threshold
@@ -256,21 +275,49 @@ impl Compactor {
     pub async fn pre(
         &mut self,
         ctx: &Ctx,
-        mut msgs: Vec<Message>,
+        msgs: Vec<Message>,
         last_input_tokens: u64,
     ) -> Vec<Message> {
+        self.prepare(ctx, msgs, last_input_tokens, 0).await
+    }
+
+    /// Includes system, schema and reminder overhead when no measured request is available.
+    pub async fn prepare(
+        &mut self,
+        ctx: &Ctx,
+        mut msgs: Vec<Message>,
+        measured: u64,
+        overhead: u64,
+    ) -> Vec<Message> {
+        let measured = if self.micro { 0 } else { measured };
+        self.micro = false;
         if self.cfg.context_window == 0 {
             return msgs;
         }
-        let mut tok = self.count(&msgs, last_input_tokens);
-        if tok <= self.micro_threshold() {
+        let mut tok = if measured > 0 {
+            measured
+        } else {
+            self.count(&msgs, 0).saturating_add(overhead)
+        };
+        if tok <= self.micro_threshold()
+            && (self.effective_window() <= self.max_turn_growth() || !self.predictive_over(tok))
+        {
             return msgs;
         }
-        // Re-estimate only when MicroCompact changed the array; otherwise the gate count
-        // (which prefers the accurate last-response size) still holds.
-        if micro_compact(&self.cfg, &mut msgs) {
-            tok = self.count(&msgs, 0);
+        let active = boundary::api_view(&msgs);
+        let mut saved = 0usize;
+        visit_old_results(&self.cfg, &active, |i, j| {
+            saved += block_chars(&active[i].content[j]).saturating_sub(MICRO_CLEARED_MESSAGE.len());
+            self.micro = true;
+        });
+        if self.micro {
+            tok = estimate_tokens(&active)
+                .saturating_sub((saved / 4) as u64)
+                .saturating_mul(4)
+                / 3
+                + overhead;
         }
+        drop(active);
         if tok >= self.auto_threshold() || self.predictive_over(tok) {
             self.auto_compact(ctx, &mut msgs, tok, "auto").await;
         }
@@ -282,6 +329,9 @@ impl Compactor {
     /// Returns `Some(compacted)` when compaction ran and shrank the API view, or `None` when
     /// compaction did not run or did not reduce the token count.
     pub async fn reactive(&mut self, ctx: &Ctx, msgs: &[Message]) -> Option<Vec<Message>> {
+        if self.cfg.context_window == 0 {
+            return None;
+        }
         let before = self.count(msgs, 0);
         let (tail_start, inserted) = self.build_compaction(ctx, msgs, before, "reactive").await?;
         let mut out = Vec::with_capacity(msgs.len() + inserted.len());
@@ -293,7 +343,7 @@ impl Compactor {
 
     /// Method form of [`is_overflow`].
     #[must_use]
-    pub fn is_overflow(&self, err: &dyn StdError) -> bool {
+    pub fn is_overflow(&self, err: &(dyn StdError + 'static)) -> bool {
         is_overflow(err)
     }
 
@@ -302,14 +352,15 @@ impl Compactor {
     fn working_bounds(&self, msgs: &[Message]) -> (usize, usize) {
         let start = boundary::last_boundary_index(msgs).map_or(0, |i| i + 1);
         let mut tail_start = last_n_non_marker_start(msgs, self.cfg.keep_recent).max(start);
-        while tail_start > start
-            && tail_start < msgs.len()
-            && msgs[tail_start]
-                .content
+        if msgs[tail_start..]
+            .iter()
+            .take_while(|m| !m.role.is_assistant())
+            .any(|m| m.blocks().iter().any(ContentBlock::is_tool_result))
+            && let Some(i) = msgs[start..tail_start]
                 .iter()
-                .any(ContentBlock::is_tool_result)
+                .rposition(|m| m.role.is_assistant())
         {
-            tail_start -= 1;
+            tail_start = start + i;
         }
         (start, tail_start)
     }
@@ -332,8 +383,9 @@ impl Compactor {
             return None;
         }
         let summary = match summarize(ctx, &msgs[start..tail_start]).await {
-            Ok(s) => s,
-            Err(_) => {
+            Ok(s) if !s.trim().is_empty() => s,
+            Err(e) if e.as_ctx_error().is_some() => return None,
+            _ => {
                 self.failures = self.failures.saturating_add(1);
                 if self.failures >= MAX_AUTO_COMPACT_FAILS {
                     self.tripped = true;
@@ -382,6 +434,15 @@ impl Compactor {
         }
         inserted.extend(reinjected);
         inserted.extend(reinjected_rules);
+        let before = if let Some(view) = self.view(msgs) {
+            let tail_len = boundary::api_view(&msgs[tail_start..]).len();
+            estimate_tokens(&view[..view.len().saturating_sub(tail_len)])
+        } else {
+            estimate_tokens(&boundary::api_view(&msgs[start..tail_start]))
+        };
+        if ctx.check().is_err() || estimate_tokens(&inserted) >= before {
+            return None;
+        }
         Some((tail_start, inserted))
     }
 
@@ -433,7 +494,32 @@ fn block_chars(b: &ContentBlock) -> usize {
 
 /// Returns whether `err` is a context-length / prompt-too-long failure.
 #[must_use]
-pub fn is_overflow(err: &dyn StdError) -> bool {
+pub fn is_overflow(err: &(dyn StdError + 'static)) -> bool {
+    let mut current = Some(err);
+    while let Some(e) = current {
+        let llm = e.downcast_ref::<noruma_llm::LlmError>().or_else(|| {
+            match e.downcast_ref::<CompactionError>() {
+                Some(CompactionError::Llm(llm)) => Some(llm),
+                _ => None,
+            }
+        });
+        if let Some(status) = llm.and_then(noruma_llm::LlmError::as_http_status) {
+            if status.status == 413 {
+                return true;
+            }
+            if let Ok(body) = serde_json::from_str::<serde_json::Value>(&status.body)
+                && let Some(code) = body
+                    .pointer("/error/code")
+                    .or_else(|| body.get("code"))
+                    .and_then(serde_json::Value::as_str)
+                && matches!(code, "context_length_exceeded" | "context_window_exceeded")
+            {
+                return true;
+            }
+            return OVERFLOW_RE.is_match(&status.body) || OVERFLOW_RE.is_match(&status.message);
+        }
+        current = e.source();
+    }
     OVERFLOW_RE.is_match(&err.to_string())
 }
 
@@ -449,39 +535,51 @@ fn last_n_non_marker_start(msgs: &[Message], keep: usize) -> usize {
     i
 }
 
-/// Clears every compactable tool result except the most recent five, in place; reports whether
-/// anything changed.
-fn micro_compact(cfg: &Config, msgs: &mut [Message]) -> bool {
-    let ids: Vec<&str> = msgs
-        .iter()
-        .flat_map(Message::blocks)
-        .filter_map(|b| match b {
-            ContentBlock::ToolUse { id, name, .. } if cfg.compactable(name) => Some(id.as_str()),
-            _ => None,
-        })
-        .collect();
-    if ids.len() <= MICRO_KEEP_RECENT {
-        return false;
-    }
-    let clear: HashSet<String> = ids[..ids.len() - MICRO_KEEP_RECENT]
-        .iter()
-        .map(|&id| id.to_owned())
-        .collect();
-    let mut changed = false;
-    for b in msgs.iter_mut().flat_map(|m| &mut m.content) {
-        if let ContentBlock::ToolResult {
-            tool_use_id,
-            content,
-            ..
-        } = b
-            && clear.contains(tool_use_id.as_str())
-            && !is_cleared(content)
-        {
-            *content = vec![ContentBlock::text(MICRO_CLEARED_MESSAGE)];
-            changed = true;
+/// Visit paired results outside the five most recent compactable calls.
+fn visit_old_results(cfg: &Config, msgs: &[Message], mut visit: impl FnMut(usize, usize)) {
+    let mut recent = 0;
+    let mut results: HashMap<&str, (usize, usize, bool)> = HashMap::new();
+    for (i, m) in msgs.iter().enumerate().rev() {
+        if boundary::is_boundary_marker(m) {
+            break;
+        }
+        if m.role.is_assistant() {
+            for b in m.blocks().iter().rev() {
+                if let ContentBlock::ToolUse { id, name, .. } = b
+                    && cfg.compactable(name)
+                    && let Some((row, col, cleared)) = results.remove(id.as_str())
+                {
+                    recent += 1;
+                    if recent > MICRO_KEEP_RECENT && !cleared {
+                        visit(row, col);
+                    }
+                }
+            }
+            results.clear();
+        } else {
+            for (j, b) in m.blocks().iter().enumerate().rev() {
+                if let ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } = b
+                {
+                    results.insert(tool_use_id.as_str(), (i, j, is_cleared(content)));
+                }
+            }
         }
     }
-    changed
+}
+
+fn micro_compact(cfg: &Config, msgs: &mut [Message]) -> bool {
+    let mut positions = Vec::new();
+    visit_old_results(cfg, msgs, |i, j| positions.push((i, j)));
+    for &(i, j) in &positions {
+        if let ContentBlock::ToolResult { content, .. } = &mut msgs[i].content[j] {
+            *content = vec![ContentBlock::text(MICRO_CLEARED_MESSAGE)];
+        }
+    }
+    !positions.is_empty()
 }
 
 fn is_cleared(blocks: &[ContentBlock]) -> bool {
@@ -877,6 +975,53 @@ mod tests {
     }
 
     #[test]
+    fn repeated_tool_ids_only_clear_the_old_exchange() {
+        for (boundary, last, expected) in
+            [(false, "Read", 1), (true, "Read", 0), (false, "Agent", 0)]
+        {
+            let mut msgs = Vec::from(tool_pair("Read", "x", "old"));
+            if boundary {
+                msgs.push(boundary::boundary_message(&BoundaryMeta::default()));
+            }
+            for id in ["b", "c", "d", "e"] {
+                msgs.extend(tool_pair("Read", id, "body"));
+            }
+            msgs.extend(tool_pair(last, "x", "latest"));
+            micro_compact(&Config::default(), &mut msgs);
+            assert_eq!(count_cleared(&msgs), expected);
+            assert_eq!(result_text(&msgs.last().unwrap().blocks()[0]), "latest");
+        }
+    }
+
+    #[test]
+    fn canceled_summaries_do_not_trip_and_reset_reopens() {
+        let mut c = Compactor::new(
+            small_window(),
+            Some(summarizer(|_, _| {
+                Box::pin(async { Err(noruma_llm::CtxError::Canceled.into()) })
+            })),
+        );
+        let msgs = vec![big_msg(Role::User, 4000); 5];
+        for _ in 0..3 {
+            assert!(reactive(&mut c, &msgs).is_none());
+        }
+        assert_eq!(c.failures, 0);
+        let (s, r) = failing();
+        c.summarize = Some(s);
+        for _ in 0..4 {
+            assert!(reactive(&mut c, &msgs).is_none());
+        }
+        assert_eq!(calls(&r), 3);
+        c.reset();
+        r.lock().unwrap().err = None;
+        assert!(reactive(&mut c, &msgs).is_some());
+        c.cfg.context_window = 0;
+        assert!(reactive(&mut c, &msgs).is_none());
+        assert_eq!(pre(&mut c, msgs.clone(), 100000), msgs);
+        assert_eq!(calls(&r), 4);
+    }
+
+    #[test]
     fn micro_preserves_siblings_and_shared_messages() {
         let mut msgs = vec![
             Message::new(
@@ -1064,6 +1209,9 @@ mod tests {
             ),
             ("gemini: status 400: input token count exceeds limit", true),
             ("network timeout", false),
+            ("tool name too long", false),
+            ("context_window_exceeded", true),
+            ("input exceeds the context window of 50000 tokens", true),
             ("rate limited", false),
             ("MAXIMUM CONTEXT", true),
         ] {
@@ -1082,7 +1230,7 @@ mod tests {
             (c.effective_window(), c.auto_threshold()),
             (192_000, 179_000)
         );
-        let mut msgs: Vec<Message> = (0..10).map(|_| big_msg(Role::User, 10)).collect();
+        let mut msgs: Vec<Message> = (0..10).map(|_| big_msg(Role::User, 1000)).collect();
         assert!(auto(&mut c, &mut msgs, 100, "auto"));
         let i = last_boundary_index(&msgs).expect("a boundary");
         assert_eq!(
@@ -1211,16 +1359,20 @@ mod tests {
         let mut c = Compactor::new(cfg(200_000, 8_000, 2), Some(s));
         let small: Vec<Message> = (0..10).map(|_| Message::user_text("small")).collect();
         let out = pre(&mut c, small.clone(), 200_000);
-        assert_eq!((boundary_count(&out), calls(&r)), (1, 1));
-        assert_eq!(out.len(), small.len() + 2);
-        assert!(estimate_tokens(&out) > estimate_tokens(&boundary::messages_for_api(&out)));
+        assert_eq!((boundary_count(&out), calls(&r)), (0, 1));
+        assert_eq!(out, small);
 
         let (s, r) = rec("");
         let mut c = Compactor::new(cfg(100_000, 4_000, 2), Some(s));
         let out = pre(&mut c, many_read_pairs(MICRO_KEEP_RECENT + 1), 60_000);
         assert_eq!(
-            (calls(&r), boundary_count(&out), count_cleared(&out)),
-            (0, 0, 1)
+            (
+                calls(&r),
+                boundary_count(&out),
+                count_cleared(&out),
+                count_cleared(&c.view(&out).unwrap())
+            ),
+            (0, 0, 0, 1)
         );
 
         let mut c = Compactor::new(cfg(200_000, 8_000, 2), None);
@@ -1231,8 +1383,13 @@ mod tests {
     fn keep_result_with_call() {
         let mut msgs = vec![big_msg(Role::User, 40000)];
         msgs.extend(tool_pair("Read", "X", "unique"));
+        msgs[1]
+            .content
+            .push(ContentBlock::tool_use("Y", "Read", None));
+        msgs.insert(2, Message::user_text("note"));
+        msgs.insert(3, tool_pair("Read", "Y", "second")[1].clone());
         for preflight in [true, false] {
-            let (s, _) = rec("short");
+            let (s, record) = rec("short");
             let mut c = Compactor::new(cfg(10000, 1000, 1), Some(s));
             let out = if preflight {
                 pre(&mut c, msgs.clone(), 20000)
@@ -1240,12 +1397,11 @@ mod tests {
                 reactive(&mut c, &msgs).unwrap()
             };
             assert_eq!(boundary_count(&out), 1);
+            assert_eq!(record.lock().unwrap().last.len(), 1);
             let api = boundary::messages_for_api(&out);
             assert!(
-                api.last()
-                    .unwrap()
-                    .content
-                    .iter()
+                api.iter()
+                    .flat_map(Message::blocks)
                     .any(|b| result_text(b) == "unique")
             );
         }
@@ -1288,7 +1444,9 @@ mod tests {
         let mut c = Compactor::new(cfg(200_000, 8_000, 2), Some(s));
         let mut msgs = Vec::new();
         for cycle in 0..6 {
-            msgs.extend((0..5).map(|j| Message::user_text(format!("turn-{cycle}-{j}"))));
+            msgs.extend(
+                (0..5).map(|j| Message::user_text(format!("turn-{cycle}-{j}{}", "x".repeat(500)))),
+            );
             msgs = pre(&mut c, msgs, 200_000);
             assert_eq!(boundary_count(&msgs), cycle + 1);
             assert!(boundary::messages_for_api(&msgs).len() <= 8);
@@ -1423,6 +1581,21 @@ mod tests {
             "chronological: {names:?}"
         );
         assert!(!names.contains(&"ruleA".to_owned()));
+    }
+
+    #[test]
+    fn reject_growth_from_reinjected_memory() {
+        let (sum, _) = rec("digest");
+        let mut c = Compactor::new(small_window(), Some(sum)).with_pre_compaction_context(
+            Arc::new(|_, _| Box::pin(async { Some("m".repeat(5000)) })),
+        );
+        let msgs = vec![
+            big_msg(Role::User, 1000),
+            big_msg(Role::User, 50000),
+            big_msg(Role::User, 1000),
+        ];
+        assert_eq!(pre(&mut c, msgs.clone(), 0), msgs);
+        assert!(reactive(&mut c, &msgs).is_none());
     }
 
     #[test]

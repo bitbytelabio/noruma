@@ -27,6 +27,7 @@ type ListTuple = (
     String,
     String,
     String,
+    bool,
 );
 
 #[derive(Clone)]
@@ -139,7 +140,8 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_chains (
     PRIMARY KEY (session_id, agent_id)
 );
 ALTER TABLE \"{s}\".transcript_chains ADD COLUMN IF NOT EXISTS model TEXT NOT NULL DEFAULT '';
-UPDATE \"{s}\".transcript_schema_version SET version = 2 WHERE id = 1 AND version < 2;
+ALTER TABLE \"{s}\".transcript_chains ADD COLUMN IF NOT EXISTS model_recorded BOOLEAN NOT NULL DEFAULT FALSE;
+UPDATE \"{s}\".transcript_schema_version SET version = 3 WHERE id = 1 AND version < 3;
 CREATE INDEX IF NOT EXISTS idx_transcript_chains_recent
     ON \"{s}\".transcript_chains (agent_id, updated_at_ms);
 CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
@@ -223,14 +225,14 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
         let (usage, rules) = next.encoded();
         let upsert = format!(
             "INSERT INTO {} (session_id, agent_id, created_at_ms, updated_at_ms, records, \
-             boundary_seq, last_uuid, usage, injected_rules, preview, parent_session, model) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+             boundary_seq, last_uuid, usage, injected_rules, preview, parent_session, model, model_recorded) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
              ON CONFLICT (session_id, agent_id) DO UPDATE SET \
              updated_at_ms = EXCLUDED.updated_at_ms, records = EXCLUDED.records, \
              boundary_seq = EXCLUDED.boundary_seq, last_uuid = EXCLUDED.last_uuid, \
              usage = EXCLUDED.usage, injected_rules = EXCLUDED.injected_rules, \
              preview = EXCLUDED.preview, parent_session = EXCLUDED.parent_session, \
-             model = EXCLUDED.model",
+             model = EXCLUDED.model, model_recorded = EXCLUDED.model_recorded",
             self.q("transcript_chains")
         );
         sqlx::query(AssertSqlSafe(upsert))
@@ -246,6 +248,7 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
             .bind(next.preview.as_str())
             .bind(next.parent_session.as_str())
             .bind(next.model.as_str())
+            .bind(next.model_recorded)
             .execute(&mut *tx)
             .await
             .map_err(err)?;
@@ -270,6 +273,15 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
         .bind(after_seq)
         .fetch_all(&self.pool)
         .await
+    }
+
+    pub(crate) async fn checkpoint_page(
+        &self,
+        session_id: &str,
+        after: i64,
+    ) -> std::result::Result<Vec<(i64, String)>, sqlx::Error> {
+        sqlx::query_as(AssertSqlSafe(format!("SELECT seq, payload FROM {} WHERE session_id = $1 AND agent_id = '' AND seq > $2 AND payload::json->>'type' IN ('checkpoint','rewind') ORDER BY seq LIMIT 16",self.q("transcript_records"))))
+            .bind(session_id).bind(after).fetch_all(&self.pool).await
     }
 
     pub(crate) async fn agent_ids(
@@ -299,7 +311,12 @@ CREATE TABLE IF NOT EXISTS \"{s}\".transcript_records (
         .await?;
         Ok(rows
             .into_iter()
-            .map(|t| (t.0, (t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8, t.9, t.10)))
+            .map(|t| {
+                (
+                    t.0,
+                    (t.1, t.2, t.3, t.4, t.5, t.6, t.7, t.8, t.9, t.10, t.11),
+                )
+            })
             .collect())
     }
 }

@@ -382,11 +382,11 @@ impl StateStore {
 
     pub fn save(&self, st: &CompressionState) -> Result<()> {
         let mut cache = self.lock();
-        *cache = Some(st.clone());
-        if self.path.is_empty() {
-            return Ok(());
+        if !self.path.is_empty() {
+            self.write_atomic(st).map_err(NoaAdapterError::Store)?;
         }
-        self.write_atomic(st).map_err(NoaAdapterError::Store)
+        *cache = Some(st.clone());
+        Ok(())
     }
 
     pub fn load(&self, session_id: &str, archive_root: &str) -> Result<CompressionState> {

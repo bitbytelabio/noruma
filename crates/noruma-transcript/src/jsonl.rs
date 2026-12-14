@@ -73,6 +73,8 @@ pub(crate) struct Scan {
     pub(crate) last_ts: String,
     pub(crate) parent_session: String,
     pub(crate) model: String,
+    model_recorded: bool,
+    checkpoints: Vec<crate::CheckpointRecord>,
     pub(crate) preview: String,
     /// Raw lines after the last boundary record, each ending in `\n`.
     pub(crate) tail: Vec<u8>,
@@ -235,11 +237,21 @@ impl JsonlStore {
     /// One forward pass over `path` without decoding messages (except for the preview). With
     /// `want_tail`, keeps the raw lines after the last boundary record.
     pub(crate) fn scan(&self, path: &Path, want_tail: bool, want_preview: bool) -> Result<Scan> {
+        self.scan_inner(path, want_tail, want_preview, None)
+    }
+    fn scan_inner(
+        &self,
+        path: &Path,
+        want_tail: bool,
+        want_preview: bool,
+        checkpoints: Option<usize>,
+    ) -> Result<Scan> {
         let mut s = Scan::default();
         let Some(file) = open_read(path)? else {
             return Ok(s);
         };
         let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let mut tail_offset = 0;
         let mut buf = Vec::new();
         while let Line::Line { torn } = read_line(&mut reader, &mut buf)? {
             let p = match serde_json::from_slice::<Probe<'_>>(&buf) {
@@ -247,6 +259,12 @@ impl JsonlStore {
                 Err(_) if torn => break,
                 Err(e) => return Err(corrupt_line(e)),
             };
+            if checkpoints.is_some()
+                && matches!(p.kind, RecordKind::Checkpoint | RecordKind::Rewind)
+            {
+                let record = serde_json::from_slice(&buf).map_err(corrupt_line)?;
+                crate::transcript::replay_checkpoint(&mut s.checkpoints, &record, checkpoints);
+            }
             s.records += 1;
             if p.rewind.as_ref().is_some_and(|rw| rw.reset) {
                 s.usage = Usage::default();
@@ -258,6 +276,7 @@ impl JsonlStore {
             match p.kind {
                 RecordKind::TtsrInjection => push_rules(&mut s.injected_rules, &p.injected_rules),
                 RecordKind::Model => {
+                    s.model_recorded = true;
                     s.model.clear();
                     s.model.push_str(&p.model);
                 }
@@ -280,10 +299,7 @@ impl JsonlStore {
                     || (p.kind == RecordKind::Rewind
                         && p.rewind.is_some_and(|r| r.mode != RewindMode::FilesOnly));
                 if resets_tail {
-                    s.tail.clear();
-                } else {
-                    s.tail.extend_from_slice(&buf);
-                    s.tail.push(b'\n');
+                    tail_offset = reader.stream_position()?;
                 }
             }
             if want_preview
@@ -295,12 +311,29 @@ impl JsonlStore {
                 s.preview = preview_of(&m);
             }
         }
+        if want_tail {
+            // Revisit only the live suffix; never buffer each discarded prefix.
+            let end = reader.stream_position()?;
+            reader.seek(SeekFrom::Start(tail_offset))?;
+            let mut tail = reader.take(end - tail_offset);
+            while let Line::Line { torn } = read_line(&mut tail, &mut buf)? {
+                match serde_json::from_slice::<Probe<'_>>(&buf) {
+                    Ok(p) if p.kind == RecordKind::Message => {
+                        s.tail.extend_from_slice(&buf);
+                        s.tail.push(b'\n');
+                    }
+                    Ok(_) => {}
+                    Err(_) if torn => break,
+                    Err(e) => return Err(corrupt_line(e)),
+                }
+            }
+        }
         Ok(s)
     }
 
     /// The main chain from its last compaction boundary on.
-    pub(crate) fn resume(&self, session_id: &str) -> Result<Resumed> {
-        let s = self.scan(&self.main_path(session_id), true, false)?;
+    pub(crate) fn resume(&self, session_id: &str, checkpoints: Option<usize>) -> Result<Resumed> {
+        let s = self.scan_inner(&self.main_path(session_id), true, false, checkpoints)?;
         let mut messages = Vec::new();
         for line in s.tail.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
             let p: MsgProbe = serde_json::from_slice(line).map_err(corrupt_line)?;
@@ -312,6 +345,8 @@ impl JsonlStore {
             injected_rules: s.injected_rules,
             last_uuid: s.last_uuid,
             model: s.model,
+            model_recorded: s.model_recorded,
+            checkpoints: s.checkpoints,
         })
     }
 
@@ -728,7 +763,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        let r = store.resume("sid").unwrap();
+        let r = store.resume("sid", None).unwrap();
         let texts: Vec<String> = r.messages.iter().map(Message::text).collect();
         assert_eq!(texts, ["new"]);
         assert_eq!(r.injected_rules, ["r"]);

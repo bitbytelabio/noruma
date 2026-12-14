@@ -274,6 +274,10 @@ pub struct Resumed {
     /// Model key of the last model record over the whole chain; `""` when none (or when the
     /// last switch was to the unnamed provider).
     pub model: String,
+    /// Distinguishes a switch back to the unnamed provider from no model record.
+    pub model_recorded: bool,
+    /// Populated only by resume_with_checkpoints.
+    pub checkpoints: Vec<CheckpointRecord>,
 }
 
 /// One main chain in [`Store::list_sessions`].
@@ -468,13 +472,26 @@ impl Store {
 
     /// The main chain from its last compaction boundary on, plus whole-chain totals.
     pub async fn resume(&self, session_id: &str) -> Result<Resumed> {
+        self.resume_inner(session_id, None).await
+    }
+
+    /// Restore the active checkpoint ledger without loading historical message payloads.
+    pub async fn resume_with_checkpoints(
+        &self,
+        session_id: &str,
+        max: Option<usize>,
+    ) -> Result<Resumed> {
+        self.resume_inner(session_id, Some(max.unwrap_or(0))).await
+    }
+
+    async fn resume_inner(&self, session_id: &str, checkpoints: Option<usize>) -> Result<Resumed> {
         match &self.backend {
             Backend::Jsonl(j) => {
                 let (j, sid) = (Arc::clone(j), session_id.to_owned());
-                blocking(move || j.resume(&sid)).await?
+                blocking(move || j.resume(&sid, checkpoints)).await?
             }
             #[cfg(any(feature = "sqlite", feature = "postgres"))]
-            Backend::Sql(s) => s.resume(session_id).await,
+            Backend::Sql(s) => s.resume(session_id, checkpoints).await,
         }
     }
 
@@ -619,52 +636,56 @@ pub fn reconstruct_checkpoints_bounded(
 ) -> Vec<CheckpointRecord> {
     let mut out: Vec<CheckpointRecord> = Vec::new();
     for r in recs {
-        match r.kind {
-            RecordKind::Checkpoint => {
-                let Some(cp) = &r.checkpoint else { continue };
-                if let Some(existing) = out.iter_mut().find(|e| e.id == cp.id) {
-                    for f in &cp.files {
-                        if !existing.files.iter().any(|ef| ef.path == f.path) {
-                            existing.files.push(f.clone());
-                        }
-                    }
-                } else {
-                    if max.is_some_and(|cap| cap > 0 && out.len() == cap) {
-                        out.remove(0);
-                    }
-                    out.push(cp.clone());
-                }
-            }
-            RecordKind::Rewind => {
-                let Some(rw) = &r.rewind else { continue };
-                if rw.reset {
-                    out.clear();
-                    continue;
-                }
-                let Some(pos) = out.iter().position(|e| e.id == rw.checkpoint_id) else {
-                    continue;
-                };
-                if rw.mode != RewindMode::ConversationOnly {
-                    for entry in &mut out[pos..] {
-                        entry.files.retain(|f| rw.skipped_files.contains(&f.path));
-                    }
-                }
-                if rw.mode != RewindMode::FilesOnly {
-                    let later = out.split_off(pos + 1);
-                    let files = &mut out[pos].files;
-                    for entry in later {
-                        for f in entry.files {
-                            if !files.iter().any(|old| old.path == f.path) {
-                                files.push(f);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
+        replay_checkpoint(&mut out, r, max);
     }
     out
+}
+
+pub(crate) fn replay_checkpoint(out: &mut Vec<CheckpointRecord>, r: &Record, max: Option<usize>) {
+    match r.kind {
+        RecordKind::Checkpoint => {
+            let Some(cp) = &r.checkpoint else { return };
+            if let Some(existing) = out.iter_mut().find(|e| e.id == cp.id) {
+                for f in &cp.files {
+                    if !existing.files.iter().any(|ef| ef.path == f.path) {
+                        existing.files.push(f.clone());
+                    }
+                }
+            } else {
+                if max.is_some_and(|cap| cap > 0 && out.len() == cap) {
+                    out.remove(0);
+                }
+                out.push(cp.clone());
+            }
+        }
+        RecordKind::Rewind => {
+            let Some(rw) = &r.rewind else { return };
+            if rw.reset {
+                out.clear();
+                return;
+            }
+            let Some(pos) = out.iter().position(|e| e.id == rw.checkpoint_id) else {
+                return;
+            };
+            if rw.mode != RewindMode::ConversationOnly {
+                for entry in &mut out[pos..] {
+                    entry.files.retain(|f| rw.skipped_files.contains(&f.path));
+                }
+            }
+            if rw.mode != RewindMode::FilesOnly {
+                let later = out.split_off(pos + 1);
+                let files = &mut out[pos].files;
+                for entry in later {
+                    for f in entry.files {
+                        if !files.iter().any(|old| old.path == f.path) {
+                            files.push(f);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Reconstructs conversation messages and summed usage, skipping boundaries and empty records.

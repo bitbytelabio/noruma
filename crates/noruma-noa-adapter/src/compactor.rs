@@ -74,7 +74,7 @@ impl Compactor {
             o.armed_floor()
         };
         self.sess.set_emergency_floor(floor);
-        let after = estimate_messages(&self.sess.view(msgs));
+        let after = self.sess.preview_tokens(msgs);
         let shrank = before == 0 || after < before;
         let fits = floor == 0 || after <= floor;
         if !shrank || !fits {
@@ -87,6 +87,13 @@ impl Compactor {
 }
 
 impl HarnessCompactor for Compactor {
+    fn bound_session(&self) -> Option<&str> {
+        Some(self.sess.session_id())
+    }
+    fn reset(&self) {
+        self.overflow().disarm();
+        self.sess.reset();
+    }
     fn pre<'a>(
         &'a self,
         _ctx: &'a Ctx,
@@ -181,9 +188,10 @@ pub(crate) fn run_compress(sess: &Session, input: &str, tc: Option<&ToolContext>
         return error_result(refusal);
     }
     let call_id = tc.map_or("", |tc| tc.tool_use_id.as_str());
-    let before = sess.tokens_before();
-    let res = sess.apply_compression(&ranges, call_id);
-    let after = before.saturating_sub(res.tokens_compressed);
+    let (res, before, after) = match sess.apply_compression(&ranges, call_id) {
+        Ok(out) => out,
+        Err(e) => return error_result(format!("state save failed: {e}; no blocks committed")),
+    };
     let mut panel = format_panel(&PanelInput {
         result: res,
         before_tokens: before,
@@ -254,7 +262,18 @@ pub fn enable_with_session(opts: &mut AgentOptions, mut o: Options) -> Result<Ar
     if o.on_warn.is_none() {
         o.on_warn.clone_from(&opts.on_warn);
     }
+    if let Some(id) = opts.session_id.as_deref().filter(|s| !s.is_empty()) {
+        if !o.session_id.is_empty() && id != o.session_id {
+            return Err(crate::error::NoaAdapterError::Store(
+                "NOA and agent session IDs differ".into(),
+            ));
+        }
+        o.session_id = id.to_owned();
+    } else if o.session_id.is_empty() {
+        o.session_id = noruma_agentcore::generate_session_id();
+    }
     let sess = Arc::new(new_session(o)?);
+    opts.session_id = Some(sess.session_id().to_owned());
     opts.compactor = Some(Arc::new(Compactor::new(Arc::clone(&sess))));
     // `extra_tools`, never `tools`: subagents strip `Compress` from `extra_tools` only.
     opts.extra_tools.push(compress_tool(Arc::clone(&sess)));

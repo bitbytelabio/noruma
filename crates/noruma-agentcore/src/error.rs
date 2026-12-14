@@ -4,6 +4,8 @@
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AgentError {
+    #[error("agentcore: compactor is bound to another session")]
+    CompactorSessionMismatch,
     /// Requested model key is not present in [`crate::Options::models`].
     #[error("agentcore: unknown model {0:?}")]
     UnknownModel(String),
@@ -35,6 +37,9 @@ pub enum AgentError {
     /// Transcript persistence or resume error.
     #[error("{0}")]
     Transcript(#[from] noruma_transcript::TranscriptError),
+
+    #[error("transcript flush: {0}")]
+    Flush(#[source] std::sync::Arc<noruma_transcript::TranscriptError>),
 
     /// Subagent orchestration error.
     #[error("{0}")]

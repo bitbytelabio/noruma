@@ -52,6 +52,9 @@ fn at<T: Clone>(s: &[T], n: usize) -> Option<T> {
 }
 
 impl Provider for Fake {
+    fn context_window(&self, extended: bool) -> Option<u64> {
+        Some(if extended { 922_000 } else { 272_000 })
+    }
     fn stream(&self, _ctx: &Ctx, _req: CompletionRequest) -> BoxStream<StreamEvent> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         let mut items: Vec<noruma_llm::Result<StreamEvent>> = at(&self.events, n)
@@ -165,6 +168,28 @@ fn until(t: Option<DateTime<Utc>>) -> i64 {
 
 fn soft(reg: &Registry, id: &str) -> bool {
     reg.trip(id, b"429", /* hard= */ false)
+}
+
+#[test]
+fn pool_window_tracks_extended_mode_and_member_limit() {
+    let p = ok_prov("yes");
+    let a = member("a", "a", 0, &p);
+    let single = pool(vec![a], &Arc::default());
+    let limited = noruma_llm::ratelimit::RateLimit {
+        per_second: 1.0,
+        ..Default::default()
+    }
+    .wrap(p.clone());
+    for extended in [false, true] {
+        assert_eq!(single.context_window(extended), p.context_window(extended));
+        assert_eq!(limited.context_window(extended), p.context_window(extended));
+    }
+    let mut b = member("b", "b", 1, &p);
+    b.window_tokens = 125_000;
+    assert_eq!(
+        pool(vec![member("a", "a", 0, &p), b], &Arc::default()).context_window(true),
+        Some(125_000)
+    );
 }
 
 #[test]

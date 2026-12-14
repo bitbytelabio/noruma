@@ -104,6 +104,50 @@ fn has_profile(req: &CompletionRequest) -> bool {
 }
 
 #[tokio::test]
+async fn dynamic_goal_belongs_to_its_transcript() {
+    let dir = scratch();
+    let (a, b) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
+    let mut s = Session::new(opts(&a, &b, &dir));
+    prompt(&mut s, "seed").await;
+    s.start_goal(noruma_plan::GoalSpec::new("only-session-a", vec![]));
+    s.resume("s1").await.unwrap();
+    assert!(s.goal().unwrap().is_active());
+    s.resume("s2").await.unwrap();
+    prompt(&mut s, "plain").await;
+    assert!(!a.last().system.join(" ").contains("only-session-a"));
+    assert_eq!(a.calls(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn rewind_unnamed_and_resume() {
+    let dir = scratch();
+    let (a, b) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
+    let mut o = opts(&a, &b, &dir);
+    o.model = None;
+    o.provider = Some(a.clone());
+    o.checkpoints = Some(Default::default());
+    let mut s = Session::new(o);
+    let cp = s.checkpoint("before switch").unwrap();
+    s.set_model("b").unwrap();
+    prompt(&mut s, "B").await;
+    s.rewind(&cp.id, noruma_agentcore::RewindMode::FilesOnly)
+        .await
+        .unwrap();
+    assert_eq!(s.model(), "b");
+    s.rewind(&cp.id, noruma_agentcore::RewindMode::Both)
+        .await
+        .unwrap();
+    prompt(&mut s, "default").await;
+    s.set_model("b").unwrap();
+    s.resume("s1").await.unwrap();
+    prompt(&mut s, "default again").await;
+    assert_eq!((a.calls(), b.calls()), (2, 1));
+    assert!(!has_profile(&a.last()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn rewound_model_persists() {
     let dir = scratch();
     let (a, b) = (Arc::new(Rec::default()), Arc::new(Rec::default()));

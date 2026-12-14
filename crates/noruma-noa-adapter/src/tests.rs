@@ -26,8 +26,8 @@ use crate::session::{
     new_session,
 };
 use crate::{
-    Origin, ReassembleOptions, Sidecar, StateStore, derive_message_id, enable, enable_with_session,
-    new_file_archiver, project, reassemble,
+    Origin, ReassembleOptions, Sidecar, StateStore, enable, enable_with_session, new_file_archiver,
+    project, reassemble,
 };
 
 const SUMMARY: &str = "Explored the authentication design and settled on JWT with refresh tokens. \
@@ -574,11 +574,16 @@ fn project_after_boundary() {
 }
 
 #[test]
-fn duplicate_ids_get_suffix() {
+fn ids_follow_shared_prefix_not_repeated_content() {
     let (cores, _) = project(&[Message::user_text("same"), Message::user_text("same")]);
-    let h = derive_message_id(NoaRole::User, NoaContentType::Text, "same", "", "");
-    assert_eq!(cores[0].id, h);
-    assert_eq!(cores[1].id, format!("{h}_1"));
+    assert_ne!(cores[0].id, cores[1].id);
+    let (branch, _) = project(&[
+        Message::user_text("same"),
+        Message::assistant_text("branch"),
+        Message::user_text("same"),
+    ]);
+    assert_eq!(cores[0].id, branch[0].id);
+    assert_ne!(cores[1].id, branch[2].id);
 }
 
 fn conversation() -> Vec<Message> {
@@ -867,6 +872,129 @@ fn salvaged_args_note_the_repair() {
 }
 
 #[test]
+fn failed_save_and_bad_summary_can_retry_without_publishing() {
+    let (s, msgs) = pressure_session("save");
+    let root = PathBuf::from(s.archive_root());
+    let state = root.join("state.json");
+    let args = compress_args("m00002", "m00008");
+    let _ = s.view(&msgs);
+    for _ in 0..2 {
+        run_compress(&s, &args.replace(SUMMARY, "x"), None);
+    }
+    std::fs::create_dir_all(&state).unwrap();
+    let error = run_compress(&s, &args, None);
+    assert!(error.is_error && error.flatten().contains("state save failed"));
+    assert!(s.state().blocks().is_empty());
+    std::fs::remove_dir(&state).unwrap();
+    let reopen = || {
+        new_session(Options {
+            archive_base_dir: root.parent().unwrap().to_owned(),
+            session_id: "s".into(),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    assert!(reopen().state().blocks().is_empty());
+    assert!(!run_compress(&s, &args, None).is_error);
+    assert_eq!(reopen().state().blocks().len(), 1);
+    let comp = Compactor::new(s.clone());
+    comp.pre_sync(msgs.clone(), 195_000);
+    let _ = s.view(&msgs);
+    assert!(s.tokens_before() < 195_000);
+    cleanup(&s);
+}
+
+#[test]
+fn adapter_session_id_is_resolved_before_registration() {
+    let base = tmp_dir("bound");
+    let mut opts = AgentOptions::default();
+    let s = enable_with_session(
+        &mut opts,
+        Options {
+            archive_base_dir: base.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!s.session_id().is_empty());
+    assert_eq!(opts.session_id.as_deref(), Some(s.session_id()));
+    opts.disable_background_tasks = true;
+    opts.tools = Some(vec![]);
+    let mut agent = noruma_agentcore::Session::new(opts);
+    assert!(matches!(
+        block_on(agent.resume("different")),
+        Err(noruma_agentcore::AgentError::CompactorSessionMismatch)
+    ));
+    assert_eq!(agent.session_id(), s.session_id());
+    let mut opts = AgentOptions {
+        session_id: Some("A".into()),
+        ..Default::default()
+    };
+    assert!(
+        enable(
+            &mut opts,
+            Options {
+                archive_base_dir: base.clone(),
+                session_id: "B".into(),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(opts.compactor.is_none() && opts.extra_tools.is_empty());
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn independent_sessions_and_inherited_prefixes() {
+    let base = tmp_dir("isolate");
+    let open = |id: &str, parents: Vec<String>| {
+        let mut opts = AgentOptions {
+            session_id: Some(id.into()),
+            ..Default::default()
+        };
+        enable_with_session(
+            &mut opts,
+            Options {
+                archive_base_dir: base.clone(),
+                parent_session_ids: parents,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let mut msgs = pressure_msgs();
+    msgs.insert(5, Message::user_text("continue"));
+    for id in ["a", "b"] {
+        let s = open(id, vec![]);
+        assert!(s.state().blocks().is_empty());
+        let _ = s.view(&msgs);
+        assert!(!run_compress(&s, &compress_args("m00002", "m00008"), None).is_error);
+        let path = s.state().blocks()[0].archive_path.clone();
+        assert!(std::path::Path::new(&path).starts_with(base.join(id)));
+        assert!(
+            std::fs::read_to_string(path)
+                .unwrap()
+                .contains("compressible tool output")
+        );
+    }
+    let child = open("c", vec!["a".into()]);
+    let has_summary = |v: Vec<Message>| v.iter().any(|m| m.text().contains(SUMMARY));
+    assert!(has_summary(child.view(&msgs)));
+    let branch = vec![
+        msgs[0].clone(),
+        Message::assistant_text("different"),
+        Message::user_text("continue"),
+    ];
+    let sent = child.view(&branch);
+    assert!(sent.iter().any(|m| m.text().starts_with("continue")));
+    assert!(!has_summary(sent));
+    child.reset();
+    assert!(!has_summary(child.view(&msgs)));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn repeated_dead_range_is_refused() {
     let (sess, msgs) = pressure_session("deadrange");
     let _ = sess.view(&msgs);
@@ -921,6 +1049,89 @@ fn is_overflow_err_classifies() {
     assert!(comp.is_overflow_err(&Msg(
         "prompt is too long: maximum context length is 50000 tokens"
     )));
+}
+
+#[test]
+fn mixed_range_reports_only_net_projected_reclamation() {
+    let (s, mut msgs) = pressure_session("mixed");
+    msgs[0] = Message::user_text("p".repeat(12000));
+    let _ = s.view(&msgs);
+    let ranges = noruma_noa::parse_compress_args(&compress_args("m00001", "m00008")).ranges;
+    let (r, before, after) = s.apply_compression(&ranges, "call").unwrap();
+    let (cores, _) = project(&msgs);
+    assert!(
+        !r.blocks_created[0]
+            .direct_message_ids
+            .contains(&cores[0].id)
+    );
+    assert_eq!(
+        after,
+        estimate_projected_tokens(&cores, &r.state, s.config())
+    );
+    assert!(before - after < r.tokens_compressed);
+    cleanup(&s);
+}
+
+#[test]
+fn many_long_results_need_only_two_reassemblies() {
+    use crate::project::REBUILDS;
+    for n in [10, 50, 100] {
+        let mut cfg = default_config(20_000);
+        cfg.truncate.threshold = 0.0;
+        let s = new_session(Options {
+            archive_base_dir: tmp_dir("rebuild"),
+            session_id: "s".into(),
+            config: Some(cfg),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut msgs = vec![Message::user_text("p".repeat(56000))];
+        for i in 0..n {
+            let id = format!("r{i}");
+            msgs.push(Message::new(Role::Assistant, vec![tool_use(&id, "Bash")]));
+            msgs.push(tool_result(&id, &"x".repeat(4096)));
+        }
+        REBUILDS.set(0);
+        let sent = s.view(&msgs);
+        assert_eq!(REBUILDS.get(), 2);
+        assert_eq!(
+            sent[1..]
+                .iter()
+                .filter(|m| m.blocks().iter().any(ContentBlock::is_tool_result))
+                .count(),
+            n
+        );
+        assert!(sent[0].text().starts_with(&"p".repeat(56000)));
+        assert_eq!(estimate_messages(&sent), s.sent_tokens());
+        cleanup(&s);
+    }
+}
+
+#[test]
+fn overflow_preview_is_not_an_assistant_response() {
+    for window in [15000, 1] {
+        let (s, mut msgs) = pressure_session("preview");
+        msgs.truncate(13);
+        let comp = Compactor::new(s.clone());
+        let sent = s.view(&msgs);
+        let attempts = s.attempts();
+        assert!(comp.is_overflow_err(&Msg(if window == 1 {
+            "input exceeds the context window of 2 tokens"
+        } else {
+            "input exceeds the context window of 15000 tokens"
+        })));
+        let retry = comp.reactive_sync(&msgs);
+        assert_eq!(s.attempts(), attempts);
+        assert_eq!(s.sent_tokens(), estimate_messages(&sent));
+        assert_eq!(retry, window > 1);
+        if retry {
+            let out = s.view(&msgs);
+            assert!(estimate_messages(&out) < estimate_messages(&sent));
+            assert_eq!(s.attempts(), attempts);
+            assert_eq!(estimate_messages(&out), s.sent_tokens());
+        }
+        cleanup(&s);
+    }
 }
 
 #[test]

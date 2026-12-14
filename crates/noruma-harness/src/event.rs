@@ -233,6 +233,6 @@ pub struct Terminal {
     pub err: Option<HarnessError>,
     pub usage: Usage,
     pub turns: usize,
-    pub messages: Vec<Message>,
+    pub messages: std::sync::Arc<Vec<Message>>,
     pub text: String,
 }

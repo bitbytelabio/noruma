@@ -340,7 +340,10 @@ impl Provider for OpenAiCodexProvider {
             loop {
                 let frame = match scan.next().await {
                     Ok(Some(f)) => f,
-                    Ok(None) => return,
+                    Ok(None) => {
+                        yield Err(crate::LlmError::message("openai-codex: unexpected EOF before terminal response"));
+                        return;
+                    }
                     Err(e) => { yield Err(e); return; }
                 };
                 if frame.data.is_empty() || frame.data.trim() == "[DONE]" {
@@ -425,6 +428,28 @@ mod tests {
             r#"{{"https://api.openai.com/auth":{{"chatgpt_account_id":"{account_id}"}}}}"#
         ));
         format!("{hdr}.{payload}.sig")
+    }
+
+    #[tokio::test]
+    async fn truncated_response_is_not_a_completion() {
+        let p = ProviderConfig {
+            format: ProviderFormat::OpenAiCodex,
+            api_key: Some(fake_jwt("acct")),
+            model: "gpt-5.1-codex".into(),
+            http_client: Some(HttpClient::new(Arc::new(CaptureTransport {
+                seen: Arc::default(),
+                body: b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"
+                    .to_vec(),
+            }))),
+            ..Default::default()
+        }
+        .build()
+        .unwrap();
+        let err = p
+            .complete(&Ctx::background(), CompletionRequest::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unexpected EOF"));
     }
 
     #[tokio::test]

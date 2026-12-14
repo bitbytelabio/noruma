@@ -144,6 +144,20 @@ impl Pool {
 }
 
 impl Provider for Pool {
+    // All eligible fallbacks must fit. Unknown windows do not mask known limits.
+    fn context_window(&self, extended: bool) -> Option<u64> {
+        self.members
+            .iter()
+            .filter_map(|m| {
+                m.prov
+                    .context_window(extended)
+                    .into_iter()
+                    .chain((m.window_tokens > 0).then_some(m.window_tokens as u64))
+                    .min()
+            })
+            .min()
+    }
+
     /// Streams with failover. A member may only be abandoned before it has yielded any event:
     /// once output reached the caller, re-sending the request elsewhere would duplicate it, so
     /// a mid-stream failure is surfaced as is. The failures failover exists for (402, 401, 429,

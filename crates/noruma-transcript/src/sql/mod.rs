@@ -57,6 +57,7 @@ pub(crate) struct Head {
     parent_session: String,
     /// Key of the latest model record, `""` when none.
     model: String,
+    model_recorded: bool,
 }
 
 /// `transcript_chains` columns in [`HEAD_COLUMNS`] order.
@@ -71,12 +72,13 @@ pub(crate) type HeadTuple = (
     String,
     String,
     String,
+    bool,
 );
 
 /// Column list matching [`HeadTuple`].
 #[cfg(feature = "postgres")]
 pub(crate) const HEAD_COLUMNS: &str = "created_at_ms, updated_at_ms, records, boundary_seq, \
-     last_uuid, usage, injected_rules, preview, parent_session, model";
+     last_uuid, usage, injected_rules, preview, parent_session, model, model_recorded";
 
 fn decode_err(what: &str, e: serde_json::Error) -> TranscriptError {
     TranscriptError::Json(e).with_context(format!("transcript: corrupt {what}"))
@@ -99,6 +101,7 @@ impl Head {
             preview: String::new(),
             parent_session: String::new(),
             model: String::new(),
+            model_recorded: false,
         }
     }
 
@@ -115,6 +118,7 @@ impl Head {
             rules: serde_json::from_str(&rules).map_err(|e| decode_err("chain rules", e))?,
             preview: t.7,
             parent_session: t.8,
+            model_recorded: t.10 || !t.9.is_empty(),
             model: t.9,
         })
     }
@@ -155,6 +159,7 @@ impl Head {
             }
             if let Some(m) = &row.model {
                 self.model.clone_from(m);
+                self.model_recorded = true;
             }
             self.last_uuid.clone_from(&row.uuid);
             seq += 1;
@@ -330,7 +335,7 @@ impl SqlStore {
             .collect()
     }
 
-    pub(crate) async fn resume(&self, session_id: &str) -> Result<Resumed> {
+    pub(crate) async fn resume(&self, session_id: &str, max: Option<usize>) -> Result<Resumed> {
         let Some(head) = self.head(session_id, "").await? else {
             return Ok(Resumed::default());
         };
@@ -346,11 +351,35 @@ impl SqlStore {
             let probe: MsgProbe = serde_json::from_str(p).map_err(|e| decode_err("record", e))?;
             messages.extend(probe.message);
         }
+        let mut checkpoints = Vec::new();
+        if max.is_some() {
+            let mut seq = -1;
+            loop {
+                let page = match self {
+                    #[cfg(feature = "sqlite")]
+                    Self::Sqlite(s) => s.checkpoint_page(session_id, seq).await,
+                    #[cfg(feature = "postgres")]
+                    Self::Postgres(s) => s.checkpoint_page(session_id, seq).await,
+                }
+                .map_err(|e| db_err("checkpoint page", e))?;
+                if page.is_empty() {
+                    break;
+                }
+                for (next, payload) in page {
+                    let rec =
+                        serde_json::from_str(&payload).map_err(|e| decode_err("checkpoint", e))?;
+                    crate::transcript::replay_checkpoint(&mut checkpoints, &rec, max);
+                    seq = next;
+                }
+            }
+        }
         Ok(Resumed {
             messages,
             usage: head.usage,
             injected_rules: head.rules,
             last_uuid: head.last_uuid,
+            checkpoints,
+            model_recorded: head.model_recorded,
             model: head.model,
         })
     }

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::boundaries::{
     BoundaryKind, BoundaryNotFoundKind, ResolveContext, ResolvedRange,
     apply_pair_boundary_adjustments, decide_tier, is_terminal_rewrite, nested_active_blocks,
-    range_message_ids, resolve_boundaries, withdraw_in,
+    range_message_ids, resolve_indexed, withdraw_in,
 };
 use super::error::{NoaError, Result};
 use super::panel::panel_block_count;
@@ -356,13 +356,65 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
         return finish(input.state, errors, warnings, surviving);
     };
 
-    // Stage A: resolve.
+    // One snapshot index for resolution, coverage, protection, and accounting.
+    let rc = ResolveContext::new(&input.messages, &input.state);
+    let pinned = input
+        .messages
+        .iter()
+        .find(|m| {
+            m.role == crate::types::NoaRole::User && !crate::prune::is_rendered_summary_message(m)
+        })
+        .map(|m| m.id.as_str());
+    let mut pending = HashMap::new();
+    let mut partners = HashMap::new();
+    for m in &input.messages {
+        if m.tool_call_id.is_empty() {
+            continue;
+        }
+        match m.content_type {
+            NoaContentType::ToolCall => {
+                pending.insert(&m.tool_call_id, &m.id);
+            }
+            NoaContentType::ToolResult => {
+                if let Some(call) = pending.remove(&m.tool_call_id) {
+                    partners.insert(call, &m.id);
+                    partners.insert(&m.id, call);
+                }
+            }
+            _ => {}
+        }
+    }
     let (mut unknown, mut consumed, mut resolvable) = (0usize, 0usize, 0usize);
     let mut entries: Vec<RangeEntry<'_>> = Vec::with_capacity(input.ranges.len());
     for r in &input.ranges {
-        let mut rr = resolve_boundaries(&r.start_ref, &r.end_ref, &input.messages, &input.state);
+        let mut rr = resolve_indexed(&r.start_ref, &r.end_ref, &input.messages, &rc);
         match &mut rr {
             Ok(ok) => {
+                if ok.kind == BoundaryKind::Message {
+                    let (start, end) = apply_pair_boundary_adjustments(
+                        ok.start_index,
+                        ok.end_index,
+                        &input.messages,
+                    );
+                    if (start, end) != (ok.start_index, ok.end_index) {
+                        ok.start_index = start;
+                        ok.end_index = end;
+                        ok.message_ids = range_message_ids(&input.messages, start, end);
+                        ok.nested_block_ids = nested_active_blocks(&rc, start, end);
+                    }
+                    // A parallel exchange may have non-adjacent partners. Include only
+                    // the matching half, never intervening sibling calls.
+                    let mut ids: HashSet<_> = ok.message_ids.iter().collect();
+                    let extra: Vec<_> = ok
+                        .message_ids
+                        .iter()
+                        .filter_map(|id| partners.get(id).copied())
+                        .filter(|id| ids.insert(*id))
+                        .cloned()
+                        .collect();
+                    ok.message_ids.extend(extra);
+                }
+                ok.message_ids.retain(|id| Some(id.as_str()) != pinned);
                 resolvable += 1;
                 warnings.append(&mut ok.warnings);
             }
@@ -388,13 +440,16 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
         .filter(|&i| entries[i].resolved.is_ok())
         .collect();
     order.sort_by_key(|&i| entries[i].resolved.as_ref().map_or(0, |r| r.start_index));
-    let mut accepted_max: Option<usize> = None;
+    let mut accepted = HashSet::new();
     for i in order {
         let Ok(r) = &entries[i].resolved else {
             continue;
         };
-        let (si, ei) = (r.start_index, r.end_index);
-        if accepted_max.is_some_and(|max| si <= max) {
+        if r.message_ids
+            .iter()
+            .chain(&r.nested_block_ids)
+            .any(|id| accepted.contains(id))
+        {
             entries[i].skipped = true;
             warnings.push(format!(
                 "Skipped range ({}..{}) — overlaps an earlier range in the batch; the earlier range takes precedence. Keep ranges disjoint.",
@@ -402,11 +457,11 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
             ));
             continue;
         }
-        accepted_max = Some(accepted_max.map_or(ei, |max| max.max(ei)));
+        accepted.extend(r.message_ids.iter().chain(&r.nested_block_ids).cloned());
     }
 
     // Stage C: the atomic size gate.
-    if let Some(msg) = check_size_gate(&entries, &input, unknown, consumed, resolvable) {
+    if let Some(msg) = check_size_gate(&entries, &input, &rc, unknown, consumed, resolvable) {
         errors.push(msg);
         return finish(input.state, errors, warnings, surviving);
     }
@@ -424,14 +479,7 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
             Ok(_) if e.skipped => continue,
             Ok(r) => r,
         };
-        let out = build_block(
-            e.req,
-            resolved,
-            &mut working,
-            &input,
-            input.count_tokens.as_ref(),
-            &pre_existing,
-        );
+        let out = build_block(e.req, &resolved, &mut working, &input, &rc, &pre_existing);
         warnings.extend(out.warnings);
         for id in out.surviving {
             if !surviving.contains(&id) {
@@ -515,6 +563,7 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
 fn check_size_gate(
     entries: &[RangeEntry<'_>],
     input: &ApplyInput,
+    rc: &ResolveContext<'_>,
     unknown: usize,
     consumed: usize,
     resolvable: usize,
@@ -534,7 +583,7 @@ fn check_size_gate(
             continue;
         }
         for id in &r.message_ids {
-            if let Some(m) = find_message(&input.messages, id) {
+            if let Some(m) = rc.position(id).map(|i| &input.messages[i]) {
                 total = total.saturating_add(m.text.chars().count());
             }
         }
@@ -583,10 +632,6 @@ fn live_hint(state: &CompressionState) -> String {
     }
 }
 
-pub(crate) fn find_message<'a>(msgs: &'a [CoreMessage], id: &str) -> Option<&'a CoreMessage> {
-    msgs.iter().find(|m| m.id == id)
-}
-
 struct Built {
     result: Result<(CompressionBlock, String)>,
     warnings: Vec<String>,
@@ -596,30 +641,21 @@ struct Built {
 /// Turns one resolved range into a compression block and its rendered archive markdown in memory.
 fn build_block(
     req: &CompressRange,
-    mut r: ResolvedRange,
+    r: &ResolvedRange,
     state: &mut CompressionState,
     input: &ApplyInput,
-    count: Option<&TokenCountFn>,
+    rc: &ResolveContext<'_>,
     pre_existing: &HashSet<&str>,
 ) -> Built {
     let msgs = &input.messages;
     let cfg = &input.config;
     let mut warnings = Vec::new();
 
-    // (1) Pair widening for message ranges.
-    if r.kind == BoundaryKind::Message {
-        let (ns, ne) = apply_pair_boundary_adjustments(r.start_index, r.end_index, msgs);
-        if ns != r.start_index || ne != r.end_index {
-            r.start_index = ns;
-            r.end_index = ne;
-            r.message_ids = range_message_ids(msgs, ns, ne);
-            let rc = ResolveContext::new(msgs, state);
-            r.nested_block_ids = nested_active_blocks(&rc, ns, ne);
-        }
-    }
+    let count = input.count_tokens.as_ref();
+    let lookup = |id: &str| rc.position(id).map(|i| &msgs[i]);
 
     // (2) The tier.
-    let mut tier = decide_tier(&r, state, cfg);
+    let mut tier = decide_tier(r, state, cfg);
     let surviving = std::mem::take(&mut tier.surviving_block_ids);
 
     // (3) Effective coverage.
@@ -644,8 +680,7 @@ fn build_block(
         .iter()
         .copied()
         .filter(|id| {
-            find_message(msgs, id)
-                .is_some_and(|m| is_message_protected_with_pairing(m, cfg, &protected_calls))
+            lookup(id).is_some_and(|m| is_message_protected_with_pairing(m, cfg, &protected_calls))
         })
         .collect();
     for id in hard {
@@ -672,7 +707,7 @@ fn build_block(
         .iter()
         .copied()
         .filter(|id| {
-            find_message(msgs, id).is_some_and(|m| recent_pairs.contains(m.tool_call_id.as_str()))
+            lookup(id).is_some_and(|m| recent_pairs.contains(m.tool_call_id.as_str()))
                 || state
                     .message_refs
                     .by_raw
@@ -727,6 +762,13 @@ fn build_block(
         ));
     }
 
+    if direct.is_empty() && consumed_blocks.is_empty() {
+        return Built {
+            result: Err(NoaError::invalid_input("Range has no removable messages")),
+            warnings,
+            surviving,
+        };
+    }
     // (7) Nothing new.
     if r.kind != BoundaryKind::Block && direct.is_empty() && !consumed_blocks.is_empty() {
         let msg = format!(
@@ -766,7 +808,7 @@ fn build_block(
     let count_fn = counter(count);
     let mut compressed = 0u64;
     for id in &direct {
-        if let Some(m) = find_message(msgs, id) {
+        if let Some(m) = lookup(id) {
             compressed = compressed.saturating_add(count_message_tokens(m, count));
         }
     }
@@ -783,8 +825,8 @@ fn build_block(
     let block_id = format!("b{next_id}");
     let entries = archive_entries_borrowed(
         msgs,
-        r.start_index,
-        r.end_index,
+        0,
+        msgs.len().saturating_sub(1),
         &direct,
         &consumed_blocks,
         state,
@@ -1412,6 +1454,76 @@ mod tests {
             (Tier::T1, "b1", "m00002", "m00003")
         );
         assert!(String::from_utf8_lossy(content).contains("# Archive b1 · Tier 1 · m00002–m00003"));
+    }
+
+    #[test]
+    fn batch_pairs_are_atomic_and_disjoint() {
+        let original = vec![
+            user("u", "task"),
+            call("a", "A", "Bash", "unique-A"),
+            call("b", "B", "Bash", "unique-B"),
+            result("ra", "A", "Bash", &"x".repeat(6100)),
+            result("rb", "B", "Bash", "body-B"),
+        ];
+        let (msgs, st) = view(&original, CompressionState::default(), &cfg());
+        for ranges in [
+            vec![rng("m00004", "m00004")],
+            vec![rng("m00002", "m00002"), rng("m00004", "m00004")],
+            vec![rng("m00004", "m00004"), rng("m00002", "m00002")],
+        ] {
+            let arch = Arc::new(MemArchiver::default());
+            let r = apply(ranges, msgs.clone(), st.clone(), cfg(), &arch);
+            assert_eq!(r.blocks_created.len(), 1, "{:?}", r.errors);
+            assert_eq!(r.blocks_created[0].direct_message_ids, ["a", "ra"]);
+            assert!(
+                String::from_utf8_lossy(&arch.writes.lock().unwrap()[0].4).contains("unique-A")
+            );
+            let (after, _) = view(&original, r.state, &cfg());
+            assert!(after.iter().any(|m| m.id == "b") && after.iter().any(|m| m.id == "rb"));
+        }
+    }
+
+    #[test]
+    fn indexed_ranges_scale_with_coverage() {
+        use crate::boundaries::LOOKUPS;
+        for n in [64, 128, 256] {
+            for start in [1, n - 7] {
+                let (msgs, state) = view(&bulk(n, 800), CompressionState::default(), &cfg());
+                LOOKUPS.set(0);
+                let r = apply(
+                    vec![rng(&format!("m{start:05}"), &format!("m{n:05}"))],
+                    msgs,
+                    state,
+                    cfg(),
+                    &Arc::default(),
+                );
+                let covered = n - start + 1;
+                assert_eq!(r.blocks_created[0].direct_message_ids.len(), covered);
+                eprintln!("N={n} D={covered} indexed lookups={}", LOOKUPS.get());
+                assert!(LOOKUPS.get() <= 4 * covered);
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_prompt_is_not_compressible() {
+        let (msgs, st) = view(
+            &[
+                user("p", &"x".repeat(12000)),
+                asst("a", "ok"),
+                user("u", "next"),
+            ],
+            CompressionState::default(),
+            &cfg(),
+        );
+        let r = apply(
+            vec![rng("m00001", "m00001")],
+            msgs,
+            st,
+            cfg(),
+            &Arc::default(),
+        );
+        assert!(r.blocks_created.is_empty());
     }
 
     #[test]

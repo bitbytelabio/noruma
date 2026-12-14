@@ -148,6 +148,7 @@ struct GoalInner {
     verifications: usize,
     /// Prevents a previously reported `Blocked` state from re-terminating later prompts.
     blocked_reported: bool,
+    completion_reported: bool,
 }
 
 /// Thread-safe goal-mode controller shared between `CompleteGoal`, `ExitPlanMode`, `Session`, and
@@ -218,6 +219,7 @@ impl GoalController {
         g.total_nudges = 0;
         g.verifications = 0;
         g.blocked_reported = false;
+        g.completion_reported = false;
     }
 
     /// Returns `true` while a goal is actively driving execution.
@@ -305,6 +307,25 @@ fn snapshot_locked(
 }
 
 impl GoalGate for GoalController {
+    fn begin_prompt(&self) {
+        let mut g = self.lock();
+        g.blocked_reported = true;
+        g.completion_reported = true;
+    }
+
+    fn take_completion(&self) -> Option<(usize, String)> {
+        let mut g = self.lock();
+        if g.completion_reported {
+            return None;
+        }
+        let GoalStatus::Completed { summary, .. } = &g.status else {
+            return None;
+        };
+        let event = (g.total_nudges, summary.clone());
+        g.completion_reported = true;
+        Some(event)
+    }
+
     fn is_active(&self) -> bool {
         GoalController::is_active(self)
     }
@@ -394,11 +415,15 @@ impl GoalGate for GoalController {
             {
                 let result = verifier(ctx, &snap).await;
                 let mut g = self.lock();
-                if g.generation != generation || !matches!(g.status, GoalStatus::Active) {
+                if ctx.err().is_some()
+                    || g.generation != generation
+                    || !matches!(g.status, GoalStatus::Active)
+                {
                     return GoalStopDecision::AllowStop;
                 }
                 match result {
                     VerificationOutcome::Passed { notes } => {
+                        g.completion_reported = false;
                         g.status = GoalStatus::Completed {
                             summary: assistant_text.to_owned(),
                             evidence: notes,
@@ -554,7 +579,10 @@ async fn run_complete_goal(
 
     if status == "blocked" {
         let mut g = ctrl.lock();
-        if g.generation != generation || !matches!(g.status, GoalStatus::Active) {
+        if ctx.err().is_some()
+            || g.generation != generation
+            || !matches!(g.status, GoalStatus::Active)
+        {
             return Ok(tool::error_result("Goal changed; result ignored."));
         }
         g.status = GoalStatus::Blocked {
@@ -570,7 +598,10 @@ async fn run_complete_goal(
     if let Some(verifier) = &ctrl.verifier {
         let result = verifier(ctx, &snap).await;
         let mut g = ctrl.lock();
-        if g.generation != generation || !matches!(g.status, GoalStatus::Active) {
+        if ctx.err().is_some()
+            || g.generation != generation
+            || !matches!(g.status, GoalStatus::Active)
+        {
             return Ok(tool::error_result("Goal changed; result ignored."));
         }
         match result {
@@ -583,6 +614,7 @@ async fn run_complete_goal(
                 } else {
                     format!("{}\n\nVerifier notes: {notes}", args.evidence)
                 };
+                g.completion_reported = false;
                 g.status = GoalStatus::Completed {
                     summary: args.summary,
                     evidence,
@@ -625,9 +657,11 @@ async fn run_complete_goal(
     }
 
     let mut g = ctrl.lock();
-    if g.generation != generation || !matches!(g.status, GoalStatus::Active) {
+    if ctx.err().is_some() || g.generation != generation || !matches!(g.status, GoalStatus::Active)
+    {
         return Ok(tool::error_result("Goal changed; result ignored."));
     }
+    g.completion_reported = false;
     g.status = GoalStatus::Completed {
         summary: args.summary,
         evidence: args.evidence,

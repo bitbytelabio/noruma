@@ -2,8 +2,7 @@
 //!
 //! Replays the real conversation (not a rendered transcript) followed by the summary-request
 //! message, with thinking disabled and output capped at `min(20_000, max_output_tokens)`; retries
-//! transient stream failures and, when the summary request itself overflows, drops the oldest API
-//! rounds and retries.
+//! transient stream failures and splits overflowing requests at round boundaries.
 
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
@@ -13,7 +12,7 @@ use noruma_llm::accumulate::Accumulator;
 use noruma_llm::boundary::pair_tool_blocks;
 use noruma_llm::context::Ctx;
 use noruma_llm::provider::Provider;
-use noruma_llm::types::{CompletionRequest, ContentBlock, Message};
+use noruma_llm::types::{CompletionRequest, Message, Usage};
 use regex::Regex;
 
 use crate::compaction::{Summarizer, is_overflow, summarizer};
@@ -21,15 +20,13 @@ use crate::error::{CompactionError, Result};
 
 /// Maximum output tokens for compaction summaries.
 const COMPACT_MAX_OUTPUT_TOKENS: u32 = 20_000;
-/// Head truncations after the summary request overflows.
+/// Maximum number of round splits across all chunks.
 const MAX_PTL_RETRIES: usize = 3;
 /// Attempts per summary request on transient failures.
 const MAX_STREAMING_RETRIES: usize = 2;
-/// Leads a truncated head that would otherwise start with the assistant.
-const PTL_RETRY_MARKER: &str = "[earlier conversation truncated for compaction retry]";
 /// System prompt for compaction summary generation.
 const SUMMARY_SYSTEM_PROMPT: &str =
-    "You are a helpful AI assistant tasked with summarizing conversations.";
+    "Prepare a technical handoff for the next agent. Return only the Markdown document.";
 
 static ANALYSIS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?s)<analysis>.*?</analysis>").expect("valid static analysis regex")
@@ -48,6 +45,17 @@ pub fn provider_summarizer(
     max_output_tokens: Option<u32>,
     non_streaming: bool,
 ) -> Summarizer {
+    metered_summarizer(p, max_output_tokens, non_streaming, |_, _| {})
+}
+
+/// Reports every provider attempt, including failed streams and split requests.
+pub fn metered_summarizer(
+    p: Arc<dyn Provider>,
+    max_output_tokens: Option<u32>,
+    non_streaming: bool,
+    report: impl Fn(&Ctx, Usage) + Send + Sync + 'static,
+) -> Summarizer {
+    let report = Arc::new(report);
     let max_out = max_output_tokens
         .filter(|&n| n > 0)
         .map_or(COMPACT_MAX_OUTPUT_TOKENS, |n| {
@@ -55,36 +63,58 @@ pub fn provider_summarizer(
         });
     summarizer(move |ctx, msgs| {
         let p = Arc::clone(&p);
+        let report = Arc::clone(&report);
         Box::pin(async move {
-            let mut work = pair_tool_blocks(msgs);
-            let mut attempt = 0;
-            loop {
-                let err = match stream_summary(ctx, p.as_ref(), max_out, &work, non_streaming).await
+            let work = pair_tool_blocks(msgs);
+            let mut pending = vec![work.as_slice()];
+            let mut splits = 0;
+            let mut summary = String::new();
+            while let Some(chunk) = pending.pop() {
+                match stream_summary(ctx, p.as_ref(), max_out, chunk, non_streaming, &*report).await
                 {
-                    Ok(raw) => return Ok(format_compact_summary(&raw)),
-                    Err(err) => err,
-                };
-                if !is_overflow(&err) || attempt == MAX_PTL_RETRIES {
-                    return Err(err);
+                    Ok(raw) => {
+                        let text = format_compact_summary(&raw);
+                        if text.is_empty()
+                            || text == "Summary:"
+                            || text.contains("<analysis>")
+                            || text.contains("<summary>")
+                        {
+                            return Err(CompactionError::Summarizer(
+                                "empty or incomplete summary".into(),
+                            ));
+                        }
+                        if !summary.is_empty() {
+                            summary.push_str("\n\n");
+                        }
+                        summary.push_str(&text);
+                    }
+                    Err(err) if splits < MAX_PTL_RETRIES && is_overflow(&err) => {
+                        let groups = group_by_api_round(chunk);
+                        if groups.len() < 2 {
+                            return Err(err);
+                        }
+                        let mid = groups[..groups.len() / 2].iter().map(|g| g.len()).sum();
+                        let (left, right) = chunk.split_at(mid);
+                        pending.extend([right, left]);
+                        splits += 1;
+                    }
+                    Err(err) => return Err(err),
                 }
-                match truncate_head_for_ptl_retry(&work) {
-                    Some(truncated) => work = truncated,
-                    None => return Err(err),
-                }
-                attempt += 1;
             }
+            Ok(summary)
         })
     })
 }
 
 /// Runs one summary request (head + summary-request message), retrying transient failures. An
-/// overflow returns immediately so the caller can truncate.
+/// overflow returns immediately so the caller can split the input.
 async fn stream_summary(
     ctx: &Ctx,
     p: &dyn Provider,
     max_out: u32,
     head: &[Message],
     non_streaming: bool,
+    report: &(dyn Fn(&Ctx, Usage) + Send + Sync),
 ) -> Result<String> {
     let mut messages = Vec::with_capacity(head.len() + 1);
     messages.extend_from_slice(head);
@@ -102,62 +132,57 @@ async fn stream_summary(
         let result: Result<String> = if non_streaming {
             p.complete(ctx, req.clone())
                 .await
-                .map(|c| c.message.text())
                 .map_err(CompactionError::Llm)
+                .and_then(|c| {
+                    report(ctx, c.usage);
+                    completed(&c.message, &c.stop_reason)
+                })
         } else {
             let mut acc = Accumulator::new();
             let mut events = p.stream(ctx, req.clone());
             let mut failed = None;
+            let mut stopped = false;
             while let Some(item) = events.next().await {
                 match item {
-                    Ok(ev) => acc.add_owned(ev),
+                    Ok(ev) => {
+                        stopped |= ev.is_stop();
+                        acc.add_owned(ev);
+                    }
                     Err(e) => {
                         failed = Some(e);
                         break;
                     }
                 }
             }
+            let (message, reason, usage) = acc.finish();
+            report(ctx, usage);
             match failed {
                 Some(e) => Err(CompactionError::Llm(e)),
-                None => Ok(acc.into_message().text()),
+                None if !stopped => Err(CompactionError::Summarizer(
+                    "summary stream ended before stop".into(),
+                )),
+                None => completed(&message, &reason),
             }
         };
         let err = match result {
             Ok(text) => return Ok(text),
             Err(err) => err,
         };
-        // An overflow is the caller's to truncate: do not burn streaming retries on it.
-        if is_overflow(&err) || attempt == MAX_STREAMING_RETRIES {
+        // An overflow is the caller's to split: do not burn streaming retries on it.
+        if err.as_ctx_error().is_some() || is_overflow(&err) || attempt == MAX_STREAMING_RETRIES {
             return Err(err);
         }
         attempt += 1;
     }
 }
 
-/// Strips a leading retry marker, drops `floor(20%)` of the oldest API-round groups (at least one,
-/// keeping one), and re-prepends the marker when the remainder would start with the assistant.
-/// Returns `None` when there is nothing to drop.
-fn truncate_head_for_ptl_retry(msgs: &[Message]) -> Option<Vec<Message>> {
-    let input = match msgs.split_first() {
-        Some((first, rest)) if is_ptl_marker(first) => rest,
-        _ => msgs,
-    };
-    let groups = group_by_api_round(input);
-    if groups.len() < 2 {
-        return None;
+fn completed(message: &Message, reason: &str) -> Result<String> {
+    if !matches!(reason, "end_turn" | "stop" | "stop_sequence") {
+        return Err(CompactionError::Summarizer(format!(
+            "summary stopped: {reason}"
+        )));
     }
-    let drop = (groups.len() / 5).max(1).min(groups.len() - 1);
-    let mut sliced: Vec<Message> = groups[drop..].concat();
-    let first = sliced.first()?;
-    if first.role.is_assistant() {
-        sliced.insert(0, Message::user_text(PTL_RETRY_MARKER));
-    }
-    Some(sliced)
-}
-
-fn is_ptl_marker(m: &Message) -> bool {
-    m.role.is_user()
-        && matches!(m.blocks(), [ContentBlock::Text { text }] if text == PTL_RETRY_MARKER)
+    Ok(message.text())
 }
 
 /// One group per API round trip, starting a new group at each assistant message; the first group
@@ -190,115 +215,52 @@ fn format_compact_summary(raw: &str) -> String {
     BLANK_RE.replace_all(&body, "\n\n").trim().to_owned()
 }
 
-/// Summary-request user message (no-tools preamble + base compact prompt + no-tools trailer).
-const COMPACT_PROMPT: &str = concat!(
-    r#"CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.
+/// Standalone handoff without a scratchpad or XML response envelope.
+const COMPACT_PROMPT: &str = r#"<critical>
+Write a handoff document for another instance of yourself.
+The handoff MUST be sufficient for seamless continuation without access to this conversation.
+Do not call tools. Output ONLY the handoff document. No preamble, no commentary, no wrapper text.
+</critical>
 
-- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.
-- You already have all the context you need in the conversation above.
-- Tool calls will be REJECTED and will waste your only turn — you will fail the task.
-- Your entire response must be plain text: an <analysis> block followed by a <summary> block.
+<instruction>
+Capture exact technical state, not abstractions.
+- File paths, symbol names, commands run
+- Test results, observed failures
+- Decisions made
+- Partial work affecting the next step
+Register: address the successor directly in the imperative ("Fix X", "Run Y") — never first person ("I need to…", "my attempt…").
+The handoff mechanism is invisible to the document: NEVER list writing, generating, or delivering a handoff/summary/context document as progress or a next step. Progress and Next Steps cover the user's task only.
+</instruction>
 
-"#,
-    r#"Your task is to create a detailed summary of the conversation so far, paying close attention to the user's explicit requests and your previous actions.
-This summary should be thorough in capturing technical details, code patterns, and architectural decisions that would be essential for continuing development work without losing context.
+<output>
+Use exactly this structure:
 
-Before providing your final summary, wrap your analysis in <analysis> tags to organize your thoughts and ensure you've covered all necessary points. In your analysis process:
+## Goal
+[What the user is trying to accomplish]
 
-1. Chronologically analyze each message and section of the conversation. For each section thoroughly identify:
-   - The user's explicit requests and intents
-   - Your approach to addressing the user's requests
-   - Key decisions, technical concepts and code patterns
-   - Specific details like:
-     - file names
-     - full code snippets
-     - function signatures
-     - file edits
-   - Errors that you ran into and how you fixed them
-   - Pay special attention to specific user feedback that you received, especially if the user told you to do something differently.
-2. Double-check for technical accuracy and completeness, addressing each required element thoroughly.
+## Constraints & Preferences
+- [Any constraints, preferences, or requirements mentioned]
 
-Your summary should include the following sections:
+## Progress
+### Done
+- [x] [Completed tasks with specifics]
 
-1. Primary Request and Intent: Capture all of the user's explicit requests and intents in detail
-2. Key Technical Concepts: List all important technical concepts, technologies, and frameworks discussed.
-3. Files and Code Sections: Enumerate specific files and code sections examined, modified, or created. Pay special attention to the most recent messages and include full code snippets where applicable and include a summary of why this file read or edit is important.
-4. Errors and fixes: List all errors that you ran into, and how you fixed them. Pay special attention to specific user feedback that you received, especially if the user told you to do something differently.
-5. Problem Solving: Document problems solved and any ongoing troubleshooting efforts.
-6. All user messages: List ALL user messages that are not tool results. These are critical for understanding the users' feedback and changing intent.
-7. Pending Tasks: Outline any pending tasks that you have explicitly been asked to work on.
-8. Current Work: Describe in detail precisely what was being worked on immediately before this summary request, paying special attention to the most recent messages from both user and assistant. Include file names and code snippets where applicable.
-9. Optional Next Step: List the next step that you will take that is related to the most recent work you were doing. IMPORTANT: ensure that this step is DIRECTLY in line with the user's most recent explicit requests, and the task you were working on immediately before this summary request. If your last task was concluded, then only list next steps if they are explicitly in line with the users request. Do not start on tangential requests or really old requests that were already completed without confirming with the user first.
-                       If there is a next step, include direct quotes from the most recent conversation showing exactly what task you were working on and where you left off. This should be verbatim to ensure there's no drift in task interpretation.
+### In Progress
+- [ ] [Current work if any]
 
-Here's an example of how your output should be structured:
+### Pending
+- [ ] [Tasks mentioned but not started]
 
-<example>
-<analysis>
-[Your thought process, ensuring all points are covered thoroughly and accurately]
-</analysis>
+## Key Decisions
+- **[Decision]**: [Rationale]
 
-<summary>
-1. Primary Request and Intent:
-   [Detailed description]
+## Critical Context
+- Code snippets, file paths, function/type names, error messages, data essential to continue
+- Repository state if relevant
 
-2. Key Technical Concepts:
-   - [Concept 1]
-   - [Concept 2]
-   - [...]
-
-3. Files and Code Sections:
-   - [File Name 1]
-      - [Summary of why this file is important]
-      - [Summary of the changes made to this file, if any]
-      - [Important Code Snippet]
-   - [File Name 2]
-      - [Important Code Snippet]
-   - [...]
-
-4. Errors and fixes:
-    - [Detailed description of error 1]:
-      - [How you fixed the error]
-      - [User feedback on the error if any]
-    - [...]
-
-5. Problem Solving:
-   [Description of solved problems and ongoing troubleshooting]
-
-6. All user messages:
-    - [Detailed non tool use user message]
-    - [...]
-
-7. Pending Tasks:
-   - [Task 1]
-   - [Task 2]
-   - [...]
-
-8. Current Work:
-   [Precise description of current work]
-
-9. Optional Next Step:
-   [Optional Next step to take]
-
-</summary>
-</example>
-
-Please provide your summary based on the conversation so far, following this structure and ensuring precision and thoroughness in your response.
-
-There may be additional summarization instructions provided in the included context. If so, remember to follow these instructions when creating the above summary. Examples of instructions include:
-<example>
-## Compact Instructions
-When summarizing the conversation focus on typescript code changes and also remember the mistakes you made and how you fixed them.
-</example>
-
-<example>
-# Summary instructions
-When you are using compact - please focus on test output and code changes. Include file reads verbatim.
-</example>"#,
-    r#"
-
-REMINDER: Do NOT call any tools. Respond with plain text only — an <analysis> block followed by a <summary> block. Tool calls will be rejected and you will fail the task."#,
-);
+## Next Steps
+1. [What should happen next]
+</output>"#;
 
 #[cfg(test)]
 mod tests {
@@ -309,7 +271,7 @@ mod tests {
     use noruma_llm::context::{BoxStream, CtxError};
     use noruma_llm::error::{LlmError, Result as LlmResult};
     use noruma_llm::provider::Completion;
-    use noruma_llm::types::{Role, StreamEvent};
+    use noruma_llm::types::{ContentBlock, Role, StreamEvent};
 
     use super::*;
 
@@ -320,6 +282,7 @@ mod tests {
         reply: String,
         fail_n: usize,
         fail_err: &'static str,
+        reason: Option<&'static str>,
     }
 
     fn capture(reply: &str, fail_n: usize, fail_err: &'static str) -> Arc<Capture> {
@@ -328,6 +291,7 @@ mod tests {
             reply: reply.to_owned(),
             fail_n,
             fail_err,
+            reason: Some("end_turn"),
         })
     }
 
@@ -343,9 +307,15 @@ mod tests {
             reqs.push(req);
             let items: Vec<LlmResult<StreamEvent>> = if reqs.len() <= self.fail_n {
                 vec![Err(LlmError::message(self.fail_err))]
+            } else if self.reason.is_none() {
+                vec![Ok(StreamEvent::TextDelta(self.reply.clone()))]
             } else {
                 vec![
                     Ok(StreamEvent::TextDelta(self.reply.clone())),
+                    Ok(StreamEvent::MessageDelta {
+                        stop_reason: self.reason.map(str::to_owned),
+                        usage: Default::default(),
+                    }),
                     Ok(StreamEvent::MessageStop),
                 ]
             };
@@ -454,31 +424,54 @@ mod tests {
     }
 
     #[test]
-    fn truncate_head_for_ptl_retry_shapes() {
-        let out = truncate_head_for_ptl_retry(&rounds()).expect("3 groups truncate");
-        assert_eq!(out[0].text(), PTL_RETRY_MARKER);
-        assert!(truncate_head_for_ptl_retry(&[Message::user_text("solo")]).is_none());
-
-        let mut ten = vec![Message::user_text("u0")];
-        ten.extend((0..9).map(|_| Message::assistant_text("a")));
-        let out = truncate_head_for_ptl_retry(&ten).expect("10 groups truncate");
-        assert_eq!((out[0].text().as_str(), out.len()), (PTL_RETRY_MARKER, 9));
-
-        let out =
-            truncate_head_for_ptl_retry(&[Message::user_text("u"), Message::assistant_text("a")])
-                .expect("2 groups");
-        assert_eq!((out[0].text().as_str(), out.len()), (PTL_RETRY_MARKER, 2));
-
-        let marked = [
-            Message::user_text(PTL_RETRY_MARKER),
-            Message::user_text("u"),
-            Message::assistant_text("a"),
-            Message::user_text("u2"),
-            Message::assistant_text("a2"),
-        ];
-        let out = truncate_head_for_ptl_retry(&marked).expect("truncates");
-        assert_eq!(out[0].text(), PTL_RETRY_MARKER);
-        assert_ne!(out[1].text(), PTL_RETRY_MARKER);
+    fn rejects_unusable_summary_in_both_modes() {
+        for sync in [false, true] {
+            for reason in [None, Some("max_tokens"), Some("tool_use"), Some("")] {
+                let mut p = capture("partial", 0, PTL);
+                Arc::get_mut(&mut p).unwrap().reason = reason;
+                let mut c = crate::Compactor::new(
+                    crate::Config {
+                        keep_recent: 1,
+                        ..Default::default()
+                    },
+                    Some(provider_summarizer(p, None, sync)),
+                );
+                let msgs = vec![
+                    Message::user_text("old".repeat(500)),
+                    Message::user_text("tail"),
+                ];
+                let out = block_on(c.pre(&Ctx::background(), msgs.clone(), 200_000));
+                assert_eq!(out, msgs, "{sync} {reason:?}");
+            }
+            for raw in [
+                "",
+                "<analysis>only</analysis>",
+                "<summary>  </summary>",
+                "<summary>partial",
+            ] {
+                assert!(
+                    summarize_in(
+                        &Ctx::background(),
+                        &capture(raw, 0, PTL),
+                        None,
+                        &rounds(),
+                        sync
+                    )
+                    .is_err()
+                );
+            }
+            assert_eq!(
+                summarize_in(
+                    &Ctx::background(),
+                    &capture("plain", 0, PTL),
+                    None,
+                    &rounds(),
+                    sync
+                )
+                .unwrap(),
+                "plain"
+            );
+        }
     }
 
     #[test]
@@ -542,12 +535,7 @@ mod tests {
         assert_eq!(req.system, [SUMMARY_SYSTEM_PROMPT]);
         assert_eq!(req.messages.len(), 3);
         assert_eq!(req.messages[0].text(), "hello");
-        assert!(
-            req.messages[2]
-                .text()
-                .starts_with("CRITICAL: Respond with TEXT ONLY")
-        );
-        assert!(COMPACT_PROMPT.ends_with("you will fail the task."));
+        assert!(req.messages[2].text().contains("Write a handoff document"));
 
         // Non-streaming path uses Provider::complete.
         let p2 = capture("<summary>COMPLETE</summary>", 0, PTL);
@@ -583,12 +571,16 @@ mod tests {
         let p = capture("<summary>OK</summary>", 1, PTL);
         assert_eq!(
             summarize(&p, None, &rounds()).expect("summary"),
-            "Summary:\nOK"
+            "Summary:\nOK\n\nSummary:\nOK"
         );
         let reqs = p.reqs();
-        assert_eq!(reqs.len(), 2);
-        assert_eq!(reqs[1].messages[0].text(), PTL_RETRY_MARKER);
-        assert!(reqs[1].messages.iter().all(|m| m.text() != "u0"));
+        assert_eq!(reqs.len(), 3);
+        let replay: Vec<_> = reqs[1..]
+            .iter()
+            .flat_map(|r| &r.messages[..r.messages.len() - 1])
+            .cloned()
+            .collect();
+        assert_eq!(replay, rounds());
     }
 
     #[test]

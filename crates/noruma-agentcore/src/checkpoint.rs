@@ -6,7 +6,7 @@
 //! SHA-256, so [`crate::Session::rewind`] can deterministically restore conversation state,
 //! workspace files, or both without requiring a Git repository.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -130,6 +130,22 @@ struct CheckpointState {
     next_index: usize,
 }
 
+impl CheckpointState {
+    fn reclaim(&mut self) {
+        if self.blobs.is_empty() {
+            return;
+        }
+        let live: HashSet<_> = self
+            .entries
+            .iter()
+            .flat_map(|e| &e.files)
+            .filter_map(|f| f.sha256.as_deref())
+            .collect();
+        self.blobs
+            .retain(|digest, _| live.contains(digest.as_str()));
+    }
+}
+
 pub(crate) struct RewindPlan {
     pub(crate) message_count: usize,
     pub(crate) model: String,
@@ -210,9 +226,11 @@ impl CheckpointManager {
                     ));
                     return;
                 }
-                st.blobs
-                    .entry(digest.clone())
-                    .or_insert_with(|| bytes.to_vec());
+                if self.cfg.blob_dir.is_none() {
+                    st.blobs
+                        .entry(digest.clone())
+                        .or_insert_with(|| bytes.to_vec());
+                }
                 TrackedFile {
                     path: path.to_path_buf(),
                     sha256: Some(digest),
@@ -267,7 +285,10 @@ impl CheckpointManager {
         };
         st.entries.push(entry);
         let drop_n = self.first_retained(st.entries.len());
-        st.entries.drain(..drop_n);
+        if drop_n > 0 {
+            st.entries.drain(..drop_n);
+            st.reclaim();
+        }
         (summary, record)
     }
 
@@ -327,12 +348,11 @@ impl CheckpointManager {
     }
 
     /// Share the pre-compaction conversation across checkpoints whose offsets refer to it.
-    pub(crate) fn freeze(&self, old: Vec<Message>) {
+    pub(crate) fn freeze(&self, base: &Arc<Vec<Message>>) {
         let mut st = self.state.lock().expect("checkpoint state lock");
-        let base = Arc::new(old);
         for entry in &mut st.entries {
             if !entry.persisted && entry.base.is_none() {
-                entry.base = Some(Arc::clone(&base));
+                entry.base = Some(Arc::clone(base));
             }
         }
     }
@@ -355,11 +375,10 @@ impl CheckpointManager {
             w.record_checkpoint(&delta);
         }
     }
-    pub(crate) fn hydrate(&self, log: &[noruma_transcript::Record]) {
-        let records = noruma_transcript::transcript::reconstruct_checkpoints_bounded(
-            log,
-            self.cfg.max_checkpoints,
-        );
+    pub(crate) fn limit(&self) -> Option<usize> {
+        self.cfg.max_checkpoints
+    }
+    pub(crate) fn hydrate(&self, records: Vec<CheckpointRecord>) {
         let mut st = self.state.lock().expect("checkpoint state lock");
         st.entries.clear();
         st.blobs.clear();
@@ -523,6 +542,7 @@ impl CheckpointManager {
             target.flushed_files = target.files.len();
         }
 
+        st.reclaim();
         let truncated_messages = if mode == RewindMode::FilesOnly {
             0
         } else {
@@ -626,6 +646,43 @@ fn read_blob(dir: &Path, digest: &str) -> std::io::Result<Vec<u8>> {
 fn apply_unix_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt as _;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+}
+
+#[cfg(test)]
+#[test]
+fn retained_bytes_follow_live_digests() {
+    for cap in [1, 2] {
+        let ck = CheckpointManager::new(
+            CheckpointOptions {
+                max_checkpoints: Some(cap),
+                ..Default::default()
+            },
+            None,
+        );
+        let path = std::env::temp_dir().join(generate_session_id());
+        let bytes = || {
+            ck.state
+                .lock()
+                .unwrap()
+                .blobs
+                .values()
+                .map(Vec::len)
+                .sum::<usize>()
+        };
+        for i in 0..100u8 {
+            let (cp, _) = ck.create(String::new(), 0, String::new(), Usage::default());
+            let original = vec![i / 2; 4096];
+            ck.record_pre_write(&path, Some(&original), None);
+            assert!(bytes() <= cap * 4096);
+            if i == 99 {
+                assert_eq!(bytes(), 4096);
+                ck.rewind(&cp.id, RewindMode::Both, 0).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+                std::fs::remove_file(&path).unwrap();
+                assert_eq!(bytes(), (cap - 1) * 4096);
+            }
+        }
+    }
 }
 
 #[cfg(not(unix))]

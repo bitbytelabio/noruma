@@ -315,7 +315,14 @@ mod cases {
         let w = s.new_writer(&plain, "");
         w.record_message(&Message::user_text("a"), Usage::default());
         w.flush().await.expect("flush");
-        assert_eq!(s.resume(&plain).await.expect("resume").model, "");
+        assert!(!s.resume(&plain).await.unwrap().model_recorded);
+        for key in ["@model:literal", ""] {
+            w.record_model(key);
+            w.flush().await.unwrap();
+            let r = s.resume(&plain).await.unwrap();
+            assert!(r.model_recorded);
+            assert_eq!(r.model, key);
+        }
     }
 }
 
@@ -409,7 +416,7 @@ CREATE TABLE transcript_records (
         .fetch_one(&pool)
         .await
         .expect("version");
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     let again = Store::open_sqlite(&path)
         .await
         .expect("reopen is idempotent");

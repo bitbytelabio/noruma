@@ -149,24 +149,78 @@ async fn cancel_buffered_text() {
 }
 #[tokio::test]
 async fn recover_text() {
-    let evs = drain(
-        QueryInput {
-            escalate_max_tokens: false,
-            ..Default::default()
-        },
-        deps_with(scripted(
-            vec![
+    for (escalate_max_tokens, max_tokens) in [
+        (false, None),
+        (true, Some(1000)),
+        (true, Some(64000)),
+        (true, Some(80000)),
+    ] {
+        let evs = drain(
+            QueryInput {
+                escalate_max_tokens,
+                max_tokens,
+                ..Default::default()
+            },
+            deps_with(scripted(
                 vec![
-                    StreamEvent::TextDelta("Hello ".into()),
-                    stop("max_tokens", 1),
+                    vec![
+                        StreamEvent::TextDelta("Hello ".into()),
+                        stop("max_tokens", 1),
+                    ],
+                    vec![StreamEvent::TextDelta("world".into()), stop("end_turn", 1)],
                 ],
-                vec![StreamEvent::TextDelta("world".into()), stop("end_turn", 1)],
-            ],
-            Arc::default(),
-        )),
-    )
-    .await;
-    assert_eq!(terminal(&evs).text, "Hello world");
+                Arc::default(),
+            )),
+        )
+        .await;
+        assert_eq!(terminal(&evs).text, "Hello world");
+        assert!(
+            terminal(&evs)
+                .messages
+                .iter()
+                .any(|m| m.text().contains("Resume directly"))
+        );
+    }
+}
+#[tokio::test]
+async fn escalation_keeps_prefix_and_does_not_lower_the_cap() {
+    for initial in [1000, 64000, 80000] {
+        let calls = AtomicUsize::new(0);
+        let model: CallModelFn = Arc::new(move |_, req| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if n > 0 {
+                assert_eq!(req.max_tokens, Some(initial.max(64000)));
+                assert!(
+                    req.messages
+                        .last()
+                        .unwrap()
+                        .text()
+                        .contains("Resume directly")
+                );
+                assert_eq!(
+                    req.messages[req.messages.len() - 2].text(),
+                    ["Hello ", "wide "][n - 1]
+                );
+            }
+            futures::stream::iter([
+                Ok(StreamEvent::TextDelta(
+                    ["Hello ", "wide ", "world"][n].into(),
+                )),
+                Ok(stop(if n == 2 { "end_turn" } else { "max_tokens" }, 1)),
+            ])
+            .boxed()
+        });
+        let evs = drain(
+            QueryInput {
+                escalate_max_tokens: true,
+                max_tokens: Some(initial),
+                ..Default::default()
+            },
+            deps_with(model),
+        )
+        .await;
+        assert_eq!(terminal(&evs).text, "Hello wide world");
+    }
 }
 #[tokio::test]
 async fn deadline_precedes_token_budget() {
@@ -972,6 +1026,65 @@ async fn concurrent_safe_tools_overlap() {
     .await;
     assert_eq!(terminal(&evs).reason, TerminalReason::Completed);
     assert_eq!(gauge.peak.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stream_error_settles_tools_without_dispatching_queued_work() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let done = Arc::new(Notify::new());
+    let ran = Arc::new(AtomicUsize::new(0));
+    let a = exec_tool("A", true, {
+        let (start, gate, done) = (started.clone(), release.clone(), done.clone());
+        move |_, _| {
+            let (start, gate, done) = (start.clone(), gate.clone(), done.clone());
+            Box::pin(async move {
+                start.notify_one();
+                gate.notified().await;
+                done.notify_one();
+                Ok(text("late"))
+            })
+        }
+    });
+    let b = exec_tool("B", false, {
+        let ran = ran.clone();
+        move |_, _| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(text("B")) })
+        }
+    });
+    let model: CallModelFn = Arc::new(move |_, _| {
+        let started = started.clone();
+        futures::stream::iter(
+            [
+                tool_start("a", "A"),
+                tool_input("{}"),
+                tool_start("b", "B"),
+                tool_input("{}"),
+                stop("tool_use", 0),
+            ]
+            .into_iter()
+            .map(Ok),
+        )
+        .chain(futures::stream::once(async move {
+            started.notified().await;
+            Err(LlmError::message("disconnected"))
+        }))
+        .boxed()
+    });
+    let evs = run_bounded(
+        &Ctx::background(),
+        tool_input_query(vec![a, b], None),
+        model,
+    )
+    .await;
+    assert_eq!(terminal(&evs).reason, TerminalReason::ModelError);
+    assert_eq!(result_ids(&evs), ["a", "b"]);
+    assert_eq!(terminal_result_ids(terminal(&evs)), ["a", "b"]);
+    release.notify_one();
+    tokio::time::timeout(BOUND, done.notified()).await.unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]

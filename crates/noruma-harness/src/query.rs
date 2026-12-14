@@ -185,6 +185,10 @@ pub enum GoalStopDecision {
 
 /// Autonomous goal-mode loop gate (implemented by `noruma-plan::goal::GoalController`).
 pub trait GoalGate: Send + Sync {
+    fn begin_prompt(&self) {}
+    fn take_completion(&self) -> Option<(usize, String)> {
+        None
+    }
     /// Returns `true` while a goal is actively driving the loop.
     fn is_active(&self) -> bool;
 
@@ -209,6 +213,24 @@ pub trait GoalGate: Send + Sync {
 /// Compaction is non-destructive; the model only sees `messages_for_api(messages)` unless
 /// [`Compactor::view`] answers.
 pub trait Compactor: Send + Sync {
+    /// Opt in only when no operation reads the prefix before the last boundary.
+    fn active_suffix_only(&self) -> bool {
+        false
+    }
+    fn reset(&self) {}
+    fn bound_session(&self) -> Option<&str> {
+        None
+    }
+    fn prepare<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        msgs: Vec<Message>,
+        measured: u64,
+        _extent: usize,
+        _overhead: u64,
+    ) -> BoxFuture<'a, Vec<Message>> {
+        self.pre(ctx, msgs, measured)
+    }
     /// Conditions history before a model request; `last_input_tokens` is the size the previous
     /// response reported (`0` before the first).
     fn pre<'a>(
@@ -228,6 +250,26 @@ pub trait Compactor: Send + Sync {
     /// Optional non-destructive view replacing the request's messages.
     fn view(&self, _ctx: &Ctx, _msgs: &[Message]) -> Option<Vec<Message>> {
         None
+    }
+}
+
+/// Prompt-scoped usage sink for compaction requests. Record before a retry
+/// can suspend, even when the caller later drops the prompt stream.
+#[derive(Default)]
+pub struct AuxiliaryUsage {
+    total: Mutex<Usage>,
+    recorder: Option<Arc<dyn Recorder>>,
+}
+impl AuxiliaryUsage {
+    pub fn record(ctx: &Ctx, usage: Usage) {
+        if usage != Usage::default()
+            && let Some(meter) = ctx.extension::<Self>()
+        {
+            *meter.total.lock().expect("summary usage") += usage;
+            if let Some(r) = &meter.recorder {
+                r.record_discarded_usage(usage);
+            }
+        }
     }
 }
 
@@ -513,6 +555,7 @@ pub fn query(ctx: &Ctx, mut input: QueryInput, mut deps: QueryDeps) -> EventStre
         messages,
         usage: Usage::default(),
         last_input_tokens: 0,
+        auxiliary: Usage::default(),
         turn_count: 0,
         boundary_count: 0,
         start_time: Instant::now(),
@@ -679,6 +722,7 @@ struct Loop {
     messages: Vec<Message>,
     usage: Usage,
     last_input_tokens: u64,
+    auxiliary: Usage,
     turn_count: usize,
     boundary_count: usize,
     start_time: Instant,
@@ -807,13 +851,37 @@ impl Loop {
         self.boundary_count = c;
     }
 
+    fn collect_auxiliary(&mut self, ctx: &Ctx) {
+        if let Some(meter) = ctx.extension::<AuxiliaryUsage>() {
+            self.auxiliary = *meter.total.lock().expect("summary usage");
+        }
+    }
+
+    async fn emit_completion(&self) {
+        if let Some((iteration, message)) = self
+            .sh
+            .input
+            .goal
+            .as_ref()
+            .and_then(|g| g.take_completion())
+        {
+            self.emit(Event::Goal(GoalEvent {
+                kind: GoalEventKind::Completed,
+                iteration,
+                message,
+            }))
+            .await;
+        }
+    }
+
     async fn finish(&mut self, reason: TerminalReason, err: Option<HarnessError>, text: String) {
+        self.emit_completion().await;
         let terminal = Terminal {
             reason,
             err,
-            usage: self.usage,
+            usage: self.usage + self.auxiliary,
             turns: self.turn_count,
-            messages: mem::take(&mut self.messages),
+            messages: Arc::new(mem::take(&mut self.messages)),
             text,
         };
         self.emit(Event::Result(Box::new(terminal))).await;
@@ -856,6 +924,31 @@ impl Loop {
             None
         };
         let mut continuation = String::new();
+        let mut served = HashSet::new();
+        let mut measured_extent = 0;
+        let mut prior_overhead = 0;
+        let compact_ctx = if i.compactor.is_some() {
+            self.ctx.with_extension(AuxiliaryUsage {
+                total: Mutex::default(),
+                recorder: i.recorder.clone(),
+            })
+        } else {
+            self.ctx.clone()
+        };
+        if let Some(g) = &i.goal {
+            g.begin_prompt();
+        }
+        let schema_bytes = |schemas: &[ToolSchema]| {
+            schemas
+                .iter()
+                .map(|s| {
+                    s.name.len()
+                        + s.description.len()
+                        + serde_json::to_vec(&s.input_schema).map_or(0, |v| v.len())
+                })
+                .sum::<usize>()
+        };
+        let mut schema_size = None;
         let mut iterations: usize = 0;
         loop {
             if let Some(err) = self.ctx_err() {
@@ -883,17 +976,51 @@ impl Loop {
                     .await;
             }
 
-            // Non-destructive proactive compaction.
+            self.maybe_inject_todo_reminder();
+            let mut system = i.system.clone();
+            if let Some(goal) = i
+                .goal
+                .as_ref()
+                .and_then(|g| g.system_prompt())
+                .filter(|s| !s.is_empty())
+            {
+                system.push(goal);
+            }
             if let Some(c) = &i.compactor {
+                let bytes = match schema_size {
+                    Some((n, bytes)) if n == schemas.len() => bytes,
+                    _ => {
+                        let bytes = schema_bytes(&schemas);
+                        schema_size = Some((schemas.len(), bytes));
+                        bytes
+                    }
+                };
+                let overhead = (bytes
+                    + i.system_reminder.len()
+                    + system.iter().map(String::len).sum::<usize>())
+                .div_ceil(3) as u64;
+                let mut measured = mem::take(&mut self.last_input_tokens);
+                if measured != 0 {
+                    measured = measured
+                        .saturating_sub(prior_overhead)
+                        .saturating_add(overhead);
+                }
+                prior_overhead = overhead;
                 let msgs = mem::take(&mut self.messages);
-                self.messages = c.pre(&self.ctx, msgs, self.last_input_tokens).await;
+                self.messages = c
+                    .prepare(&compact_ctx, msgs, measured, measured_extent, overhead)
+                    .await;
+                self.collect_auxiliary(&compact_ctx);
                 self.record_new_boundary();
             }
 
             let usage_before = self.usage;
-            let turn = self.stream_and_execute(&schemas).await;
+            let mut turn = self.stream_and_execute(&schemas, system).await;
             if let Some(outcome) = turn.ttsr_interrupt {
                 if let Some(cerr) = self.ctx_err() {
+                    if let Some(r) = &i.recorder {
+                        r.record_discarded_usage(usage_delta(usage_before, self.usage));
+                    }
                     return self
                         .finish(TerminalReason::AbortedStreaming, Some(cerr), String::new())
                         .await;
@@ -955,6 +1082,30 @@ impl Loop {
                 continue;
             }
             if let Some(err) = turn.err {
+                let usage = usage_delta(usage_before, self.usage);
+                if let Some(r) = &i.recorder {
+                    r.record_discarded_usage(usage);
+                }
+                let dispatched = turn.exec.has_tools();
+                if dispatched {
+                    turn.exec
+                        .drain_synthetic_with(&self.co, "model stream failed")
+                        .await;
+                    let ids = turn.exec.emitted_tool_ids();
+                    turn.asst.content.retain(|b| match b {
+                        ContentBlock::ToolUse { id, .. } => ids.contains(id),
+                        ContentBlock::Thinking { signature, .. } => !signature.is_empty(),
+                        _ => true,
+                    });
+                    self.push(turn.asst, Usage::default());
+                    self.push(
+                        Message::new(Role::User, turn.exec.results()),
+                        Usage::default(),
+                    );
+                    for m in turn.exec.extra_messages() {
+                        self.push(m, Usage::default());
+                    }
+                }
                 if let Some(cerr) = self.ctx_err() {
                     return self
                         .finish(TerminalReason::AbortedStreaming, Some(cerr), String::new())
@@ -963,10 +1114,16 @@ impl Loop {
                 // Reactive recovery from prompt-too-long: one forced compaction, then retry.
                 if let Some(c) = &i.compactor
                     && c.is_overflow(&err)
-                    && !self.has_attempted_reactive_compact
                 {
-                    self.has_attempted_reactive_compact = true;
-                    if let Some(msgs) = c.reactive(&self.ctx, &self.messages).await {
+                    let retry = if !dispatched && !self.has_attempted_reactive_compact {
+                        self.has_attempted_reactive_compact = true;
+                        let retry = c.reactive(&compact_ctx, &self.messages).await;
+                        self.collect_auxiliary(&compact_ctx);
+                        retry
+                    } else {
+                        None
+                    };
+                    if let Some(msgs) = retry {
                         self.messages = msgs;
                         self.record_new_boundary();
                         self.last_continue = ContinueReason::ReactiveCompactRetry;
@@ -984,9 +1141,13 @@ impl Loop {
             self.ttsr_retries_this_turn = 0;
             let asst = turn.asst;
             let turn_usage = usage_delta(usage_before, self.usage);
-            self.last_input_tokens = turn_usage
-                .input_tokens
-                .saturating_add(turn_usage.output_tokens);
+            self.last_input_tokens = if turn_usage.input_tokens == 0 {
+                0
+            } else {
+                turn_usage
+                    .input_tokens
+                    .saturating_add(turn_usage.output_tokens)
+            };
             let tool_uses = asst.tool_uses().count();
             let final_text = if tool_uses == 0 {
                 let text = asst.text();
@@ -1001,8 +1162,9 @@ impl Loop {
                 String::new()
             };
             self.push(asst, turn_usage);
+            measured_extent = self.messages.len();
             if self.usage != Usage::default() {
-                self.emit(Event::Usage(self.usage)).await;
+                self.emit(Event::Usage(self.usage + self.auxiliary)).await;
             }
 
             if tool_uses == 0
@@ -1014,9 +1176,7 @@ impl Loop {
             }
             if turn.stop_reason == "max_tokens" && tool_uses == 0 {
                 if self.handle_max_output_tokens() {
-                    if matches!(self.last_continue, ContinueReason::MaxOutputTokensRecovery) {
-                        continuation = final_text;
-                    }
+                    continuation = final_text;
                     continue;
                 }
             } else {
@@ -1029,6 +1189,8 @@ impl Loop {
                     let reason = self.settle_reason;
                     return self.finish(reason, None, final_text).await;
                 }
+                turn.ttsr_prose_rules
+                    .retain(|r| served.insert(r.name.clone()));
                 if !turn.ttsr_prose_rules.is_empty()
                     && let Some(ttsr) = &i.ttsr
                 {
@@ -1106,10 +1268,18 @@ impl Loop {
                     }
                 }
                 if let Some(goal) = &i.goal {
-                    match goal
-                        .on_stop_attempt(&self.ctx, &final_text, &self.messages)
-                        .await
-                    {
+                    let decision = tokio::select! {
+                        biased;
+                        () = self.ctx.done() => None,
+                        d = goal.on_stop_attempt(&self.ctx, &final_text, &self.messages) => Some(d),
+                    };
+                    let Some(decision) = decision.filter(|_| self.ctx.err().is_none()) else {
+                        return self
+                            .finish(TerminalReason::AbortedStreaming, self.ctx_err(), final_text)
+                            .await;
+                    };
+                    self.emit_completion().await;
+                    match decision {
                         GoalStopDecision::AllowStop => {}
                         GoalStopDecision::Continue { nudge, iteration } => {
                             if max_duration.is_some_and(|dur| self.start_time.elapsed() >= dur) {
@@ -1187,6 +1357,8 @@ impl Loop {
             }
 
             // Tools ran during streaming; record their results and any extra messages.
+            served.clear();
+            self.emit_completion().await;
             let results = Message::new(Role::User, turn.exec.results());
             self.push(results, Usage::default());
             for em in turn.exec.extra_messages() {
@@ -1217,7 +1389,14 @@ impl Loop {
                     for m in ttsr.skill_messages(&rules) {
                         self.push(m, Usage::default());
                     }
+                    ttsr.mark_injected(&names, false);
                     self.record_ttsr_injection(&names);
+                    self.emit(Event::Ttsr(TtsrEvent {
+                        action: TtsrAction::ToolReminder,
+                        rules,
+                        discarded: false,
+                    }))
+                    .await;
                 }
                 if !turn.ttsr_prose_rules.is_empty() {
                     let (rules, names) = dedup_rules(turn.ttsr_prose_rules);
@@ -1334,20 +1513,18 @@ impl Loop {
     }
 
     fn handle_max_output_tokens(&mut self) -> bool {
-        if self.sh.input.escalate_max_tokens && self.max_output_tokens_override.is_none() {
+        let escalate =
+            self.sh.input.escalate_max_tokens && self.max_tokens() < ESCALATED_MAX_TOKENS;
+        if escalate || self.max_output_tokens_recovery_count < MAX_OUTPUT_TOKENS_RECOVERY_LIMIT {
+            self.push(Message::user_text("Output token limit hit. Resume directly — no apology, no recap of what you already wrote. Continue exactly where you left off."), Usage::default());
+        }
+        if escalate {
             self.max_output_tokens_override = Some(ESCALATED_MAX_TOKENS);
             self.last_continue = ContinueReason::MaxOutputTokensEscalate;
             return true;
         }
         if self.max_output_tokens_recovery_count < MAX_OUTPUT_TOKENS_RECOVERY_LIMIT {
-            self.push(
-                Message::user_text(
-                    "Output token limit hit. Resume directly — no apology, no recap of what you already wrote. Continue exactly where you left off.",
-                ),
-                Usage::default(),
-            );
             self.max_output_tokens_recovery_count += 1;
-            self.max_output_tokens_override = None;
             self.last_continue = ContinueReason::MaxOutputTokensRecovery;
             return true;
         }
@@ -1404,7 +1581,7 @@ impl Loop {
             return;
         }
         let (since_write, since_reminder) =
-            todo_reminder_turn_counts(&messages_for_api(&self.messages));
+            todo_reminder_turn_counts(&noruma_llm::boundary::api_view(&self.messages));
         if since_write < self.todo_turns_since_write() || since_reminder < self.todo_turns_between()
         {
             return;
@@ -1425,18 +1602,11 @@ impl Loop {
         messages_for_api(&self.messages)
     }
 
-    async fn stream_and_execute(&mut self, schemas: &[ToolSchema]) -> Turn {
-        self.maybe_inject_todo_reminder();
+    async fn stream_and_execute(&mut self, schemas: &[ToolSchema], system: Vec<String>) -> Turn {
         let mut msgs = self.request_messages();
         let i = &self.sh.input;
         if !i.system_reminder.is_empty() {
             msgs.insert(0, Message::user_text(i.system_reminder.as_str()));
-        }
-        let mut system = i.system.clone();
-        if let Some(goal_sys) = i.goal.as_ref().and_then(|g| g.system_prompt())
-            && !goal_sys.is_empty()
-        {
-            system.push(goal_sys);
         }
         let req = CompletionRequest {
             system,
@@ -1646,6 +1816,7 @@ impl Loop {
             acc.add_owned(ev);
         }
         if ttsr_interrupt.is_some() {
+            exec.close();
             cancel_attempt.cancel();
             cancel_attempt_tools.cancel();
             drop(stream);
@@ -1664,6 +1835,7 @@ impl Loop {
         }
         drop(stream);
         if err.is_some() {
+            exec.close();
             cancel_attempt_tools.cancel();
             let (asst, stop_reason, usage) = acc.finish();
             self.usage += usage;
@@ -1806,13 +1978,6 @@ impl Loop {
                 if out.interrupt && can_interrupt {
                     return Some(out);
                 }
-                ttsr.mark_injected(&out.rule_names, false);
-                self.emit(Event::Ttsr(TtsrEvent {
-                    action: TtsrAction::ToolReminder,
-                    rules: out.rules.clone(),
-                    discarded: false,
-                }))
-                .await;
                 tool_reminders.extend(out.rules);
             }
         }
@@ -1950,13 +2115,6 @@ impl Loop {
                                     ttsr_tool_reminders: Vec::new(),
                                 };
                             }
-                            ttsr.mark_injected(&out.rule_names, false);
-                            self.emit(Event::Ttsr(TtsrEvent {
-                                action: TtsrAction::ToolReminder,
-                                rules: out.rules.clone(),
-                                discarded: false,
-                            }))
-                            .await;
                             tool_reminders.extend(out.rules);
                         }
                     }

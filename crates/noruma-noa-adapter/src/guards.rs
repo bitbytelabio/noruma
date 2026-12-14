@@ -34,7 +34,8 @@ fn shorten_middle(text: &str, keep: usize) -> String {
 pub(crate) fn bound_tool_copies(
     view: Vec<CoreMessage>,
     target: u64,
-    mut size: impl FnMut(&[CoreMessage]) -> u64,
+    mut total: u64,
+    mut cost: impl FnMut(&CoreMessage) -> u64,
 ) -> (Vec<CoreMessage>, usize) {
     let runes = |m: &CoreMessage| m.text.chars().count();
     let mut candidates: Vec<(usize, usize)> = view
@@ -49,16 +50,18 @@ pub(crate) fn bound_tool_copies(
             }
         })
         .collect();
-    if candidates.is_empty() || size(&view) <= target {
+    if candidates.is_empty() || total <= target {
         return (view, 0);
     }
     candidates.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     let mut out = view;
     let mut trimmed = 0usize;
     for (i, _) in candidates {
+        let old = cost(&out[i]);
         out[i].text = shorten_middle(&out[i].text, BOUND_KEEP_RUNES);
+        total = total.saturating_sub(old).saturating_add(cost(&out[i]));
         trimmed += 1;
-        if size(&out) <= target {
+        if total <= target {
             break;
         }
     }
@@ -225,8 +228,10 @@ mod tests {
             big(COMPRESS_TOOL_NAME, 5000),
             big("Bash", 2000),
         ];
-        let total = |v: &[CoreMessage]| v.iter().map(|m| m.text.chars().count() as u64).sum();
-        let (out, n) = bound_tool_copies(view, 5000 + 600 + 400, total);
+        let total = view.iter().map(|m| m.text.chars().count() as u64).sum();
+        let (out, n) = bound_tool_copies(view, 5000 + 600 + 400, total, |m| {
+            m.text.chars().count() as u64
+        });
         assert_eq!(n, 1);
         assert_eq!(out[1].text.chars().count(), 5000);
         assert_eq!(
@@ -237,9 +242,23 @@ mod tests {
     }
 
     #[test]
+    fn trimming_cost_is_linear_in_the_number_of_results() {
+        for n in [10, 50, 100] {
+            let view = vec![big("Read", 8192); n];
+            let mut calls = 0;
+            let (out, trimmed) = bound_tool_copies(view, 5000, 5000 + 4096 * n as u64, |m| {
+                calls += 1;
+                (m.text.len() / 4) as u64
+            });
+            assert_eq!((trimmed, calls), (n, 2 * n));
+            assert!(out.iter().all(|m| m.text.contains(BOUND_MARKER)));
+        }
+    }
+
+    #[test]
     fn bound_leaves_a_fitting_view_alone() {
         let view = vec![big("Read", 600)];
-        let (out, n) = bound_tool_copies(view.clone(), 10_000, |_| 1);
+        let (out, n) = bound_tool_copies(view.clone(), 10_000, 1, |_| 1);
         assert_eq!((out, n), (view, 0));
     }
 

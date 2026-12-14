@@ -67,9 +67,20 @@ pub struct ProcessTurnResult {
 /// Projects one turn's message view through ref assignment, block sync, pruning, call hiding,
 /// emergency truncation, and nudge gating.
 #[must_use]
-pub fn process_turn(mut input: ProcessTurnInput) -> ProcessTurnResult {
+pub fn process_turn(input: ProcessTurnInput) -> ProcessTurnResult {
+    process(input, false).0
+}
+
+/// Size the pruned projection once and use the larger of that estimate and
+/// the supplied provider measurement for emergency handling and nudges.
+#[must_use]
+pub fn process_turn_sized(input: ProcessTurnInput) -> (ProcessTurnResult, u64) {
+    process(input, true)
+}
+
+fn process(mut input: ProcessTurnInput, measure: bool) -> (ProcessTurnResult, u64) {
     ensure_maps(&mut input.state);
-    let ctx = PipelineContext {
+    let mut ctx = PipelineContext {
         config: input.config,
         token_count: input.token_count,
         count_tokens: input.count_tokens,
@@ -79,20 +90,23 @@ pub fn process_turn(mut input: ProcessTurnInput) -> ProcessTurnResult {
         state: input.state,
         ..NodeIO::default()
     };
-    let io = run_pipeline(&pipeline_nodes(), io, &ctx);
-    ProcessTurnResult {
-        messages: io.messages,
-        state: io.state,
-        nudge: io.nudge,
-        truncated_count: io.truncated_count,
+    let io = run_pipeline(&sizing_nodes(), io, &ctx);
+    if measure {
+        let count = counter(ctx.count_tokens.as_ref());
+        ctx.token_count = ctx
+            .token_count
+            .max(io.messages.iter().map(|m| count(&m.text)).sum());
     }
-}
-
-fn pipeline_nodes() -> Vec<Box<dyn PipelineNode>> {
-    let mut nodes = sizing_nodes();
-    nodes.push(emergency_truncate_node());
-    nodes.push(nudge_inject_node());
-    nodes
+    let io = run_pipeline(&[emergency_truncate_node(), nudge_inject_node()], io, &ctx);
+    (
+        ProcessTurnResult {
+            messages: io.messages,
+            state: io.state,
+            nudge: io.nudge,
+            truncated_count: io.truncated_count,
+        },
+        ctx.token_count,
+    )
 }
 
 fn sizing_nodes() -> Vec<Box<dyn PipelineNode>> {
