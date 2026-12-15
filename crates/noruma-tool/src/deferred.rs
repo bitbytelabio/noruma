@@ -350,7 +350,7 @@ pub fn execute_extra_tool(reg: Weak<Registry>, unlock: Option<Arc<UnlockSet>>) -
                 }
                 let Some(t) = reg.get(&args.tool_name) else {
                     return Ok(error_result(format!(
-                        "Error: unknown tool {}",
+                        "Error: unknown tool {}; call SearchExtraTools to find the exact name",
                         args.tool_name
                     )));
                 };
@@ -516,7 +516,10 @@ mod tests {
 
         let cases = [
             (r#"{"tool_name":""}"#, "Error: tool_name is required"),
-            (r#"{"tool_name":"nope"}"#, "Error: unknown tool nope"),
+            (
+                r#"{"tool_name":"nope"}"#,
+                "Error: unknown tool nope; call SearchExtraTools to find the exact name",
+            ),
             (
                 r#"{"tool_name":"Other"}"#,
                 "Error: tool Other is not unlocked in this session — load the skill that provides it first.",

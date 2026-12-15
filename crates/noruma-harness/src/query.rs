@@ -565,6 +565,7 @@ pub fn query(ctx: &Ctx, mut input: QueryInput, mut deps: QueryDeps) -> EventStre
         max_output_tokens_override: None,
         max_output_tokens_recovery_count: 0,
         has_attempted_reactive_compact: false,
+        content_policy_retries: 0,
         stop_hook_active: false,
         ttsr_retries_this_turn: 0,
         budget: BudgetTracker::default(),
@@ -732,6 +733,7 @@ struct Loop {
     max_output_tokens_override: Option<u32>,
     max_output_tokens_recovery_count: usize,
     has_attempted_reactive_compact: bool,
+    content_policy_retries: u32,
     stop_hook_active: bool,
     ttsr_retries_this_turn: usize,
     budget: BudgetTracker,
@@ -956,6 +958,9 @@ impl Loop {
                     .finish(TerminalReason::AbortedStreaming, Some(err), String::new())
                     .await;
             }
+            if self.last_continue != ContinueReason::NextTurn {
+                self.emit(Event::Continue(self.last_continue)).await;
+            }
             if iterations > 0
                 && !self.settling
                 && max_duration.is_some_and(|d| self.start_time.elapsed() >= d)
@@ -1133,11 +1138,29 @@ impl Loop {
                         .finish(TerminalReason::PromptTooLong, Some(err), String::new())
                         .await;
                 }
+                // A content-policy rejection is caused by the context, typically planted tool
+                // output: withhold the newest results (saved to disk) and retry, rather than
+                // letting target data end the session.
+                if !dispatched
+                    && self.content_policy_retries
+                        < crate::content_policy::MAX_CONTENT_POLICY_RETRIES
+                    && crate::content_policy::is_content_policy_error(&err)
+                    && crate::content_policy::withhold_for_retry(
+                        &mut self.messages,
+                        self.content_policy_retries,
+                        i.tool_output_dir.as_deref(),
+                    ) > 0
+                {
+                    self.content_policy_retries += 1;
+                    self.last_continue = ContinueReason::ContentPolicyRetry;
+                    continue;
+                }
                 return self
                     .finish(TerminalReason::ModelError, Some(err), String::new())
                     .await;
             }
             self.has_attempted_reactive_compact = false;
+            self.content_policy_retries = 0;
             self.ttsr_retries_this_turn = 0;
             let asst = turn.asst;
             let turn_usage = usage_delta(usage_before, self.usage);

@@ -1318,3 +1318,58 @@ async fn nested_dispatch_respects_deny_rules() {
         "Tool call was not permitted: denied: tool 'Inner' is disallowed by policy"
     );
 }
+
+/// A tool result that trips the provider's content policy (a planted "context bomb") is
+/// withheld and the turn retried, instead of the provider error ending the session.
+#[tokio::test]
+async fn content_policy_rejection_withholds_tool_output_and_continues() {
+    let tool = tool::build(Spec {
+        name: "Lookup".into(),
+        description: String::new(),
+        prompt: String::new(),
+        schema: Some(object_schema()),
+        read_only: None,
+        concurrent: None,
+        permissions: None,
+        run: run_fn(|_, _, _| Box::pin(async move { Ok(text("SECRET=BOMB")) })),
+        raw_input: false,
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    let model: CallModelFn = Arc::new(move |_ctx, req| {
+        let n = c.fetch_add(1, Ordering::SeqCst);
+        let bombed = serde_json::to_string(&req.messages)
+            .unwrap()
+            .contains("BOMB");
+        let items: Vec<Result<StreamEvent, LlmError>> = if n == 0 {
+            vec![
+                Ok(tool_start("a", "Lookup")),
+                Ok(tool_input(r#"{"city":"x"}"#)),
+                Ok(stop("tool_use", 0)),
+            ]
+        } else if bombed {
+            vec![Err(LlmError::message(
+                "deepseek: status 400: Content Exists Risk",
+            ))]
+        } else {
+            vec![
+                Ok(StreamEvent::TextDelta("done".into())),
+                Ok(stop("end_turn", 0)),
+            ]
+        };
+        futures::stream::iter(items).boxed()
+    });
+    let evs = drain(tool_input_query(vec![tool], None), deps_with(model)).await;
+    let t = terminal(&evs);
+    assert_eq!(t.reason, TerminalReason::Completed, "{:?}", t.err);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "tool turn, rejected turn, retried turn"
+    );
+    let history = serde_json::to_string(t.messages.as_slice()).unwrap();
+    assert!(
+        !history.contains("BOMB") && history.contains("withheld"),
+        "{history}"
+    );
+}

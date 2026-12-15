@@ -87,6 +87,9 @@ pub enum Event {
     Ttsr(TtsrEvent),
     /// Autonomous goal-mode loop transition event.
     Goal(GoalEvent),
+    /// The loop began an iteration for a reason other than an ordinary next turn (a retry,
+    /// recovery or continuation), so observers can count them.
+    Continue(ContinueReason),
     /// Final terminal event ending the run.
     Result(Box<Terminal>),
 }
@@ -104,6 +107,7 @@ impl Event {
             Self::Usage(_) => "usage",
             Self::Ttsr(_) => "ttsr",
             Self::Goal(_) => "goal",
+            Self::Continue(_) => "continue",
             Self::Result(_) => "result",
         }
     }
@@ -189,6 +193,8 @@ pub enum ContinueReason {
     #[default]
     NextTurn,
     ReactiveCompactRetry,
+    /// Retried after withholding tool output the provider's content policy rejected.
+    ContentPolicyRetry,
     MaxOutputTokensEscalate,
     MaxOutputTokensRecovery,
     StopHookBlocking,
@@ -207,6 +213,7 @@ impl ContinueReason {
         match self {
             Self::NextTurn => "next_turn",
             Self::ReactiveCompactRetry => "reactive_compact_retry",
+            Self::ContentPolicyRetry => "content_policy_retry",
             Self::MaxOutputTokensEscalate => "max_output_tokens_escalate",
             Self::MaxOutputTokensRecovery => "max_output_tokens_recovery",
             Self::StopHookBlocking => "stop_hook_blocking",

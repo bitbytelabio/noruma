@@ -11,6 +11,11 @@ use crate::tool::ToolContext;
 /// Default maximum tool output size in bytes.
 pub const DEFAULT_MAX_OUTPUT: usize = 30_000;
 
+/// Bytes of a spilled output kept inline before the notice.
+const SPILL_INLINE_HEAD: usize = 4_000;
+/// Bytes of a spilled output kept inline after the notice.
+const SPILL_INLINE_TAIL: usize = 1_500;
+
 /// Slack for spill/truncation notices in [`capture_once`].
 pub const CAPTURE_NOTICE_SLACK: usize = 4_096;
 
@@ -48,9 +53,12 @@ pub fn capture_with(sys: &dyn Sys, tc: Option<&ToolContext>, s: &str) -> String 
         && let Ok(path) = spill_output(sys, dir, s)
     {
         let lines = s.bytes().filter(|&b| b == b'\n').count() + 1;
-        let head = cut_head(s, max);
+        // The whole output is on disk: keep only enough inline to decide what to read from
+        // it. A full `max` head stayed in every later request of the session.
+        let head = cut_head(s, max.min(SPILL_INLINE_HEAD));
+        let tail = cut_tail(s, (max / 4).min(SPILL_INLINE_TAIL));
         return format!(
-            "{head}\n\n... <persisted-output>[Output too large: full {} bytes / {lines} lines.Full output saved to  {} </persisted-output>",
+            "{head}\n\n... <persisted-output>[Output too large: full {} bytes / {lines} lines; head and tail shown. Full output saved to  {} </persisted-output>\n\n{tail}",
             s.len(),
             path.display()
         );
@@ -173,6 +181,33 @@ mod tests {
         assert!(
             out.starts_with('测') && out.ends_with("尾部") && out.contains("characters truncated]")
         );
+    }
+
+    #[test]
+    fn spilled_output_keeps_a_short_head_and_tail_inline() {
+        let dir = std::env::temp_dir().join(format!("noruma-spill-{}", std::process::id()));
+        let tc = ToolContext {
+            max_output_chars: Some(12_000),
+            output_dir: Some(dir.clone()),
+            ..ToolContext::default()
+        };
+        let big = format!("HEAD{}TAIL", "m".repeat(100_000));
+        let out = capture(Some(&tc), &big);
+        assert!(
+            out.starts_with("HEAD") && out.ends_with("TAIL"),
+            "head and tail stay inline"
+        );
+        assert!(
+            out.len() <= SPILL_INLINE_HEAD + SPILL_INLINE_TAIL + CAPTURE_NOTICE_SLACK,
+            "inline part is bounded, got {}",
+            out.len()
+        );
+        assert_eq!(
+            capture_once(Some(&tc), &out),
+            out,
+            "a spilled result is not re-captured"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

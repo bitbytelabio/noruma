@@ -50,6 +50,11 @@ pub struct SubagentToolset {
 pub type SubagentToolsFn =
     Arc<dyn Fn(&SubagentToolRequest<'_>) -> Option<SubagentToolset> + Send + Sync>;
 
+/// Context extension set on a subagent's run: its agent id. Hooks shared with the parent use it
+/// to keep per-agent state apart, since a child's session id is its parent's transcript id.
+#[derive(Debug, Clone)]
+pub struct SubagentId(pub String);
+
 /// What a child session knows about its place in the tree.
 pub(crate) struct ChildLink {
     pub tree: Weak<AgentTree>,
@@ -99,7 +104,15 @@ impl ChildFactory for SessionFactory {
             {
                 spec.transcript_session_id = sid.to_owned();
             }
-            let opts = child_options(self, &spec, &tree);
+            let mut opts = child_options(self, &spec, &tree);
+            // A child never outlives its parent's deadline: a helper left running in the
+            // background must not hold the run past the time the parent has left.
+            if let Some(left) = ctx
+                .deadline()
+                .map(|d| d.saturating_duration_since(tokio::time::Instant::now()))
+            {
+                opts.max_duration = Some(opts.max_duration.map_or(left, |m| m.min(left)));
+            }
             let link = ChildLink {
                 tree: Arc::downgrade(&tree),
                 depth: spec.depth,

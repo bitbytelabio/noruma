@@ -123,7 +123,10 @@ const IMAGE_ESTIMATED_CHARS: usize = 8_000;
 /// Replacement marker written into cleared tool-result blocks.
 const MICRO_CLEARED_MESSAGE: &str = "[Old tool result content cleared]";
 /// Compactable results MicroCompact keeps intact.
-const MICRO_KEEP_RECENT: usize = 5;
+/// Recent compactable results MicroCompact always keeps.
+const MICRO_KEEP_MIN: usize = 2;
+/// MicroCompact clears old results in batches of this size.
+const MICRO_BATCH: usize = 8;
 /// Estimated tool-result token growth for predictive auto-compaction.
 const TOOL_RESULT_GROWTH_GUESS: u64 = 15_000;
 /// Consecutive summarizer failures that trip the circuit breaker.
@@ -131,17 +134,17 @@ const MAX_AUTO_COMPACT_FAILS: u32 = 3;
 /// Continuation preamble prepended to auto-compact summaries.
 const COMPACT_CONTINUATION_PREAMBLE: &str = "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below:\n\n";
 /// Per re-injected skill token budget.
-const MAX_SKILL_REINJECT_TOKENS: usize = 5_000;
+const MAX_SKILL_REINJECT_TOKENS: usize = 3_000;
 /// Per re-injected skill byte budget (4 bytes/token).
 const MAX_SKILL_REINJECT_BYTES: usize = MAX_SKILL_REINJECT_TOKENS * 4;
 /// Total token budget for all re-injected skills together.
-const MAX_SKILL_REINJECT_TOTAL_TOKENS: u64 = 25_000;
+const MAX_SKILL_REINJECT_TOTAL_TOKENS: u64 = 8_000;
 /// Per re-injected TTSR rule token budget.
 const MAX_RULE_REINJECT_TOKENS: usize = 2_000;
 /// Per re-injected TTSR rule byte budget (4 bytes/token).
 const MAX_RULE_REINJECT_BYTES: usize = MAX_RULE_REINJECT_TOKENS * 4;
 /// Total token budget for all re-injected TTSR rules together.
-const MAX_RULE_REINJECT_TOTAL_TOKENS: u64 = 10_000;
+const MAX_RULE_REINJECT_TOTAL_TOKENS: u64 = 5_000;
 
 static OVERFLOW_RE: LazyLock<RegexSet> = LazyLock::new(|| {
     RegexSet::new([
@@ -153,6 +156,9 @@ static OVERFLOW_RE: LazyLock<RegexSet> = LazyLock::new(|| {
         r"(?i)status 413",
         r"(?i)exceeds the maximum number of tokens",
         r"(?i)token count.*exceeds",
+        // llama.cpp server and vLLM phrasings.
+        r"(?i)exceeds? the available context size|exceed_context_size",
+        r"(?i)\bn_ctx\b|context size has been exceeded",
     ])
     .expect("valid static overflow regex set")
 });
@@ -386,14 +392,10 @@ impl Compactor {
             Ok(s) if !s.trim().is_empty() => s,
             Err(e) if e.as_ctx_error().is_some() => return None,
             _ => {
-                self.failures = self.failures.saturating_add(1);
-                if self.failures >= MAX_AUTO_COMPACT_FAILS {
-                    self.tripped = true;
-                }
+                self.note_failure();
                 return None;
             }
         };
-        self.failures = 0;
 
         // Skill instructions and triggered TTSR rules are lossy in the prose summary: re-inject
         // the latest invocation of each behind the new boundary, verbatim.
@@ -440,7 +442,13 @@ impl Compactor {
         } else {
             estimate_tokens(&boundary::api_view(&msgs[start..tail_start]))
         };
-        if ctx.check().is_err() || estimate_tokens(&inserted) >= before {
+        if ctx.check().is_err() {
+            return None;
+        }
+        if estimate_tokens(&inserted) >= before {
+            // A summary that saves nothing is a failure too: retried every turn, it only burns
+            // summarizer calls until the breaker trips.
+            self.note_failure();
             return None;
         }
         Some((tail_start, inserted))
@@ -459,8 +467,24 @@ impl Compactor {
         else {
             return false;
         };
+        let before = estimate_tokens(&boundary::api_view(msgs)).saturating_mul(4) / 3;
         msgs.splice(tail_start..tail_start, inserted);
+        // Still over the threshold after a compaction that saved under a tenth: the next turn
+        // would summarize again for nothing, so it counts toward the breaker.
+        let after = estimate_tokens(&boundary::api_view(msgs)).saturating_mul(4) / 3;
+        if after >= self.auto_threshold() && after.saturating_mul(10) >= before.saturating_mul(9) {
+            self.note_failure();
+        } else {
+            self.failures = 0;
+        }
         true
+    }
+
+    fn note_failure(&mut self) {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= MAX_AUTO_COMPACT_FAILS {
+            self.tripped = true;
+        }
     }
 }
 
@@ -535,9 +559,22 @@ fn last_n_non_marker_start(msgs: &[Message], keep: usize) -> usize {
     i
 }
 
-/// Visit paired results outside the five most recent compactable calls.
+/// How many of `n` paired compactable results MicroCompact clears (oldest first): a multiple of
+/// [`MICRO_BATCH`] that keeps at least [`MICRO_KEEP_MIN`] recent ones. Clearing in batches keeps
+/// the request prefix byte-stable between batches; clearing one more result every turn changed
+/// an old message each turn and broke the provider's prompt cache.
+const fn micro_cleared_count(n: usize) -> usize {
+    if n <= MICRO_KEEP_MIN {
+        return 0;
+    }
+    (n - MICRO_KEEP_MIN) / MICRO_BATCH * MICRO_BATCH
+}
+
+/// Visit the paired results MicroCompact clears ([`micro_cleared_count`]), skipping already
+/// cleared ones.
 fn visit_old_results(cfg: &Config, msgs: &[Message], mut visit: impl FnMut(usize, usize)) {
-    let mut recent = 0;
+    // Newest first.
+    let mut paired: Vec<(usize, usize, bool)> = Vec::new();
     let mut results: HashMap<&str, (usize, usize, bool)> = HashMap::new();
     for (i, m) in msgs.iter().enumerate().rev() {
         if boundary::is_boundary_marker(m) {
@@ -547,12 +584,9 @@ fn visit_old_results(cfg: &Config, msgs: &[Message], mut visit: impl FnMut(usize
             for b in m.blocks().iter().rev() {
                 if let ContentBlock::ToolUse { id, name, .. } = b
                     && cfg.compactable(name)
-                    && let Some((row, col, cleared)) = results.remove(id.as_str())
+                    && let Some(r) = results.remove(id.as_str())
                 {
-                    recent += 1;
-                    if recent > MICRO_KEEP_RECENT && !cleared {
-                        visit(row, col);
-                    }
+                    paired.push(r);
                 }
             }
             results.clear();
@@ -567,6 +601,12 @@ fn visit_old_results(cfg: &Config, msgs: &[Message], mut visit: impl FnMut(usize
                     results.insert(tool_use_id.as_str(), (i, j, is_cleared(content)));
                 }
             }
+        }
+    }
+    let keep = paired.len() - micro_cleared_count(paired.len());
+    for &(row, col, cleared) in &paired[keep..] {
+        if !cleared {
+            visit(row, col);
         }
     }
 }
@@ -668,6 +708,9 @@ mod tests {
     use noruma_llm::types::{Role, empty_raw_json, raw_json_or_empty};
 
     use super::*;
+
+    /// The most compactable results that MicroCompact leaves all uncleared.
+    const MICRO_KEEP_RECENT: usize = MICRO_KEEP_MIN + MICRO_BATCH - 1;
 
     fn big_msg(role: Role, n: usize) -> Message {
         Message::new(role, vec![ContentBlock::text("x".repeat(n))])
@@ -883,6 +926,22 @@ mod tests {
     }
 
     #[test]
+    fn micro_compact_clears_in_batches_so_the_prefix_stays_stable() {
+        // One more result per turn must not change what is cleared until a full batch is due.
+        let counts: Vec<usize> = (0..=MICRO_KEEP_MIN + 2 * MICRO_BATCH)
+            .map(micro_cleared_count)
+            .collect();
+        assert_eq!(counts[MICRO_KEEP_MIN + MICRO_BATCH - 1], 0);
+        assert_eq!(counts[MICRO_KEEP_MIN + MICRO_BATCH], MICRO_BATCH);
+        assert_eq!(counts[MICRO_KEEP_MIN + 2 * MICRO_BATCH - 1], MICRO_BATCH);
+        assert!(
+            counts
+                .windows(2)
+                .all(|w| w[1] == w[0] || w[1] == w[0] + MICRO_BATCH)
+        );
+    }
+
+    #[test]
     fn micro_compact_keeps_recent_clears_old() {
         let mut msgs: Vec<Message> = (0..MICRO_KEEP_RECENT + 2)
             .flat_map(|i| tool_pair("Read", &format!("r{i}"), &"y".repeat(500)))
@@ -890,7 +949,11 @@ mod tests {
         assert!(micro_compact(&Config::default(), &mut msgs));
         assert!(result_text(&msgs[1].blocks()[0]).contains("cleared"));
         assert!(result_text(&msgs[3].blocks()[0]).contains("cleared"));
-        assert_eq!(count_cleared(&msgs), 2);
+        assert_eq!(
+            count_cleared(&msgs),
+            MICRO_BATCH,
+            "old results clear in one batch"
+        );
     }
 
     #[test]
@@ -899,13 +962,13 @@ mod tests {
             .flat_map(|i| tool_pair("web_search", &format!("w{i}"), "y"))
             .collect();
         assert!(micro_compact(&Config::default(), &mut msgs));
-        assert_eq!(count_cleared(&msgs), 1);
+        assert_eq!(count_cleared(&msgs), MICRO_BATCH);
 
         let mut ast_msgs: Vec<Message> = (0..MICRO_KEEP_RECENT + 1)
             .flat_map(|i| tool_pair("AstEdit", &format!("a{i}"), "y"))
             .collect();
         assert!(micro_compact(&Config::default(), &mut ast_msgs));
-        assert_eq!(count_cleared(&ast_msgs), 1);
+        assert_eq!(count_cleared(&ast_msgs), MICRO_BATCH);
     }
 
     #[test]
@@ -919,14 +982,14 @@ mod tests {
             .flat_map(|i| tool_pair("traffic_get", &format!("t{i}"), "y"))
             .collect();
         assert!(micro_compact(&cfg, &mut msgs));
-        assert_eq!(count_cleared(&msgs), n - MICRO_KEEP_RECENT);
+        assert_eq!(count_cleared(&msgs), micro_cleared_count(n));
         assert!(
             !micro_compact(&Config::default(), &mut tool_pairs("traffic_get", n)),
             "without extras traffic_get is not compactable"
         );
         let mut mcp = tool_pairs("mcp__srv__op", MICRO_KEEP_RECENT + 1);
         assert!(micro_compact(&cfg, &mut mcp));
-        assert_eq!(count_cleared(&mcp), 1);
+        assert_eq!(count_cleared(&mcp), MICRO_BATCH);
     }
 
     fn tool_pairs(name: &str, n: usize) -> Vec<Message> {
@@ -959,7 +1022,10 @@ mod tests {
         for extra in [1, 3, 7] {
             let mut msgs = many_read_pairs(MICRO_KEEP_RECENT + extra);
             assert!(micro_compact(&Config::default(), &mut msgs));
-            assert_eq!(count_cleared(&msgs), extra);
+            assert_eq!(
+                count_cleared(&msgs),
+                micro_cleared_count(MICRO_KEEP_RECENT + extra)
+            );
             let last = msgs.last().expect("non-empty");
             assert!(!result_text(&last.blocks()[0]).contains("cleared"));
         }
@@ -976,14 +1042,16 @@ mod tests {
 
     #[test]
     fn repeated_tool_ids_only_clear_the_old_exchange() {
-        for (boundary, last, expected) in
-            [(false, "Read", 1), (true, "Read", 0), (false, "Agent", 0)]
-        {
+        for (boundary, last, expected) in [
+            (false, "Read", MICRO_BATCH),
+            (true, "Read", 0),
+            (false, "Agent", 0),
+        ] {
             let mut msgs = Vec::from(tool_pair("Read", "x", "old"));
             if boundary {
                 msgs.push(boundary::boundary_message(&BoundaryMeta::default()));
             }
-            for id in ["b", "c", "d", "e"] {
+            for id in ["b", "c", "d", "e", "f", "g", "h", "i"] {
                 msgs.extend(tool_pair("Read", id, "body"));
             }
             msgs.extend(tool_pair(last, "x", "latest"));
@@ -1068,7 +1136,7 @@ mod tests {
         let mut recent = many_read_pairs(MICRO_KEEP_RECENT + 1);
         micro_compact(&Config::default(), &mut recent);
         assert!(result_text(&recent[1].blocks()[0]).contains("cleared"));
-        for i in 1..=MICRO_KEEP_RECENT {
+        for i in MICRO_BATCH..=MICRO_KEEP_RECENT {
             assert!(!result_text(&recent[2 * i + 1].blocks()[0]).contains("cleared"));
         }
     }
@@ -1214,6 +1282,12 @@ mod tests {
             ("input exceeds the context window of 50000 tokens", true),
             ("rate limited", false),
             ("MAXIMUM CONTEXT", true),
+            (
+                "the request exceeds the available context size, try increasing it",
+                true,
+            ),
+            ("error type exceed_context_size_error", true),
+            ("too many tokens per minute, retry later", false),
         ] {
             assert_eq!(is_overflow(&LlmError::message(msg)), want, "{msg}");
         }
@@ -1372,7 +1446,7 @@ mod tests {
                 count_cleared(&out),
                 count_cleared(&c.view(&out).unwrap())
             ),
-            (0, 0, 0, 1)
+            (0, 0, 0, micro_cleared_count(MICRO_KEEP_RECENT + 1))
         );
 
         let mut c = Compactor::new(cfg(200_000, 8_000, 2), None);

@@ -92,7 +92,7 @@ use crate::checkpoint::{
     CheckpointManager, CheckpointOptions, CheckpointSummary, RewindReport, prompt_checkpoint_label,
 };
 use crate::error::{AgentError, Result};
-use crate::subagent::{ChildLink, SessionFactory, SubagentToolsFn};
+use crate::subagent::{ChildLink, SessionFactory, SubagentId, SubagentToolsFn};
 
 const DEFAULT_MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1513,6 +1513,9 @@ impl Session {
             None => self.session_id.as_str(),
         };
         let mut ctx = base.with_session_id(sid);
+        if let Some(l) = &self.link {
+            ctx = ctx.with_extension(SubagentId(l.agent_id.clone()));
+        }
         if let Some(p) = self.writer.as_ref().and_then(|w| w.path()) {
             ctx = ctx.with_transcript_path(p);
         }

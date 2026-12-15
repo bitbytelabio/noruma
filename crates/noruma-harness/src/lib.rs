@@ -1,5 +1,6 @@
 //! Core agent execution loop and event streaming harness for noruma.
 
+mod content_policy;
 pub mod error;
 pub mod event;
 pub mod inbox;
