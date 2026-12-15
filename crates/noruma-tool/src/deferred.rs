@@ -238,13 +238,21 @@ struct ExecuteIn {
     params: Option<RawJson>,
 }
 
-/// Always-loaded invoker of deferred tools.
+/// Always-loaded invoker of deferred tools. `unlock` gates only names in `deferred`; other
+/// registered tools run directly.
 #[must_use]
-pub fn execute_extra_tool(reg: Weak<Registry>, unlock: Option<Arc<UnlockSet>>) -> Tool {
+pub fn execute_extra_tool(
+    reg: Weak<Registry>,
+    unlock: Option<Arc<UnlockSet>>,
+    deferred: &[String],
+) -> Tool {
+    let gated: Arc<HashSet<String>> = Arc::new(deferred.iter().cloned().collect());
     let reg_ro = reg.clone();
     let unlock_ro = unlock.clone();
+    let gated_ro = Arc::clone(&gated);
     let reg_perm = reg.clone();
     let unlock_perm = unlock.clone();
+    let gated_perm = Arc::clone(&gated);
     build(Spec {
         name: EXECUTE_EXTRA_TOOL_NAME.into(),
         description: format!(
@@ -285,6 +293,7 @@ pub fn execute_extra_tool(reg: Weak<Registry>, unlock: Option<Arc<UnlockSet>>) -
                 return false;
             };
             if let Some(u) = &unlock_ro
+                && gated_ro.contains(&args.tool_name)
                 && !u.has(&args.tool_name)
             {
                 return false;
@@ -309,6 +318,7 @@ pub fn execute_extra_tool(reg: Weak<Registry>, unlock: Option<Arc<UnlockSet>>) -
                     return Decision::deny(format!("Error: unknown tool {}", args.tool_name));
                 };
                 if let Some(u) = &unlock_perm
+                    && gated_perm.contains(&args.tool_name)
                     && !u.has(&args.tool_name)
                 {
                     return Decision::deny(format!(
@@ -336,7 +346,7 @@ pub fn execute_extra_tool(reg: Weak<Registry>, unlock: Option<Arc<UnlockSet>>) -
             },
         )),
         run: run_fn(move |ctx, input, tc| {
-            let (reg, unlock) = (reg.upgrade(), unlock.clone());
+            let (reg, unlock, gated) = (reg.upgrade(), unlock.clone(), Arc::clone(&gated));
             Box::pin(async move {
                 let Some(reg) = reg else {
                     return Ok(error_result("Error: tool registry is no longer available"));
@@ -355,6 +365,7 @@ pub fn execute_extra_tool(reg: Weak<Registry>, unlock: Option<Arc<UnlockSet>>) -
                     )));
                 };
                 if let Some(u) = &unlock
+                    && gated.contains(&args.tool_name)
                     && !u.has(&args.tool_name)
                 {
                     return Ok(error_result(format!(
@@ -512,7 +523,7 @@ mod tests {
     async fn execute_error_order() {
         let reg = registry();
         let unlock = UnlockSet::new(&["Strict"]);
-        let t = execute_extra_tool(Arc::downgrade(&reg), Some(unlock));
+        let t = execute_extra_tool(Arc::downgrade(&reg), Some(unlock), &deferred());
 
         let cases = [
             (r#"{"tool_name":""}"#, "Error: tool_name is required"),
@@ -521,8 +532,8 @@ mod tests {
                 "Error: unknown tool nope; call SearchExtraTools to find the exact name",
             ),
             (
-                r#"{"tool_name":"Other"}"#,
-                "Error: tool Other is not unlocked in this session — load the skill that provides it first.",
+                r#"{"tool_name":"mcp__srv__ping"}"#,
+                "Error: tool mcp__srv__ping is not unlocked in this session — load the skill that provides it first.",
             ),
             (
                 r#"{"tool_name":"Strict","params":{}}"#,
@@ -541,10 +552,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_runs_non_deferred_tool_without_unlock() {
+        let reg = registry();
+        let unlock = UnlockSet::new(&[] as &[&str]);
+        let t = execute_extra_tool(Arc::downgrade(&reg), Some(unlock), &deferred());
+
+        let r = call(&t, r#"{"tool_name":"Other","params":{"a":1}}"#).await;
+        assert!(!r.is_error, "non-deferred tool must bypass the unlock gate: {}", r.flatten());
+        assert_eq!(r.flatten(), r#"{"a":1}"#);
+
+        let r = call(&t, r#"{"tool_name":"mcp__srv__echo"}"#).await;
+        assert!(r.is_error);
+        assert_eq!(
+            r.flatten(),
+            "Error: tool mcp__srv__echo is not unlocked in this session — load the skill that provides it first."
+        );
+    }
+
+    #[tokio::test]
     async fn execute_forwards_params() {
         let reg = registry();
         let unlock = UnlockSet::new(&["Strict", "Other"]);
-        let t = execute_extra_tool(Arc::downgrade(&reg), Some(unlock));
+        let t = execute_extra_tool(Arc::downgrade(&reg), Some(unlock), &deferred());
 
         let r = call(&t, r#"{"tool_name":"Strict","params":{"q":"x"}}"#).await;
         assert!(!r.is_error);
@@ -560,7 +589,7 @@ mod tests {
         }
 
         // Without an unlock set every registered tool is callable.
-        let open = execute_extra_tool(Arc::downgrade(&reg), None);
+        let open = execute_extra_tool(Arc::downgrade(&reg), None, &[]);
         let r = call(&open, r#"{"tool_name":"Other","params":{"a":1}}"#).await;
         assert_eq!(r.flatten(), r#"{"a":1}"#);
     }
@@ -571,7 +600,7 @@ mod tests {
             crate::bash::bash_tool(),
             tool("Other", "Not deferred", None),
         ]));
-        let exec = execute_extra_tool(Arc::downgrade(&reg), None);
+        let exec = execute_extra_tool(Arc::downgrade(&reg), None, &[]);
         let ctx = Ctx::background();
         let pc = PermissionContext {
             mode: noruma_permission::PermissionMode::Default,

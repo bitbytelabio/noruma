@@ -1019,7 +1019,11 @@ impl Session {
             // run's `QueryInput.tools`) holds it strongly while they can run.
             let weak = Arc::downgrade(&registry);
             registry.add(search_extra_tools_tool(weak.clone(), &opts.deferred_tools));
-            registry.add(execute_extra_tool(weak, Some(Arc::clone(&set))));
+            registry.add(execute_extra_tool(
+                weak,
+                Some(Arc::clone(&set)),
+                &opts.deferred_tools,
+            ));
             unlock = Some(set);
         }
         if let Some(list) = &opts.tool_allowlist {
@@ -1334,7 +1338,11 @@ impl Session {
                 weak.clone(),
                 &self.opts.deferred_tools,
             ));
-            self.registry.add(execute_extra_tool(weak, Some(set)));
+            self.registry.add(execute_extra_tool(
+                weak,
+                Some(set),
+                &self.opts.deferred_tools,
+            ));
         }
 
         self.mcp_pending.clear();
