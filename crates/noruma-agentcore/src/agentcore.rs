@@ -18,7 +18,7 @@ use noruma_autolearn::{
 #[cfg(feature = "browser")]
 use noruma_browser::{BrowserManager, BrowserOptions};
 use noruma_compaction::compaction::{Compactor as Compaction, Config, PreCompactionContextFn};
-use noruma_compaction::summarizer::metered_summarizer;
+use noruma_compaction::summarizer::{metered_handoff, metered_summarizer};
 #[cfg(feature = "dap")]
 use noruma_dap::{DebugManager, DebugOptions};
 use noruma_harness::Inbox;
@@ -34,13 +34,9 @@ use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::error::LlmError;
 use noruma_llm::provider::{ModelEntry, Provider};
 use noruma_llm::thinking::{ThinkingBudgets, ThinkingLevel};
-use noruma_llm::types::{CacheRetention, ContentBlock, Message, Role, Usage};
+use noruma_llm::types::{CacheRetention, CompletionRequest, ContentBlock, Message, Role, Usage};
 #[cfg(test)]
-use noruma_llm::{
-    context::BoxStream,
-    provider::Completion,
-    types::{CompletionRequest, StreamEvent},
-};
+use noruma_llm::{context::BoxStream, provider::Completion, types::StreamEvent};
 use noruma_mcp::{
     Client as McpClient, HttpConfig as McpHttpConfig, InProcessServer, InProcessTool,
     InProcessToolSpec, StdioConfig as McpStdioConfig, mcp::in_process_server,
@@ -504,7 +500,9 @@ pub struct Session {
     eval_handle: Option<EvalHandle>,
     default_provider: Option<Arc<dyn Provider>>,
     missing_summary_provider: bool,
-    automatic_context: bool,
+    /// The context manager is the built-in compactor (no host `Options.compactor`); a model switch
+    /// rebuilds it so its summarizer and handoff writer follow the selected provider.
+    builtin_compaction: bool,
     /// Current model, shared with the subagent factory so an inheriting child follows a runtime
     /// switch.
     model: Arc<Mutex<LiveModel>>,
@@ -634,7 +632,8 @@ impl Session {
 
         // Exactly one context manager: a host Compactor wins over the built-in Compaction.
         let mut missing_summary_provider = false;
-        let automatic_context = opts.compactor.is_none() && opts.compaction.is_none();
+        let builtin_compaction = opts.compactor.is_none();
+        let automatic_context = builtin_compaction && opts.compaction.is_none();
         let cfg = if automatic_context {
             opts.provider
                 .as_deref()
@@ -1147,7 +1146,7 @@ impl Session {
             eval_handle,
             default_provider,
             missing_summary_provider,
-            automatic_context,
+            builtin_compaction,
             model,
             recorded_model: String::new(),
             edit_env,
@@ -1725,11 +1724,12 @@ impl Session {
                 self.registry.add(find_tool(Arc::clone(&prov), f.clone()));
             }
         }
-        if self.automatic_context || self.missing_summary_provider {
+        if self.builtin_compaction {
             let cfg = self
                 .opts
                 .compaction
-                .or_else(|| model_compaction(prov.as_ref(), self.opts.extended_context));
+                .or_else(|| model_compaction(prov.as_ref(), self.opts.extended_context))
+                .filter(|cfg| cfg.context_window != 0);
             self.compactor = cfg.map(|cfg| {
                 build_builtin_compactor(
                     cfg,
@@ -2584,6 +2584,7 @@ impl Compactor for BuiltinCompactor {
         measured: u64,
         extent: usize,
         overhead: u64,
+        live: &'a CompletionRequest,
     ) -> BoxFuture<'a, Vec<Message>> {
         Box::pin(async move {
             let measured = if measured == 0 {
@@ -2596,7 +2597,7 @@ impl Compactor for BuiltinCompactor {
             self.0
                 .lock()
                 .await
-                .prepare(ctx, msgs, measured, overhead)
+                .prepare(ctx, msgs, measured, overhead, Some(live))
                 .await
         })
     }
@@ -2644,13 +2645,19 @@ fn build_builtin_compactor(
     };
     let cap = max_tokens.filter(|&n| n != 0).map_or(cap, |n| n.min(cap));
     cfg.max_output_tokens = u64::from(cap);
+    let handoff = metered_handoff(
+        Arc::clone(&provider),
+        Some(cap),
+        non_streaming,
+        noruma_harness::query::AuxiliaryUsage::record,
+    );
     let sum = metered_summarizer(
         provider,
         Some(cap),
         non_streaming,
         noruma_harness::query::AuxiliaryUsage::record,
     );
-    let mut c = Compaction::new(cfg, Some(sum));
+    let mut c = Compaction::new(cfg, Some(sum)).with_handoff(handoff);
     if let Some(mb) = memory_backend {
         let mb = Arc::clone(mb);
         let hook: PreCompactionContextFn = Arc::new(move |ctx, msgs| {

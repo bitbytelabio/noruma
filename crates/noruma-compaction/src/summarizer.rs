@@ -15,7 +15,7 @@ use noruma_llm::provider::Provider;
 use noruma_llm::types::{CompletionRequest, Message, Usage};
 use regex::Regex;
 
-use crate::compaction::{Summarizer, is_overflow, summarizer};
+use crate::compaction::{HandoffWriter, Summarizer, handoff_writer, is_overflow, summarizer};
 use crate::error::{CompactionError, Result};
 
 /// Maximum output tokens for compaction summaries.
@@ -36,6 +36,10 @@ static SUMMARY_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 static BLANK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\n{2,}").expect("valid static blank-line regex"));
+static GOAL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^## Goal[ \t]*\r?$").expect("valid static goal regex"));
+/// Additional focus for threshold-triggered handoffs (omp `auto-handoff-threshold-focus.md`).
+const HANDOFF_FOCUS: &str = "<instruction>\nAdditional focus: Threshold-triggered maintenance: preserve critical implementation state and immediate next actions.\n</instruction>";
 
 /// Builds a [`Summarizer`] backed by `p`, with output capped at `min(20_000, max_output_tokens)`
 /// (`None` or `Some(0)` uses `20_000`). Set `non_streaming` to use [`Provider::complete`].
@@ -56,11 +60,7 @@ pub fn metered_summarizer(
     report: impl Fn(&Ctx, Usage) + Send + Sync + 'static,
 ) -> Summarizer {
     let report = Arc::new(report);
-    let max_out = max_output_tokens
-        .filter(|&n| n > 0)
-        .map_or(COMPACT_MAX_OUTPUT_TOKENS, |n| {
-            n.min(COMPACT_MAX_OUTPUT_TOKENS)
-        });
+    let max_out = summary_cap(max_output_tokens);
     summarizer(move |ctx, msgs| {
         let p = Arc::clone(&p);
         let report = Arc::clone(&report);
@@ -106,6 +106,52 @@ pub fn metered_summarizer(
     })
 }
 
+/// Builds a [`HandoffWriter`] backed by `p`: the live request plus `history` and the handoff
+/// prompt, output capped like [`metered_summarizer`]. Reports every provider attempt.
+///
+/// System prompt, tools, tool choice, reasoning settings and cache key stay those of the live
+/// request so the provider prompt cache covers everything before the handoff prompt. The document
+/// must contain a `## Goal` heading; an overflow is returned, not split.
+pub fn metered_handoff(
+    p: Arc<dyn Provider>,
+    max_output_tokens: Option<u32>,
+    non_streaming: bool,
+    report: impl Fn(&Ctx, Usage) + Send + Sync + 'static,
+) -> HandoffWriter {
+    let report = Arc::new(report);
+    let max_out = summary_cap(max_output_tokens);
+    handoff_writer(move |ctx, live, history| {
+        let p = Arc::clone(&p);
+        let report = Arc::clone(&report);
+        Box::pin(async move {
+            let mut req = live.clone();
+            req.messages.reserve(history.len() + 1);
+            req.messages.extend_from_slice(history);
+            req.messages.push(Message::user_text(format!(
+                "{COMPACT_PROMPT}\n\n{HANDOFF_FOCUS}"
+            )));
+            req.max_tokens = Some(max_out);
+            let raw = request_text(ctx, p.as_ref(), &req, non_streaming, &*report).await?;
+            let doc = raw.trim();
+            if !GOAL_RE.is_match(doc) {
+                return Err(CompactionError::Summarizer(
+                    "handoff document has no `## Goal` heading".into(),
+                ));
+            }
+            Ok(doc.to_owned())
+        })
+    })
+}
+
+/// Output cap `min(20_000, max_output_tokens)`; `None` or `Some(0)` uses `20_000`.
+fn summary_cap(max_output_tokens: Option<u32>) -> u32 {
+    max_output_tokens
+        .filter(|&n| n > 0)
+        .map_or(COMPACT_MAX_OUTPUT_TOKENS, |n| {
+            n.min(COMPACT_MAX_OUTPUT_TOKENS)
+        })
+}
+
 /// Runs one summary request (head + summary-request message), retrying transient failures. An
 /// overflow returns immediately so the caller can split the input.
 async fn stream_summary(
@@ -126,6 +172,18 @@ async fn stream_summary(
         thinking: Some("disabled".to_owned()),
         ..CompletionRequest::default()
     };
+    request_text(ctx, p, &req, non_streaming, report).await
+}
+
+/// Runs `req` to a completed text reply, retrying transient failures. An overflow returns
+/// immediately.
+async fn request_text(
+    ctx: &Ctx,
+    p: &dyn Provider,
+    req: &CompletionRequest,
+    non_streaming: bool,
+    report: &(dyn Fn(&Ctx, Usage) + Send + Sync),
+) -> Result<String> {
     let mut attempt = 1;
     loop {
         ctx.check()?;
@@ -471,6 +529,53 @@ mod tests {
                 .unwrap(),
                 "plain"
             );
+        }
+    }
+
+    #[test]
+    fn metered_handoff_replays_live_request() {
+        const DOC: &str = "## Goal\nShip it\n\n## Next Steps\n1. Run tests";
+        let live = CompletionRequest {
+            system: vec!["SYS".into()],
+            tools: vec![noruma_llm::types::ToolSchema {
+                name: "Read".into(),
+                ..Default::default()
+            }],
+            messages: vec![Message::user_text("<system-reminder>r</system-reminder>")],
+            thinking_level: Some(noruma_llm::thinking::ThinkingLevel::High),
+            session_id: Some("s1".into()),
+            max_tokens: Some(64_000),
+            ..CompletionRequest::default()
+        };
+        let history = [Message::user_text("hello"), Message::assistant_text("hi")];
+        let run = |p: &Arc<Capture>, sync: bool| {
+            let h = metered_handoff(Arc::clone(p) as Arc<dyn Provider>, None, sync, |_, _| {});
+            block_on(h(&Ctx::background(), &live, &history))
+        };
+        for sync in [false, true] {
+            let p = capture(&format!("\n{DOC}\n"), 0, PTL);
+            assert_eq!(run(&p, sync).unwrap(), DOC, "{sync}");
+            let reqs = p.reqs();
+            assert_eq!(reqs.len(), 1, "{sync}");
+            let req = &reqs[0];
+            assert_eq!(req.system, live.system, "{sync}");
+            assert_eq!(req.tools, live.tools, "{sync}");
+            assert_eq!(req.thinking_level, live.thinking_level, "{sync}");
+            assert_eq!(req.session_id, live.session_id, "{sync}");
+            assert_eq!(req.thinking, None, "{sync}");
+            assert_eq!(req.tool_choice, None, "{sync}");
+            assert_eq!(req.max_tokens, Some(COMPACT_MAX_OUTPUT_TOKENS), "{sync}");
+            assert_eq!(req.messages.len(), 4, "{sync}");
+            assert_eq!(req.messages[0], live.messages[0], "{sync}");
+            assert_eq!(req.messages[1..3], history, "{sync}");
+            let prompt = req.messages[3].text();
+            assert!(prompt.contains("Write a handoff document"), "{sync}");
+            assert!(prompt.contains("Additional focus"), "{sync}");
+
+            assert!(run(&capture("Just notes", 0, PTL), sync).is_err(), "{sync}");
+            let mut p = capture(DOC, 0, PTL);
+            Arc::get_mut(&mut p).unwrap().reason = Some("tool_use");
+            assert!(run(&p, sync).is_err(), "{sync}");
         }
     }
 

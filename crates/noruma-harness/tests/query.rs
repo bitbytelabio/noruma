@@ -860,6 +860,72 @@ async fn reasoning_effort_reaches_request() {
     );
 }
 
+/// Records the live request shape each `prepare` receives; leaves history untouched.
+struct LiveShape(Requests);
+
+impl Compactor for LiveShape {
+    fn prepare<'a>(
+        &'a self,
+        _: &'a Ctx,
+        msgs: Vec<Message>,
+        _: u64,
+        _: usize,
+        _: u64,
+        live: &'a noruma_llm::types::CompletionRequest,
+    ) -> BoxFuture<'a, Vec<Message>> {
+        self.0.lock().expect("live lock").push(live.clone());
+        Box::pin(async move { msgs })
+    }
+    fn pre<'a>(&'a self, _: &'a Ctx, msgs: Vec<Message>, _: u64) -> BoxFuture<'a, Vec<Message>> {
+        Box::pin(async move { msgs })
+    }
+    fn reactive<'a>(&'a self, _: &'a Ctx, _: &[Message]) -> BoxFuture<'a, Option<Vec<Message>>> {
+        Box::pin(async move { None })
+    }
+    fn is_overflow(&self, _: &(dyn std::error::Error + 'static)) -> bool {
+        false
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compactor_sees_the_live_request_shape() {
+    let reqs = Requests::default();
+    let model = recording(
+        vec![vec![
+            StreamEvent::TextDelta("ok".into()),
+            stop("end_turn", 0),
+        ]],
+        Arc::clone(&reqs),
+    );
+    let shapes = Requests::default();
+    let input = QueryInput {
+        messages: vec![Message::user_text("go")],
+        system: vec!["SYS".into()],
+        system_reminder: "<system-reminder>r</system-reminder>".into(),
+        reasoning_effort: Some("high".into()),
+        compactor: Some(Arc::new(LiveShape(Arc::clone(&shapes)))),
+        ..QueryInput::default()
+    };
+    drain(input, deps_with(model)).await;
+    let shapes = shapes.lock().expect("live lock");
+    let reqs = reqs.lock().expect("requests lock");
+    assert_eq!((shapes.len(), reqs.len()), (1, 1));
+    let (live, sent) = (&shapes[0], &reqs[0]);
+    let n = live.messages.len();
+    assert_eq!(sent.messages[..n], live.messages[..]);
+    assert_eq!(sent.messages[n].text(), "go");
+    assert_eq!(
+        noruma_llm::types::CompletionRequest {
+            messages: vec![],
+            ..sent.clone()
+        },
+        noruma_llm::types::CompletionRequest {
+            messages: vec![],
+            ..live.clone()
+        }
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn held_stop_ends_with_timeout_at_the_deadline() {
     let mgr = Arc::new(

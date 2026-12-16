@@ -695,6 +695,90 @@ async fn missing_summary_provider_is_a_configuration_error() {
     }
 }
 
+/// Records each request; answers a handoff prompt with a handoff document, anything else "ok".
+#[derive(Default)]
+struct HandoffRec(Mutex<Vec<noruma_llm::types::CompletionRequest>>);
+
+impl noruma_llm::Provider for HandoffRec {
+    fn stream(
+        &self,
+        _: &Ctx,
+        req: noruma_llm::types::CompletionRequest,
+    ) -> noruma_llm::context::BoxStream<StreamEvent> {
+        let handoff = req
+            .messages
+            .last()
+            .is_some_and(|m| m.text().contains("Write a handoff document"));
+        self.0.lock().expect("requests lock").push(req);
+        let reply = if handoff {
+            "## Goal\nFinish\n\n## Next Steps\n1. Continue"
+        } else {
+            "ok"
+        };
+        futures::stream::iter(text_turn(reply).into_iter().map(Ok)).boxed()
+    }
+
+    fn complete<'a>(
+        &'a self,
+        _: &'a Ctx,
+        _: noruma_llm::types::CompletionRequest,
+    ) -> noruma_llm::context::BoxFuture<'a, Result<noruma_llm::provider::Completion, LlmError>>
+    {
+        Box::pin(async { Err(LlmError::message("not used")) })
+    }
+}
+
+#[tokio::test]
+async fn builtin_compaction_defaults_to_cache_shaped_handoff() {
+    let p = Arc::new(HandoffRec::default());
+    let mut s = Session::new(Options {
+        provider: Some(Arc::clone(&p) as Arc<dyn noruma_llm::Provider>),
+        compaction: Some(CompactionConfig {
+            context_window: 40_000,
+            max_output_tokens: 1_000,
+            keep_recent: 1,
+            ..CompactionConfig::default()
+        }),
+        system_prompt: vec!["SYS".into()],
+        tools: Some(Vec::new()),
+        disable_background_tasks: true,
+        permission_mode: PermissionMode::BypassPermissions,
+        ..Options::default()
+    });
+    drain(&mut s, &"q".repeat(120_000)).await;
+    drain(&mut s, "next").await;
+    let reqs = p.0.lock().expect("requests lock");
+    assert_eq!(reqs.len(), 3, "first prompt, handoff, second prompt");
+    let (handoff, sent) = (&reqs[1], &reqs[2]);
+    assert!(
+        handoff
+            .messages
+            .last()
+            .expect("a prompt")
+            .text()
+            .contains("Write a handoff document"),
+        "request 1 is the handoff"
+    );
+    assert_eq!(handoff.system, sent.system);
+    assert_eq!(handoff.tools, sent.tools);
+    assert_ne!(handoff.thinking.as_deref(), Some("disabled"));
+    let n = handoff.messages.len();
+    assert_eq!(handoff.messages[n - 2].text(), "next");
+    assert!(
+        sent.messages
+            .iter()
+            .any(|m| m.text().contains("<handoff>\n## Goal\nFinish")),
+        "the handoff document replaces the head"
+    );
+    assert!(
+        !sent
+            .messages
+            .iter()
+            .any(|m| m.text().contains("being continued")),
+        "a successful handoff skips the summary fallback"
+    );
+}
+
 #[tokio::test]
 async fn debug_options_expose_the_debug_tool() {
     let call_model = scripted(vec![

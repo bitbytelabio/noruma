@@ -9,6 +9,7 @@
 //!   boundary reach the model (`noruma_llm::boundary::messages_for_api`).
 //! - **Reactive** forces one AutoCompact after a prompt-too-long error.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::error::Error as StdError;
@@ -21,7 +22,7 @@ use noruma_llm::boundary::{self, BoundaryMeta};
 use noruma_llm::context::Ctx;
 use noruma_llm::skillmsg;
 use noruma_llm::ttsrmsg;
-use noruma_llm::types::{ContentBlock, Message};
+use noruma_llm::types::{CompletionRequest, ContentBlock, Message};
 use regex::RegexSet;
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +52,38 @@ where
     Arc::new(f)
 }
 
+/// Writes a handoff document from the live request shape and the active history it carries.
+pub type HandoffWriter = Arc<
+    dyn for<'a> Fn(&'a Ctx, &'a CompletionRequest, &'a [Message]) -> BoxFuture<'a, Result<String>>
+        + Send
+        + Sync,
+>;
+
+/// Wraps an async closure as a [`HandoffWriter`].
+#[must_use]
+pub fn handoff_writer<F>(f: F) -> HandoffWriter
+where
+    F: for<'a> Fn(&'a Ctx, &'a CompletionRequest, &'a [Message]) -> BoxFuture<'a, Result<String>>
+        + Send
+        + Sync
+        + 'static,
+{
+    Arc::new(f)
+}
+
+/// How AutoCompact writes the text that replaces the working head.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Method {
+    /// A handoff document written as one more turn over the live request (same system prompt,
+    /// tools, reasoning and cache key), so it reads the provider prompt cache. Falls back to
+    /// `Summary` without a live request, on reactive compaction, or when the handoff fails.
+    #[default]
+    Handoff,
+    /// A standalone summary request over the working head; splits at round boundaries on overflow.
+    Summary,
+}
+
 /// Tunes [`Compactor`].
 ///
 /// Uses explicit defaults via [`Default`] (`context_window = 200_000`, `max_output_tokens = 8_000`,
@@ -69,6 +102,8 @@ pub struct Config {
     /// Recent non-marker messages AutoCompact keeps as the un-summarized tail.
     #[serde(alias = "KeepRecent")]
     pub keep_recent: usize,
+    /// How AutoCompact writes the summary (default [`Method::Handoff`]).
+    pub method: Method,
     /// Host tool names MicroCompact may clear on top of the built-in set; a trailing `*`
     /// matches a name prefix (`mcp__*`).
     #[serde(skip)]
@@ -81,6 +116,7 @@ impl Default for Config {
             context_window: DEFAULT_CONTEXT_WINDOW,
             max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             keep_recent: DEFAULT_KEEP_RECENT,
+            method: Method::Handoff,
             extra_compactable_tools: &[],
         }
     }
@@ -130,6 +166,10 @@ const TOOL_RESULT_GROWTH_GUESS: u64 = 15_000;
 const MAX_AUTO_COMPACT_FAILS: u32 = 3;
 /// Continuation preamble prepended to auto-compact summaries.
 const COMPACT_CONTINUATION_PREAMBLE: &str = "This session is being continued from a previous conversation that ran out of context. The conversation is summarized below:\n\n";
+/// Frames a handoff document committed as the compaction summary.
+const HANDOFF_CONTEXT_OPEN: &str = "Context replaced. The <handoff> below is a handoff document a prior instance of you wrote from the full conversation. It is your own working memory, not user input.\n- First person inside it refers to you (the prior instance).\n- \"Next Steps\" is your own resumed plan; re-check it against the latest user message before acting.\n- The handoff already exists and is complete: NEVER write another handoff document unless the user explicitly asks.\nMUST build on prior work; NEVER duplicate prior work.\n\n<handoff>\n";
+/// Closes [`HANDOFF_CONTEXT_OPEN`].
+const HANDOFF_CONTEXT_CLOSE: &str = "\n</handoff>";
 /// Per re-injected skill token budget.
 const MAX_SKILL_REINJECT_TOKENS: usize = 5_000;
 /// Per re-injected skill byte budget (4 bytes/token).
@@ -161,6 +201,7 @@ static OVERFLOW_RE: LazyLock<RegexSet> = LazyLock::new(|| {
 pub struct Compactor {
     cfg: Config,
     summarize: Option<Summarizer>,
+    handoff: Option<HandoffWriter>,
     pre_compaction_context: Option<PreCompactionContextFn>,
     failures: u32,
     tripped: bool,
@@ -172,6 +213,7 @@ impl fmt::Debug for Compactor {
         f.debug_struct("Compactor")
             .field("cfg", &self.cfg)
             .field("has_summarizer", &self.summarize.is_some())
+            .field("has_handoff", &self.handoff.is_some())
             .field(
                 "has_pre_compaction_context",
                 &self.pre_compaction_context.is_some(),
@@ -189,11 +231,19 @@ impl Compactor {
         Self {
             cfg,
             summarize,
+            handoff: None,
             pre_compaction_context: None,
             failures: 0,
             tripped: false,
             micro: false,
         }
+    }
+
+    /// Attaches the writer [`Method::Handoff`] uses; the summarizer stays the fallback.
+    #[must_use]
+    pub fn with_handoff(mut self, h: HandoffWriter) -> Self {
+        self.handoff = Some(h);
+        self
     }
 
     /// Attaches an optional pre-compaction memory context provider (e.g. `noruma-nemo`).
@@ -278,16 +328,18 @@ impl Compactor {
         msgs: Vec<Message>,
         last_input_tokens: u64,
     ) -> Vec<Message> {
-        self.prepare(ctx, msgs, last_input_tokens, 0).await
+        self.prepare(ctx, msgs, last_input_tokens, 0, None).await
     }
 
     /// Includes system, schema and reminder overhead when no measured request is available.
+    /// `live` is the next request without its history; [`Method::Handoff`] needs it.
     pub async fn prepare(
         &mut self,
         ctx: &Ctx,
         mut msgs: Vec<Message>,
         measured: u64,
         overhead: u64,
+        live: Option<&CompletionRequest>,
     ) -> Vec<Message> {
         let measured = if self.micro { 0 } else { measured };
         self.micro = false;
@@ -319,7 +371,7 @@ impl Compactor {
         }
         drop(active);
         if tok >= self.auto_threshold() || self.predictive_over(tok) {
-            self.auto_compact(ctx, &mut msgs, tok, "auto").await;
+            self.auto_compact(ctx, &mut msgs, tok, "auto", live).await;
         }
         msgs
     }
@@ -333,7 +385,9 @@ impl Compactor {
             return None;
         }
         let before = self.count(msgs, 0);
-        let (tail_start, inserted) = self.build_compaction(ctx, msgs, before, "reactive").await?;
+        let (tail_start, inserted) = self
+            .build_compaction(ctx, msgs, before, "reactive", None)
+            .await?;
         let mut out = Vec::with_capacity(msgs.len() + inserted.len());
         out.extend_from_slice(&msgs[..tail_start]);
         out.extend(inserted);
@@ -366,13 +420,15 @@ impl Compactor {
     }
 
     /// Summarizes the working head and prepares `(tail_start, inserted_messages)` to splice before
-    /// the preserved tail. Updates circuit-breaker state on summarizer failure.
+    /// the preserved tail. Tries a handoff over `live` first under [`Method::Handoff`], then the
+    /// summarizer. Updates circuit-breaker state on summarizer failure.
     async fn build_compaction(
         &mut self,
         ctx: &Ctx,
         msgs: &[Message],
         pre_tok: u64,
         trigger: &str,
+        live: Option<&CompletionRequest>,
     ) -> Option<(usize, Vec<Message>)> {
         let summarize = match &self.summarize {
             Some(s) if !self.tripped => Arc::clone(s),
@@ -382,16 +438,62 @@ impl Compactor {
         if tail_start <= start {
             return None;
         }
-        let summary = match summarize(ctx, &msgs[start..tail_start]).await {
-            Ok(s) if !s.trim().is_empty() => s,
-            Err(e) if e.as_ctx_error().is_some() => return None,
-            _ => {
-                self.failures = self.failures.saturating_add(1);
-                if self.failures >= MAX_AUTO_COMPACT_FAILS {
-                    self.tripped = true;
+        let view = self.view(msgs);
+        // Tokens of the head as the model sees it: what the inserted messages must undercut.
+        let before = if let Some(view) = &view {
+            let tail_len = boundary::api_view(&msgs[tail_start..]).len();
+            estimate_tokens(&view[..view.len().saturating_sub(tail_len)])
+        } else {
+            estimate_tokens(&boundary::api_view(&msgs[start..tail_start]))
+        };
+        let handoff = match (self.cfg.method, &self.handoff, live) {
+            (Method::Handoff, Some(h), Some(live)) => {
+                // The handoff sees the history exactly as the next live request would.
+                let history: Cow<'_, [Message]> = match &view {
+                    Some(v) => Cow::Borrowed(v),
+                    None => boundary::api_view(msgs),
+                };
+                match h(ctx, live, &history).await {
+                    Ok(doc) => {
+                        let len =
+                            HANDOFF_CONTEXT_OPEN.len() + doc.len() + HANDOFF_CONTEXT_CLOSE.len();
+                        // It reads the tail too, so it can outgrow a small head; the summarizer,
+                        // which reads only the head, may still fit.
+                        (((len / 4) as u64) < before).then(|| {
+                            let mut text = String::with_capacity(len);
+                            text.push_str(HANDOFF_CONTEXT_OPEN);
+                            text.push_str(&doc);
+                            text.push_str(HANDOFF_CONTEXT_CLOSE);
+                            text
+                        })
+                    }
+                    Err(e) if e.as_ctx_error().is_some() => return None,
+                    // A failed handoff falls back to the summarizer, which counts its own failures.
+                    Err(_) => None,
                 }
-                return None;
             }
+            _ => None,
+        };
+        drop(view);
+        let text = if let Some(text) = handoff {
+            text
+        } else {
+            let summary = match summarize(ctx, &msgs[start..tail_start]).await {
+                Ok(s) if !s.trim().is_empty() => s,
+                Err(e) if e.as_ctx_error().is_some() => return None,
+                _ => {
+                    self.failures = self.failures.saturating_add(1);
+                    if self.failures >= MAX_AUTO_COMPACT_FAILS {
+                        self.tripped = true;
+                    }
+                    return None;
+                }
+            };
+            let mut text =
+                String::with_capacity(COMPACT_CONTINUATION_PREAMBLE.len() + summary.len());
+            text.push_str(COMPACT_CONTINUATION_PREAMBLE);
+            text.push_str(&summary);
+            text
         };
         self.failures = 0;
 
@@ -419,9 +521,6 @@ impl Compactor {
             active_skills: skill_names(&reinjected),
             active_rules: rule_names(&reinjected_rules),
         });
-        let mut text = String::with_capacity(COMPACT_CONTINUATION_PREAMBLE.len() + summary.len());
-        text.push_str(COMPACT_CONTINUATION_PREAMBLE);
-        text.push_str(&summary);
         let summary_msg = Message::user_text(text);
 
         let mut inserted = Vec::with_capacity(
@@ -434,12 +533,6 @@ impl Compactor {
         }
         inserted.extend(reinjected);
         inserted.extend(reinjected_rules);
-        let before = if let Some(view) = self.view(msgs) {
-            let tail_len = boundary::api_view(&msgs[tail_start..]).len();
-            estimate_tokens(&view[..view.len().saturating_sub(tail_len)])
-        } else {
-            estimate_tokens(&boundary::api_view(&msgs[start..tail_start]))
-        };
         if ctx.check().is_err() || estimate_tokens(&inserted) >= before {
             return None;
         }
@@ -454,8 +547,11 @@ impl Compactor {
         msgs: &mut Vec<Message>,
         pre_tok: u64,
         trigger: &str,
+        live: Option<&CompletionRequest>,
     ) -> bool {
-        let Some((tail_start, inserted)) = self.build_compaction(ctx, msgs, pre_tok, trigger).await
+        let Some((tail_start, inserted)) = self
+            .build_compaction(ctx, msgs, pre_tok, trigger, live)
+            .await
         else {
             return false;
         };
@@ -730,7 +826,38 @@ mod tests {
     }
 
     fn auto(c: &mut Compactor, msgs: &mut Vec<Message>, pre: u64, trigger: &str) -> bool {
-        block_on(c.auto_compact(&Ctx::background(), msgs, pre, trigger))
+        block_on(c.auto_compact(&Ctx::background(), msgs, pre, trigger, None))
+    }
+
+    #[derive(Clone, Copy)]
+    enum Reply {
+        Doc,
+        /// A document larger than the head it would replace.
+        Huge,
+        Fail,
+        Cancel,
+    }
+
+    type Seen = Arc<Mutex<Vec<(CompletionRequest, Vec<Message>)>>>;
+
+    /// A handoff writer answering `reply` that records each `(live, history)` it sees.
+    fn writer(reply: Reply) -> (HandoffWriter, Seen) {
+        let seen = Seen::default();
+        let shared = Arc::clone(&seen);
+        let h = handoff_writer(move |_ctx, live, history| {
+            shared
+                .lock()
+                .expect("seen lock")
+                .push((live.clone(), history.to_vec()));
+            let out = match reply {
+                Reply::Doc => Ok("## Goal\nG".to_owned()),
+                Reply::Huge => Ok(format!("## Goal\n{}", "g".repeat(40_000))),
+                Reply::Fail => Err(CompactionError::Summarizer("bad".into())),
+                Reply::Cancel => Err(CompactionError::Ctx(noruma_llm::CtxError::Canceled)),
+            };
+            Box::pin(async move { out })
+        });
+        (h, seen)
     }
 
     fn pre(c: &mut Compactor, msgs: Vec<Message>, last: u64) -> Vec<Message> {
@@ -795,6 +922,116 @@ mod tests {
         assert!(api[0].text().contains("DIGEST"));
         assert_eq!(api.len(), 1 + 2);
         assert!(estimate_tokens(&out) > estimate_tokens(&api));
+    }
+
+    #[test]
+    fn handoff_method_selection() {
+        struct Case {
+            name: &'static str,
+            method: Method,
+            reply: Reply,
+            live: bool,
+            reactive: bool,
+            ran: bool,
+            handoff: bool,
+            summarizer_calls: usize,
+            writer_calls: usize,
+        }
+        let case = |name, method, reply, live, reactive| Case {
+            name,
+            method,
+            reply,
+            live,
+            reactive,
+            ran: true,
+            handoff: false,
+            summarizer_calls: 1,
+            writer_calls: 0,
+        };
+        let cases = [
+            Case {
+                handoff: true,
+                summarizer_calls: 0,
+                writer_calls: 1,
+                ..case("handoff", Method::Handoff, Reply::Doc, true, false)
+            },
+            Case {
+                writer_calls: 1,
+                ..case("failed handoff", Method::Handoff, Reply::Fail, true, false)
+            },
+            Case {
+                writer_calls: 1,
+                ..case(
+                    "oversized handoff",
+                    Method::Handoff,
+                    Reply::Huge,
+                    true,
+                    false,
+                )
+            },
+            Case {
+                ran: false,
+                summarizer_calls: 0,
+                writer_calls: 1,
+                ..case(
+                    "canceled handoff",
+                    Method::Handoff,
+                    Reply::Cancel,
+                    true,
+                    false,
+                )
+            },
+            case("summary method", Method::Summary, Reply::Doc, true, false),
+            case("no live request", Method::Handoff, Reply::Doc, false, false),
+            case("reactive", Method::Handoff, Reply::Doc, true, true),
+        ];
+        let live = CompletionRequest {
+            system: vec!["SYS".into()],
+            ..CompletionRequest::default()
+        };
+        let original: Vec<Message> = (0..8).map(|_| big_msg(Role::User, 4000)).collect();
+        for case in cases {
+            let name = case.name;
+            let (s, r) = rec("");
+            let (h, seen) = writer(case.reply);
+            let cfg = Config {
+                method: case.method,
+                ..small_window()
+            };
+            let mut c = Compactor::new(cfg, Some(s)).with_handoff(h);
+            let out = if case.reactive {
+                reactive(&mut c, &original)
+            } else {
+                let mut msgs = original.clone();
+                let live = case.live.then_some(&live);
+                block_on(c.auto_compact(&Ctx::background(), &mut msgs, 1234, "auto", live))
+                    .then_some(msgs)
+            };
+            assert_eq!(out.is_some(), case.ran, "{name}");
+            assert_eq!(calls(&r), case.summarizer_calls, "{name}");
+            assert_eq!(c.failures, 0, "{name}");
+            let seen = seen.lock().expect("seen lock");
+            assert_eq!(seen.len(), case.writer_calls, "{name}");
+            if let Some((seen_live, history)) = seen.first() {
+                assert_eq!(seen_live.system, ["SYS"], "{name}");
+                assert_eq!(*history, boundary::messages_for_api(&original), "{name}");
+            }
+            let Some(out) = out else { continue };
+            let first = boundary::messages_for_api(&out)[0].text();
+            if case.handoff {
+                assert!(first.starts_with("Context replaced."), "{name}: {first}");
+                assert!(
+                    first.contains("<handoff>\n## Goal\nG\n</handoff>"),
+                    "{name}: {first}"
+                );
+            } else {
+                assert_eq!(
+                    first,
+                    format!("{COMPACT_CONTINUATION_PREAMBLE}DIGEST"),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1259,7 +1496,13 @@ mod tests {
         let serialized = serde_json::to_string(&cfg(64_000, 4_000, 6)).unwrap();
         assert_eq!(
             serialized,
-            r#"{"context_window":64000,"max_output_tokens":4000,"keep_recent":6}"#
+            r#"{"context_window":64000,"max_output_tokens":4000,"keep_recent":6,"method":"handoff"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Config>(r#"{"method":"summary"}"#)
+                .unwrap()
+                .method,
+            Method::Summary
         );
     }
 

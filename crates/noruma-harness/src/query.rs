@@ -221,6 +221,8 @@ pub trait Compactor: Send + Sync {
     fn bound_session(&self) -> Option<&str> {
         None
     }
+    /// `live` is the next request without its history; its `messages` hold only what the loop
+    /// inserts before history. A handoff replays it to read the provider prompt cache.
     fn prepare<'a>(
         &'a self,
         ctx: &'a Ctx,
@@ -228,6 +230,7 @@ pub trait Compactor: Send + Sync {
         measured: u64,
         _extent: usize,
         _overhead: u64,
+        _live: &'a CompletionRequest,
     ) -> BoxFuture<'a, Vec<Message>> {
         self.pre(ctx, msgs, measured)
     }
@@ -986,6 +989,7 @@ impl Loop {
             {
                 system.push(goal);
             }
+            let req = self.request_shape(&schemas, system);
             if let Some(c) = &i.compactor {
                 let bytes = match schema_size {
                     Some((n, bytes)) if n == schemas.len() => bytes,
@@ -997,7 +1001,7 @@ impl Loop {
                 };
                 let overhead = (bytes
                     + i.system_reminder.len()
-                    + system.iter().map(String::len).sum::<usize>())
+                    + req.system.iter().map(String::len).sum::<usize>())
                 .div_ceil(3) as u64;
                 let mut measured = mem::take(&mut self.last_input_tokens);
                 if measured != 0 {
@@ -1008,14 +1012,21 @@ impl Loop {
                 prior_overhead = overhead;
                 let msgs = mem::take(&mut self.messages);
                 self.messages = c
-                    .prepare(&compact_ctx, msgs, measured, measured_extent, overhead)
+                    .prepare(
+                        &compact_ctx,
+                        msgs,
+                        measured,
+                        measured_extent,
+                        overhead,
+                        &req,
+                    )
                     .await;
                 self.collect_auxiliary(&compact_ctx);
                 self.record_new_boundary();
             }
 
             let usage_before = self.usage;
-            let mut turn = self.stream_and_execute(&schemas, system).await;
+            let mut turn = self.stream_and_execute(req).await;
             if let Some(outcome) = turn.ttsr_interrupt {
                 if let Some(cerr) = self.ctx_err() {
                     if let Some(r) = &i.recorder {
@@ -1602,16 +1613,18 @@ impl Loop {
         messages_for_api(&self.messages)
     }
 
-    async fn stream_and_execute(&mut self, schemas: &[ToolSchema], system: Vec<String>) -> Turn {
-        let mut msgs = self.request_messages();
+    /// The next model request without its history: `messages` holds only the system reminder.
+    fn request_shape(&self, schemas: &[ToolSchema], system: Vec<String>) -> CompletionRequest {
         let i = &self.sh.input;
-        if !i.system_reminder.is_empty() {
-            msgs.insert(0, Message::user_text(i.system_reminder.as_str()));
-        }
-        let req = CompletionRequest {
+        let messages = if i.system_reminder.is_empty() {
+            Vec::new()
+        } else {
+            vec![Message::user_text(i.system_reminder.as_str())]
+        };
+        CompletionRequest {
             system,
             dynamic_boundary: i.dynamic_boundary,
-            messages: msgs,
+            messages,
             tools: schemas.to_vec(),
             max_tokens: Some(self.max_tokens()),
             temperature: i.temperature,
@@ -1622,8 +1635,12 @@ impl Loop {
             cache_retention: i.cache_retention,
             session_id: self.ctx.session_id().map(str::to_owned),
             ..CompletionRequest::default()
-        };
-        if i.non_streaming {
+        }
+    }
+
+    async fn stream_and_execute(&mut self, mut req: CompletionRequest) -> Turn {
+        req.messages.extend(self.request_messages());
+        if self.sh.input.non_streaming {
             return self.complete_and_execute(req).await;
         }
         let ttsr_active = self.active_ttsr().is_some();

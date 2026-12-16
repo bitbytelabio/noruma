@@ -168,6 +168,31 @@ async fn rewound_model_persists() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 #[tokio::test]
+async fn explicit_compaction_follows_model_switch() {
+    let dir = scratch();
+    let (a, b) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
+    let mut o = opts(&a, &b, &dir);
+    o.compaction = Some(noruma_compaction::Config {
+        context_window: 40_000,
+        max_output_tokens: 1_000,
+        keep_recent: 1,
+        ..noruma_compaction::Config::default()
+    });
+    let mut s = Session::new(o);
+    s.set_model("b").expect("known model");
+    prompt(&mut s, &"q".repeat(120_000)).await;
+    prompt(&mut s, "next").await;
+    // b: first prompt, handoff (rejected: no `## Goal`), summary fallback, second prompt.
+    assert_eq!(
+        (a.calls(), b.calls()),
+        (0, 4),
+        "compaction requests follow the selected model"
+    );
+    s.close_async().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn model_prompt_follows_switch_and_resume() {
     let dir = scratch();
     let (a, b) = (Arc::new(Rec::default()), Arc::new(Rec::default()));
