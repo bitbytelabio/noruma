@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "2.3.0"
+version = "2.4.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -84,29 +84,29 @@ xxhash-rust = { version = "0.8", features = ["xxh64", "xxh32"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 # internal crates
-noruma-auth = { version = "2.3.0", path = "crates/noruma-auth" }
-noruma-llm = { version = "2.3.0", path = "crates/noruma-llm" }
-noruma-permission = { version = "2.3.0", path = "crates/noruma-permission" }
-noruma-noa = { version = "2.3.0", path = "crates/noruma-noa" }
-noruma-shardx = { version = "2.3.0", path = "crates/noruma-shardx", default-features = false }
-noruma-tool = { version = "2.3.0", path = "crates/noruma-tool", default-features = false }
-noruma-syntax = { version = "2.3.0", path = "crates/noruma-syntax" }
-noruma-compaction = { version = "2.3.0", path = "crates/noruma-compaction" }
-noruma-dap = { version = "2.3.0", path = "crates/noruma-dap" }
-noruma-browser = { version = "2.3.0", path = "crates/noruma-browser" }
-noruma-transcript = { version = "2.3.0", path = "crates/noruma-transcript", default-features = false }
-noruma-harness = { version = "2.3.0", path = "crates/noruma-harness" }
-noruma-memory = { version = "2.3.0", path = "crates/noruma-memory" }
-noruma-plan = { version = "2.3.0", path = "crates/noruma-plan" }
-noruma-skill = { version = "2.3.0", path = "crates/noruma-skill" }
-noruma-mcp = { version = "2.3.0", path = "crates/noruma-mcp" }
-noruma-hook = { version = "2.3.0", path = "crates/noruma-hook" }
-noruma-ttsr = { version = "2.3.0", path = "crates/noruma-ttsr" }
-noruma-nemo = { version = "2.3.0", path = "crates/noruma-nemo" }
-noruma-autolearn = { version = "2.3.0", path = "crates/noruma-autolearn" }
-noruma-subagent = { version = "2.3.0", path = "crates/noruma-subagent" }
-noruma-agentcore = { version = "2.3.0", path = "crates/noruma-agentcore", default-features = false }
-noruma-noa-adapter = { version = "2.3.0", path = "crates/noruma-noa-adapter" }
+noruma-auth = { version = "2.4.0", path = "crates/noruma-auth" }
+noruma-llm = { version = "2.4.0", path = "crates/noruma-llm" }
+noruma-permission = { version = "2.4.0", path = "crates/noruma-permission" }
+noruma-noa = { version = "2.4.0", path = "crates/noruma-noa" }
+noruma-shardx = { version = "2.4.0", path = "crates/noruma-shardx", default-features = false }
+noruma-tool = { version = "2.4.0", path = "crates/noruma-tool", default-features = false }
+noruma-syntax = { version = "2.4.0", path = "crates/noruma-syntax" }
+noruma-compaction = { version = "2.4.0", path = "crates/noruma-compaction" }
+noruma-dap = { version = "2.4.0", path = "crates/noruma-dap" }
+noruma-browser = { version = "2.4.0", path = "crates/noruma-browser" }
+noruma-transcript = { version = "2.4.0", path = "crates/noruma-transcript", default-features = false }
+noruma-harness = { version = "2.4.0", path = "crates/noruma-harness" }
+noruma-memory = { version = "2.4.0", path = "crates/noruma-memory" }
+noruma-plan = { version = "2.4.0", path = "crates/noruma-plan" }
+noruma-skill = { version = "2.4.0", path = "crates/noruma-skill" }
+noruma-mcp = { version = "2.4.0", path = "crates/noruma-mcp" }
+noruma-hook = { version = "2.4.0", path = "crates/noruma-hook" }
+noruma-ttsr = { version = "2.4.0", path = "crates/noruma-ttsr" }
+noruma-nemo = { version = "2.4.0", path = "crates/noruma-nemo" }
+noruma-autolearn = { version = "2.4.0", path = "crates/noruma-autolearn" }
+noruma-subagent = { version = "2.4.0", path = "crates/noruma-subagent" }
+noruma-agentcore = { version = "2.4.0", path = "crates/noruma-agentcore", default-features = false }
+noruma-noa-adapter = { version = "2.4.0", path = "crates/noruma-noa-adapter" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"
