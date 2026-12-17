@@ -1373,3 +1373,80 @@ async fn content_policy_rejection_withholds_tool_output_and_continues() {
         "{history}"
     );
 }
+
+/// The wrap-up turn sends the same tool schemas as the turns before it (they open the request,
+/// so a changed list voids the provider's prompt cache) and refuses a disabled tool when called.
+#[tokio::test(flavor = "multi_thread")]
+async fn wrap_up_keeps_the_tool_schemas_and_refuses_disabled_tools() {
+    let bash = tool::build(Spec {
+        name: "Bash".into(),
+        description: String::new(),
+        prompt: String::new(),
+        schema: Some(object_schema()),
+        read_only: None,
+        concurrent: None,
+        permissions: None,
+        run: run_fn(|_, _, _| Box::pin(async { Ok(text("ran\n")) })),
+        raw_input: false,
+    });
+    let seen: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+    let seen_model = Arc::clone(&seen);
+    let model: CallModelFn = Arc::new(move |_, req| {
+        let mut seen = seen_model.lock().unwrap();
+        seen.push(req.tools.iter().map(|t| t.name.clone()).collect());
+        let turn = match seen.len() {
+            n @ 1..=3 => vec![
+                tool_start(&format!("c{n}"), "Bash"),
+                tool_input("{}"),
+                stop("tool_use", 0),
+            ],
+            _ => vec![StreamEvent::TextDelta("done".into()), stop("end_turn", 0)],
+        };
+        futures::stream::iter(turn.into_iter().map(Ok)).boxed()
+    });
+    let evs = drain(
+        QueryInput {
+            messages: vec![Message::user_text("go")],
+            tools: Some(Arc::new(Registry::new([bash]))),
+            permission_mode: PermissionMode::BypassPermissions,
+            max_turns: Some(1),
+            settlement: Some(noruma_harness::query::Settlement {
+                prompt: "wrap up".into(),
+                max_turns: Some(3),
+                disabled_tools: vec!["Bash".into()],
+                ..Default::default()
+            }),
+            ..QueryInput::default()
+        },
+        QueryDeps {
+            call_model: Some(model),
+            ..QueryDeps::default()
+        },
+    )
+    .await;
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 4);
+    assert!(
+        seen.iter().all(|tools| tools == &seen[0]),
+        "the wrap-up requests keep every tool schema: {seen:?}"
+    );
+    let results: Vec<(bool, String)> = evs
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolResult(ContentBlock::ToolResult {
+                is_error, content, ..
+            }) => Some((
+                *is_error,
+                content[0].as_text().unwrap_or_default().to_owned(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results.len(), 3);
+    assert!(!results[0].0, "before the wrap-up the tool runs");
+    assert!(
+        results[2].0 && results[2].1.contains("off during wrap-up"),
+        "{results:?}"
+    );
+    assert_eq!(terminal(&evs).reason, TerminalReason::MaxTurns);
+}

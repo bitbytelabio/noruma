@@ -72,13 +72,9 @@ pub fn render_deferred_tools_block<S: AsRef<str>>(names: &[S]) -> String {
     }
     b.push_str("</available-deferred-tools>\n");
     b.push_str("IMPORTANT: The tools listed above are deferred — they are NOT in your tool list. ");
-    let _ = writeln!(
-        b,
-        "To use one you MUST first discover it via {SEARCH_EXTRA_TOOLS_NAME} (returns its schema), then invoke it via {EXECUTE_EXTRA_TOOL_NAME}."
-    );
     let _ = write!(
         b,
-        "Tool priority: use core tools for core tasks (e.g. bash/curl for HTTP); only use {EXECUTE_EXTRA_TOOL_NAME} for a deferred tool when the task truly needs it."
+        "To use one you MUST first discover it via {SEARCH_EXTRA_TOOLS_NAME} (returns its schema), then invoke it via {EXECUTE_EXTRA_TOOL_NAME}. A deferred tool built for the job beats rebuilding it by hand in a shell."
     );
     b
 }
@@ -250,6 +246,9 @@ pub fn execute_extra_tool(
     let reg_ro = reg.clone();
     let unlock_ro = unlock.clone();
     let gated_ro = Arc::clone(&gated);
+    let reg_cc = reg.clone();
+    let unlock_cc = unlock.clone();
+    let gated_cc = Arc::clone(&gated);
     let reg_perm = reg.clone();
     let unlock_perm = unlock.clone();
     let gated_perm = Arc::clone(&gated);
@@ -304,7 +303,24 @@ pub fn execute_extra_tool(
                 .unwrap_or_else(empty_raw_json);
             t.is_read_only(&params)
         })),
-        concurrent: None,
+        // A call runs alongside others exactly when the wrapped tool would with these params.
+        concurrent: Some(Arc::new(move |input: &RawValue| {
+            let args: ExecuteIn = decode_lenient(input);
+            let Some(t) = reg_cc.upgrade().and_then(|reg| reg.get(&args.tool_name)) else {
+                return false;
+            };
+            if let Some(u) = &unlock_cc
+                && gated_cc.contains(&args.tool_name)
+                && !u.has(&args.tool_name)
+            {
+                return false;
+            }
+            let params = args
+                .params
+                .filter(|p| !p.get().trim().is_empty())
+                .unwrap_or_else(empty_raw_json);
+            t.is_read_only(&params) && t.is_concurrency_safe(&params)
+        })),
         permissions: Some(Arc::new(
             move |ctx: &Ctx, input: &RawValue, pc: &PermissionContext| -> Decision {
                 let args: ExecuteIn = decode_lenient(input);
@@ -558,7 +574,11 @@ mod tests {
         let t = execute_extra_tool(Arc::downgrade(&reg), Some(unlock), &deferred());
 
         let r = call(&t, r#"{"tool_name":"Other","params":{"a":1}}"#).await;
-        assert!(!r.is_error, "non-deferred tool must bypass the unlock gate: {}", r.flatten());
+        assert!(
+            !r.is_error,
+            "non-deferred tool must bypass the unlock gate: {}",
+            r.flatten()
+        );
         assert_eq!(r.flatten(), r#"{"a":1}"#);
 
         let r = call(&t, r#"{"tool_name":"mcp__srv__echo"}"#).await;

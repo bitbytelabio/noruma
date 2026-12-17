@@ -476,6 +476,7 @@ impl Browser {
             argv.push("--shardx-lean".into());
         }
         argv.extend(opts.extra_args.iter().cloned());
+        merge_disable_features(&mut argv);
 
         let mut cmd = Command::new(self.runtime.binary_path());
         cmd.args(&argv)
@@ -716,6 +717,46 @@ async fn read_cdp_endpoint(udd: &std::path::Path, timeout_ms: u64) -> Option<Str
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     None
+}
+
+/// Folds every `--disable-features=` switch of `argv` into one at the end: Chromium reads only
+/// the last occurrence, so a caller's switch would otherwise re-enable the launcher's features.
+fn merge_disable_features(argv: &mut Vec<String>) {
+    const SWITCH: &str = "--disable-features=";
+    let mut names: Vec<String> = Vec::new();
+    argv.retain(|arg| {
+        let Some(list) = arg.strip_prefix(SWITCH) else {
+            return true;
+        };
+        for name in list.split(',').filter(|n| !n.is_empty()) {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_owned());
+            }
+        }
+        false
+    });
+    if !names.is_empty() {
+        argv.push(format!("{SWITCH}{}", names.join(",")));
+    }
+}
+
+#[cfg(test)]
+mod disable_features_tests {
+    use super::merge_disable_features;
+
+    #[test]
+    fn caller_switch_keeps_the_launcher_features_disabled() {
+        let mut argv: Vec<String> = [
+            "--a",
+            "--disable-features=WebGPU",
+            "--b",
+            "--disable-features=X,WebGPU",
+        ]
+        .map(String::from)
+        .to_vec();
+        merge_disable_features(&mut argv);
+        assert_eq!(argv, ["--a", "--b", "--disable-features=WebGPU,X"]);
+    }
 }
 
 #[cfg(test)]
