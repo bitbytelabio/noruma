@@ -88,7 +88,7 @@ use crate::checkpoint::{
     CheckpointManager, CheckpointOptions, CheckpointSummary, RewindReport, prompt_checkpoint_label,
 };
 use crate::error::{AgentError, Result};
-use crate::subagent::{ChildLink, SessionFactory, SubagentToolsFn};
+use crate::subagent::{ChildLink, SessionFactory, SubagentId, SubagentToolsFn};
 
 const DEFAULT_MCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1018,7 +1018,11 @@ impl Session {
             // run's `QueryInput.tools`) holds it strongly while they can run.
             let weak = Arc::downgrade(&registry);
             registry.add(search_extra_tools_tool(weak.clone(), &opts.deferred_tools));
-            registry.add(execute_extra_tool(weak, Some(Arc::clone(&set))));
+            registry.add(execute_extra_tool(
+                weak,
+                Some(Arc::clone(&set)),
+                &opts.deferred_tools,
+            ));
             unlock = Some(set);
         }
         if let Some(list) = &opts.tool_allowlist {
@@ -1333,7 +1337,11 @@ impl Session {
                 weak.clone(),
                 &self.opts.deferred_tools,
             ));
-            self.registry.add(execute_extra_tool(weak, Some(set)));
+            self.registry.add(execute_extra_tool(
+                weak,
+                Some(set),
+                &self.opts.deferred_tools,
+            ));
         }
 
         self.mcp_pending.clear();
@@ -1512,6 +1520,9 @@ impl Session {
             None => self.session_id.as_str(),
         };
         let mut ctx = base.with_session_id(sid);
+        if let Some(l) = &self.link {
+            ctx = ctx.with_extension(SubagentId(l.agent_id.clone()));
+        }
         if let Some(p) = self.writer.as_ref().and_then(|w| w.path()) {
             ctx = ctx.with_transcript_path(p);
         }

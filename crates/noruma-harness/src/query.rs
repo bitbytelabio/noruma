@@ -9,7 +9,7 @@ use std::future::Future;
 use std::mem;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -153,7 +153,7 @@ pub struct Settlement {
     pub prompt: String,
     /// Wrap-up phase's own turn budget (`None` defaults to 2).
     pub max_turns: Option<usize>,
-    /// Tools hidden from the model during wrap-up.
+    /// Tools refused during wrap-up; their schemas stay in the request.
     pub disabled_tools: Vec<String>,
     /// Per-reason wrap-up prompt override (non-empty replaces `prompt`).
     pub prompt_by_reason: HashMap<TerminalReason, String>,
@@ -543,6 +543,7 @@ pub fn query(ctx: &Ctx, mut input: QueryInput, mut deps: QueryDeps) -> EventStre
     let shared = Arc::new(Shared {
         ctx: ctx.clone(),
         tool_ctx: RwLock::new(ctx.clone()),
+        settling: AtomicBool::new(false),
         sem: Semaphore::new(conc.min(Semaphore::MAX_PERMITS)),
         sys,
         input,
@@ -568,6 +569,7 @@ pub fn query(ctx: &Ctx, mut input: QueryInput, mut deps: QueryDeps) -> EventStre
         max_output_tokens_override: None,
         max_output_tokens_recovery_count: 0,
         has_attempted_reactive_compact: false,
+        content_policy_retries: 0,
         stop_hook_active: false,
         ttsr_retries_this_turn: 0,
         budget: BudgetTracker::default(),
@@ -644,12 +646,24 @@ impl Stream for Gen {
 pub(crate) struct Shared {
     pub(crate) ctx: Ctx,
     tool_ctx: RwLock<Ctx>,
+    /// Set once the wrap-up starts: calls to `Settlement::disabled_tools` are refused from then.
+    settling: AtomicBool,
     pub(crate) input: QueryInput,
     pub(crate) sem: Semaphore,
     pub(crate) sys: Arc<dyn Sys>,
 }
 
 impl Shared {
+    /// Whether the wrap-up refuses calls to `tool`.
+    pub(crate) fn settlement_refuses(&self, tool: &str) -> bool {
+        self.settling.load(Ordering::Relaxed)
+            && self
+                .input
+                .settlement
+                .as_ref()
+                .is_some_and(|s| s.disabled_tools.iter().any(|d| d == tool))
+    }
+
     fn set_tool_ctx(&self, ctx: Ctx) {
         let mut g = self
             .tool_ctx
@@ -735,6 +749,7 @@ struct Loop {
     max_output_tokens_override: Option<u32>,
     max_output_tokens_recovery_count: usize,
     has_attempted_reactive_compact: bool,
+    content_policy_retries: u32,
     stop_hook_active: bool,
     ttsr_retries_this_turn: usize,
     budget: BudgetTracker,
@@ -959,11 +974,14 @@ impl Loop {
                     .finish(TerminalReason::AbortedStreaming, Some(err), String::new())
                     .await;
             }
+            if self.last_continue != ContinueReason::NextTurn {
+                self.emit(Event::Continue(self.last_continue)).await;
+            }
             if iterations > 0
                 && !self.settling
                 && max_duration.is_some_and(|d| self.start_time.elapsed() >= d)
             {
-                if self.begin_settlement(TerminalReason::Timeout, &mut schemas) {
+                if self.begin_settlement(TerminalReason::Timeout) {
                     sh.set_tool_ctx(self.ctx.clone());
                     self.last_continue = ContinueReason::NextTurn;
                 } else {
@@ -1144,11 +1162,29 @@ impl Loop {
                         .finish(TerminalReason::PromptTooLong, Some(err), String::new())
                         .await;
                 }
+                // A content-policy rejection is caused by the context, typically planted tool
+                // output: withhold the newest results (saved to disk) and retry, rather than
+                // letting target data end the session.
+                if !dispatched
+                    && self.content_policy_retries
+                        < crate::content_policy::MAX_CONTENT_POLICY_RETRIES
+                    && crate::content_policy::is_content_policy_error(&err)
+                    && crate::content_policy::withhold_for_retry(
+                        &mut self.messages,
+                        self.content_policy_retries,
+                        i.tool_output_dir.as_deref(),
+                    ) > 0
+                {
+                    self.content_policy_retries += 1;
+                    self.last_continue = ContinueReason::ContentPolicyRetry;
+                    continue;
+                }
                 return self
                     .finish(TerminalReason::ModelError, Some(err), String::new())
                     .await;
             }
             self.has_attempted_reactive_compact = false;
+            self.content_policy_retries = 0;
             self.ttsr_retries_this_turn = 0;
             let asst = turn.asst;
             let turn_usage = usage_delta(usage_before, self.usage);
@@ -1270,7 +1306,7 @@ impl Loop {
                                 .finish(TerminalReason::AbortedStreaming, Some(err), final_text)
                                 .await;
                         }
-                        if self.begin_settlement(TerminalReason::Timeout, &mut schemas) {
+                        if self.begin_settlement(TerminalReason::Timeout) {
                             sh.set_tool_ctx(self.ctx.clone());
                             self.last_continue = ContinueReason::NextTurn;
                             continue;
@@ -1295,7 +1331,7 @@ impl Loop {
                         GoalStopDecision::Continue { nudge, iteration } => {
                             if max_duration.is_some_and(|dur| self.start_time.elapsed() >= dur) {
                                 self.notify_ttsr_turn_end();
-                                if self.begin_settlement(TerminalReason::Timeout, &mut schemas) {
+                                if self.begin_settlement(TerminalReason::Timeout) {
                                     sh.set_tool_ctx(self.ctx.clone());
                                     self.last_continue = ContinueReason::NextTurn;
                                     continue;
@@ -1336,7 +1372,7 @@ impl Loop {
                             }))
                             .await;
                             if reason == TerminalReason::GoalBudgetExhausted
-                                && self.begin_settlement(reason, &mut schemas)
+                                && self.begin_settlement(reason)
                             {
                                 sh.set_tool_ctx(self.ctx.clone());
                                 self.last_continue = ContinueReason::NextTurn;
@@ -1350,7 +1386,7 @@ impl Loop {
                     self.notify_ttsr_turn_end();
                     if turn.aborted || max_duration.is_some_and(|d| self.start_time.elapsed() >= d)
                     {
-                        if self.begin_settlement(TerminalReason::Timeout, &mut schemas) {
+                        if self.begin_settlement(TerminalReason::Timeout) {
                             sh.set_tool_ctx(self.ctx.clone());
                             self.last_continue = ContinueReason::NextTurn;
                             continue;
@@ -1440,7 +1476,7 @@ impl Loop {
                     let reason = self.settle_reason;
                     return self.finish(reason, None, String::new()).await;
                 }
-                if self.begin_settlement(TerminalReason::Timeout, &mut schemas) {
+                if self.begin_settlement(TerminalReason::Timeout) {
                     self.notify_ttsr_turn_end();
                     sh.set_tool_ctx(self.ctx.clone());
                     self.last_continue = ContinueReason::NextTurn;
@@ -1482,7 +1518,7 @@ impl Loop {
                 } else {
                     TerminalReason::MaxTurns
                 };
-                if self.begin_settlement(reason, &mut schemas) {
+                if self.begin_settlement(reason) {
                     sh.set_tool_ctx(self.ctx.clone());
                     self.last_continue = ContinueReason::NextTurn;
                     continue;
@@ -1504,7 +1540,7 @@ impl Loop {
             .unwrap_or(2)
     }
 
-    fn begin_settlement(&mut self, reason: TerminalReason, schemas: &mut Vec<ToolSchema>) -> bool {
+    fn begin_settlement(&mut self, reason: TerminalReason) -> bool {
         let sh = Arc::clone(&self.sh);
         let Some(s) = &sh.input.settlement else {
             return false;
@@ -1517,9 +1553,10 @@ impl Loop {
         self.settling = true;
         self.settle_reason = reason;
         self.settle_turn = 0;
-        if !s.disabled_tools.is_empty() {
-            *schemas = filter_tool_schemas(mem::take(schemas), &s.disabled_tools);
-        }
+        // The tool schemas stay as they are: they open the request, so dropping any would
+        // discard the provider's whole prompt-cache prefix on the largest turn of the run.
+        // Disabled tools are refused when called instead.
+        sh.settling.store(true, Ordering::Relaxed);
         true
     }
 

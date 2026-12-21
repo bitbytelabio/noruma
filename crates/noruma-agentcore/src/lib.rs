@@ -24,4 +24,4 @@ pub use noruma_subagent::{
 };
 pub use noruma_tool::{LinuxBackend, NetworkPolicy, SandboxConfig, SandboxFallback, SandboxMode};
 pub use noruma_transcript::{RewindMode, generate_session_id};
-pub use subagent::{SubagentToolRequest, SubagentToolsFn, SubagentToolset};
+pub use subagent::{SubagentId, SubagentToolRequest, SubagentToolsFn, SubagentToolset};

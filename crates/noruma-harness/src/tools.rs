@@ -97,6 +97,11 @@ async fn run_call(
             "Error: unknown tool {tool_name:?} is not available"
         ));
     };
+    if sh.settlement_refuses(&tool_name) {
+        return ToolResult::error(format!(
+            "Error: {tool_name} is off during wrap-up. Finish with the write-up tools named in the wrap-up instruction."
+        ));
+    }
     if !t.accepts_raw_input()
         && let Err(e) = validate_input(t.input_schema(), input.get())
     {

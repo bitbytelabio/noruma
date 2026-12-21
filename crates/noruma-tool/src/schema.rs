@@ -67,7 +67,19 @@ fn validate_value(schema: &Schema, v: &Value, path: &str) -> Result<(), String> 
             };
             let mut keys: Vec<&String> = m.keys().collect();
             keys.sort();
+            let closed = matches!(schema.get("additionalProperties"), Some(Value::Bool(false)));
             for key in keys {
+                if closed && !props.is_some_and(|p| p.contains_key(key)) {
+                    let mut known: Vec<&str> = props
+                        .map(|p| p.keys().map(String::as_str).collect())
+                        .unwrap_or_default();
+                    known.sort_unstable();
+                    return Err(format!(
+                        "{}: unknown property {key:?}; valid properties: {}",
+                        at(path),
+                        known.join(", ")
+                    ));
+                }
                 let Some(Value::Object(ps)) = props.and_then(|p| p.get(key)) else {
                     continue;
                 };
@@ -149,6 +161,24 @@ mod tests {
             Value::Object(m) => m,
             other => panic!("not an object: {other:?}"),
         }
+    }
+
+    #[test]
+    fn closed_objects_reject_unknown_properties_and_name_the_valid_ones() {
+        let s = schema(
+            r#"{"type":"object","properties":{"summary":{"type":"string"}},"additionalProperties":false}"#,
+        );
+        assert!(validate_input(Some(&s), r#"{"summary":"x"}"#).is_ok());
+        let err = validate_input(Some(&s), r#"{"sumary":"x"}"#).unwrap_err();
+        assert!(
+            err.contains("\"sumary\"") && err.contains("summary"),
+            "{err}"
+        );
+        let open = schema(r#"{"type":"object","properties":{"summary":{"type":"string"}}}"#);
+        assert!(
+            validate_input(Some(&open), r#"{"extra":1}"#).is_ok(),
+            "open objects keep extras"
+        );
     }
 
     #[test]
