@@ -24,7 +24,7 @@ use super::{
 };
 
 /// Advisory lock key for `noruma-nemo` PostgreSQL schema initialization.
-/// Deliberately distinct from `noruma-auth` (`0x4E4F_5255_4D41_0001`) and Fujin (`7_337_741_001`).
+/// Deliberately distinct from `noruma-auth` (`0x4E4F_5255_4D41_0001`) and Sato (`7_337_741_001`).
 const PG_NEMO_SCHEMA_LOCK_KEY: i64 = 0x4E4F_5255_4D41_0002;
 
 #[derive(Clone)]

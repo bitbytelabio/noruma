@@ -384,15 +384,15 @@ async fn import_omp_copies_enabled_oauth_rows_and_errors_when_table_missing() {
 #[test]
 fn database_config_redaction_validation_and_env_precedence() {
     assert_eq!(
-        redact_dsn("postgres://fujin:TopSecret!@db:5432/fujin?sslmode=disable&password=abc"),
-        "postgres://fujin:****@db:5432/fujin?sslmode=disable&password=****"
+        redact_dsn("postgres://sato:TopSecret!@db:5432/sato?sslmode=disable&password=abc"),
+        "postgres://sato:****@db:5432/sato?sslmode=disable&password=****"
     );
     assert_eq!(
-        redact_dsn("host=127.0.0.1 password='my pass' dbname=fujin sslpassword=key"),
-        "host=127.0.0.1 password=**** dbname=fujin sslpassword=****"
+        redact_dsn("host=127.0.0.1 password='my pass' dbname=sato sslpassword=key"),
+        "host=127.0.0.1 password=**** dbname=sato sslpassword=****"
     );
     assert_eq!(
-        redact_dsn("postgres://user:bad%zz@db:badport/fujin"),
+        redact_dsn("postgres://user:bad%zz@db:badport/sato"),
         "postgres://[redacted]"
     );
 
@@ -404,15 +404,15 @@ fn database_config_redaction_validation_and_env_precedence() {
     let built = build_postgres_dsn_from_parts(
         Some("postgres"),
         Some(5432),
-        Some("fujin"),
+        Some("sato"),
         Some("p/ss w@rd"),
-        Some("fujin"),
+        Some("sato"),
         Some("disable"),
     )
     .unwrap();
     assert_eq!(
         built,
-        "postgres://fujin:p%2Fss%20w%40rd@postgres:5432/fujin?sslmode=disable"
+        "postgres://sato:p%2Fss%20w%40rd@postgres:5432/sato?sslmode=disable"
     );
 
     // Custom Debug never exposes password.
@@ -432,8 +432,8 @@ fn database_config_redaction_validation_and_env_precedence() {
         "NORUMA_PG_HOST" => Some("127.0.0.1".into()),
         "NORUMA_PG_PORT" => Some("32768".into()),
         "NORUMA_PG_USER" => Some("postgres".into()),
-        "NORUMA_PG_PASSWORD" => Some("fujin".into()),
-        "NORUMA_PG_DBNAME" => Some("fujin".into()),
+        "NORUMA_PG_PASSWORD" => Some("sato".into()),
+        "NORUMA_PG_DBNAME" => Some("sato".into()),
         "NORUMA_DB_SCHEMA" => Some("noruma_auth".into()),
         _ => None,
     })

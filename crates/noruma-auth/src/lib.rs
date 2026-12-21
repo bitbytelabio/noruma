@@ -161,7 +161,7 @@ impl Pool {
         Pool::from_store(home.to_path_buf(), store, opts)
     }
 
-    /// Wraps an already-connected [`Store`] (e.g. built from Fujin's shared `PgPool`).
+    /// Wraps an already-connected [`Store`] (e.g. built from Sato's shared `PgPool`).
     pub fn from_store(home: PathBuf, store: Store, opts: PoolOptions) -> Result<Pool> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(60))

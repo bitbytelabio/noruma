@@ -265,7 +265,7 @@ Per-model subscription plan gating (e.g. restricting specific Codex models to Pl
 - `NORUMA_DB_BACKEND` — database backend override (`sqlite` or `postgres`; defaults to `sqlite`).
 - `NORUMA_DB_URL` (or `NORUMA_PG_DSN`) — database connection URL or libpq DSN (`postgres://...`, `sqlite:...`).
 - `NORUMA_DB_PATH` / `NORUMA_DB_SCHEMA` / `NORUMA_DB_MAX_CONNECTIONS` — SQLite path, PostgreSQL schema (default `public`), and pool size overrides.
-- `NORUMA_PG_HOST`, `NORUMA_PG_PORT`, `NORUMA_PG_USER`, `NORUMA_PG_PASSWORD`, `NORUMA_PG_DBNAME`, `NORUMA_PG_SSLMODE` — Fujin-compatible PostgreSQL component overrides.
+- `NORUMA_PG_HOST`, `NORUMA_PG_PORT`, `NORUMA_PG_USER`, `NORUMA_PG_PASSWORD`, `NORUMA_PG_DBNAME`, `NORUMA_PG_SSLMODE` — Sato-compatible PostgreSQL component overrides.
 - `NORUMA_CLAUDE_CODE_VERSION` — overrides the Claude Code CLI version sent in Anthropic OAuth billing headers and `User-Agent` (default `2.1.321`; automatically adopts newer server-required versions on `claude_code_version_too_old`).
 
 ### Database Backend Settings (`$NORUMA_HOME/gateway.toml`)
@@ -275,7 +275,7 @@ Precedence: CLI flags (`--db-backend`, `--db-url`, `--db-path`, `--db-schema`) >
 ```toml
 [database]
 backend = "postgres" # or "sqlite" (default)
-url = "postgres://postgres:fujin@127.0.0.1:5432/fujin?sslmode=disable"
+url = "postgres://postgres:sato@127.0.0.1:5432/sato?sslmode=disable"
 schema = "noruma_auth" # optional, default "public"
 max_connections = 16
 ```

@@ -1,7 +1,7 @@
 //! Database backend settings, environment resolution, schema validation, and DSN redaction.
 //!
 //! Supports both standalone SQLite (default under `$NORUMA_HOME/auth.db`) and PostgreSQL
-//! (via URL/libpq DSN or Fujin-compatible `host`/`port`/`user`/`password`/`dbname`/`sslmode`
+//! (via URL/libpq DSN or Sato-compatible `host`/`port`/`user`/`password`/`dbname`/`sslmode`
 //! component fields, with optional PostgreSQL schema isolation).
 
 use std::borrow::Cow;
@@ -20,7 +20,7 @@ use crate::starts_with_ascii_ignore_case;
 
 /// Default SQLite pool size (WAL allows concurrent readers alongside one writer).
 pub const DEFAULT_SQLITE_MAX_CONNECTIONS: u32 = 5;
-/// Default PostgreSQL pool size (sized conservatively alongside Fujin's 32-conn pool).
+/// Default PostgreSQL pool size (sized conservatively alongside Sato's 32-conn pool).
 pub const DEFAULT_POSTGRES_MAX_CONNECTIONS: u32 = 16;
 /// Default pool acquire timeout in seconds.
 pub const DEFAULT_ACQUIRE_TIMEOUT_SECS: u64 = 10;
@@ -87,7 +87,7 @@ impl FromStr for DbBackend {
 /// Database backend configuration for [`crate::Store`] and [`crate::Pool`].
 ///
 /// Designed to work both standalone (default SQLite under `$NORUMA_HOME/auth.db`) and embedded
-/// inside Fujin (PostgreSQL via DSN or component fields, with optional schema isolation).
+/// inside Sato (PostgreSQL via DSN or component fields, with optional schema isolation).
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DatabaseConfig {
@@ -96,14 +96,14 @@ pub struct DatabaseConfig {
     pub backend: Option<DbBackend>,
 
     /// Explicit connection URL or libpq DSN (`postgres://...`, `postgresql://...`, `sqlite:...`).
-    /// Accepts `dsn` as a serde alias to match `fujin-config`'s `database.dsn`.
+    /// Accepts `dsn` as a serde alias to match `sato-config`'s `database.dsn`.
     #[serde(alias = "dsn")]
     pub url: Option<String>,
 
     /// Explicit SQLite database file path (relative paths resolve against `home`).
     pub path: Option<PathBuf>,
 
-    /// PostgreSQL host (Fujin-compatible component field, used when `url` is unset).
+    /// PostgreSQL host (Sato-compatible component field, used when `url` is unset).
     pub host: Option<String>,
     /// PostgreSQL TCP port (default 5432).
     pub port: Option<u16>,
@@ -607,7 +607,7 @@ pub fn validate_pg_schema(schema: &str) -> Result<String> {
     Ok(s.to_owned())
 }
 
-/// Assembles a `postgres://` URL from Fujin-compatible component fields.
+/// Assembles a `postgres://` URL from Sato-compatible component fields.
 pub fn build_postgres_dsn_from_parts(
     host: Option<&str>,
     port: Option<u16>,

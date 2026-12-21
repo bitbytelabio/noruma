@@ -1,7 +1,7 @@
 //! PostgreSQL integration suite for `noruma-auth::Store` & `Pool`.
 //!
 //! Skips cleanly unless `NORUMA_TEST_PG_DSN` is set, e.g.:
-//! `NORUMA_TEST_PG_DSN='postgres://postgres:fujin@127.0.0.1:32768/fujin_rec?sslmode=disable' cargo test -p noruma-auth --test postgres -- --nocapture`
+//! `NORUMA_TEST_PG_DSN='postgres://postgres:sato@127.0.0.1:32768/sato_rec?sslmode=disable' cargo test -p noruma-auth --test postgres -- --nocapture`
 
 #![cfg(feature = "postgres")]
 
@@ -138,7 +138,7 @@ async fn postgres_store_crud_cas_blocks_leases_cache_and_polling() {
 }
 
 #[tokio::test]
-async fn shared_fujin_pg_pool_does_not_mutate_search_path() {
+async fn shared_sato_pg_pool_does_not_mutate_search_path() {
     let Some(dsn) = test_pg_dsn() else {
         eprintln!("skipping shared PgPool test (NORUMA_TEST_PG_DSN not set)");
         return;
@@ -169,7 +169,7 @@ async fn shared_fujin_pg_pool_does_not_mutate_search_path() {
                 access: "shared-tok".into(),
                 refresh: "shared-ref".into(),
                 expires: now_ms() + 60_000,
-                email: Some("shared@fujin.local".into()),
+                email: Some("shared@sato.local".into()),
                 ..Default::default()
             },
         )

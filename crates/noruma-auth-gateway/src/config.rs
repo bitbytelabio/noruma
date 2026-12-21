@@ -102,7 +102,7 @@ mod tests {
         let raw = r#"
 [database]
 backend = "postgres"
-url = "postgres://postgres:secret@127.0.0.1:5432/fujin?sslmode=disable"
+url = "postgres://postgres:secret@127.0.0.1:5432/sato?sslmode=disable"
 schema = "noruma_auth"
 max_connections = 12
 
@@ -128,14 +128,14 @@ anthropic = ["claude-sonnet-4-6", "claude-custom"]
     }
 
     #[test]
-    fn parses_fujin_style_postgres_components_and_cli_overrides_precedence() {
+    fn parses_sato_style_postgres_components_and_cli_overrides_precedence() {
         let raw = r#"
 [database]
 host = "127.0.0.1"
 port = 32768
 user = "postgres"
-password = "fujin"
-dbname = "fujin"
+password = "sato"
+dbname = "sato"
 sslmode = "disable"
 "#;
         let file = GatewayConfig::parse(raw)
