@@ -160,6 +160,8 @@ async fn run_bash(
         && apply_patch::is_bash_apply_patch(&r#in.command)
         && let Some(patch) = apply_patch::extract_from_bash(&r#in.command)
     {
+        // Applied in this process, held to the sandbox's view like every file tool. Read-only
+        // mode refuses it outright: the working directory may lie in the writable temp directory.
         if tc
             .and_then(|tc| tc.sandbox.as_ref())
             .is_some_and(|s| s.mode == SandboxMode::ReadOnly)

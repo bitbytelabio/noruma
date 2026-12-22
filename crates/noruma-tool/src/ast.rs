@@ -17,6 +17,7 @@ use crate::edit::write::{PlannedWrite, commit, display_path};
 use crate::error::Result;
 use crate::helpers::capture;
 use crate::input::decode;
+use crate::sandbox::FileAccess;
 use crate::schema::{Value, any_strings, map, prop, s};
 use crate::tool::{
     Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, error_result, run_fn, text,
@@ -95,12 +96,11 @@ fn lang_override(name: &str) -> std::result::Result<Option<Lang>, ToolResult> {
         .ok_or_else(|| error_result(format!("Error: unknown language {name:?}")))
 }
 
-fn read_source(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_FILE_BYTES {
+fn read_source(access: &FileAccess, path: &Path) -> Option<String> {
+    if access.stat(path).ok()?.size > MAX_FILE_BYTES {
         return None;
     }
-    let data = std::fs::read(path).ok()?;
+    let data = access.read(path).ok()?;
     if super::files::is_binary(&data) {
         return None;
     }
@@ -121,6 +121,7 @@ fn run_ast_grep(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult
         Ok(f) => f,
         Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
+    let access = FileAccess::of(tc);
     let mut hits = Vec::new();
     let mut file_count = 0;
     // A pattern may not parse in every language present; report it only if nothing matched.
@@ -130,7 +131,7 @@ fn run_ast_grep(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult
         let Some(lang) = forced.or_else(|| lang_for_path(&f.path)) else {
             continue;
         };
-        let Some(src) = read_source(&f.path) else {
+        let Some(src) = read_source(&access, &f.path) else {
             continue;
         };
         if !noruma_syntax::parses_cleanly_lang(lang, &src) {
@@ -300,6 +301,7 @@ async fn run_ast_edit(
         Ok(f) => f,
         Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
+    let access = FileAccess::of(tc);
     let mut writes = Vec::new();
     let mut lines = Vec::new();
     let mut total = 0;
@@ -308,7 +310,7 @@ async fn run_ast_edit(
         let Some(lang) = lang_for_path(&f.path) else {
             continue;
         };
-        let Some(raw) = read_source(&f.path) else {
+        let Some(raw) = read_source(&access, &f.path) else {
             continue;
         };
         let d = Decoded::new(&raw);
@@ -336,7 +338,7 @@ async fn run_ast_edit(
             None => "AstEdit: no matches for any pattern".to_owned(),
         }));
     }
-    let written = match commit(env, writes) {
+    let written = match commit(env, tc, writes) {
         Ok(w) => w,
         Err(e) => return Ok(error_result(format!("AstEdit: {e}"))),
     };

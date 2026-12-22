@@ -16,6 +16,7 @@ use super::write::{PlannedWrite, commit};
 use crate::error::Result;
 use crate::helpers::resolve_path;
 use crate::input::decode;
+use crate::sandbox::FileAccess;
 use crate::sys;
 use crate::tool::{ToolContext, ToolResult};
 
@@ -242,8 +243,12 @@ enum Loaded {
     File(Decoded),
 }
 
-fn load(path: &Path, shown: &str) -> std::result::Result<Loaded, ToolResult> {
-    match sys::read_file(path) {
+fn load(
+    tc: Option<&ToolContext>,
+    path: &Path,
+    shown: &str,
+) -> std::result::Result<Loaded, ToolResult> {
+    match FileAccess::of(tc).read(path) {
         Ok(raw) => Ok(Loaded::File(Decoded::new(&String::from_utf8_lossy(&raw)))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Loaded::Missing),
         Err(e) => Err(ToolResult::error(format!(
@@ -269,7 +274,7 @@ async fn finish(
     w: PlannedWrite,
     msg: String,
 ) -> ToolResult {
-    let written = match commit(env, vec![w]) {
+    let written = match commit(env, tc, vec![w]) {
         Ok(w) => w,
         Err(e) => return ToolResult::error(format!("Error writing {shown}: {e}")),
     };
@@ -306,7 +311,7 @@ pub async fn run_edit(
     }
     let path = resolve_path(tc, &r#in.file_path);
     let shown = r#in.file_path.as_str();
-    let file = match load(&path, shown) {
+    let file = match load(tc, &path, shown) {
         Ok(f) => f,
         Err(e) => return Ok(e),
     };
@@ -391,7 +396,7 @@ pub async fn run_multi_edit(
     }
     let path = resolve_path(tc, &r#in.file_path);
     let shown = r#in.file_path.as_str();
-    let file = match load(&path, shown) {
+    let file = match load(tc, &path, shown) {
         Ok(Loaded::File(f)) => f,
         Ok(Loaded::Missing) => {
             return Ok(ToolResult::error(format!(

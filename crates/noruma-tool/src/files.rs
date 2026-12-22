@@ -20,6 +20,7 @@ use crate::edit::write::{PlannedWrite, display_path, file_mode, record_snapshot,
 use crate::error::Result;
 use crate::helpers::{capture, char_safe_len, max_out, resolve_path};
 use crate::input::decode;
+use crate::sandbox::{FileAccess, PathAccess};
 use crate::schema::{Value, any_strings, map, prop, s};
 use crate::sys;
 use crate::tool::{
@@ -244,12 +245,12 @@ enum Target {
 }
 
 /// Longest existing-file prefix of `p` with the rest as a member, split on `/` or a final `:`.
-fn split_container(p: &Path) -> Option<(PathBuf, String)> {
+fn split_container(access: &FileAccess, p: &Path) -> Option<(PathBuf, String)> {
     let s = p.to_string_lossy();
     if let Some((db, table)) = s.rsplit_once(':')
         && !table.is_empty()
         && !table.contains('/')
-        && Path::new(db).is_file()
+        && access.is_file(Path::new(db))
     {
         return Some((PathBuf::from(db), table.to_owned()));
     }
@@ -258,11 +259,11 @@ fn split_container(p: &Path) -> Option<(PathBuf, String)> {
         if prefix.as_os_str().is_empty() {
             break;
         }
-        if prefix.is_file() {
+        if access.is_file(&prefix) {
             let rest = p.strip_prefix(&prefix).ok()?.to_string_lossy().into_owned();
             return Some((prefix, rest));
         }
-        if prefix.is_dir() {
+        if access.is_dir(&prefix) {
             break;
         }
     }
@@ -270,23 +271,24 @@ fn split_container(p: &Path) -> Option<(PathBuf, String)> {
 }
 
 fn resolve_target(
+    access: &FileAccess,
     tc: Option<&ToolContext>,
     file_path: &str,
 ) -> std::result::Result<(Target, View), String> {
     let literal = resolve_path(tc, file_path);
-    if literal.exists() {
+    if access.exists(&literal) {
         return Ok((Target::Path(literal), View::default()));
     }
     if let Some((prefix, view)) = split_selector(file_path)? {
         let p = resolve_path(tc, prefix);
-        if p.exists() {
+        if access.exists(&p) {
             return Ok((Target::Path(p), view));
         }
-        if let Some((c, m)) = split_container(&p) {
+        if let Some((c, m)) = split_container(access, &p) {
             return Ok((Target::Inside(c, m), view));
         }
     }
-    Ok(match split_container(&literal) {
+    Ok(match split_container(access, &literal) {
         Some((c, m)) => (Target::Inside(c, m), View::default()),
         None => (Target::Path(literal), View::default()),
     })
@@ -307,13 +309,14 @@ fn human_size(n: u64) -> String {
 }
 
 fn list_dir(
+    access: &FileAccess,
     tc: Option<&ToolContext>,
     shown: &str,
     dir: &Path,
     window: Option<(usize, Option<usize>)>,
     tail: Option<usize>,
 ) -> ToolResult {
-    let mut entries = match sys::read_dir(dir) {
+    let mut entries = match access.read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
             return error_result(format!(
@@ -662,7 +665,7 @@ async fn render_bytes(
 
 async fn run_read(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
     let r#in: ReadIn = decode(input)?;
-    if !resolve_path(tc, &r#in.file_path).exists()
+    if !FileAccess::of(tc).exists(&resolve_path(tc, &r#in.file_path))
         && let Some(parts) = split_delimited_path_entry(tc, &r#in.file_path)
     {
         return Ok(read_many(env, tc, &r#in, &parts).await);
@@ -692,8 +695,8 @@ async fn read_many(
         };
         let res = read_one(env, tc, &one).await;
         if res.is_error {
-            let missing =
-                !resolve_path(tc, p).exists() && split_selector(p).ok().flatten().is_none();
+            let missing = !FileAccess::of(tc).exists(&resolve_path(tc, p))
+                && split_selector(p).ok().flatten().is_none();
             let why = if missing {
                 format!("Path '{p}' not found")
             } else {
@@ -712,14 +715,18 @@ async fn read_many(
 
 async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> ToolResult {
     let shown = r#in.file_path.as_str();
-    let (target, view) = match resolve_target(tc, shown) {
+    let access = &FileAccess::of(tc);
+    let (target, view) = match resolve_target(access, tc, shown) {
         Ok(t) => t,
         Err(e) => return error_result(format!("Error: {e}")),
     };
     let path = match target {
         Target::Path(p) => p,
         Target::Inside(container, member) => {
-            let head = match docs::head_bytes(&container, 512) {
+            let head = match access
+                .open(&container)
+                .and_then(|f| docs::head_bytes(f, 512))
+            {
                 Ok(h) => h,
                 Err(e) => {
                     return error_result(format!(
@@ -745,12 +752,18 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
                         let lim = if r#in.limit <= 0 { 100 } else { r#in.limit };
                         (off, lim)
                     };
-                    match docs::sqlite_rows(&container, &member, sql_offset, sql_limit).await {
-                        Ok(t) => text(capture(tc, &t)),
+                    match access.check(&container, PathAccess::Read) {
+                        Ok(db) => {
+                            match docs::sqlite_rows(&db, &member, sql_offset, sql_limit).await {
+                                Ok(t) => text(capture(tc, &t)),
+                                Err(e) => error_result(format!("Error reading {shown}: {e}")),
+                            }
+                        }
                         Err(e) => error_result(format!("Error reading {shown}: {e}")),
                     }
                 }
-                Some(kind) => match sys::read_file(&container)
+                Some(kind) => match access
+                    .read(&container)
                     .map_err(|e| {
                         crate::error::ToolError::Document(sys::path_error("read", &container, &e))
                     })
@@ -770,7 +783,7 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
             };
         }
     };
-    let info = match sys::stat(&path) {
+    let info = match access.stat(&path) {
         Ok(i) => i,
         Err(e) => {
             return error_result(format!(
@@ -797,11 +810,13 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
                     )
                 })
             });
-        return list_dir(tc, shown, &path, window, view.tail);
+        return list_dir(access, tc, shown, &path, window, view.tail);
     }
-    if let Ok(head) = docs::head_bytes(&path, 16) {
-        if head.starts_with(b"SQLite format 3\0") {
-            return match docs::sqlite_tables(&path).await {
+    if let Ok(head) = access.open(&path).and_then(|f| docs::head_bytes(f, 16)) {
+        if head.starts_with(b"SQLite format 3\0")
+            && let Ok(db) = access.check(&path, PathAccess::Read)
+        {
+            return match docs::sqlite_tables(&db).await {
                 Ok(t) => text(capture(tc, &t)),
                 Err(e) => error_result(format!("Error reading {shown}: {e}")),
             };
@@ -815,7 +830,7 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
             ));
         }
     }
-    let data = match sys::read_file(&path) {
+    let data = match access.read(&path) {
         Ok(d) => d,
         Err(e) => {
             return error_result(format!(
@@ -899,8 +914,16 @@ struct WriteIn {
 fn run_write(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
     let r#in: WriteIn = decode(input)?;
     let path = resolve_path(tc, &r#in.file_path);
+    let access = FileAccess::of(tc);
+    if let Err(e) = access.check(&path, PathAccess::Write) {
+        return Ok(error_result(format!(
+            "Error writing {}: {}",
+            r#in.file_path,
+            sys::path_error("open", &path, &e)
+        )));
+    }
     let mut existed = false;
-    if let Ok(info) = sys::stat(&path) {
+    if let Ok(info) = access.stat(&path) {
         if info.is_dir {
             return Ok(error_result(format!(
                 "Error: {} is an existing directory, not a file.",
@@ -911,20 +934,20 @@ fn run_write(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Resul
     }
     let pre_write = env
         .has_pre_write()
-        .then(|| match std::fs::symlink_metadata(&path) {
-            Ok(meta) => (sys::read_file(&path).ok(), file_mode(&meta)),
+        .then(|| match access.symlink_metadata(&path) {
+            Ok(meta) => (access.read(&path).ok(), file_mode(&meta)),
             Err(_) => (None, None),
         });
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
-        && let Err(e) = sys::mkdir_all(parent, 0o755)
+        && let Err(e) = access.mkdir_all(parent)
     {
         return Ok(error_result(format!(
             "Error creating directory: {}",
             sys::path_error("mkdir", parent, &e)
         )));
     }
-    if let Err(e) = sys::write_file(&path, r#in.content.as_bytes(), 0o644) {
+    if let Err(e) = access.write(&path, r#in.content.as_bytes()) {
         return Ok(error_result(format!(
             "Error writing {}: {}",
             r#in.file_path,

@@ -6,17 +6,40 @@
 //!   containers without user namespaces; ABI v4+ also blocks TCP).
 //!
 //! Defaults to fail-closed ([`SandboxFallback::FailClosed`]) when the OS sandbox is unavailable.
+//!
+//! The same [`PathView`] of the file system also binds the tools that run in the host process
+//! (`Read`, `Write`, the edit tools, `Glob`, `Grep`, `AstGrep`, `AstEdit`, `Find`): they resolve
+//! symlinks, check the view and refuse before they touch a file, whatever the OS backend is.
+//! `Eval` and `Debug` start processes of their own and refuse to run under a sandbox unless the
+//! host gives them a `launcher` that confines them.
+//!
+//! What the backends cannot do alike:
+//! - `bwrap` gives every command an empty private `/tmp`; the file tools see the host's. Hide
+//!   `/tmp` with a rule and set `TMPDIR` to a writable place to have one view everywhere.
+//! - Landlock and Seatbelt refuse to list a directory with a hidden one below it, and to create
+//!   files directly in it; `bwrap` and the file tools list what is visible.
+//! - No backend stops a command from talking to a Unix socket it can see (a D-Bus session or a
+//!   container daemon would start programs outside the sandbox). Hide `/run`; only `bwrap` then
+//!   makes the sockets unreachable, Landlock does not check them.
+//! - A path hidden before it exists is hidden in a running `bwrap` command only when its parent
+//!   is hidden, too.
+//! - Another name of a file (a hard link made outside the sandbox) is a path of its own.
 
 pub(crate) mod linux;
 pub(crate) mod macos;
+mod view;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use view::FileAccess;
+pub use view::{PathAccess, PathRule, PathView};
+
 use crate::process::{self, ProcessCommand};
 use crate::sys::{self, OsSys, Sys};
+use crate::tool::ToolContext;
 
 /// Filesystem isolation level enforced on sandboxed commands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73,7 +96,9 @@ pub enum LinuxBackend {
     Landlock,
 }
 
-/// Configures OS-level sandboxing for `Bash`, `Monitor`, and (optionally) PTY `shell_open`.
+/// Confines a session: OS-level sandboxing for `Bash`, `Monitor`, and (optionally) PTY
+/// `shell_open`, and the same view of the file system for the tools that touch files in the host
+/// process (see [`PathView`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SandboxConfig {
@@ -83,8 +108,18 @@ pub struct SandboxConfig {
     pub network: NetworkPolicy,
     /// Extra directories or files writable in [`SandboxMode::WorkspaceWrite`].
     pub writable_paths: Vec<PathBuf>,
-    /// Sensitive paths hidden/blocked from reads (e.g. `~/.ssh`, `~/.aws`, `~/.noruma`).
+    /// Sensitive paths hidden/blocked from reads (e.g. `~/.ssh`, `~/.aws`, `~/.noruma`), with
+    /// everything below them, now and later.
     pub deny_read_paths: Vec<PathBuf>,
+    /// Exceptions by path; the rule for the deepest path wins, so a directory below a hidden one
+    /// can be shown (and one below that hidden again), or a part of the working directory made
+    /// read-only. `Write` counts as `Read` in [`SandboxMode::ReadOnly`]. Of two rules for one path
+    /// the stricter counts, `deny_read_paths` included.
+    pub path_rules: Vec<PathRule>,
+    /// Variables of the host's environment a sandboxed command keeps (`None` = all). Variables
+    /// the host passes for commands (`ToolContext::env`) stay. Use it to keep API keys away from
+    /// the shell; `PATH` and `HOME` must be listed to be kept.
+    pub keep_env: Option<Vec<String>>,
     /// Apply this sandbox to interactive PTY sessions opened via `shell_open` (default `true`).
     pub apply_to_pty: bool,
     /// Policy when the OS sandbox backend is unavailable (default [`SandboxFallback::FailClosed`]).
@@ -103,6 +138,8 @@ impl Default for SandboxConfig {
             network: NetworkPolicy::Deny,
             writable_paths: Vec::new(),
             deny_read_paths: default_deny_read_paths(),
+            path_rules: Vec::new(),
+            keep_env: None,
             apply_to_pty: true,
             fallback: SandboxFallback::FailClosed,
             linux_backend: LinuxBackend::Auto,
@@ -155,6 +192,23 @@ impl SandboxConfig {
     pub const fn applies_to(&self, is_pty: bool) -> bool {
         self.is_enabled() && (!is_pty || self.apply_to_pty)
     }
+
+    /// The view of the file system this config gives a session working in `working_dir`
+    /// (default: the process's directory). Sandboxing being off, it still tells what the rules say.
+    ///
+    /// # Errors
+    /// When the path of a rule cannot be resolved.
+    pub fn view(&self, working_dir: Option<&Path>) -> std::io::Result<PathView> {
+        PathView::new(&OsSys, self, working_dir)
+    }
+}
+
+/// Whether the session behind `tc` runs under a sandbox. Tools whose processes the sandbox does
+/// not reach have to refuse then.
+#[must_use]
+pub fn sandboxed(tc: Option<&ToolContext>) -> bool {
+    tc.and_then(|tc| tc.sandbox.as_ref())
+        .is_some_and(SandboxConfig::is_enabled)
 }
 
 /// Default host credential directories protected from sandboxed reads.
@@ -207,48 +261,11 @@ impl PreparedSandbox {
     }
 }
 
-/// Resolves the active working directory + temp directory list used by sandbox backends.
-pub(crate) fn resolve_sandbox_roots(
-    sys: &dyn Sys,
-    cfg: &SandboxConfig,
-    working_dir: Option<&Path>,
-) -> SandboxRoots {
-    let wd = working_dir
-        .filter(|p| !p.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .or_else(|| sys.getwd().ok());
-    let tmp = sys
-        .getenv("TMPDIR")
+/// The host's temp directory.
+fn temp_dir(sys: &dyn Sys) -> PathBuf {
+    sys.getenv("TMPDIR")
         .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let mut writable = Vec::new();
-    if cfg.mode == SandboxMode::WorkspaceWrite {
-        if let Some(w) = &wd {
-            writable.push(w.clone());
-        }
-        writable.extend(cfg.writable_paths.iter().cloned());
-    }
-    let deny_read = cfg
-        .deny_read_paths
-        .iter()
-        .map(|p| expand_tilde_path(sys, p))
-        .collect();
-    SandboxRoots {
-        #[cfg(any(target_os = "linux", test))]
-        working_dir: wd,
-        temp_dir: tmp,
-        writable_paths: writable,
-        deny_read_paths: deny_read,
-    }
-}
-
-pub(crate) struct SandboxRoots {
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) working_dir: Option<PathBuf>,
-    pub(crate) temp_dir: PathBuf,
-    pub(crate) writable_paths: Vec<PathBuf>,
-    pub(crate) deny_read_paths: Vec<PathBuf>,
+        .map_or_else(std::env::temp_dir, PathBuf::from)
 }
 
 fn expand_tilde_path(sys: &dyn Sys, path: &Path) -> PathBuf {
@@ -292,16 +309,14 @@ pub fn prepare_shell_command(
     if let Some(dir) = working_dir.filter(|p| !p.as_os_str().is_empty()) {
         cmd.dir = Some(dir.to_path_buf());
     }
-    if !extra_env.is_empty() {
-        let mut env = OsSys.environ();
-        if let Some(dir) = &cmd.dir
-            && let Ok(pwd) = sys::abs(&OsSys, dir)
-        {
-            env.push(("PWD".to_owned(), pwd.to_string_lossy().into_owned()));
-        }
-        env.extend(extra_env.iter().cloned());
-        cmd.env = Some(env);
+    let mut env = OsSys.environ();
+    if let Some(dir) = &cmd.dir
+        && let Ok(pwd) = sys::abs(&OsSys, dir)
+    {
+        env.push(("PWD".to_owned(), pwd.to_string_lossy().into_owned()));
     }
+    env.extend(extra_env.iter().cloned());
+    cmd.env = Some(env);
     let inner = wrap_command(&OsSys, cmd, sandbox, working_dir, false)?;
     Ok(PreparedShellCommand { inner })
 }
@@ -322,8 +337,15 @@ pub(crate) fn wrap_command(
     let Some(cfg) = cfg.filter(|c| c.applies_to(is_pty)) else {
         return Ok(PreparedSandbox::passthrough(cmd));
     };
-    let roots = resolve_sandbox_roots(sys, cfg, working_dir);
-    wrap_platform(sys, cmd, cfg, &roots, is_pty)
+    let view = PathView::new(sys, cfg, working_dir)
+        .map_err(|e| format!("sandbox view cannot be resolved (fail-closed): {e}"))?;
+    let mut cmd = cmd;
+    if let Some(keep) = &cfg.keep_env {
+        let host = sys.environ();
+        let env = cmd.env.get_or_insert_with(|| host.clone());
+        env.retain(|var| keep.contains(&var.0) || !host.contains(var));
+    }
+    wrap_platform(sys, cmd, cfg, &view, is_pty)
 }
 
 #[cfg(target_os = "macos")]
@@ -331,11 +353,11 @@ fn wrap_platform(
     sys: &dyn Sys,
     cmd: ProcessCommand,
     cfg: &SandboxConfig,
-    roots: &SandboxRoots,
+    view: &PathView,
     is_pty: bool,
 ) -> Result<PreparedSandbox, String> {
     let _ = is_pty;
-    match macos::wrap(sys, cmd.clone(), cfg, roots) {
+    match macos::wrap(sys, cmd.clone(), cfg, view) {
         Ok(wrapped) => Ok(PreparedSandbox::passthrough(wrapped)),
         Err(reason) => handle_unavailable(cmd, cfg, &reason),
     }
@@ -346,10 +368,10 @@ fn wrap_platform(
     sys: &dyn Sys,
     cmd: ProcessCommand,
     cfg: &SandboxConfig,
-    roots: &SandboxRoots,
+    view: &PathView,
     is_pty: bool,
 ) -> Result<PreparedSandbox, String> {
-    match linux::wrap(sys, cmd.clone(), cfg, roots, is_pty) {
+    match linux::wrap(sys, cmd.clone(), cfg, view, is_pty) {
         Ok((wrapped, landlock)) => Ok(PreparedSandbox {
             cmd: wrapped,
             landlock,
@@ -363,7 +385,7 @@ fn wrap_platform(
     _sys: &dyn Sys,
     cmd: ProcessCommand,
     cfg: &SandboxConfig,
-    _roots: &SandboxRoots,
+    _view: &PathView,
     _is_pty: bool,
 ) -> Result<PreparedSandbox, String> {
     handle_unavailable(cmd, cfg, "OS sandbox is only supported on macOS and Linux")
@@ -421,89 +443,128 @@ mod tests {
         assert_eq!(prep.cmd.arg0(), "bash");
     }
 
-    #[test]
-    fn sbpl_profile_covers_modes_network_and_escaping() {
-        let roots = SandboxRoots {
-            working_dir: Some(PathBuf::from("/tmp/work \"dir\"")),
-            temp_dir: PathBuf::from("/tmp"),
-            writable_paths: vec![
-                PathBuf::from("/tmp/work \"dir\""),
-                PathBuf::from("/var/out"),
-            ],
-            deny_read_paths: vec![PathBuf::from("/Users/alice/.ssh")],
-        };
-        let profile = macos::build_sbpl_profile(&SandboxConfig::workspace_write(), &roots);
-        assert!(profile.contains("(version 1)"));
-        assert!(profile.contains("(deny default)"));
-        assert!(profile.contains("(allow file-read*)"));
-        assert!(profile.contains("(deny file-read* (subpath \"/Users/alice/.ssh\"))"));
-        assert!(profile.contains("/tmp/work \\\"dir\\\""));
-        assert!(!profile.contains("(allow network*)"));
-
-        let rt = macos::build_sbpl_profile(&SandboxConfig::redteam(), &roots);
-        assert!(rt.contains("(allow network*)"));
-
-        let mut local = SandboxConfig::workspace_write();
-        local.network = NetworkPolicy::LocalhostOnly;
-        let lp = macos::build_sbpl_profile(&local, &roots);
-        assert!(lp.contains("localhost:*"));
-        assert!(!lp.contains("(allow network*)"));
-
-        let ro_roots = SandboxRoots {
-            working_dir: Some(PathBuf::from("/tmp/work")),
-            temp_dir: PathBuf::from("/tmp"),
-            writable_paths: Vec::new(),
-            deny_read_paths: Vec::new(),
-        };
-        let ro = macos::build_sbpl_profile(&SandboxConfig::read_only(), &ro_roots);
-        assert!(!ro.contains("(subpath \"/tmp/work\")"));
+    fn view(cfg: &SandboxConfig, dir: &Path) -> PathView {
+        PathView::new(&OsSys, cfg, Some(dir)).expect("view")
     }
 
     #[test]
-    fn bwrap_args_cover_modes_network_and_pty() {
-        let dir = std::env::temp_dir().join(format!("noruma-bwrap-args-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-        let secret = dir.join("secret");
-        let _ = std::fs::create_dir_all(&secret);
-        let secret = std::fs::canonicalize(&secret).unwrap_or(secret);
-
-        let roots = SandboxRoots {
-            working_dir: Some(dir.clone()),
-            temp_dir: std::env::temp_dir(),
-            writable_paths: vec![dir.clone()],
-            deny_read_paths: vec![secret.clone()],
+    fn keep_env_drops_what_the_host_did_not_pass_itself() {
+        struct Env;
+        impl Sys for Env {
+            fn getenv(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn getwd(&self) -> std::io::Result<PathBuf> {
+                OsSys.getwd()
+            }
+            fn environ(&self) -> Vec<(String, String)> {
+                vec![
+                    ("PATH".into(), "/bin".into()),
+                    ("API_KEY".into(), "secret".into()),
+                ]
+            }
+        }
+        let cfg = SandboxConfig {
+            keep_env: Some(vec!["PATH".into()]),
+            fallback: SandboxFallback::WarnAndRunUnsandboxed,
+            ..SandboxConfig::workspace_write()
         };
-        let args = linux::build_bwrap_args(
-            &SandboxConfig::workspace_write(),
-            &roots,
-            Path::new("/bin/bash"),
-            &["-c".into(), "id".into()],
-            false,
-        );
+        let mut cmd = process::command(&OsSys, "bash", &["-c", "env"]);
+        let mut env = Env.environ();
+        env.push(("GIVEN".into(), "x".into()));
+        cmd.env = Some(env);
+        let kept = wrap_command(&Env, cmd, Some(&cfg), None, false)
+            .expect("wrap")
+            .cmd
+            .env
+            .expect("env");
+        let names: Vec<&str> = kept.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(names, ["PATH", "GIVEN"]);
+    }
+
+    #[test]
+    fn sbpl_profile_covers_modes_network_rules_and_escaping() {
+        let work = Path::new("/opt/work \"dir\"");
+        let mut ws = SandboxConfig {
+            writable_paths: vec![PathBuf::from("/opt/out")],
+            deny_read_paths: vec![PathBuf::from("/Users/alice/data")],
+            path_rules: vec![
+                PathRule::read("/Users/alice/data/lab"),
+                PathRule::write("/Users/alice/data/lab/out"),
+            ],
+            ..SandboxConfig::workspace_write()
+        };
+        let profile = macos::build_sbpl_profile(&ws, &view(&ws, work));
+        assert!(profile.contains("(version 1)"));
+        assert!(profile.contains("(deny default)"));
+        assert!(profile.contains("(allow file-read*)"));
+        assert!(profile.contains("(allow file-write* (subpath \"/opt/work \\\"dir\\\"\"))"));
+        assert!(!profile.contains("(allow network*)"));
+        // The last matching rule wins, so a deeper path has to come later.
+        let at = |line: &str| {
+            profile
+                .find(line)
+                .unwrap_or_else(|| panic!("{line}\n{profile}"))
+        };
+        let hidden = at("(deny file-read* file-write* (subpath \"/Users/alice/data\"))");
+        let way = at("(allow file-read-metadata (literal \"/Users/alice/data\"))");
+        let shown = at("(allow file-read* (subpath \"/Users/alice/data/lab\"))");
+        let fixed = at("(deny file-write* (subpath \"/Users/alice/data/lab\"))");
+        let written = at("(allow file-write* (subpath \"/Users/alice/data/lab/out\"))");
+        assert!(hidden < way && way < shown && shown < fixed && fixed < written);
+
+        ws.network = NetworkPolicy::Allow;
+        assert!(macos::build_sbpl_profile(&ws, &view(&ws, work)).contains("(allow network*)"));
+        ws.network = NetworkPolicy::LocalhostOnly;
+        let lp = macos::build_sbpl_profile(&ws, &view(&ws, work));
+        assert!(lp.contains("localhost:*"));
+        assert!(!lp.contains("(allow network*)"));
+
+        let ro = SandboxConfig::read_only();
+        let ro = macos::build_sbpl_profile(&ro, &view(&ro, work));
+        assert!(!ro.contains("/opt/work"));
+    }
+
+    #[test]
+    fn bwrap_args_cover_modes_network_rules_and_pty() {
+        let dir = std::env::temp_dir().join(format!("noruma-bwrap-args-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("secret/shown")).expect("fixture");
+        std::fs::write(dir.join("token"), "x").expect("fixture");
+        let dir = std::fs::canonicalize(&dir).expect("real path");
+        let cfg = SandboxConfig {
+            deny_read_paths: vec![dir.join("secret"), dir.join("token"), dir.join("gone")],
+            path_rules: vec![PathRule::read(dir.join("secret/shown"))],
+            ..SandboxConfig::workspace_write()
+        };
+        let bwrap = |cfg: &SandboxConfig, pty| {
+            linux::build_bwrap_args(
+                cfg,
+                &view(cfg, &dir),
+                Path::new("/bin/bash"),
+                &["-c".into(), "id".into()],
+                pty,
+            )
+        };
+        let args = bwrap(&cfg, false);
         assert!(args.iter().any(|a| a == "--new-session"));
         assert!(args.iter().any(|a| a == "--unshare-net"));
-        assert!(args.iter().any(|a| a == "--ro-bind"));
-        let bind_idx = args
-            .windows(3)
-            .position(|w| w[0] == "--bind" && w[1] == dir.to_string_lossy())
-            .expect("working dir bound");
-        let deny_idx = args
-            .windows(2)
-            .position(|w| w[0] == "--tmpfs" && w[1] == secret.to_string_lossy())
-            .expect("secret dir masked with tmpfs");
-        assert!(
-            deny_idx > bind_idx,
-            "deny masks must come after writable binds"
-        );
+        let at = |want: &[&str]| {
+            args.windows(want.len())
+                .position(|w| w == want)
+                .unwrap_or_else(|| panic!("{want:?} in {args:?}"))
+        };
+        let path = |rel: &str| dir.join(rel).to_string_lossy().into_owned();
+        let (work, secret, shown) = (path(""), path("secret"), path("secret/shown"));
+        let work = work.trim_end_matches('/');
+        let bound = at(&["--bind", work, work]);
+        let masked = at(&["--tmpfs", &secret]);
+        let opened = at(&["--ro-bind", &shown, &shown]);
+        let sealed = at(&["--remount-ro", &secret]);
+        assert!(bound < masked && masked < opened && opened < sealed);
+        at(&["--ro-bind", "/dev/null", &path("token")]);
+        assert!(!args.contains(&path("gone")));
 
-        let pty_args = linux::build_bwrap_args(
-            &SandboxConfig::redteam(),
-            &roots,
-            Path::new("/bin/bash"),
-            &["-c".into(), "id".into()],
-            true,
-        );
+        let pty_args = bwrap(&SandboxConfig::redteam(), true);
         assert!(!pty_args.iter().any(|a| a == "--new-session"));
         assert!(!pty_args.iter().any(|a| a == "--unshare-net"));
 

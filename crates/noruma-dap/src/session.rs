@@ -38,7 +38,8 @@ pub struct DebugOptions {
     /// Adapter overrides merged over built-ins and `dap.json` files (per field).
     pub adapters: BTreeMap<String, AdapterSpec>,
     /// Command prefix every adapter and `runInTerminal` process starts through, e.g. a
-    /// privilege-drop shim; empty = direct.
+    /// privilege-drop shim; empty = direct. A session with a sandbox needs one that confines the
+    /// adapters alike: without it `Debug` refuses to run.
     pub launcher: Vec<String>,
     /// Skip every `dap.json`: built-ins and `adapters` only.
     pub ignore_config_files: bool,
@@ -493,6 +494,11 @@ impl DebugManager {
         tc: Option<&ToolContext>,
         p: DebugIn,
     ) -> Result<String> {
+        if self.opts.launcher.is_empty() && noruma_tool::sandbox::sandboxed(tc) {
+            return Err(DapError::Unsupported(
+                "debug adapters run outside this session's sandbox; the host must set a launcher that confines them".to_owned(),
+            ));
+        }
         let limit = Duration::from_secs(p.timeout.unwrap_or(30).clamp(5, 300).unsigned_abs());
         if p.action == "ida_setup" {
             let path = ida::install()?;

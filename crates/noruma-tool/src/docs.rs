@@ -424,8 +424,7 @@ mod disabled {
 pub(crate) use disabled::{docx_text, list, member, pdf_text, sqlite_rows, sqlite_tables};
 
 /// Reads up to `n` leading bytes of a file.
-pub(crate) fn head_bytes(path: &Path, n: usize) -> std::io::Result<Vec<u8>> {
-    let mut f = std::fs::File::open(path)?;
+pub(crate) fn head_bytes(mut f: std::fs::File, n: usize) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0; n];
     let mut got = 0;
     while got < n {

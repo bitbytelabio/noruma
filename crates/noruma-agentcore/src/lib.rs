@@ -22,6 +22,9 @@ pub use noruma_plan::{
 pub use noruma_subagent::{
     AgentDefinition, AgentDiscoveryOptions, IsolationOptions, SubagentOptions,
 };
-pub use noruma_tool::{LinuxBackend, NetworkPolicy, SandboxConfig, SandboxFallback, SandboxMode};
+pub use noruma_tool::{
+    LinuxBackend, NetworkPolicy, PathAccess, PathRule, PathView, SandboxConfig, SandboxFallback,
+    SandboxMode,
+};
 pub use noruma_transcript::{RewindMode, generate_session_id};
 pub use subagent::{SubagentId, SubagentToolRequest, SubagentToolsFn, SubagentToolset};

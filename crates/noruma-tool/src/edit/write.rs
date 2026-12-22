@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::env::EditEnv;
 use crate::error::{Result, ToolError};
+use crate::sandbox::{FileAccess, PathAccess};
 use crate::sys;
 use crate::tool::ToolContext;
 
@@ -73,39 +74,51 @@ fn path_io(op: &'static str, path: &Path, source: std::io::Error) -> ToolError {
     }
 }
 
-fn create_parents(dir: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
-    if dir.as_os_str().is_empty() || dir.is_dir() {
+fn create_parents(access: &FileAccess, dir: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
+    if dir.as_os_str().is_empty() || access.is_dir(dir) {
         return Ok(());
     }
     if let Some(parent) = dir.parent() {
-        create_parents(parent, created)?;
+        create_parents(access, parent, created)?;
     }
-    match std::fs::create_dir(dir) {
+    match access.create_dir(dir) {
         Ok(()) => created.push(dir.to_owned()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && access.is_dir(dir) => {}
         Err(e) => return Err(path_io("mkdir", dir, e)),
     }
     Ok(())
 }
-fn write_one(w: &PlannedWrite, text: &str, created_dirs: &mut Vec<PathBuf>) -> Result<()> {
+
+fn write_one(
+    access: &FileAccess,
+    w: &PlannedWrite,
+    text: &str,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Result<()> {
     if let Some(parent) = w.path.parent() {
-        create_parents(parent, created_dirs)?;
+        create_parents(access, parent, created_dirs)?;
     }
-    // Existing files keep their mode: `write_file` applies `perm` only on create.
-    sys::write_file(&w.path, w.encode(text).as_bytes(), 0o644)
+    // Existing files keep their mode: `write` sets one only on create.
+    access
+        .write(&w.path, w.encode(text).as_bytes())
         .map_err(|e| path_io("write", &w.path, e))
 }
 
-fn write_raw(path: &Path, bytes: &[u8]) -> Result<()> {
+fn write_raw(access: &FileAccess, path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        sys::mkdir_all(parent, 0o755).map_err(|e| path_io("mkdir", parent, e))?;
+        access
+            .mkdir_all(parent)
+            .map_err(|e| path_io("mkdir", parent, e))?;
     }
-    sys::write_file(path, bytes, 0o644).map_err(|e| path_io("write", path, e))
+    access
+        .write(path, bytes)
+        .map_err(|e| path_io("write", path, e))
 }
 
 fn rollback(
+    access: &FileAccess,
     log: &[RollbackEntry],
     touched: &HashSet<PathBuf>,
     created_dirs: &[PathBuf],
@@ -115,14 +128,14 @@ fn rollback(
     for entry in log {
         if entry.orig.is_none()
             && touched.contains(&entry.path)
-            && let Err(e) = std::fs::remove_file(&entry.path)
+            && let Err(e) = access.remove_file(&entry.path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             failures.push(path_io("remove", &entry.path, e).to_string());
         }
     }
     for dir in created_dirs.iter().rev() {
-        if let Err(e) = std::fs::remove_dir(dir)
+        if let Err(e) = access.remove_dir(dir)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             failures.push(path_io("rmdir", dir, e).to_string());
@@ -132,7 +145,7 @@ fn rollback(
         if let Some(bytes) = &entry.orig
             && touched.contains(&entry.path)
         {
-            if let Err(e) = write_raw(&entry.path, bytes) {
+            if let Err(e) = write_raw(access, &entry.path, bytes) {
                 failures.push(e.to_string());
                 continue;
             }
@@ -173,17 +186,31 @@ struct RollbackEntry {
 }
 
 /// Snapshot raw pre-commit bytes and Unix mode for rollback and checkpoint recording.
-fn snapshot_existing(p: &Path) -> (Option<Vec<u8>>, Option<u32>) {
-    match std::fs::symlink_metadata(p) {
-        Ok(meta) => (sys::read_file(p).ok(), file_mode(&meta)),
+fn snapshot_existing(access: &FileAccess, p: &Path) -> (Option<Vec<u8>>, Option<u32>) {
+    match access.symlink_metadata(p) {
+        Ok(meta) => (access.read(p).ok(), file_mode(&meta)),
         Err(_) => (None, None),
     }
 }
 
 /// Writes every planned change or none: preflight checks run first, and a failed write or
 /// move-source removal rolls back every modified path to its exact pre-commit bytes. Updates the
-/// env's snapshot store for every path touched.
-pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrite>> {
+/// env's snapshot store for every path touched. Under a sandbox nothing is written unless every
+/// path, move sources included, is writable in the session's view.
+pub fn commit(
+    env: &EditEnv,
+    tc: Option<&ToolContext>,
+    files: Vec<PlannedWrite>,
+) -> Result<Vec<PlannedWrite>> {
+    let access = &FileAccess::of(tc);
+    let touched_paths = files
+        .iter()
+        .flat_map(|w| std::iter::once(&w.path).chain(&w.move_from));
+    for path in touched_paths {
+        access
+            .check(path, PathAccess::Write)
+            .map_err(|e| path_io("open", path, e))?;
+    }
     let mut seen_dest: HashSet<PathBuf> = HashSet::with_capacity(files.len());
     let mut written_paths: HashSet<PathBuf> = HashSet::new();
     let mut removed_paths: HashSet<PathBuf> = HashSet::new();
@@ -209,7 +236,7 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
     }
 
     for w in &files {
-        if let Ok(info) = sys::stat(&w.path)
+        if let Ok(info) = access.stat(&w.path)
             && info.is_dir
         {
             return Err(ToolError::message(format!(
@@ -219,7 +246,7 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
         }
         let mut dir = w.path.parent();
         while let Some(d) = dir.filter(|d| !d.as_os_str().is_empty()) {
-            match sys::stat(d) {
+            match access.stat(d) {
                 Ok(info) if info.is_dir => break,
                 Ok(_) if removed_paths.contains(&sys::clean(d)) => {
                     dir = d.parent();
@@ -242,7 +269,7 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
     let mut snapshot_path = |p: &Path| {
         let clean = sys::clean(p);
         if snapshotted.insert(clean.clone()) {
-            let (orig, mode) = snapshot_existing(p);
+            let (orig, mode) = snapshot_existing(access, p);
             rollback_log.push(RollbackEntry {
                 path: clean,
                 orig,
@@ -263,8 +290,11 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
     // Phase 1: execute pure deletions first (so replacing a file `f` with `f/child` succeeds).
     for w in files.iter().filter(|w| w.after.is_none()) {
         let clean = sys::clean(&w.path);
-        if let Err(e) = std::fs::remove_file(&w.path).map_err(|e| path_io("remove", &w.path, e)) {
-            return Err(rollback(&rollback_log, &touched, &created_dirs, e));
+        if let Err(e) = access
+            .remove_file(&w.path)
+            .map_err(|e| path_io("remove", &w.path, e))
+        {
+            return Err(rollback(access, &rollback_log, &touched, &created_dirs, e));
         }
         touched.insert(clean);
     }
@@ -280,11 +310,11 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
             if removed_paths.contains(&clean_d)
                 && !written_paths.contains(&clean_d)
                 && !removed_move_sources.contains(&clean_d)
-                && std::fs::symlink_metadata(d).is_ok()
-                && !sys::stat(d).is_ok_and(|info| info.is_dir)
+                && access.symlink_metadata(d).is_ok()
+                && !access.stat(d).is_ok_and(|info| info.is_dir)
             {
-                if let Err(e) = std::fs::remove_file(d).map_err(|e| path_io("remove", d, e)) {
-                    return Err(rollback(&rollback_log, &touched, &created_dirs, e));
+                if let Err(e) = access.remove_file(d).map_err(|e| path_io("remove", d, e)) {
+                    return Err(rollback(access, &rollback_log, &touched, &created_dirs, e));
                 }
                 touched.insert(clean_d.clone());
                 removed_move_sources.insert(clean_d);
@@ -292,8 +322,8 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
             dir = d.parent();
         }
         let text = w.after.as_deref().expect("filtered to Some");
-        if let Err(e) = write_one(w, text, &mut created_dirs) {
-            return Err(rollback(&rollback_log, &touched, &created_dirs, e));
+        if let Err(e) = write_one(access, w, text, &mut created_dirs) {
+            return Err(rollback(access, &rollback_log, &touched, &created_dirs, e));
         }
         touched.insert(sys::clean(&w.path));
     }
@@ -309,8 +339,11 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
             {
                 continue;
             }
-            if let Err(e) = std::fs::remove_file(src).map_err(|e| path_io("remove", src, e)) {
-                return Err(rollback(&rollback_log, &touched, &created_dirs, e));
+            if let Err(e) = access
+                .remove_file(src)
+                .map_err(|e| path_io("remove", src, e))
+            {
+                return Err(rollback(access, &rollback_log, &touched, &created_dirs, e));
             }
             touched.insert(clean_src.clone());
             removed_move_sources.insert(clean_src);
@@ -367,6 +400,7 @@ mod tests {
         let env = EditEnv::new(EditSettings::default(), None);
         let err = commit(
             &env,
+            None,
             vec![
                 PlannedWrite::new(a.clone(), Some("old\n".into()), Some("new\n".into())),
                 PlannedWrite::new(blocker.join("x.txt"), None, Some("x".into())),
@@ -390,6 +424,7 @@ mod tests {
         let env = EditEnv::new(EditSettings::default(), None);
         commit(
             &env,
+            None,
             vec![
                 PlannedWrite {
                     path: b.clone(),
@@ -426,6 +461,7 @@ mod tests {
             assert!(
                 commit(
                     &env,
+                    None,
                     vec![
                         PlannedWrite::new(p.clone(), Some("original\n".into()), None),
                         PlannedWrite::new(p.join(child), None, Some("hi".into())),
@@ -449,6 +485,7 @@ mod tests {
         let env = EditEnv::new(EditSettings::default(), None);
         commit(
             &env,
+            None,
             vec![
                 PlannedWrite::new(f.clone(), Some("file\n".into()), None),
                 PlannedWrite::new(f.join("child.txt"), None, Some("hi\n".into())),

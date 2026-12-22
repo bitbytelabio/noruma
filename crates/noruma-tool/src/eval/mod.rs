@@ -37,6 +37,7 @@ use self::python_port::PythonPort;
 use crate::error::Result;
 use crate::input::{decode, decode_lenient};
 use crate::process;
+use crate::sandbox::sandboxed;
 use crate::schema::{Value, any_strings, map, prop, s};
 use crate::sys::{self, OsSys};
 use crate::tool::{Spec, Tool, ToolContext, ToolResult, build, error_result, run_fn};
@@ -99,7 +100,8 @@ pub struct EvalOptions {
     /// Heap limit for the embedded JS engine (bytes; 0 = unlimited).
     pub js_memory_limit: usize,
     /// Command prefix for every Python/uv process and every `sh`/`!cmd` subprocess started by the
-    /// embedded JS/Rhai kernels; when set, the embedded file natives are disabled.
+    /// embedded JS/Rhai kernels; when set, the embedded file natives are disabled. A session with
+    /// a sandbox needs one that confines the kernels alike: without it `Eval` refuses to run.
     pub launcher: Vec<String>,
 }
 
@@ -784,6 +786,11 @@ async fn run_eval(
     } else {
         opts.default_timeout
     };
+    if opts.launcher.is_empty() && sandboxed(tc) {
+        return Ok(error_result(
+            "Eval: the kernels run outside this session's sandbox; the host must set a launcher that confines them",
+        ));
+    }
     match language {
         EvalLanguage::Python => {
             run_python(opts, kernels, &r#in.code, timeout, r#in.reset, ctx, tc).await

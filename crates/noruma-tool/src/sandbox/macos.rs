@@ -1,14 +1,12 @@
 //! macOS Seatbelt (`/usr/bin/sandbox-exec`) SBPL profile generation and process wrapping.
 
 #[cfg(any(target_os = "macos", test))]
-use std::collections::BTreeSet;
-#[cfg(any(target_os = "macos", test))]
 use std::fmt::Write as _;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
 
 #[cfg(any(target_os = "macos", test))]
-use super::{NetworkPolicy, SandboxConfig, SandboxRoots};
+use super::{NetworkPolicy, PathAccess, PathView, SandboxConfig};
 
 #[cfg(target_os = "macos")]
 const SANDBOX_EXEC_BIN: &str = "/usr/bin/sandbox-exec";
@@ -28,27 +26,9 @@ fn escape_sbpl(s: &str) -> String {
     out
 }
 
-/// Expands a path into itself plus its canonicalized form (so macOS symlinks like `/tmp` ->
-/// `/private/tmp` and `/var` -> `/private/var` are both covered).
+/// Generates an Apple Seatbelt (SBPL v1) profile enforcing `cfg` over `view`.
 #[cfg(any(target_os = "macos", test))]
-fn path_variants(path: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let raw = path.to_string_lossy().into_owned();
-    if !raw.is_empty() {
-        out.push(raw);
-    }
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        let s = canon.to_string_lossy().into_owned();
-        if !s.is_empty() && !out.contains(&s) {
-            out.push(s);
-        }
-    }
-    out
-}
-
-/// Generates an Apple Seatbelt (SBPL v1) profile enforcing `cfg` over `roots`.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn build_sbpl_profile(cfg: &SandboxConfig, roots: &SandboxRoots) -> String {
+pub(crate) fn build_sbpl_profile(cfg: &SandboxConfig, view: &PathView) -> String {
     let mut sb = String::from(
         "(version 1)\n\
          (deny default)\n\
@@ -66,18 +46,6 @@ pub(crate) fn build_sbpl_profile(cfg: &SandboxConfig, roots: &SandboxRoots) -> S
          (allow file-read*)\n",
     );
 
-    // SBPL evaluates rules with last-match precedence; place deny-read overrides after
-    // `(allow file-read*)`.
-    let mut denied: BTreeSet<String> = BTreeSet::new();
-    for p in &roots.deny_read_paths {
-        for v in path_variants(p) {
-            denied.insert(v);
-        }
-    }
-    for p in &denied {
-        let _ = writeln!(sb, "(deny file-read* (subpath \"{}\"))", escape_sbpl(p));
-    }
-
     // Standard device and PTY writes required by bash, pipelines, and interactive shells.
     sb.push_str(
         "(allow file-write*\n\
@@ -90,29 +58,29 @@ pub(crate) fn build_sbpl_profile(cfg: &SandboxConfig, roots: &SandboxRoots) -> S
          \t(regex #\"^/dev/pty\"))\n",
     );
 
-    // Writable roots: temp dirs plus workspace/extra writable paths (in WorkspaceWrite mode).
-    let mut writable: BTreeSet<String> = BTreeSet::new();
-    for base in [
-        PathBuf::from("/tmp"),
-        PathBuf::from("/private/tmp"),
-        roots.temp_dir.clone(),
-    ] {
-        for v in path_variants(&base) {
-            writable.insert(v);
+    // The last matching rule decides, and the view lists parents before children.
+    for (path, access) in view.rules() {
+        let p = escape_sbpl(&path.to_string_lossy());
+        if *access == PathAccess::Hidden {
+            let _ = writeln!(sb, "(deny file-read* file-write* (subpath \"{p}\"))");
+            continue;
         }
-    }
-    for p in &roots.writable_paths {
-        for v in path_variants(p) {
-            writable.insert(v);
+        // The way to a shown path has to be walkable, not listable.
+        for above in path.ancestors().skip(1) {
+            if view.access(above) == PathAccess::Hidden {
+                let above = escape_sbpl(&above.to_string_lossy());
+                let _ = writeln!(sb, "(allow file-read-metadata (literal \"{above}\"))");
+            }
         }
-    }
-    for p in &writable {
-        let _ = writeln!(sb, "(allow file-write* (subpath \"{}\"))", escape_sbpl(p));
-    }
-
-    // Re-deny writes inside `deny_read_paths` if any happen to overlap a writable root.
-    for p in &denied {
-        let _ = writeln!(sb, "(deny file-write* (subpath \"{}\"))", escape_sbpl(p));
+        let write = if *access == PathAccess::Write {
+            "allow"
+        } else {
+            "deny"
+        };
+        let _ = writeln!(
+            sb,
+            "(allow file-read* (subpath \"{p}\"))\n({write} file-write* (subpath \"{p}\"))"
+        );
     }
 
     match cfg.network {
@@ -158,7 +126,7 @@ pub(crate) fn wrap(
     _sys: &dyn crate::sys::Sys,
     cmd: crate::process::ProcessCommand,
     cfg: &SandboxConfig,
-    roots: &SandboxRoots,
+    view: &PathView,
 ) -> Result<crate::process::ProcessCommand, String> {
     if !sandbox_exec_available() {
         return Err(
@@ -171,7 +139,7 @@ pub(crate) fn wrap(
         .map_err(str::to_owned)?
         .to_string_lossy()
         .into_owned();
-    let profile = build_sbpl_profile(cfg, roots);
+    let profile = build_sbpl_profile(cfg, view);
     let mut args = Vec::with_capacity(4 + cmd.args().len());
     args.push("-p".to_owned());
     args.push(profile);

@@ -4,18 +4,16 @@
 //!    user namespaces; ABI v4+ also enforces TCP `bind`/`connect` restrictions).
 
 #[cfg(any(target_os = "linux", test))]
-use std::collections::BTreeSet;
-#[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 
 #[cfg(any(target_os = "linux", test))]
-use super::{NetworkPolicy, SandboxConfig, SandboxMode, SandboxRoots};
+use super::{NetworkPolicy, PathAccess, PathView, SandboxConfig};
 
-/// Builds `bwrap` command-line arguments enforcing `cfg` over `roots` for `orig_path` + `orig_args`.
+/// Builds `bwrap` command-line arguments enforcing `cfg` over `view` for `orig_path` + `orig_args`.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn build_bwrap_args(
     cfg: &SandboxConfig,
-    roots: &SandboxRoots,
+    view: &PathView,
     orig_path: &Path,
     orig_args: &[String],
     is_pty: bool,
@@ -25,49 +23,47 @@ pub(crate) fn build_bwrap_args(
         // `--new-session` creates a fresh session that would detach a PTY's controlling terminal.
         args.push("--new-session".into());
     }
-    args.extend([
-        "--ro-bind".into(),
-        "/".into(),
-        "/".into(),
-        "--dev".into(),
-        "/dev".into(),
-        "--proc".into(),
-        "/proc".into(),
-        "--tmpfs".into(),
-        "/tmp".into(),
-    ]);
+    args.extend(
+        [
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+        ]
+        .map(str::to_owned),
+    );
 
-    // If TMPDIR points outside `/tmp` and exists, make it writable too.
-    if roots.temp_dir != Path::new("/tmp") && roots.temp_dir.exists() {
-        let t = roots.temp_dir.to_string_lossy().into_owned();
-        args.extend(["--bind".into(), t.clone(), t]);
-    }
-
-    if cfg.mode == SandboxMode::WorkspaceWrite {
-        let mut seen = BTreeSet::new();
-        for p in &roots.writable_paths {
-            let target = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-            if target.exists() && seen.insert(target.clone()) {
-                let s = target.to_string_lossy().into_owned();
-                args.extend(["--bind".into(), s.clone(), s]);
+    // Parents come before children in the rules, so each mount lies on top of the one around it:
+    // an empty file system hides a directory, and a bind shows a part of it again.
+    let mut masks = Vec::new();
+    for (path, access) in view.rules() {
+        let real = path.to_string_lossy().into_owned();
+        match access {
+            // The private `/tmp` above stands in for the host's.
+            PathAccess::Write if path == Path::new("/tmp") => {}
+            // Nothing to show, or already out of sight with its parent.
+            _ if !path.exists() => {}
+            PathAccess::Hidden
+                if path
+                    .parent()
+                    .is_some_and(|p| view.access(p) == PathAccess::Hidden) => {}
+            PathAccess::Hidden if path.is_dir() => {
+                args.extend(["--tmpfs".into(), real.clone()]);
+                masks.push(real);
             }
+            PathAccess::Hidden => args.extend(["--ro-bind".into(), "/dev/null".into(), real]),
+            PathAccess::Read => args.extend(["--ro-bind".into(), real.clone(), real]),
+            PathAccess::Write => args.extend(["--bind".into(), real.clone(), real]),
         }
     }
-
-    // Mask `deny_read_paths` AFTER writable binds so denied paths cannot leak even if nested
-    // inside a writable root.
-    let mut denied_seen = BTreeSet::new();
-    for p in &roots.deny_read_paths {
-        let target = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        if !target.exists() || !denied_seen.insert(target.clone()) {
-            continue;
-        }
-        let s = target.to_string_lossy().into_owned();
-        if target.is_dir() {
-            args.extend(["--tmpfs".into(), s]);
-        } else {
-            args.extend(["--ro-bind".into(), "/dev/null".into(), s]);
-        }
+    // Last, since the mount points of the shown parts are made in the masks.
+    for mask in masks {
+        args.extend(["--remount-ro".into(), mask]);
     }
 
     match cfg.network {
@@ -77,11 +73,9 @@ pub(crate) fn build_bwrap_args(
         NetworkPolicy::Allow => {}
     }
 
-    if let Some(wd) = &roots.working_dir {
-        let target = std::fs::canonicalize(wd).unwrap_or_else(|_| wd.clone());
-        if target.exists() {
-            args.extend(["--chdir".into(), target.to_string_lossy().into_owned()]);
-        }
+    let dir = view.resolve(Path::new("."));
+    if let Some(dir) = dir.ok().filter(|d| d.exists()) {
+        args.extend(["--chdir".into(), dir.to_string_lossy().into_owned()]);
     }
 
     args.push("--".into());
@@ -95,7 +89,6 @@ pub(crate) use linux_impl::{LandlockGuard, wrap};
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
-    use std::collections::BTreeSet;
     use std::ffi::CString;
     use std::fs;
     use std::io;
@@ -108,7 +101,7 @@ mod linux_impl {
 
     use super::build_bwrap_args;
     use crate::process::ProcessCommand;
-    use crate::sandbox::{LinuxBackend, NetworkPolicy, SandboxConfig, SandboxMode, SandboxRoots};
+    use crate::sandbox::{LinuxBackend, NetworkPolicy, PathAccess, PathView, SandboxConfig};
     use crate::sys::{self, Sys};
 
     // Linux Landlock UAPI constants (stable across x86_64, aarch64, riscv64).
@@ -296,42 +289,62 @@ mod linux_impl {
         Ok(())
     }
 
-    /// Recursively grants `access` under `dir` while carving out any path in `deny_set`.
-    fn grant_access_carving_denied(
+    /// Grants `access` below every path the view gives at least `want`, and nowhere else.
+    ///
+    /// Landlock rights are inherited downwards and cannot be taken back below, so a directory
+    /// with something lower inside gets its children granted one by one, and nothing itself.
+    fn grant(ruleset: &OwnedFd, view: &PathView, want: PathAccess, access: u64) -> io::Result<()> {
+        let has = |p: &Path| view.access(p) >= want;
+        let root = Path::new("/");
+        let starts = std::iter::once(root).chain(
+            view.rules()
+                .iter()
+                .map(|(p, _)| p.as_path())
+                .filter(|p| p.parent().is_some_and(|up| !has(up))),
+        );
+        for start in starts.filter(|p| has(p)) {
+            grant_below(ruleset, view, start, &has, access)?;
+        }
+        Ok(())
+    }
+
+    fn grant_below(
         ruleset: &OwnedFd,
+        view: &PathView,
         dir: &Path,
-        deny_set: &BTreeSet<PathBuf>,
+        has: &dyn Fn(&Path) -> bool,
         access: u64,
     ) -> io::Result<()> {
-        if deny_set.iter().any(|d| dir.starts_with(d)) {
-            return Ok(());
-        }
-        let has_denied_descendant = deny_set.iter().any(|d| d != dir && d.starts_with(dir));
-        if !has_denied_descendant {
+        let carved = view
+            .rules()
+            .iter()
+            .any(|(p, _)| p != dir && p.starts_with(dir) && !has(p));
+        if !carved {
             return add_path_rule(ruleset, dir, access);
         }
         let Ok(entries) = fs::read_dir(dir) else {
             return Ok(());
         };
         for entry in entries.flatten() {
-            let child = entry.path();
-            let resolved = fs::canonicalize(&child).unwrap_or_else(|_| child.clone());
-            if deny_set
-                .iter()
-                .any(|d| resolved.starts_with(d) || child.starts_with(d))
-            {
+            // A symlink grants nothing: its target is reached on its own path, if at all.
+            if entry.file_type().map_or(true, |t| t.is_symlink()) {
                 continue;
             }
-            if deny_set.iter().any(|d| d.starts_with(&resolved)) {
-                grant_access_carving_denied(ruleset, &resolved, deny_set, access)?;
-            } else {
-                let _ = add_path_rule(ruleset, &child, access);
+            let child = entry.path();
+            if !has(&child) {
+                continue;
+            }
+            // An entry this process cannot open is none the command could.
+            if let Err(e) = grant_below(ruleset, view, &child, has, access)
+                && e.kind() != io::ErrorKind::PermissionDenied
+            {
+                return Err(e);
             }
         }
         Ok(())
     }
 
-    fn build_landlock(cfg: &SandboxConfig, roots: &SandboxRoots) -> Result<LandlockGuard, String> {
+    fn build_landlock(cfg: &SandboxConfig, view: &PathView) -> Result<LandlockGuard, String> {
         let abi = landlock_abi_version().ok_or_else(|| {
             "Linux kernel does not support Landlock LSM (requires ≥ 5.13)".to_owned()
         })?;
@@ -403,31 +416,13 @@ mod linux_impl {
         // SAFETY: `fd_i32` is a freshly created owned ruleset descriptor (kernel sets O_CLOEXEC).
         let ruleset = unsafe { OwnedFd::from_raw_fd(fd_i32) };
 
-        let mut deny_set: BTreeSet<PathBuf> = BTreeSet::new();
-        for p in &roots.deny_read_paths {
-            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-            deny_set.insert(canon);
-        }
-
-        grant_access_carving_denied(&ruleset, Path::new("/"), &deny_set, ro_access)
+        grant(&ruleset, view, PathAccess::Read, ro_access)
             .map_err(|e| format!("landlock read rules failed: {e}"))?;
-
-        let mut writable: BTreeSet<PathBuf> = BTreeSet::new();
-        writable.insert(PathBuf::from("/tmp"));
-        writable.insert(roots.temp_dir.clone());
-        writable.insert(PathBuf::from("/dev/null"));
-        writable.insert(PathBuf::from("/dev/zero"));
-        writable.insert(PathBuf::from("/dev/tty"));
-        writable.insert(PathBuf::from("/dev/pts"));
-        if cfg.mode == SandboxMode::WorkspaceWrite {
-            for p in &roots.writable_paths {
-                writable.insert(p.clone());
-            }
-        }
-        for p in writable {
-            let target = fs::canonicalize(&p).unwrap_or(p);
-            grant_access_carving_denied(&ruleset, &target, &deny_set, all_fs)
-                .map_err(|e| format!("landlock write rule for {}: {e}", target.display()))?;
+        grant(&ruleset, view, PathAccess::Write, all_fs)
+            .map_err(|e| format!("landlock write rules failed: {e}"))?;
+        for device in ["/dev/null", "/dev/zero", "/dev/tty", "/dev/pts"] {
+            add_path_rule(&ruleset, Path::new(device), all_fs)
+                .map_err(|e| format!("landlock write rule for {device}: {e}"))?;
         }
 
         Ok(LandlockGuard {
@@ -439,13 +434,13 @@ mod linux_impl {
         sys: &dyn Sys,
         cmd: ProcessCommand,
         cfg: &SandboxConfig,
-        roots: &SandboxRoots,
+        view: &PathView,
         is_pty: bool,
     ) -> Result<(ProcessCommand, Option<LandlockGuard>), String> {
         let try_bwrap = matches!(cfg.linux_backend, LinuxBackend::Auto | LinuxBackend::Bwrap);
         if try_bwrap && let Some(bwrap_bin) = bwrap_available(sys) {
             let orig_path = cmd.resolved_path().map_err(str::to_owned)?;
-            let args = build_bwrap_args(cfg, roots, orig_path, cmd.args(), is_pty);
+            let args = build_bwrap_args(cfg, view, orig_path, cmd.args(), is_pty);
             return Ok((cmd.into_wrapped(bwrap_bin, "bwrap", args), None));
         }
         if cfg.linux_backend == LinuxBackend::Bwrap {
@@ -453,7 +448,7 @@ mod linux_impl {
                 "bwrap is not installed or unprivileged user namespaces are disabled".into(),
             );
         }
-        let guard = build_landlock(cfg, roots)?;
+        let guard = build_landlock(cfg, view)?;
         Ok((cmd, Some(guard)))
     }
 }

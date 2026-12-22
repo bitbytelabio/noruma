@@ -22,6 +22,7 @@ use crate::edit::env::EditEnv;
 use crate::edit::write::{PlannedWrite, commit};
 use crate::error::Result;
 use crate::input::decode;
+use crate::sandbox::FileAccess;
 use crate::schema::{Value, any_strings, map, prop, s};
 use crate::tool::{Spec, Tool, ToolContext, ToolResult, build, run_fn};
 
@@ -81,7 +82,7 @@ async fn run(
         Ok(s) => s,
         Err(e) => return Ok(ToolResult::error(e.to_string())),
     };
-    let written = match commit(env, staged.writes) {
+    let written = match commit(env, tc, staged.writes) {
         Ok(w) => w,
         Err(e) => return Ok(ToolResult::error(format!("Error writing: {e}"))),
     };
@@ -110,7 +111,7 @@ fn stage(env: &EditEnv, tc: Option<&ToolContext>, input: &str) -> HlResult<Stage
             path: None,
         },
     )?;
-    let fs = StagedFilesystem::new(OsFilesystem::new(root));
+    let fs = StagedFilesystem::new(OsFilesystem::under(root, FileAccess::of(tc)));
     let mut clipboard = env
         .clipboard
         .lock()

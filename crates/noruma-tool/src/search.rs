@@ -16,6 +16,7 @@ use crate::edit::write::{display_path, snap_key};
 use crate::error::Result;
 use crate::helpers::capture;
 use crate::input::decode;
+use crate::sandbox::FileAccess;
 use crate::schema::{Value, any_strings, map, prop, s};
 use crate::tool::{
     Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, error_result, run_fn, text,
@@ -396,16 +397,25 @@ impl Sink for Collect<'_> {
     }
 }
 
-fn search_file(m: &AnyMatcher, searcher: &mut Searcher, path: &Path, keep_text: bool) -> FileHits {
+fn search_file(
+    m: &AnyMatcher,
+    searcher: &mut Searcher,
+    access: &FileAccess,
+    path: &Path,
+    keep_text: bool,
+) -> FileHits {
     let mut hits = FileHits::default();
+    // Unreadable files are skipped, as ripgrep does.
+    let Ok(file) = access.open(path) else {
+        return hits;
+    };
     let sink = Collect {
         hits: &mut hits,
         keep_text,
     };
-    // Unreadable files are skipped, as ripgrep does.
     let _ = match m {
-        AnyMatcher::Rust(m) => searcher.search_path(m, path, sink),
-        AnyMatcher::Pcre(m) => searcher.search_path(m, path, sink),
+        AnyMatcher::Rust(m) => searcher.search_file(m, &file, sink),
+        AnyMatcher::Pcre(m) => searcher.search_file(m, &file, sink),
     };
     hits
 }
@@ -463,9 +473,10 @@ fn run_grep(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Result
         .before_context(if content { before } else { 0 })
         .after_context(if content { after } else { 0 })
         .build();
+    let access = FileAccess::of(tc);
     let mut results: Vec<(String, std::path::PathBuf, FileHits)> = Vec::new();
     for f in files {
-        let hits = search_file(&matcher, &mut searcher, &f.path, content);
+        let hits = search_file(&matcher, &mut searcher, &access, &f.path, content);
         if hits.count > 0 {
             results.push((display_path(tc, &f.path), f.path, hits));
         }
@@ -487,7 +498,8 @@ fn run_grep(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Result
     for (fi, (rel, path, hits)) in results.iter().enumerate() {
         match mode {
             "content" if hashline => {
-                let lf = std::fs::read(path)
+                let lf = access
+                    .read(path)
                     .map(|d| Decoded::new(&String::from_utf8_lossy(&d)).text)
                     .unwrap_or_default();
                 rows.push((format_hashline_header(rel, &compute_file_hash(&lf)), None));

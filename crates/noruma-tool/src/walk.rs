@@ -10,6 +10,8 @@ use ignore::WalkBuilder;
 
 use crate::error::{Result, ToolError};
 use crate::helpers::resolve_path;
+use crate::sandbox::FileAccess;
+use crate::sys;
 use crate::tool::ToolContext;
 
 /// Default search root: the working directory, else `.`.
@@ -106,8 +108,8 @@ pub(crate) fn search_base(path: &str) -> &str {
     path
 }
 
-fn part_resolves(tc: Option<&ToolContext>, part: &str) -> bool {
-    resolve_path(tc, search_base(part)).exists()
+fn part_resolves(tc: Option<&ToolContext>, files: &FileAccess, part: &str) -> bool {
+    files.exists(&resolve_path(tc, search_base(part)))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,6 +121,7 @@ enum Requirement {
 
 fn try_split(
     tc: Option<&ToolContext>,
+    files: &FileAccess,
     entry: &str,
     mode: SplitMode,
     req: Requirement,
@@ -138,8 +141,8 @@ fn try_split(
     }
     let ok = match req {
         Requirement::None => true,
-        Requirement::Some => parts.iter().any(|p| part_resolves(tc, p)),
-        Requirement::All => parts.iter().all(|p| part_resolves(tc, p)),
+        Requirement::Some => parts.iter().any(|p| part_resolves(tc, files, p)),
+        Requirement::All => parts.iter().all(|p| part_resolves(tc, files, p)),
     };
     ok.then_some(parts)
 }
@@ -156,16 +159,20 @@ pub(crate) fn split_delimited_path_entry(
         .strip_prefix('!')
         .map(normalize_path_like_input)
         .unwrap_or(e);
-    if !has_top_level_delimiter(e) || resolve_path(tc, check_e).exists() {
+    if !has_top_level_delimiter(e) {
         return None;
     }
-    if !has_glob_chars(check_e) && part_resolves(tc, check_e) {
+    let files = &FileAccess::of(tc);
+    if files.exists(&resolve_path(tc, check_e)) {
         return None;
     }
-    try_split(tc, e, SplitMode::Semicolon, Requirement::None)
-        .or_else(|| try_split(tc, e, SplitMode::Comma, Requirement::Some))
-        .or_else(|| try_split(tc, e, SplitMode::Whitespace, Requirement::All))
-        .or_else(|| try_split(tc, e, SplitMode::Mixed, Requirement::All))
+    if !has_glob_chars(check_e) && part_resolves(tc, files, check_e) {
+        return None;
+    }
+    try_split(tc, files, e, SplitMode::Semicolon, Requirement::None)
+        .or_else(|| try_split(tc, files, e, SplitMode::Comma, Requirement::Some))
+        .or_else(|| try_split(tc, files, e, SplitMode::Whitespace, Requirement::All))
+        .or_else(|| try_split(tc, files, e, SplitMode::Mixed, Requirement::All))
 }
 
 /// Expands delimited entries in place, keeping unsplit entries.
@@ -197,7 +204,7 @@ pub(crate) struct PathSpec {
     pub targets: Vec<Target>,
     /// Globs that exclude files and directories (relative to the root or working directory).
     pub excludes: Vec<String>,
-    /// Entries naming nothing on disk.
+    /// Entries naming nothing on disk that the session may see.
     pub missing: Vec<String>,
 }
 
@@ -233,6 +240,7 @@ pub(crate) fn parse_paths(tc: Option<&ToolContext>, spec: &str) -> PathSpec {
 /// each entry when it resolves on disk).
 pub(crate) fn parse_path_entries(tc: Option<&ToolContext>, raw_entries: &[String]) -> PathSpec {
     let mut out = PathSpec::default();
+    let files = FileAccess::of(tc);
     let entries = expand_delimited_path_entries(tc, raw_entries);
     for entry in entries {
         if let Some(ex) = entry.strip_prefix('!') {
@@ -240,8 +248,9 @@ pub(crate) fn parse_path_entries(tc: Option<&ToolContext>, raw_entries: &[String
             continue;
         }
         let literal = resolve_path(tc, &entry);
-        if literal.exists() || !has_glob_chars(&entry) {
-            if literal.exists() {
+        let exists = files.exists(&literal);
+        if exists || !has_glob_chars(&entry) {
+            if exists {
                 out.targets.push(Target {
                     root: literal,
                     glob: None,
@@ -258,7 +267,7 @@ pub(crate) fn parse_path_entries(tc: Option<&ToolContext>, raw_entries: &[String
             entry[base.len()..].trim_start_matches('/').to_owned()
         };
         let root = resolve_path(tc, base);
-        if root.exists() {
+        if files.exists(&root) {
             out.targets.push(Target {
                 root,
                 glob: Some(glob),
@@ -346,7 +355,8 @@ fn rel_of(root: &Path, p: &Path) -> String {
 }
 
 /// Every file under `spec`'s targets that passes their globs, the excludes, and every
-/// `extra_includes` set, in walk order (sorted by name). Duplicate files are listed once.
+/// `extra_includes` set, in walk order (sorted by name). Duplicate files are listed once. What the
+/// session's sandbox hides is neither listed nor entered.
 pub(crate) fn walk_files(
     tc: Option<&ToolContext>,
     spec: &PathSpec,
@@ -361,11 +371,16 @@ pub(crate) fn walk_files(
     }
     let excludes = glob_set(&spec.excludes, true)?;
     let wd = default_root(tc);
+    let access = FileAccess::of(tc);
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for target in &spec.targets {
         let root = &target.root;
-        if root.is_file() {
+        // Symlinks are not followed below the root, so its real path leads to every entry's.
+        let real_root = access
+            .check_dir(root)
+            .map_err(|e| ToolError::Message(sys::path_error("open", root, &e)))?;
+        if access.is_file(root) {
             let name = root
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -393,6 +408,10 @@ pub(crate) fn walk_files(
         let gitignore = opts.gitignore;
         let ex = excludes.clone();
         let (r, wd2) = (root.clone(), wd.clone());
+        let view = access
+            .view()
+            .filter(|v| !v.uniform_below(&real_root))
+            .cloned();
         let walker = WalkBuilder::new(root)
             .git_ignore(gitignore)
             .git_exclude(gitignore)
@@ -405,6 +424,12 @@ pub(crate) fn walk_files(
             .filter_entry(move |e| {
                 let name = e.file_name();
                 if name == ".git" {
+                    return false;
+                }
+                if let Some(v) = &view
+                    && e.depth() > 0
+                    && !v.shows(&real_root.join(rel_of(&r, e.path())))
+                {
                     return false;
                 }
                 if gitignore

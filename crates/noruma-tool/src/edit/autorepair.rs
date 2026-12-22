@@ -16,6 +16,7 @@ use similar::TextDiff;
 use super::env::EditEnv;
 use super::fuzzy::diff_line_runs;
 use super::write::{PlannedWrite, display_path, record_snapshot};
+use crate::sandbox::FileAccess;
 use crate::sys;
 use crate::tool::ToolContext;
 
@@ -346,7 +347,7 @@ pub async fn check(
             notes.push(warning(&rel));
             continue;
         };
-        if let Err(e) = sys::write_file(&w.path, w.encode(&fixed).as_bytes(), 0o644) {
+        if let Err(e) = FileAccess::of(tc).write(&w.path, w.encode(&fixed).as_bytes()) {
             notes.push(format!(
                 "{} ({})",
                 warning(&rel),

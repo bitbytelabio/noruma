@@ -12,6 +12,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use super::types::{FileOp, HashlineError, HlResult};
 use crate::edit::write::snap_key;
+use crate::sandbox::FileAccess;
 use crate::sys;
 
 /// What a write actually persisted (an adapter may transform the content).
@@ -167,11 +168,20 @@ impl Filesystem for InMemoryFilesystem {
 #[derive(Clone, Debug, Default)]
 pub struct OsFilesystem {
     pub root: String,
+    access: FileAccess,
 }
 
 impl OsFilesystem {
     pub fn new(root: impl Into<String>) -> OsFilesystem {
-        OsFilesystem { root: root.into() }
+        Self::under(root, FileAccess::Plain)
+    }
+
+    /// [`OsFilesystem::new`] held to the view of a sandboxed session.
+    pub(crate) fn under(root: impl Into<String>, access: FileAccess) -> OsFilesystem {
+        OsFilesystem {
+            root: root.into(),
+            access,
+        }
     }
 
     /// Absolute (or root-joined) cleaned path for `path`.
@@ -193,13 +203,15 @@ impl OsFilesystem {
 
 impl Filesystem for OsFilesystem {
     fn read_text(&self, path: &str) -> HlResult<String> {
-        let bytes =
-            sys::read_file(&self.resolve(path)).map_err(|e| self.io_error("read", path, &e))?;
+        let bytes = self
+            .access
+            .read(&self.resolve(path))
+            .map_err(|e| self.io_error("read", path, &e))?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn read_binary(&self, path: &str) -> Option<Vec<u8>> {
-        sys::read_file(&self.resolve(path)).ok()
+        self.access.read(&self.resolve(path)).ok()
     }
 
     fn write_text(&self, path: &str, content: &str) -> HlResult<WriteResult> {
@@ -207,9 +219,12 @@ impl Filesystem for OsFilesystem {
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {
-            sys::mkdir_all(parent, 0o755).map_err(|e| self.io_error("mkdir", path, &e))?;
+            self.access
+                .mkdir_all(parent)
+                .map_err(|e| self.io_error("mkdir", path, &e))?;
         }
-        sys::write_file(&target, content.as_bytes(), 0o644)
+        self.access
+            .write(&target, content.as_bytes())
             .map_err(|e| self.io_error("write", path, &e))?;
         Ok(WriteResult {
             text: content.to_owned(),
@@ -217,7 +232,9 @@ impl Filesystem for OsFilesystem {
     }
 
     fn delete(&self, path: &str) -> HlResult<()> {
-        std::fs::remove_file(self.resolve(path)).map_err(|e| self.io_error("remove", path, &e))
+        self.access
+            .remove_file(&self.resolve(path))
+            .map_err(|e| self.io_error("remove", path, &e))
     }
 
     fn move_to(&self, from: &str, to: &str, content: Option<&str>) -> HlResult<()> {
@@ -226,13 +243,15 @@ impl Filesystem for OsFilesystem {
                 self.write_text(to, text)?;
                 self.delete(from)
             }
-            None => std::fs::rename(self.resolve(from), self.resolve(to))
+            None => self
+                .access
+                .rename(&self.resolve(from), &self.resolve(to))
                 .map_err(|e| self.io_error("rename", from, &e)),
         }
     }
 
     fn exists(&self, path: &str) -> HlResult<bool> {
-        Ok(self.resolve(path).is_file())
+        Ok(self.access.is_file(&self.resolve(path)))
     }
 
     fn canonical(&self, path: &str) -> String {

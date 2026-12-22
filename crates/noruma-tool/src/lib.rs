@@ -36,5 +36,8 @@ pub mod webfetch;
 pub mod websearch;
 
 pub use error::{BadPatternError, Result, ToolError};
-pub use sandbox::{LinuxBackend, NetworkPolicy, SandboxConfig, SandboxFallback, SandboxMode};
+pub use sandbox::{
+    LinuxBackend, NetworkPolicy, PathAccess, PathRule, PathView, SandboxConfig, SandboxFallback,
+    SandboxMode,
+};
 pub use tool::{CoreTool, Tool, ToolContext, ToolResult};

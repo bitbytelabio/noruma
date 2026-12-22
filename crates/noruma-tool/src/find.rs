@@ -19,6 +19,7 @@ use crate::edit::write::display_path;
 use crate::error::Result;
 use crate::helpers::{capture, resolve_path};
 use crate::input::decode;
+use crate::sandbox::FileAccess;
 use crate::schema::{Value, any_strings, map, prop, s};
 use crate::tool::{
     Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, error_result, run_fn, text,
@@ -230,12 +231,11 @@ fn eligible(rel: &str) -> bool {
     true
 }
 
-fn read_text(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > FILE_MAX_BYTES {
+fn read_text(access: &FileAccess, path: &Path) -> Option<String> {
+    if access.stat(path).ok()?.size > FILE_MAX_BYTES {
         return None;
     }
-    let data = std::fs::read(path).ok()?;
+    let data = access.read(path).ok()?;
     if super::files::is_binary(&data) {
         return None;
     }
@@ -484,7 +484,8 @@ async fn run_find(
     } else {
         format!(" in {}", display_path(tc, &root))
     };
-    let single_file = root.is_file();
+    let access = FileAccess::of(tc);
+    let single_file = access.is_file(&root);
     let spec = PathSpec::root(root.clone());
     let opts_walk = WalkOpts {
         hidden: false,
@@ -503,7 +504,7 @@ async fn run_find(
         if !not_secret(Path::new(&f.rel)) || (!single_file && !eligible(&f.rel)) {
             continue;
         }
-        let Some(content) = read_text(&f.path) else {
+        let Some(content) = read_text(&access, &f.path) else {
             continue;
         };
         let low = content.to_lowercase();
@@ -597,7 +598,7 @@ async fn run_find(
     let mut all: Vec<Passage> = Vec::new();
     let mut lines_seen: HashMap<usize, usize> = HashMap::new();
     for &ci in &read_set {
-        let Some(content) = read_text(&cands[ci].path) else {
+        let Some(content) = read_text(&access, &cands[ci].path) else {
             continue;
         };
         read_bytes += content.len();
@@ -809,7 +810,7 @@ async fn run_find(
         }
     }
     if unavailable {
-        let fallback = lexical_fallback(&cands, &kws);
+        let fallback = lexical_fallback(&access, &cands, &kws);
         if !fallback.is_empty() {
             out.push(String::new());
             out.push("unranked literal keyword matches (not semantically judged):".into());
@@ -838,10 +839,10 @@ async fn run_find(
 }
 
 /// Keyword-hit lines, round-robin across files in lexical order, for when judging failed.
-fn lexical_fallback(cands: &[Cand], kws: &[String]) -> Vec<String> {
+fn lexical_fallback(access: &FileAccess, cands: &[Cand], kws: &[String]) -> Vec<String> {
     let mut per_file: Vec<Vec<String>> = Vec::new();
     for c in cands.iter().filter(|c| c.lex > 0.0) {
-        let Some(content) = read_text(&c.path) else {
+        let Some(content) = read_text(access, &c.path) else {
             continue;
         };
         let lines: Vec<String> = content

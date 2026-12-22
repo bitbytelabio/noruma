@@ -15,12 +15,13 @@ use super::autorepair;
 use super::env::EditEnv;
 use super::normalize::Decoded;
 use super::patch::{
-    AffectedFiles, ApplyPatchOptions, FileSystem, OsFileSystem, PatchError, PatchInput,
+    AffectedFiles, ApplyPatchOptions, FileSystem, PatchError, PatchInput,
     format_apply_codex_patch_summary, parse_apply_patch,
 };
 use super::write::{PlannedWrite, commit};
 use crate::error::{Result, ToolError};
 use crate::input::decode;
+use crate::sandbox::FileAccess;
 use crate::sys;
 use crate::tool::{ToolContext, ToolResult};
 
@@ -33,8 +34,8 @@ struct Staged {
 
 /// A [`FileSystem`] that reads through to disk and keeps every write and delete in memory, so
 /// a patch is fully computed before anything lands.
-#[derive(Default)]
 struct Overlay {
+    access: FileAccess,
     staged: Vec<Staged>,
     index: HashMap<PathBuf, usize>,
 }
@@ -47,11 +48,25 @@ fn not_found(path: &Path) -> io::Error {
 }
 
 impl Overlay {
+    fn new(access: FileAccess) -> Self {
+        Self {
+            access,
+            staged: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    /// Follows the sandbox's view of the session; what it hides does not exist.
+    fn on_disk(&self, path: &Path) -> io::Result<String> {
+        let raw = self.access.read(path)?;
+        Ok(String::from_utf8_lossy(&raw).into_owned())
+    }
+
     fn stage(&mut self, path: &Path) -> &mut Staged {
         let i = match self.index.get(path) {
             Some(&i) => i,
             None => {
-                let original = OsFileSystem.read(path).ok();
+                let original = self.on_disk(path).ok();
                 self.staged.push(Staged {
                     path: path.to_path_buf(),
                     current: original.clone(),
@@ -112,7 +127,8 @@ impl FileSystem for Overlay {
     fn exists(&self, path: &Path) -> bool {
         match self.index.get(path) {
             Some(&i) => self.staged[i].current.is_some(),
-            None => OsFileSystem.exists(path),
+            // A broken symlink exists, too: it must not pass for a free name.
+            None => self.access.symlink_metadata(path).is_ok(),
         }
     }
 
@@ -122,7 +138,7 @@ impl FileSystem for Overlay {
                 .current
                 .clone()
                 .ok_or_else(|| not_found(path)),
-            None => OsFileSystem.read(path),
+            None => self.on_disk(path),
         }
     }
 
@@ -272,7 +288,7 @@ pub async fn run_patch(
         allow_fuzzy: settings.fuzzy_match,
         ..ApplyPatchOptions::new(cwd_path)
     };
-    let mut overlay = Overlay::default();
+    let mut overlay = Overlay::new(FileAccess::of(tc));
     let mut moves = Vec::new();
     let mut warnings = Vec::new();
     let mut affected = AffectedFiles::default();
@@ -289,7 +305,7 @@ pub async fn run_patch(
             Err(e) => return ToolResult::error(multi_file_failure(&hunks, i, &e)),
         }
     }
-    let written = match commit(env, overlay.into_writes(&moves)) {
+    let written = match commit(env, tc, overlay.into_writes(&moves)) {
         Ok(w) => w,
         Err(e) => return ToolResult::error(e.to_string()),
     };
