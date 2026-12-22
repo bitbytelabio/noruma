@@ -3004,6 +3004,7 @@ dependencies = [
  "noruma-tool",
  "noruma-transcript",
  "noruma-ttsr",
+ "serde_json",
  "thiserror",
  "tokio",
 ]

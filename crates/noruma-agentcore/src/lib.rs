@@ -3,6 +3,7 @@
 pub mod agentcore;
 pub mod checkpoint;
 pub mod coordinator;
+pub mod debate;
 pub mod error;
 mod subagent;
 

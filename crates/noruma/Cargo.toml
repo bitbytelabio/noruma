@@ -52,10 +52,15 @@ thiserror.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [[example]]
 name = "mini_agent"
+required-features = ["auth-sqlite"]
+
+[[example]]
+name = "debate"
 required-features = ["auth-sqlite"]
 
 [lints]
