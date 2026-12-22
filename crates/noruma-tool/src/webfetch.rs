@@ -40,6 +40,32 @@ pub struct WebFetchConfig {
     pub resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
     /// Disable direct (no-proxy) retry after a proxy-caused failure.
     pub disable_direct_retry: bool,
+    /// Hosts that may be fetched, each with its subdomains (`arxiv.org` covers
+    /// `export.arxiv.org`), in the first URL and in every redirect. `None` = any host.
+    pub allowed_hosts: Option<Vec<String>>,
+}
+
+impl WebFetchConfig {
+    fn check_host(&self, url: &Url) -> std::result::Result<(), String> {
+        let Some(allowed) = &self.allowed_hosts else {
+            return Ok(());
+        };
+        let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+        let covers = |name: &String| {
+            let name = name.trim_matches('.').to_ascii_lowercase();
+            !name.is_empty()
+                && host
+                    .strip_suffix(name.as_str())
+                    .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+        };
+        if allowed.iter().any(covers) {
+            return Ok(());
+        }
+        Err(format!(
+            "host {host:?} is not among the hosts this session may fetch: {}",
+            allowed.join(", ")
+        ))
+    }
 }
 
 pub(crate) const MAX_FETCH_BYTES: usize = 2 << 20;
@@ -55,7 +81,7 @@ pub fn web_fetch_tool(cfg: &WebFetchConfig) -> Tool {
 pub fn web_fetch_tool_with(cfg: &WebFetchConfig, transport: Option<&Transport>) -> Tool {
     let client = new_fetch_client(cfg, transport, false);
     let direct = new_direct_client(cfg, transport);
-    let reject_ip_literals = cfg.resolver.is_some();
+    let cfg = cfg.clone();
     build(Spec {
         name: "WebFetch".into(),
         description: "Fetches an HTTP(S) HTML page, documentation page, or API response and returns it as Markdown. Do not use this tool for static assets, including JavaScript, CSS, source maps, images, fonts, audio, or video—even if their URLs are found in a fetched page or explicitly requested. Fetch the owning page instead. Set `extract=true` to list comments, scripts, stylesheets, endpoints, forms, links, and meta tags. Listed asset URLs are for inspection only and must not be fetched. Large responses may be truncated. This makes an external network request.".into(),
@@ -87,10 +113,8 @@ pub fn web_fetch_tool_with(cfg: &WebFetchConfig, transport: Option<&Transport>) 
             Decision::ask(format!("fetch external URL: {}", r#in.url))
         })),
         run: run_fn(move |ctx, input, _| {
-            let (client, direct) = (client.clone(), direct.clone());
-            Box::pin(async move {
-                web_fetch(&client, direct.as_ref(), reject_ip_literals, ctx, input).await
-            })
+            let (client, direct, cfg) = (client.clone(), direct.clone(), cfg.clone());
+            Box::pin(async move { web_fetch(&client, direct.as_ref(), &cfg, ctx, input).await })
         }),
         raw_input: false,
     })
@@ -124,22 +148,24 @@ pub(crate) fn new_fetch_client(
     }
     // When a custom DNS resolver enforces egress/SSRF policy, reqwest bypasses it for IP
     // literals; reject IP-literal redirect targets here (and initial URLs in `web_fetch`).
-    let check_redirect: Option<CheckRedirect> = if cfg.resolver.is_some() {
-        let inner = cfg.check_redirect.clone();
-        Some(Arc::new(move |next: &Url, prev: &[Url]| {
-            if is_ip_literal(next) {
-                return Err(ToolError::Http(
-                    "IP literal URLs are not allowed with a custom DNS resolver".to_owned(),
-                ));
-            }
-            if let Some(f) = &inner {
-                f(next, prev)?;
-            }
-            Ok(())
-        }))
-    } else {
-        cfg.check_redirect.clone()
-    };
+    let check_redirect: Option<CheckRedirect> =
+        if cfg.resolver.is_some() || cfg.allowed_hosts.is_some() {
+            let cfg = cfg.clone();
+            Some(Arc::new(move |next: &Url, prev: &[Url]| {
+                if cfg.resolver.is_some() && is_ip_literal(next) {
+                    return Err(ToolError::Http(
+                        "IP literal URLs are not allowed with a custom DNS resolver".to_owned(),
+                    ));
+                }
+                cfg.check_host(next).map_err(ToolError::Http)?;
+                if let Some(f) = &cfg.check_redirect {
+                    f(next, prev)?;
+                }
+                Ok(())
+            }))
+        } else {
+            cfg.check_redirect.clone()
+        };
     let mut builder = reqwest::Client::builder()
         .redirect(redirect_policy(check_redirect))
         .connect_timeout(Duration::from_secs(30))
@@ -192,6 +218,7 @@ fn new_direct_client(cfg: &WebFetchConfig, transport: Option<&Transport>) -> Opt
         insecure_tls: cfg.insecure_tls,
         check_redirect: cfg.check_redirect.clone(),
         resolver: cfg.resolver.clone(),
+        allowed_hosts: cfg.allowed_hosts.clone(),
         ..WebFetchConfig::default()
     };
     Some(new_fetch_client(&direct, transport, true))
@@ -261,7 +288,7 @@ struct FetchIn {
 async fn web_fetch(
     client: &FetchClient,
     direct: Option<&FetchClient>,
-    reject_ip_literals: bool,
+    cfg: &WebFetchConfig,
     ctx: &Ctx,
     input: &RawValue,
 ) -> Result<ToolResult> {
@@ -280,9 +307,10 @@ async fn web_fetch(
     let (cctx, _cancel) = ctx.with_timeout(Duration::from_secs(30));
     let new_req = || -> std::result::Result<reqwest::Request, String> {
         let u = Url::parse(&r#in.url).map_err(|e| e.to_string())?;
-        if reject_ip_literals && is_ip_literal(&u) {
+        if cfg.resolver.is_some() && is_ip_literal(&u) {
             return Err("IP literal URLs are not allowed with a custom DNS resolver".to_owned());
         }
+        cfg.check_host(&u)?;
         let mut req = reqwest::Request::new(Method::GET, u);
         req.headers_mut().insert(
             reqwest::header::USER_AGENT,

@@ -175,6 +175,8 @@ pub struct Options {
     pub web_fetch_resolver: Option<Arc<dyn reqwest::dns::Resolve>>,
     /// Disables fallback to direct client on proxy error.
     pub web_fetch_disable_direct_retry: bool,
+    /// Hosts `WebFetch` may fetch, each with its subdomains (`None` = any host).
+    pub web_fetch_allowed_hosts: Option<Vec<String>>,
     /// Enables `web_search`; a misconfigured backend drops the tool.
     pub enable_web_search: bool,
     /// Search backend name.
@@ -273,8 +275,10 @@ pub struct Options {
     /// Registers the interactive PTY shell tools (`shell_open`, `shell_send`, `shell_read`,
     /// `shell_close`, `shell_list`). Requires background tasks to be enabled.
     pub enable_interactive_shell: bool,
-    /// Optional OS-level sandbox applied to `Bash`, `Monitor`, and (when `apply_to_pty` is true)
-    /// PTY `shell_open`. `None` disables sandboxing.
+    /// Confines the session: OS-level sandboxing of `Bash`, `Monitor`, and (when `apply_to_pty` is
+    /// true) PTY `shell_open`, and the same view of the file system for the built-in file tools.
+    /// `Eval` and `Debug` need a launcher of their own; `Browser` and MCP servers are not covered.
+    /// `None` disables sandboxing.
     pub sandbox: Option<SandboxConfig>,
     /// Declarative or pre-connected MCP servers managed by this session.
     pub mcp: Option<McpOptions>,
@@ -864,6 +868,7 @@ impl Session {
                 check_redirect: opts.web_fetch_check_redirect.clone(),
                 resolver: opts.web_fetch_resolver.clone(),
                 disable_direct_retry: opts.web_fetch_disable_direct_retry,
+                allowed_hosts: opts.web_fetch_allowed_hosts.clone(),
             }));
         }
         if opts.enable_web_search {

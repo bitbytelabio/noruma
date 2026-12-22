@@ -217,6 +217,42 @@ async fn check_redirect_refusal_ends_the_fetch() {
 }
 
 #[tokio::test]
+async fn allowed_hosts_bind_the_first_url_and_every_redirect() {
+    let (origin, hits) = serve(|line| {
+        if line.contains("/away") {
+            return "HTTP/1.1 302 Found\r\nLocation: http://elsewhere.test/page\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned();
+        }
+        html("<html><body><h1>a paper</h1></body></html>")
+    })
+    .await;
+    let cfg = WebFetchConfig {
+        resolver: Some(Arc::new(RecordingResolver {
+            target: Some(origin),
+            seen: Arc::default(),
+        })),
+        allowed_hosts: Some(vec!["papers.test".into()]),
+        ..WebFetchConfig::default()
+    };
+    let port = origin.port();
+    for host in ["papers.test", "api.papers.test", "API.Papers.test"] {
+        let (is_err, out) = fetch(&cfg, &format!("http://{host}:{port}/x")).await;
+        assert!(!is_err && out.contains("a paper"), "{host}: {out}");
+    }
+    let served = hits.lock().unwrap().len();
+    for host in ["elsewhere.test", "notpapers.test", "papers.test.evil.test"] {
+        let (is_err, out) = fetch(&cfg, &format!("http://{host}:{port}/x")).await;
+        assert!(
+            is_err && out.contains("not among the hosts"),
+            "{host}: {out}"
+        );
+    }
+    assert_eq!(hits.lock().unwrap().len(), served, "no request was made");
+    let (is_err, out) = fetch(&cfg, &format!("http://papers.test:{port}/away")).await;
+    assert!(is_err && out.contains("not among the hosts"), "{out}");
+}
+
+#[tokio::test]
 async fn custom_resolver_is_called_for_host() {
     let (origin, _) = serve(|_| html("<html><body><h1>resolved ok</h1></body></html>")).await;
     let seen = Arc::new(Mutex::new(Vec::new()));
