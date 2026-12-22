@@ -124,9 +124,40 @@ session.close_async().await;
 | `enable_interactive_shell` | Registers the PTY shell tools (`shell_open`, `shell_send`, `shell_read`, `shell_close`, `shell_list`); requires background tasks. |
 | `cache_retention` | Per-session Anthropic prompt-cache retention (`CacheRetention::None`, `Short` 5m, `Long` 1h) covering system, tools, and recent message blocks. |
 | `hooks` | Lifecycle hooks (`noruma::hook::Registry`), supporting both Rust closures (`on`) and Claude Code-compatible shell command hooks (`on_command` with JSON stdin/stdout, exit 0/2, regex `matcher`, timeout, and optional `SandboxConfig`). |
+| `sandbox` | `Some(SandboxConfig { .. })` confines the session, see [below](#confining-a-session). |
+| `web_fetch_allowed_hosts` | Hosts `WebFetch` may fetch, subdomains included, in the first URL and in redirects. `None` = any host. |
 | `checkpoints` | `Some(CheckpointOptions::default())` enables automatic/manual conversation + built-in file-tool snapshot checkpoints (`Session::checkpoint`, `Session::checkpoints`, `Session::rewind(id, RewindMode::{ConversationOnly, FilesOnly, Both})`) persisted across transcript resume. |
 
 Read-only tools (Read, Glob, Grep, AstGrep, Find) never ask for approval.
+
+### Confining a session
+
+`Options.sandbox` gives a session one view of the file system. The shell gets it from the OS (`bwrap`, else Landlock on Linux; Seatbelt on macOS), and Read, Write, the edit tools, Glob, Grep, AstGrep, AstEdit and Find check the same view in the host process, after following every symlink. A path is hidden, readable or writable; the rule for the deepest path wins, so a part of a hidden tree can be shown again:
+
+```rust,no_run
+use noruma::agentcore::{NetworkPolicy, Options, PathRule, SandboxConfig};
+
+let sandbox = SandboxConfig {
+    network: NetworkPolicy::Deny,
+    path_rules: vec![
+        PathRule::hidden("~/project/data"),
+        PathRule::read("~/project/data/public"),   // shown again, read-only
+        PathRule::write("~/project/data/public/out"),
+        PathRule::read("~/project/reports"),       // inside the working directory, but read-only
+        PathRule::hidden("/run"),                  // D-Bus and container sockets
+    ],
+    // Everything else in the host's environment (API keys!) is dropped for commands.
+    keep_env: Some(vec!["PATH".into(), "HOME".into(), "LANG".into()]),
+    ..SandboxConfig::workspace_write()
+};
+let options = Options {
+    working_dir: Some("/home/me/project".into()),
+    sandbox: Some(sandbox),
+    ..Options::default()
+};
+```
+
+The working directory, `writable_paths` and the temp directory are writable unless they lie in a hidden place. A refusal does not tell whether the path exists. `SandboxConfig::view` returns the resolved view for a host that wants to check a path itself. Eval and Debug start processes the sandbox does not reach and refuse to run without a `launcher` that confines them; Browser and MCP servers are not covered. The [module docs](../crates/noruma-tool/src/sandbox/mod.rs) list where the OS backends differ.
 
 ### Events
 
@@ -141,7 +172,37 @@ Read-only tools (Read, Glob, Grep, AstGrep, Find) never ask for approval.
 
 The session keeps the conversation between prompts; `session.reset()` clears it, and `session.usage()` returns the cumulative token usage.
 
-## 4. The `mini_agent` example
+## 4. A debate of two sessions
+
+`noruma::agentcore::debate::Debate` lets an author and a critic work against each other. Each side has its own `Options` (model, tools, sandbox, transcript) and token budget; the host gives them the word in turn, and every turn ends with a value of the JSON Schema the host asked for:
+
+```rust,no_run
+use noruma::agentcore::Options;
+use noruma::agentcore::debate::{Debate, DebateError, DebateOptions, Side};
+use noruma::llm::Ctx;
+use serde_json::json;
+
+# async fn demo(author: Options, critic: Options) -> Result<(), DebateError> {
+let ctx = Ctx::background();
+let mut debate = Debate::open(author, critic, DebateOptions::default()).await?;
+let plan = json!({"type": "object", "required": ["plan"], "properties": {"plan": {"type": "string"}}});
+let first = debate.turn(&ctx, Side::Author, "plan", "Plan the change.", &plan).await?;
+// Run your own checks here and tell the critic what they say.
+let verdict = json!({"type": "object", "required": ["agree"], "properties": {"agree": {"type": "boolean"}}});
+let message = format!("The tests pass. Refute this plan: {}", first.value);
+let last = debate.turn(&ctx, Side::Critic, "verdict", &message, &verdict).await?;
+debate.close().await;
+# let _ = last;
+# Ok(()) }
+```
+
+- **Errors.** A side that fails, spends its budget, reports a blocker, stays silent or never matches the schema ends the debate with a `DebateError`. There is no agreement by default.
+- **After a crash.** With `transcript` and `session_id` set on both sides, open the debate again and run the same calls: turns are found by their key, answered ones return at once (`Turn::replayed`), and the open one goes on where it stopped.
+- **Events.** `DebateOptions.events` is one channel for both sides; each event carries its side and turn.
+
+The [`debate`](../crates/noruma/examples/debate.rs) example runs Claude against ChatGPT: `cargo run -p noruma --example debate -- "your question"`.
+
+## 5. The `mini_agent` example
 
 A terminal coding agent with a prompt loop, the default toolset, approval prompts for writes and commands, and both OAuth backends. Run it from the directory it should work in:
 

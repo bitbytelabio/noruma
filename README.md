@@ -41,6 +41,7 @@ Every run in noruma works against one:
 ## Highlights
 
 - **Agent harness SDK**: a streaming tool-use loop that runs read-only tools in parallel and mutating tools in order, with permissions, hooks, MCP, plan mode, memory, skills, stream rules, and transcripts.
+- **One view of the file system**: hide, show again or write-protect paths, enforced alike for the shell (bwrap, Landlock, Seatbelt) and for the file tools in the host process.
 - **One `Provider` trait**: Anthropic (API key and Claude Code OAuth), OpenAI Chat, OpenAI Responses, and OpenAI Codex.
 - **OAuth gateway**: many accounts behind one local Anthropic- and OpenAI-compatible endpoint, with session pinning and scoped client tokens.
 - **Rust-first**: `unsafe_code = "deny"` workspace-wide with per-site `#[expect(unsafe_code)]` + `// SAFETY:` for FFI/integrations, rustls TLS, and SQLite or PostgreSQL storage via SQLx.
@@ -73,7 +74,7 @@ Depend on the `noruma` façade; it re-exports every crate below under a short na
 
 | Crate | Responsibility |
 |---|---|
-| `noruma-agentcore` | Stateful `Session` (`prompt`, `resume`) and one-shot `run` that wire all crates together. |
+| `noruma-agentcore` | Stateful `Session` (`prompt`, `resume`), one-shot `run`, and `debate` (an author and a critic session taking turns through the host) that wire all crates together. |
 | `noruma-harness` | Streaming query loop: parallel read-only tools, serial mutating tools, a `tool_result` for every `tool_use`, turn and time bounds, `Ctx` cancellation. |
 | `noruma-llm` | Vendor-neutral `Message` / `ContentBlock` / `StreamEvent` model, the `Provider` trait, and the Anthropic, OpenAI Chat, OpenAI Responses, and Codex adapters. |
 | `noruma-tool` | Fail-closed `Tool` contract, `Registry`, JSON Schema validation, file, search and shell tools (`Read`, `Write`, per-model `Edit` / `MultiEdit` / `apply_patch` variants with syntax auto-repair, `Glob`, `Grep`, `AstGrep`, `AstEdit`, `Find`, `Eval`, `Bash`), `WebFetch`, `WebSearch`, `TodoWrite`, `AskUserQuestion`, background tasks, deferred tools. |
