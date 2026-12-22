@@ -536,10 +536,16 @@ mod tests {
     fn bwrap_args_cover_modes_network_rules_and_pty() {
         let dir = std::env::temp_dir().join(format!("noruma-bwrap-args-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("secret/shown")).expect("fixture");
+        std::fs::create_dir_all(dir.join("closed")).expect("fixture");
         std::fs::write(dir.join("token"), "x").expect("fixture");
         let dir = std::fs::canonicalize(&dir).expect("real path");
         let cfg = SandboxConfig {
-            deny_read_paths: vec![dir.join("secret"), dir.join("token"), dir.join("gone")],
+            deny_read_paths: vec![
+                dir.join("secret"),
+                dir.join("closed"),
+                dir.join("token"),
+                dir.join("gone"),
+            ],
             path_rules: vec![PathRule::read(dir.join("secret/shown"))],
             ..SandboxConfig::workspace_write()
         };
@@ -568,6 +574,9 @@ mod tests {
         let opened = at(&["--ro-bind", &shown, &shown]);
         let sealed = at(&["--remount-ro", &secret]);
         assert!(bound < masked && masked < opened && opened < sealed);
+        at(&["--tmpfs", &path("closed")]);
+        let seals = args.iter().filter(|a| *a == "--remount-ro").count();
+        assert_eq!(seals, 1, "a mask without a shown part stays writable");
         at(&["--ro-bind", "/dev/null", &path("token")]);
         assert!(!args.contains(&path("gone")));
         assert!(!args.iter().any(|a| a == "--unshare-pid"));

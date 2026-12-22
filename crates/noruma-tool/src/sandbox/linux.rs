@@ -74,7 +74,12 @@ pub(crate) fn build_bwrap_args(
                     .is_some_and(|p| view.access(p) == PathAccess::Hidden) => {}
             PathAccess::Hidden if path.is_dir() => {
                 args.extend(["--tmpfs".into(), real.clone()]);
-                masks.push(real);
+                // Beside a shown part a write would seem to last; elsewhere a program may keep
+                // its scratch files, which end with the command.
+                let mut inside = view.rules().iter();
+                if inside.any(|(p, a)| *a != PathAccess::Hidden && p.starts_with(path)) {
+                    masks.push(real);
+                }
             }
             PathAccess::Hidden => args.extend(["--ro-bind".into(), "/dev/null".into(), real]),
             PathAccess::Read => args.extend(["--ro-bind".into(), real.clone(), real]),
