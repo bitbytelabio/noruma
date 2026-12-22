@@ -20,7 +20,11 @@ pub(crate) fn build_bwrap_args(
     orig_args: &[String],
     is_pty: bool,
 ) -> Vec<String> {
+    // The end of the command's launcher ends the sandbox; with a process namespace, all in it.
     let mut args: Vec<String> = vec!["--die-with-parent".into()];
+    if cfg.private_processes {
+        args.extend(["--unshare-pid".into(), "--unshare-ipc".into()]);
+    }
     if !is_pty {
         // `--new-session` creates a fresh session that would detach a PTY's controlling terminal.
         args.push("--new-session".into());
@@ -463,6 +467,9 @@ mod linux_impl {
             return Err(
                 "bwrap is not installed or unprivileged user namespaces are disabled".into(),
             );
+        }
+        if cfg.private_processes {
+            return Err("private_processes requires bwrap (--unshare-pid)".into());
         }
         let guard = build_landlock(cfg, view)?;
         Ok((cmd, Some(guard)))

@@ -196,6 +196,42 @@ async fn moving_the_directories_around_a_rule_does_not_lift_it() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn private_processes_end_with_their_command_and_see_no_others() {
+    let tree = Tree::new("processes");
+    if !has_bwrap(&tree).await {
+        return;
+    }
+    let mut tc = tree.context(LinuxBackend::Bwrap);
+    tc.sandbox.as_mut().expect("sandbox").private_processes = true;
+    let late = "setsid nohup sh -c 'sleep 1; echo late > late.txt' >/dev/null 2>&1 & echo started";
+    let (failed, out) = bash(&tc, late).await;
+    assert!(!failed && out.contains("started"), "{out}");
+    let me = std::process::id();
+    let (_, out) = bash(
+        &tc,
+        &format!("test -e /proc/{me}/cmdline || echo alone; echo /proc/[0-9]* | wc -w"),
+    )
+    .await;
+    let seen: Vec<&str> = out.split_whitespace().collect();
+    assert_eq!(seen.first(), Some(&"alone"), "{out}");
+    let count = seen.get(1).and_then(|n| n.parse::<usize>().ok());
+    assert!(
+        count.is_some_and(|n| n < 10),
+        "processes of the host: {out}"
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(!tree.base.join("work/late.txt").exists(), "it went on");
+
+    tc.sandbox.as_mut().expect("sandbox").linux_backend = LinuxBackend::Landlock;
+    let (failed, out) = bash(&tc, "echo ran").await;
+    assert!(
+        failed && out.contains("private_processes requires bwrap"),
+        "{out}"
+    );
+}
+
 #[tokio::test]
 async fn the_shell_keeps_to_the_view() {
     shell_view("auto", LinuxBackend::Auto).await;

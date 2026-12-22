@@ -157,7 +157,7 @@ let options = Options {
 };
 ```
 
-The working directory, `writable_paths` and the temp directory are writable unless they lie in a hidden place. A refusal does not tell whether the path exists. `SandboxConfig::view` returns the resolved view for a host that wants to check a path itself. Eval and Debug start processes the sandbox does not reach and refuse to run without a `launcher` that confines them; Browser and MCP servers are not covered. The [module docs](../crates/noruma-tool/src/sandbox/mod.rs) list where the OS backends differ.
+The working directory, `writable_paths` and the temp directory are writable unless they lie in a hidden place. A refusal does not tell whether the path exists. `SandboxConfig::view` returns the resolved view for a host that wants to check a path itself. With `private_processes` (Linux, `bwrap`) a command sees no other process and nothing it starts outlives it. Eval and Debug start processes the sandbox does not reach and refuse to run without a `launcher` that confines them; Browser and MCP servers are not covered. The [module docs](../crates/noruma-tool/src/sandbox/mod.rs) list where the OS backends differ.
 
 ### Events
 

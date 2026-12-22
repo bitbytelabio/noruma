@@ -131,6 +131,10 @@ pub struct SandboxConfig {
     /// When `true` and `network != NetworkPolicy::Allow`, refuse Linux Landlock fallback (which
     /// cannot block UDP/ICMP or network on kernels < 6.7) and require `bwrap`.
     pub strict_network: bool,
+    /// Gives every command processes of its own: it sees and signals no other process, and
+    /// whatever it leaves running ends with it, background children included. Requires `bwrap`;
+    /// other backends refuse to run (default `false`).
+    pub private_processes: bool,
 }
 
 impl Default for SandboxConfig {
@@ -146,6 +150,7 @@ impl Default for SandboxConfig {
             fallback: SandboxFallback::FailClosed,
             linux_backend: LinuxBackend::Auto,
             strict_network: false,
+            private_processes: false,
         }
     }
 }
@@ -565,6 +570,7 @@ mod tests {
         assert!(bound < masked && masked < opened && opened < sealed);
         at(&["--ro-bind", "/dev/null", &path("token")]);
         assert!(!args.contains(&path("gone")));
+        assert!(!args.iter().any(|a| a == "--unshare-pid"));
 
         let pty_args = bwrap(&SandboxConfig::redteam(), true);
         assert!(!pty_args.iter().any(|a| a == "--new-session"));

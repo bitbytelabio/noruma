@@ -134,6 +134,9 @@ pub(crate) fn wrap(
     cfg: &SandboxConfig,
     view: &PathView,
 ) -> Result<crate::process::ProcessCommand, String> {
+    if cfg.private_processes {
+        return Err("private_processes is not available on macOS".to_owned());
+    }
     if !sandbox_exec_available() {
         return Err(
             "macOS /usr/bin/sandbox-exec is unavailable or cannot nest inside an active sandbox"
