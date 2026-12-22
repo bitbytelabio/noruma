@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::sandbox::FileAccess;
 use crate::sys::{self, OsSys, Sys};
 use crate::tool::ToolContext;
 
@@ -50,7 +51,7 @@ pub fn capture_with(sys: &dyn Sys, tc: Option<&ToolContext>, s: &str) -> String 
     if let Some(dir) = tc
         .and_then(|t| t.output_dir.as_deref())
         .filter(|d| !d.as_os_str().is_empty())
-        && let Ok(path) = spill_output(sys, dir, s)
+        && let Ok(path) = spill_output(sys, tc, dir, s)
     {
         let lines = s.bytes().filter(|&b| b == b'\n').count() + 1;
         // The whole output is on disk: keep only enough inline to decide what to read from
@@ -85,17 +86,34 @@ pub fn capture_once_with(sys: &dyn Sys, tc: Option<&ToolContext>, s: &str) -> St
     capture_with(sys, tc, s)
 }
 
-fn spill_output(sys: &dyn Sys, dir: &Path, s: &str) -> Result<PathBuf, std::io::Error> {
-    let abs = sys::abs(sys, dir)?;
-    sys::mkdir_all(&abs, 0o700)?;
+/// Saves what a tool said as `dir/name` (mode 600) and returns the path. A command of the session
+/// can prepare a `dir` it writes to: links it can have put there are not followed, and a name that
+/// is taken is refused.
+///
+/// # Errors
+/// Those, and when `dir` or the file cannot be created.
+pub fn save_output(
+    tc: Option<&ToolContext>,
+    dir: &Path,
+    name: &str,
+    data: &[u8],
+) -> std::io::Result<PathBuf> {
+    FileAccess::of(tc).save_new(dir, name, data)
+}
+
+fn spill_output(
+    sys: &dyn Sys,
+    tc: Option<&ToolContext>,
+    dir: &Path,
+    s: &str,
+) -> std::io::Result<PathBuf> {
+    let dir = sys::abs(sys, dir)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let name = format!("output-{now}-{seq}.txt");
-    let path = sys::join(&[&abs, Path::new(&name)]);
-    sys::write_file(&path, s.as_bytes(), 0o600)?;
-    Ok(path)
+    save_output(tc, &dir, &name, s.as_bytes())
 }
 
 /// Joins a relative path to `tc.working_dir`.

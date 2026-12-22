@@ -185,12 +185,36 @@ impl PathView {
     }
 
     /// Opens a file for reading when the session may read it. A symlink put in its way after the
-    /// check is not followed, so a tool of the host can use this on paths an agent names.
+    /// check is not followed, and a named pipe or a device is refused instead of waited for, so a
+    /// tool of the host can use this on paths an agent names.
     ///
     /// # Errors
     /// Those of [`PathView::check`] and of opening the file.
     pub fn open(&self, path: &Path) -> io::Result<File> {
-        open_real(&self.check(path, PathAccess::Read)?, OFlags::RDONLY)
+        open_real(
+            &self.check(path, PathAccess::Read)?,
+            OFlags::RDONLY,
+            Mode::empty(),
+        )
+    }
+
+    /// The real path of a directory the host chose. Links on the way are the host's, unless they lie
+    /// where the session writes.
+    fn host_dir(&self, dir: &Path) -> io::Result<PathBuf> {
+        let mut real = PathBuf::new();
+        for part in sys::clean(&self.cwd.join(dir)).components() {
+            let next = real.join(part);
+            let linked = fs::symlink_metadata(&next).is_ok_and(|m| m.is_symlink());
+            if linked && self.access(&real) == PathAccess::Write {
+                return Err(denied("a link of the session's own"));
+            }
+            real = if linked {
+                fs::canonicalize(&next)?
+            } else {
+                next
+            };
+        }
+        Ok(real)
     }
 
     fn allow(&self, real: &Path, want: PathAccess) -> io::Result<()> {
@@ -304,15 +328,19 @@ fn real_path(path: &Path, cwd: &Path, peek: impl Fn(&Path) -> bool) -> io::Resul
     Ok(out)
 }
 
-/// Opens a real path. A symlink anywhere in it is refused: one put there after the check would
-/// lead out of the view.
-fn open_real(real: &Path, flags: OFlags) -> io::Result<File> {
-    let flags = flags | OFlags::CLOEXEC;
-    let mode = if flags.contains(OFlags::CREATE) {
-        Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH
-    } else {
-        Mode::empty()
-    };
+/// Mode of a file an edit tool creates.
+const SHARED: Mode = Mode::RUSR
+    .union(Mode::WUSR)
+    .union(Mode::RGRP)
+    .union(Mode::ROTH);
+/// Mode of a file the host keeps for itself.
+const OWN: Mode = Mode::RUSR.union(Mode::WUSR);
+
+/// Opens the plain file at a real path; `mode` is that of a file it creates. A symlink anywhere in
+/// the path is refused: one put there after the check would lead out of the view.
+fn open_real(real: &Path, flags: OFlags, mode: Mode) -> io::Result<File> {
+    // Without `NONBLOCK` a named pipe holds the caller until somebody opens its other end.
+    let flags = flags | OFlags::CLOEXEC | OFlags::NONBLOCK;
     #[cfg(target_os = "linux")]
     let fd = rustix::fs::openat2(
         CWD,
@@ -332,7 +360,18 @@ fn open_real(real: &Path, flags: OFlags) -> io::Result<File> {
         let flags = flags | OFlags::NOFOLLOW | OFlags::from_bits_retain(NOFOLLOW_ANY);
         rustix::fs::openat(CWD, real, flags, mode)?
     };
-    Ok(File::from(fd))
+    let file = File::from(fd);
+    let kind = file.metadata()?.file_type();
+    if kind.is_dir() {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    if !kind.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a plain file",
+        ));
+    }
+    Ok(file)
 }
 
 /// The file access of one tool call: plain without a sandbox, held to the session's
@@ -463,10 +502,44 @@ impl FileAccess {
         match self {
             Self::View(_) => {
                 let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC;
-                io::Write::write_all(&mut open_real(&real, flags)?, data)
+                io::Write::write_all(&mut open_real(&real, flags, SHARED)?, data)
             }
             _ => sys::write_file(&real, data, 0o644),
         }
+    }
+
+    /// Saves a file of the host's own (mode 600) as `dir/name`, creating `dir`, and returns its
+    /// path. The host chose `dir`, so the session's rules do not apply to it, but the session may
+    /// be able to write there: a link it can have made is refused, and so is a name that is taken.
+    pub(crate) fn save_new(&self, dir: &Path, name: &str, data: &[u8]) -> io::Result<PathBuf> {
+        if Path::new(name).file_name() != Some(name.as_ref()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a name"));
+        }
+        let dir = match self {
+            Self::Plain => {
+                sys::mkdir_all(dir, 0o700)?;
+                fs::canonicalize(dir)?
+            }
+            Self::View(view) => {
+                let dir = view.host_dir(dir)?;
+                sys::mkdir_all(&dir, 0o700)?;
+                dir
+            }
+            Self::Broken(why) => return Err(io::Error::other(why.clone())),
+        };
+        let path = dir.join(name);
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL;
+        io::Write::write_all(&mut open_real(&path, flags, OWN)?, data)?;
+        Ok(path)
+    }
+
+    /// The text of a plain file the session sees under this very name: a link is none.
+    pub(crate) fn read_unlinked(&self, path: &Path) -> Option<String> {
+        if !self.symlink_metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let text = self.read(path).ok()?;
+        Some(String::from_utf8_lossy(&text).into_owned())
     }
 
     pub(crate) fn create_dir(&self, path: &Path) -> io::Result<()> {
@@ -643,7 +716,7 @@ mod tests {
             .expect("visible");
         fs::rename(d.path("work/dir"), d.path("work/old")).expect("rename");
         symlink(d.path("data"), d.path("work/dir")).expect("link");
-        assert!(open_real(&real, OFlags::RDONLY).is_err());
+        assert!(open_real(&real, OFlags::RDONLY, Mode::empty()).is_err());
         assert!(
             fs::read(&real).is_ok(),
             "a plain open would have followed it"

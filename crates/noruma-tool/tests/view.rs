@@ -446,3 +446,139 @@ async fn eval_refuses_a_sandbox_it_cannot_enter() {
         assert!(failed && out.contains("sandbox"), "{language}: {out}");
     }
 }
+
+/// The host saves a long output in `output_dir`. Where the session can write there, a command
+/// before it plants links under the names to come, or in place of the directory.
+#[tokio::test]
+async fn a_saved_output_does_not_follow_a_planted_link() {
+    let tree = Tree::new("spill");
+    let mut tc = tree.context(LinuxBackend::Auto);
+    let dir = tree.base.join("work/spill");
+    tc.output_dir = Some(dir.clone());
+    let target = tree.base.join("data/lab/open.py");
+    let before = fs::read_to_string(&target).expect("fixture");
+    let long = "yes planted | head -c 60000";
+
+    fs::create_dir(&dir).expect("spill directory");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    for second in now..now + 10 {
+        for n in 1..=40 {
+            let name = dir.join(format!("output-{second}-{n}.txt"));
+            std::os::unix::fs::symlink(&target, name).expect("link");
+        }
+    }
+    let (failed, out) = bash(&tc, long).await;
+    assert!(!failed && out.contains("planted"), "{out}");
+    let after = fs::read_to_string(&target).expect("target");
+    assert_eq!(after, before, "written through a link by name");
+
+    fs::remove_dir_all(&dir).expect("remove");
+    std::os::unix::fs::symlink(tree.base.join("data/lab"), &dir).expect("link");
+    let (failed, out) = bash(&tc, long).await;
+    assert!(!failed && out.contains("planted"), "{out}");
+    let names = fs::read_dir(tree.base.join("data/lab")).expect("listing");
+    assert_eq!(names.count(), 2, "written through a linked directory");
+
+    // A directory of the host's own, reached by a link of the host's own, still works.
+    let kept = tree.base.join("kept");
+    fs::create_dir(&kept).expect("host directory");
+    let way = tree.base.join("way");
+    std::os::unix::fs::symlink(&kept, &way).expect("link");
+    tc.output_dir = Some(way.join("deep"));
+    let (_, out) = bash(&tc, long).await;
+    assert!(out.contains("<persisted-output>"), "{out}");
+    let saved = fs::read_dir(kept.join("deep")).expect("saved").count();
+    assert_eq!(saved, 1);
+}
+
+/// A linked ignore file would answer questions about a hidden one: a name that vanishes from the
+/// listing is a line in it.
+#[tokio::test]
+async fn a_linked_ignore_file_tells_nothing_about_a_hidden_one() {
+    let tree = Tree::new("ignore");
+    let tc = tree.context(LinuxBackend::Auto);
+    fs::write(tree.base.join("data/names.txt"), "own.py\n").expect("fixture");
+    let (glob, grep) = (glob_tool(), grep_tool(&env(EditMode::Replace)));
+    for link in [".ignore", ".gitignore"] {
+        let at = tree.base.join("work").join(link);
+        std::os::unix::fs::symlink(tree.base.join("data/names.txt"), &at).expect("link");
+        let (_, names) = call(&glob, &tc, json!({ "pattern": "*.py" })).await;
+        assert!(names.contains("own.py"), "Glob, {link}: {names}");
+        let (_, found) = call(&grep, &tc, json!({ "pattern": "own_value" })).await;
+        assert!(found.contains("own.py"), "Grep, {link}: {found}");
+        fs::remove_file(at).expect("remove");
+    }
+}
+
+/// Plain ignore files keep their effect under a view: those of the directory, of the ones above it
+/// and of the repository, with git's order among them.
+#[tokio::test]
+async fn ignore_files_the_session_sees_still_count() {
+    let tree = Tree::new("ignored");
+    let mut tc = tree.context(LinuxBackend::Auto);
+    for (file, text) in [
+        (".git/info/exclude", "/work/notes.py\n"),
+        (".gitignore", "target/\n*.log.py\n"),
+        ("work/.gitignore", "gen*.py\n!kept.log.py\n"),
+        ("work/sub/.ignore", "!gen3.py\n"),
+        ("work/target/deep/built.py", ""),
+        ("work/dist.py", ""),
+        ("work/notes.py", ""),
+        ("work/a.log.py", ""),
+        ("work/kept.log.py", ""),
+        ("work/gen1.py", ""),
+        ("work/sub/gen2.py", ""),
+        ("work/sub/gen3.py", ""),
+    ] {
+        let path = tree.base.join(file);
+        fs::create_dir_all(path.parent().expect("parent")).expect("fixture directory");
+        fs::write(path, text).expect("fixture file");
+    }
+    let input = json!({ "pattern": "**/*.py" });
+    let listed = async |tc: &ToolContext| {
+        let (failed, out) = call(&glob_tool(), tc, input.clone()).await;
+        assert!(!failed, "{out}");
+        let mut names: Vec<String> = out.split_whitespace().map(str::to_owned).collect();
+        names.sort();
+        names
+    };
+    let seen = listed(&tc).await;
+    let has = |name: &str| seen.iter().any(|n| n.ends_with(name));
+    for name in ["own.py", "dist.py", "kept.log.py", "gen3.py"] {
+        assert!(has(name), "{name} is not ignored: {seen:?}");
+    }
+    for name in ["built.py", "notes.py", "/a.log.py", "gen1.py", "gen2.py"] {
+        assert!(
+            !has(name.trim_start_matches('/')),
+            "{name} is ignored: {seen:?}"
+        );
+    }
+    // Without a view the `ignore` crate decides, and it says the same.
+    tc.sandbox = None;
+    assert_eq!(listed(&tc).await, seen);
+}
+
+#[tokio::test]
+async fn a_named_pipe_does_not_hold_a_tool() {
+    let tree = Tree::new("pipe");
+    let tc = tree.context(LinuxBackend::Auto);
+    let (failed, out) = bash(&tc, "mkfifo pipe").await;
+    assert!(!failed, "{out}");
+    let settings = env(EditMode::Replace);
+    let (read, write) = (read_tool(&settings), write_tool(&settings));
+    let grep = grep_tool(&settings);
+    let calls = [
+        (&read, json!({ "file_path": "pipe" })),
+        (&grep, json!({ "pattern": "x", "path": "pipe" })),
+        (&write, json!({ "file_path": "pipe", "content": "x" })),
+    ];
+    for (tool, input) in calls {
+        let answer = call(tool, &tc, input);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), answer).await;
+        let (failed, out) = answer.unwrap_or_else(|_| panic!("{} hangs", tool.name()));
+        assert!(failed || tool.name() == "Grep", "{}: {out}", tool.name());
+    }
+}

@@ -157,7 +157,7 @@ let options = Options {
 };
 ```
 
-The working directory, `writable_paths` and the temp directory are writable unless they lie in a hidden place. A refusal does not tell whether the path exists. `SandboxConfig::view` returns the resolved view for a host that wants to check a path itself. With `private_processes` (Linux, `bwrap`) a command sees no other process and nothing it starts outlives it. Eval and Debug start processes the sandbox does not reach and refuse to run without a `launcher` that confines them; Browser and MCP servers are not covered. The [module docs](../crates/noruma-tool/src/sandbox/mod.rs) list where the OS backends differ.
+The working directory, `writable_paths` and the temp directory are writable unless they lie in a hidden place. A refusal does not tell whether the path exists. `.ignore`, `.gitignore` and `.git/info/exclude` count for Glob, Grep and the like only when the session sees them and they are no links; the global excludes of the user are not read. Long outputs go to `Options.tool_output_dir`, which should be a directory the session cannot write to (`PathRule::read`). `SandboxConfig::view` returns the resolved view for a host that wants to check a path itself. With `private_processes` (Linux, `bwrap`) a command sees no other process and nothing it starts outlives it. Eval and Debug start processes the sandbox does not reach and refuse to run without a `launcher` that confines them; Browser and MCP servers are not covered. The [module docs](../crates/noruma-tool/src/sandbox/mod.rs) list where the OS backends differ.
 
 ### Events
 
@@ -186,18 +186,23 @@ use serde_json::json;
 let ctx = Ctx::background();
 let mut debate = Debate::open(author, critic, DebateOptions::default()).await?;
 let plan = json!({"type": "object", "required": ["plan"], "properties": {"plan": {"type": "string"}}});
-let first = debate.turn(&ctx, Side::Author, "plan", "Plan the change.", &plan).await?;
+// Your own rules about a value; what they refuse goes back to the side with the reason.
+let filled = |v: &serde_json::Value| match v["plan"].as_str() {
+    Some("") => Err("the plan is empty".to_owned()),
+    _ => Ok(()),
+};
+let first = debate.turn(&ctx, Side::Author, "plan", "Plan the change.", &plan, &filled).await?;
 // Run your own checks here and tell the critic what they say.
 let verdict = json!({"type": "object", "required": ["agree"], "properties": {"agree": {"type": "boolean"}}});
 let message = format!("The tests pass. Refute this plan: {}", first.value);
-let last = debate.turn(&ctx, Side::Critic, "verdict", &message, &verdict).await?;
+let last = debate.turn(&ctx, Side::Critic, "verdict", &message, &verdict, &|_| Ok(())).await?;
 debate.close().await;
 # let _ = last;
 # Ok(()) }
 ```
 
-- **Errors.** A side that fails, spends its budget, reports a blocker, stays silent or never matches the schema ends the debate with a `DebateError`. There is no agreement by default.
-- **After a crash.** With `transcript` and `session_id` set on both sides, open the debate again and run the same calls: turns are found by their key, answered ones return at once (`Turn::replayed`), and the open one goes on where it stopped.
+- **Errors.** A side that fails, spends its budget, reports a blocker, stays silent or never hands over a usable value ends the debate with a `DebateError`. There is no agreement by default. After a spent budget, `Debate::set_budget` with a higher one lets it go on.
+- **After a crash.** With `transcript` and `session_id` set on both sides, open the debate again and run the same calls: turns are found by their key, answered ones return at once (`Turn::replayed`), the open one goes on where it stopped, and a value the schema or your check refuses is asked for again.
 - **Events.** `DebateOptions.events` is one channel for both sides; each event carries its side and turn.
 
 The [`debate`](../crates/noruma/examples/debate.rs) example runs Claude against ChatGPT: `cargo run -p noruma --example debate -- "your question"`.

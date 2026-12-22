@@ -35,6 +35,7 @@ use noruma_tool::sandbox::SandboxConfig;
 use noruma_tool::sys::{OsSys, Sys};
 use noruma_tool::task::{Manager, WaitOutcome};
 use noruma_tool::todo::{TodoStore, render_todo_reminder};
+use noruma_tool::tool::ToolContext;
 use serde_json::value::RawValue;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -1172,7 +1173,12 @@ impl Loop {
                     && crate::content_policy::withhold_for_retry(
                         &mut self.messages,
                         self.content_policy_retries,
-                        i.tool_output_dir.as_deref(),
+                        &ToolContext {
+                            working_dir: i.working_dir.clone(),
+                            output_dir: i.tool_output_dir.clone(),
+                            sandbox: i.sandbox.clone(),
+                            ..ToolContext::default()
+                        },
                     ) > 0
                 {
                     self.content_policy_retries += 1;

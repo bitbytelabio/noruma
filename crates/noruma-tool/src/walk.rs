@@ -3,10 +3,13 @@
 //! .gitignore/hidden-file handling via the `ignore` crate. Path-list rules follow omp v18.0.5
 //! `tools/path-utils.ts`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
-use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::{Match, WalkBuilder};
 
 use crate::error::{Result, ToolError};
 use crate::helpers::resolve_path;
@@ -354,6 +357,70 @@ fn rel_of(root: &Path, p: &Path) -> String {
         .into_owned()
 }
 
+/// The ignore files of one directory.
+struct IgnoreFiles {
+    /// `.ignore`, `.gitignore`, `.git/info/exclude`, the stronger one first.
+    rules: [Gitignore; 3],
+    is_repository: bool,
+}
+
+/// The ignore rules a session with a view goes by. The `ignore` crate would open the files in the
+/// host process and follow links, and what is missing from a listing would tell the lines of a
+/// hidden file. Here a file counts only when the session sees it, and a link is none. The owner's
+/// global excludes are not read.
+struct SeenIgnores {
+    access: FileAccess,
+    known: Mutex<HashMap<PathBuf, Arc<IgnoreFiles>>>,
+}
+
+impl SeenIgnores {
+    fn of(&self, dir: &Path) -> Arc<IgnoreFiles> {
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(files) = known.get(dir) {
+            return Arc::clone(files);
+        }
+        let rules = [".ignore", ".gitignore", ".git/info/exclude"].map(|name| {
+            let Some(text) = self.access.read_unlinked(&dir.join(name)) else {
+                return Gitignore::empty();
+            };
+            let mut rules = GitignoreBuilder::new(dir);
+            for line in text.lines() {
+                // A line git would not understand is no rule.
+                let _ = rules.add_line(None, line);
+            }
+            rules.build().unwrap_or_else(|_| Gitignore::empty())
+        });
+        let files = Arc::new(IgnoreFiles {
+            rules,
+            is_repository: self.access.symlink_metadata(&dir.join(".git")).is_ok(),
+        });
+        known.insert(dir.to_path_buf(), Arc::clone(&files));
+        files
+    }
+
+    /// Whether the entry at a real path is ignored. The nearest file with a rule for it decides,
+    /// `.ignore` before `.gitignore` before the excludes; git's own files end at the repository.
+    fn skips(&self, path: &Path, is_dir: bool) -> bool {
+        let mut decided: [Option<bool>; 3] = [None; 3];
+        let mut left_repository = false;
+        for dir in path.ancestors().skip(1) {
+            let files = self.of(dir);
+            for (i, rules) in files.rules.iter().enumerate() {
+                if decided[i].is_some() || (i > 0 && left_repository) {
+                    continue;
+                }
+                decided[i] = match rules.matched(path, is_dir) {
+                    Match::None => None,
+                    Match::Ignore(_) => Some(true),
+                    Match::Whitelist(_) => Some(false),
+                };
+            }
+            left_repository |= files.is_repository;
+        }
+        decided.into_iter().flatten().next().unwrap_or(false)
+    }
+}
+
 /// Every file under `spec`'s targets that passes their globs, the excludes, and every
 /// `extra_includes` set, in walk order (sorted by name). Duplicate files are listed once. What the
 /// session's sandbox hides is neither listed nor entered.
@@ -406,6 +473,11 @@ pub(crate) fn walk_files(
             None => None,
         };
         let gitignore = opts.gitignore;
+        let seen_ignores = (gitignore && access.view().is_some()).then(|| SeenIgnores {
+            access: access.clone(),
+            known: Mutex::default(),
+        });
+        let by_crate = gitignore && seen_ignores.is_none();
         let ex = excludes.clone();
         let (r, wd2) = (root.clone(), wd.clone());
         let view = access
@@ -413,11 +485,11 @@ pub(crate) fn walk_files(
             .filter(|v| !v.uniform_below(&real_root))
             .cloned();
         let walker = WalkBuilder::new(root)
-            .git_ignore(gitignore)
-            .git_exclude(gitignore)
-            .git_global(gitignore)
-            .ignore(gitignore)
-            .parents(gitignore)
+            .git_ignore(by_crate)
+            .git_exclude(by_crate)
+            .git_global(by_crate)
+            .ignore(by_crate)
+            .parents(by_crate)
             .require_git(false)
             .hidden(!opts.hidden)
             .sort_by_file_name(std::cmp::Ord::cmp)
@@ -426,16 +498,18 @@ pub(crate) fn walk_files(
                 if name == ".git" {
                     return false;
                 }
-                if let Some(v) = &view
-                    && e.depth() > 0
-                    && !v.shows(&real_root.join(rel_of(&r, e.path())))
-                {
-                    return false;
+                let is_dir = e.file_type().is_some_and(|t| t.is_dir());
+                if e.depth() > 0 && (view.is_some() || seen_ignores.is_some()) {
+                    let real = real_root.join(rel_of(&r, e.path()));
+                    if view.as_ref().is_some_and(|v| !v.shows(&real))
+                        || seen_ignores
+                            .as_ref()
+                            .is_some_and(|s| s.skips(&real, is_dir))
+                    {
+                        return false;
+                    }
                 }
-                if gitignore
-                    && e.file_type().is_some_and(|t| t.is_dir())
-                    && (name == "node_modules" || name == "vendor")
-                {
+                if gitignore && is_dir && (name == "node_modules" || name == "vendor") {
                     return false;
                 }
                 match &ex {
