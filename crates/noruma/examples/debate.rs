@@ -65,6 +65,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "required": ["stands", "why"],
         "properties": {"stands": {"type": "boolean"}, "why": {"type": "string"}},
     });
+    // A host with rules a schema cannot express checks them here.
+    let any = |_: &serde_json::Value| Ok(());
     let ctx = Ctx::background();
     let opts = DebateOptions {
         author_budget: Some(50_000),
@@ -73,22 +75,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     let mut debate = Debate::open(author, critic, opts).await?;
     let first = debate
-        .turn(&ctx, Side::Author, "answer", &question, &answer)
+        .turn(&ctx, Side::Author, "answer", &question, &answer, &any)
         .await?;
     println!("author: {}", first.value["answer"]);
     let message = format!("Question: {question}\nAnswer: {}\nRefute it.", first.value);
     let attack = debate
-        .turn(&ctx, Side::Critic, "attack", &message, &verdict)
+        .turn(&ctx, Side::Critic, "attack", &message, &verdict, &any)
         .await?;
     println!("critic: {}", attack.value["why"]);
     let message = format!("The critic says: {}\nAnswer again.", attack.value["why"]);
     let second = debate
-        .turn(&ctx, Side::Author, "repair", &message, &answer)
+        .turn(&ctx, Side::Author, "repair", &message, &answer, &any)
         .await?;
     println!("author: {}", second.value["answer"]);
     let message = format!("The new answer: {}\nDoes it stand?", second.value);
     let last = debate
-        .turn(&ctx, Side::Critic, "verdict", &message, &verdict)
+        .turn(&ctx, Side::Critic, "verdict", &message, &verdict, &any)
         .await?;
     println!("stands: {} ({})", last.value["stands"], last.value["why"]);
     for side in [Side::Author, Side::Critic] {

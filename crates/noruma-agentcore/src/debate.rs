@@ -3,8 +3,8 @@
 //! the other's conversation: the host carries everything between them.
 //!
 //! The host drives the debate turn by turn with [`Debate::turn`]. A turn ends with a value of the
-//! JSON Schema the host gave for it, so between two turns the host can check the value, run code
-//! of its own, and write the outcome into the next message.
+//! JSON Schema the host gave for it, and the host's own check of the value has passed. Between two
+//! turns the host can run code of its own and write the outcome into the next message.
 //!
 //! ```rust,no_run
 //! # use noruma_agentcore::debate::{Debate, DebateError, DebateOptions, Side};
@@ -17,10 +17,14 @@
 //! let plan = json!({"type": "object", "required": ["plan"], "properties": {"plan": {"type": "string"}}});
 //! let verdict = json!({"type": "object", "required": ["agree"], "properties": {"agree": {"type": "boolean"}}});
 //!
-//! let first = debate.turn(&ctx, Side::Author, "plan", "Plan the change.", &plan).await?;
+//! let filled = |v: &serde_json::Value| match v["plan"].as_str() {
+//!     Some("") => Err("the plan is empty".to_owned()),
+//!     _ => Ok(()),
+//! };
+//! let first = debate.turn(&ctx, Side::Author, "plan", "Plan the change.", &plan, &filled).await?;
 //! let facts = "The tests pass."; // whatever the host finds out by itself
 //! let message = format!("Refute this plan: {}\n{facts}", first.value);
-//! let answer = debate.turn(&ctx, Side::Critic, "verdict", &message, &verdict).await?;
+//! let answer = debate.turn(&ctx, Side::Critic, "verdict", &message, &verdict, &|_| Ok(())).await?;
 //! assert!(answer.value["agree"].is_boolean());
 //! debate.close().await;
 //! # Ok(())
@@ -29,12 +33,14 @@
 //!
 //! **After a crash** the host runs the same script again. With [`Options::transcript`] and
 //! [`Options::session_id`] set, [`Debate::open`] reads both transcripts: a turn whose key was
-//! answered returns its value at once ([`Turn::replayed`]) without a model call, and a turn that
-//! was under way goes on in the conversation it was part of.
+//! answered returns its value at once ([`Turn::replayed`]) without a model call, a turn that was
+//! under way goes on in the conversation it was part of, and an answer the schema or the check
+//! refuses is asked for again.
 //!
 //! **No agreement by default.** A side that fails, spends its budget, reports a blocker, ends
-//! without a result or gives one of the wrong shape is a [`DebateError`], and the debate is over:
-//! every further turn returns [`DebateError::Over`].
+//! without a result or gives only unusable ones is a [`DebateError`], and the debate is over:
+//! every further turn returns [`DebateError::Over`]. Only a spent budget can be raised
+//! ([`Debate::set_budget`]).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -77,12 +83,12 @@ impl fmt::Display for Side {
     }
 }
 
-/// What both sides share.
-#[derive(Clone, Debug)]
+/// What is wrong with a value that has the right shape, in words for the side that gave it.
+pub type Check<'a> = dyn Fn(&Value) -> Result<(), String> + Send + Sync + 'a;
+
+/// What both sides share. The default has no budgets and no events.
+#[derive(Clone, Debug, Default)]
 pub struct DebateOptions {
-    /// Most rounds. The first turn opens round 1; the author speaking after the critic opens the
-    /// next one. Several turns of one side in a row stay in one round.
-    pub max_rounds: usize,
     /// Tokens the author may use over the whole debate, crashes and restarts included: input the
     /// provider did not read from its cache, plus output. `None` = no limit.
     pub author_budget: Option<u64>,
@@ -90,18 +96,6 @@ pub struct DebateOptions {
     pub critic_budget: Option<u64>,
     /// Receives the events of both sides, in order, as they happen.
     pub events: Option<UnboundedSender<DebateEvent>>,
-}
-
-impl Default for DebateOptions {
-    /// Five rounds, no budget, no events.
-    fn default() -> Self {
-        Self {
-            max_rounds: 5,
-            author_budget: None,
-            critic_budget: None,
-            events: None,
-        }
-    }
 }
 
 /// An event of one side's session.
@@ -120,7 +114,7 @@ pub struct DebateEvent {
 pub struct Turn {
     pub side: Side,
     pub key: String,
-    /// Matches the schema of the turn.
+    /// Matches the schema of the turn and has passed its check.
     pub value: Value,
     /// Taken from the transcript of an earlier run; no model was called.
     pub replayed: bool,
@@ -135,8 +129,8 @@ pub enum DebateError {
     /// The side ended its turn, reminders included, without submitting.
     #[error("the {side} ended turn {turn:?} without a result")]
     Silent { side: Side, turn: String },
-    /// The side's results never matched the schema.
-    #[error("the {side}'s result for turn {turn:?} does not match its schema: {reason}")]
+    /// The side's results never matched the schema or never passed the check.
+    #[error("the {side}'s result for turn {turn:?} cannot be used: {reason}")]
     Malformed {
         side: Side,
         turn: String,
@@ -168,9 +162,6 @@ pub enum DebateError {
     /// The host cancelled the context.
     #[error("cancelled in turn {turn:?} of the {side}")]
     Cancelled { side: Side, turn: String },
-    /// The turn would open a round beyond [`DebateOptions::max_rounds`].
-    #[error("the debate has had its {0} rounds")]
-    NoRoundLeft(usize),
     /// An earlier error ended the debate.
     #[error("the debate is over: {0}")]
     Over(String),
@@ -188,7 +179,7 @@ struct Party {
     slot: Arc<SubmitSlot>,
     budget: Option<u64>,
     begun: HashSet<String>,
-    /// Last accepted submission per turn.
+    /// The last submission per turn that the tool took; the host may have refused it.
     answered: HashMap<String, Value>,
 }
 
@@ -221,11 +212,15 @@ impl Party {
 pub struct Debate {
     author: Party,
     critic: Party,
-    max_rounds: usize,
     events: Option<UnboundedSender<DebateEvent>>,
-    round: usize,
-    last: Option<Side>,
-    over: Option<String>,
+    over: Option<Over>,
+}
+
+/// How a debate ended.
+struct Over {
+    why: String,
+    /// The side whose budget ended it.
+    spent: Option<Side>,
 }
 
 impl Debate {
@@ -246,17 +241,15 @@ impl Debate {
         Ok(Self {
             author: Party::open(author, opts.author_budget).await?,
             critic: Party::open(critic, opts.critic_budget).await?,
-            max_rounds: opts.max_rounds,
             events: opts.events,
-            round: 0,
-            last: None,
             over: None,
         })
     }
 
     /// Gives `side` the word: sends `message` and runs its session until it submits a value that
-    /// matches `schema`. `key` names the turn; it must be unique per side and the same whenever
-    /// the host runs its script again.
+    /// matches `schema` and passes `check`; what a check refuses goes back to the side with the
+    /// reason. `key` names the turn; it must be unique per side and the same whenever the host runs
+    /// its script again. Values of an earlier run are checked alike.
     ///
     /// # Errors
     /// Everything but a valid value; the debate is over then. A new [`Debate::open`] on the same
@@ -268,15 +261,35 @@ impl Debate {
         key: &str,
         message: &str,
         schema: &Value,
+        check: &Check<'_>,
     ) -> Result<Turn, DebateError> {
-        if let Some(why) = &self.over {
-            return Err(DebateError::Over(why.clone()));
+        if let Some(over) = &self.over {
+            return Err(DebateError::Over(over.why.clone()));
         }
-        let result = self.take_turn(ctx, side, key, message, schema).await;
+        let result = self.take_turn(ctx, side, key, message, schema, check).await;
         if let Err(e) = &result {
-            self.over = Some(e.to_string());
+            self.over = Some(Over {
+                why: e.to_string(),
+                spent: matches!(e, DebateError::OverBudget { .. }).then_some(side),
+            });
         }
         result
+    }
+
+    /// Sets the tokens `side` may use over the whole debate. A debate that ended because this side
+    /// had used up its budget can go on after a raise.
+    pub fn set_budget(&mut self, side: Side, budget: Option<u64>) {
+        self.party(side).budget = budget;
+        if self.over.as_ref().is_some_and(|o| o.spent == Some(side)) {
+            self.over = None;
+        }
+    }
+
+    fn party(&mut self, side: Side) -> &mut Party {
+        match side {
+            Side::Author => &mut self.author,
+            Side::Critic => &mut self.critic,
+        }
     }
 
     async fn take_turn(
@@ -286,6 +299,7 @@ impl Debate {
         key: &str,
         message: &str,
         schema: &Value,
+        check: &Check<'_>,
     ) -> Result<Turn, DebateError> {
         let Value::Object(schema) = schema else {
             return Err(DebateError::Setup("a turn's schema is an object".into()));
@@ -293,33 +307,31 @@ impl Debate {
         if key.is_empty() || key.contains(['"', '<', '>', '\n']) {
             return Err(DebateError::Setup(format!("unusable turn key {key:?}")));
         }
-        if self.last.is_none() || (side == Side::Author && self.last == Some(Side::Critic)) {
-            if self.round == self.max_rounds {
-                return Err(DebateError::NoRoundLeft(self.max_rounds));
-            }
-            self.round += 1;
-        }
-        self.last = Some(side);
         let events = self.events.clone();
-        let party = match side {
-            Side::Author => &mut self.author,
-            Side::Critic => &mut self.critic,
+        let party = self.party(side);
+        let ask = Ask {
+            message,
+            schema,
+            check,
         };
-        // Checked against the schema of today: a value the host would no longer accept is asked
-        // for again.
-        if let Some(value) = party.answered.get(key)
-            && validate_input(Some(schema), &value.to_string()).is_ok()
-        {
-            return Ok(Turn {
-                side,
-                key: key.to_owned(),
-                value: value.clone(),
-                replayed: true,
-                usage: Usage::default(),
-            });
+        // An earlier run may have ended on a value that was refused, or the host has changed its
+        // mind about what it accepts.
+        let mut wrong = None;
+        if let Some(value) = party.answered.get(key) {
+            match ask.accept(value) {
+                Ok(()) => {
+                    return Ok(Turn {
+                        side,
+                        key: key.to_owned(),
+                        value: value.clone(),
+                        replayed: true,
+                        usage: Usage::default(),
+                    });
+                }
+                Err(why) => wrong = Some(why),
+            }
         }
         let resumed = !party.begun.insert(key.to_owned());
-        party.slot.open_turn(key, schema.clone());
         let before = party.session.usage();
         let mut speaker = Speaker {
             party,
@@ -327,7 +339,7 @@ impl Debate {
             key,
             events,
         };
-        let value = speaker.speak(ctx, message, schema, resumed).await?;
+        let value = speaker.speak(ctx, &ask, resumed, wrong).await?;
         party.answered.insert(key.to_owned(), value.clone());
         Ok(Turn {
             side,
@@ -336,12 +348,6 @@ impl Debate {
             replayed: false,
             usage: since(party.session.usage(), before),
         })
-    }
-
-    /// The round the debate is in (0 before the first turn).
-    #[must_use]
-    pub fn round(&self) -> usize {
-        self.round
     }
 
     /// Tokens `side` has used so far, earlier runs included.
@@ -366,6 +372,20 @@ impl Debate {
     }
 }
 
+/// What a turn asks for.
+struct Ask<'a> {
+    message: &'a str,
+    schema: &'a Schema,
+    check: &'a Check<'a>,
+}
+
+impl Ask<'_> {
+    fn accept(&self, value: &Value) -> Result<(), String> {
+        validate_input(Some(self.schema), &value.to_string())?;
+        (self.check)(value)
+    }
+}
+
 /// How one prompt of a turn ended.
 enum Said {
     Value(Value),
@@ -384,18 +404,17 @@ impl Speaker<'_> {
     async fn speak(
         &mut self,
         ctx: &Ctx,
-        message: &str,
-        schema: &Schema,
+        ask: &Ask<'_>,
         resumed: bool,
+        mut wrong: Option<String>,
     ) -> Result<Value, DebateError> {
-        let mut input = opening(self.key, message, schema, resumed);
-        let mut wrong = None;
+        let mut input = opening(self.key, ask, resumed, wrong.as_deref());
         for reminder in 0..=MAX_REMINDERS {
             if reminder > 0 {
                 input = reminding(self.key, reminder, wrong.as_deref());
-                self.party.slot.open_turn(self.key, schema.clone());
             }
-            match self.prompt(ctx, &input, schema).await? {
+            self.party.slot.open_turn(self.key, ask.schema.clone());
+            match self.prompt(ctx, &input, ask).await? {
                 Said::Value(value) => return Ok(value),
                 Said::Nothing(why) => wrong = why.or(wrong),
             }
@@ -416,12 +435,7 @@ impl Speaker<'_> {
         }
     }
 
-    async fn prompt(
-        &mut self,
-        ctx: &Ctx,
-        input: &str,
-        schema: &Schema,
-    ) -> Result<Said, DebateError> {
+    async fn prompt(&mut self, ctx: &Ctx, input: &str, ask: &Ask<'_>) -> Result<Said, DebateError> {
         let (side, turn) = (self.side, self.key.to_owned());
         if ctx.err().is_some() {
             return Err(DebateError::Cancelled { side, turn });
@@ -463,12 +477,12 @@ impl Speaker<'_> {
         }
         // A value given with the last tokens still counts; the next turn finds the budget gone.
         let submitted = self.party.slot.take();
-        if let Some(Submitted::Data {
-            data,
-            schema_overridden: false,
-        }) = submitted
-        {
-            return Ok(Said::Value(data));
+        let mut refused = None;
+        if let Some(Submitted::Data { data, .. }) = &submitted {
+            match ask.accept(data) {
+                Ok(()) => return Ok(Said::Value(data.clone())),
+                Err(why) => refused = Some(why),
+            }
         }
         if ctx.err().is_some() {
             return Err(DebateError::Cancelled { side, turn });
@@ -476,15 +490,11 @@ impl Speaker<'_> {
         if let Some((used, budget)) = over {
             return Err(self.over_budget(used, budget));
         }
-        match submitted {
-            Some(Submitted::Error(reason)) => {
-                return Err(DebateError::Blocked { side, turn, reason });
-            }
-            Some(Submitted::Data { data, .. }) => {
-                let why = validate_input(Some(schema), &data.to_string()).err();
-                return Ok(Said::Nothing(why));
-            }
-            None => {}
+        if let Some(Submitted::Error(reason)) = submitted {
+            return Err(DebateError::Blocked { side, turn, reason });
+        }
+        if refused.is_some() {
+            return Ok(Said::Nothing(refused));
         }
         match end {
             Some((TerminalReason::Completed, None)) => Ok(Said::Nothing(None)),
@@ -527,13 +537,16 @@ fn since(now: Usage, before: Usage) -> Usage {
 
 const TURN_MARK: &str = "<turn key=\"";
 
-fn opening(key: &str, message: &str, schema: &Schema, resumed: bool) -> String {
-    let again = if resumed {
-        "You were interrupted in this turn. What you did so far is above and on disk: go on from there. The turn's message again:\n\n"
-    } else {
-        ""
+fn opening(key: &str, ask: &Ask<'_>, resumed: bool, wrong: Option<&str>) -> String {
+    let again = match wrong {
+        Some(why) => format!(
+            "Your result for this turn cannot be used: {why}. Hand it in again, corrected. The turn's message again:\n\n"
+        ),
+        None if resumed => "You were interrupted in this turn. What you did so far is above and on disk: go on from there. The turn's message again:\n\n".to_owned(),
+        None => String::new(),
     };
-    let schema = Value::Object(schema.clone());
+    let message = ask.message;
+    let schema = Value::Object(ask.schema.clone());
     format!(
         "{TURN_MARK}{key}\">\n{again}{message}\n</turn>\n\nEnd this turn by calling {SUBMIT_TOOL} once with `turn` = {key:?} and your result in `data`, matching this JSON Schema (never as plain text):\n```json\n{schema:#}\n```\nCall it with `error` instead only when you cannot finish at all; that ends the whole debate."
     )
@@ -549,7 +562,7 @@ fn reminding(key: &str, n: u32, wrong: Option<&str>) -> String {
     )
 }
 
-/// The turns a transcript has begun, and the last accepted submission of each. Submissions name
+/// The turns a transcript has begun, and the last submission of each that the tool took. Submissions name
 /// their turn, so a compaction that dropped or repeated messages does not mix them up.
 fn known_turns(records: &[Record]) -> (HashSet<String>, HashMap<String, Value>) {
     #[derive(Deserialize)]

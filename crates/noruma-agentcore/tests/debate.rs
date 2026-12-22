@@ -143,6 +143,11 @@ fn number() -> Value {
     json!({"type": "object", "required": ["n"], "properties": {"n": {"type": "integer"}}})
 }
 
+#[expect(clippy::unnecessary_wraps, reason = "the shape of a check")]
+fn any(_: &Value) -> Result<(), String> {
+    Ok(())
+}
+
 fn submit(turn: &str, n: i64) -> Say {
     Say::Submit(json!({"turn": turn, "data": {"n": n}}))
 }
@@ -165,7 +170,7 @@ async fn the_host_carries_everything_between_two_separate_sessions() {
     let ctx = Ctx::background();
 
     let plan = debate
-        .turn(&ctx, Side::Author, "plan", "PLAN-THE-WORK", &number())
+        .turn(&ctx, Side::Author, "plan", "PLAN-THE-WORK", &number(), &any)
         .await
         .unwrap();
     assert_eq!((plan.value["n"].as_i64(), plan.replayed), (Some(1), false));
@@ -175,15 +180,22 @@ async fn the_host_carries_everything_between_two_separate_sessions() {
         "two calls of 40 new input and 10 output"
     );
     let attack = debate
-        .turn(&ctx, Side::Critic, "attack", "FACTS-OF-THE-HOST", &number())
+        .turn(
+            &ctx,
+            Side::Critic,
+            "attack",
+            "FACTS-OF-THE-HOST",
+            &number(),
+            &any,
+        )
         .await
         .unwrap();
-    assert_eq!((attack.value["n"].as_i64(), debate.round()), (Some(2), 1));
+    assert_eq!(attack.value["n"], 2);
     let repair = debate
-        .turn(&ctx, Side::Author, "repair", "REPAIR", &number())
+        .turn(&ctx, Side::Author, "repair", "REPAIR", &number(), &any)
         .await
         .unwrap();
-    assert_eq!((repair.value["n"].as_i64(), debate.round()), (Some(3), 2));
+    assert_eq!(repair.value["n"], 3);
 
     assert!(
         author
@@ -218,12 +230,12 @@ async fn after_a_crash_answered_turns_replay_and_the_open_one_goes_on() {
         let critic = Script::new(vec![Say::Text("HALF-A-THOUGHT"), Say::Hang]);
         let mut debate = logs.open(&author, &critic).await;
         debate
-            .turn(&ctx, Side::Author, "plan", "plan", &number())
+            .turn(&ctx, Side::Author, "plan", "plan", &number(), &any)
             .await
             .unwrap();
         // The process dies while the critic is thinking: the future is dropped in mid-turn.
         let schema = number();
-        let attack = debate.turn(&ctx, Side::Critic, "attack", "ATTACK", &schema);
+        let attack = debate.turn(&ctx, Side::Critic, "attack", "ATTACK", &schema, &any);
         let died = tokio::time::timeout(std::time::Duration::from_millis(500), attack).await;
         assert!(died.is_err(), "the critic was still at it");
     }
@@ -234,13 +246,13 @@ async fn after_a_crash_answered_turns_replay_and_the_open_one_goes_on() {
     let used = spent(debate.usage(Side::Author));
     assert!(used > 0, "usage of the first run counts");
     let plan = debate
-        .turn(&ctx, Side::Author, "plan", "plan", &number())
+        .turn(&ctx, Side::Author, "plan", "plan", &number(), &any)
         .await
         .unwrap();
     assert!(plan.replayed && author.heard().is_empty());
     assert_eq!(plan.value, json!({"n": 1}));
     let attack = debate
-        .turn(&ctx, Side::Critic, "attack", "ATTACK", &number())
+        .turn(&ctx, Side::Critic, "attack", "ATTACK", &number(), &any)
         .await
         .unwrap();
     assert!(!attack.replayed);
@@ -253,10 +265,10 @@ async fn after_a_crash_answered_turns_replay_and_the_open_one_goes_on() {
     // A value the host's schema of today refuses is asked for again.
     let stricter = json!({"type": "object", "required": ["n", "why"]});
     let again = debate
-        .turn(&ctx, Side::Critic, "attack", "ATTACK", &stricter)
+        .turn(&ctx, Side::Critic, "attack", "ATTACK", &stricter, &any)
         .await;
     assert!(
-        matches!(again, Err(DebateError::Silent { .. })),
+        matches!(&again, Err(DebateError::Malformed { reason, .. }) if reason.contains("why")),
         "{again:?}"
     );
     debate.close().await;
@@ -274,11 +286,11 @@ async fn failing(lines: Vec<Say>, budget: Option<u64>) -> (DebateError, usize) {
     let mut debate = logs.open_with(&author, &critic, opts).await;
     let ctx = Ctx::background();
     let error = debate
-        .turn(&ctx, Side::Author, "plan", "plan", &number())
+        .turn(&ctx, Side::Author, "plan", "plan", &number(), &any)
         .await
         .expect_err("the turn has no value");
     let after = debate
-        .turn(&ctx, Side::Critic, "verdict", "agree?", &number())
+        .turn(&ctx, Side::Critic, "verdict", "agree?", &number(), &any)
         .await;
     assert!(matches!(after, Err(DebateError::Over(_))), "{after:?}");
     assert!(
@@ -348,35 +360,82 @@ async fn a_cancelled_turn_is_no_agreement() {
         cancel.cancel();
     });
     let e = debate
-        .turn(&ctx, Side::Author, "plan", "plan", &number())
+        .turn(&ctx, Side::Author, "plan", "plan", &number(), &any)
         .await
         .expect_err("cancelled");
     assert!(matches!(e, DebateError::Cancelled { .. }), "{e}");
 }
 
 #[tokio::test]
-async fn rounds_are_counted_and_limited() {
+async fn a_raised_budget_lets_the_debate_go_on() {
     let logs = Logs::new();
-    let author = Script::new(vec![submit("a1", 1), Say::Text("ok"), submit("a2", 1)]);
-    let critic = Script::new(vec![submit("c1", 1)]);
     let opts = DebateOptions {
-        max_rounds: 1,
+        critic_budget: Some(90),
         ..DebateOptions::default()
     };
-    let mut debate = logs.open_with(&author, &critic, opts).await;
+    let critic = Script::new(vec![Say::Text("hm"), Say::Text("hm"), submit("verdict", 1)]);
+    let mut debate = logs
+        .open_with(&Script::new(Vec::new()), &critic, opts)
+        .await;
     let ctx = Ctx::background();
-    for (side, key) in [
-        (Side::Author, "a1"),
-        (Side::Author, "a2"),
-        (Side::Critic, "c1"),
-    ] {
-        debate.turn(&ctx, side, key, "go", &number()).await.unwrap();
-    }
-    let e = debate
-        .turn(&ctx, Side::Author, "a3", "go", &number())
+    let attack = debate
+        .turn(&ctx, Side::Critic, "attack", "attack", &number(), &any)
+        .await;
+    assert!(matches!(attack, Err(DebateError::OverBudget { .. })));
+    debate.set_budget(Side::Author, None);
+    let over = debate
+        .turn(&ctx, Side::Critic, "verdict", "judge", &number(), &any)
+        .await;
+    assert!(matches!(over, Err(DebateError::Over(_))), "not his budget");
+    debate.set_budget(Side::Critic, Some(1_000));
+    let verdict = debate
+        .turn(&ctx, Side::Critic, "verdict", "judge", &number(), &any)
         .await
-        .expect_err("a second round");
-    assert!(matches!(e, DebateError::NoRoundLeft(1)), "{e}");
+        .unwrap();
+    assert_eq!(verdict.value["n"], 1);
+}
+
+#[tokio::test]
+async fn the_hosts_check_sends_a_value_back_live_and_after_a_restart() {
+    let logs = Logs::new();
+    let ctx = Ctx::background();
+    let small = |v: &Value| match v["n"].as_i64() {
+        Some(n) if n < 5 => Ok(()),
+        _ => Err("n must be below five".to_owned()),
+    };
+    let large = || (0..8).map(|_| submit("plan", 7)).collect();
+    let author = Script::new(large());
+    let nobody = Script::new(Vec::new());
+    let mut debate = logs.open(&author, &nobody).await;
+    let e = debate
+        .turn(&ctx, Side::Author, "plan", "plan", &number(), &small)
+        .await
+        .expect_err("never below five");
+    assert!(
+        matches!(&e, DebateError::Malformed { reason, .. } if reason.contains("below five")),
+        "{e}"
+    );
+    let told = author.heard();
+    assert!(told.last().unwrap().contains("n must be below five"));
+    debate.close().await;
+
+    // The refused value is in the transcript, and no reason to give the turn up for good.
+    let author = Script::new(vec![submit("plan", 9), Say::Text("ok"), submit("plan", 3)]);
+    let mut debate = logs.open(&author, &nobody).await;
+    let plan = debate
+        .turn(&ctx, Side::Author, "plan", "plan", &number(), &small)
+        .await
+        .unwrap();
+    assert_eq!((&plan.value["n"], plan.replayed), (&json!(3), false));
+    assert!(author.heard()[0].contains("cannot be used: n must be below five"));
+    debate.close().await;
+
+    let mut debate = logs.open(&nobody, &nobody).await;
+    let plan = debate
+        .turn(&ctx, Side::Author, "plan", "plan", &number(), &small)
+        .await
+        .unwrap();
+    assert_eq!((&plan.value["n"], plan.replayed), (&json!(3), true));
 }
 
 #[tokio::test]
@@ -397,7 +456,7 @@ async fn a_result_repeated_by_a_compaction_stays_with_its_turn() {
     let mut debate = logs.open(&author, &Script::new(Vec::new())).await;
     let ctx = Ctx::background();
     debate
-        .turn(&ctx, Side::Author, "plan", "plan", &number())
+        .turn(&ctx, Side::Author, "plan", "plan", &number(), &any)
         .await
         .unwrap();
     let tail: Vec<Message> = debate.session(Side::Author).messages().to_vec();
@@ -414,12 +473,12 @@ async fn a_result_repeated_by_a_compaction_stays_with_its_turn() {
     let author = Script::new(vec![submit("repair", 7)]);
     let mut debate = logs.open(&author, &Script::new(Vec::new())).await;
     let plan = debate
-        .turn(&ctx, Side::Author, "plan", "plan", &number())
+        .turn(&ctx, Side::Author, "plan", "plan", &number(), &any)
         .await
         .unwrap();
     assert!(plan.replayed);
     let repair = debate
-        .turn(&ctx, Side::Author, "repair", "repair", &number())
+        .turn(&ctx, Side::Author, "repair", "repair", &number(), &any)
         .await
         .unwrap();
     assert_eq!((repair.replayed, repair.value), (false, json!({"n": 7})));
