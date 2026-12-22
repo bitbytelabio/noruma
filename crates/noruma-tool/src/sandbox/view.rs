@@ -157,6 +157,13 @@ impl PathView {
             .map_or(PathAccess::Read, |(_, access)| *access)
     }
 
+    /// The path whose rule decides about a real path.
+    pub(crate) fn rule_of(&self, real: &Path) -> Option<&Path> {
+        let mut rules = self.rules.iter().rev();
+        let rule = rules.find(|(at, _)| real.starts_with(at));
+        rule.map(|(at, _)| at.as_path())
+    }
+
     /// The real path behind `path`: `.` and `..` gone, every symlink followed, relative to the
     /// session's working directory. Parts that do not exist stay as they are; nothing below a
     /// hidden path is looked at.
@@ -212,6 +219,14 @@ impl PathView {
                 .rules
                 .iter()
                 .any(|(at, access)| *access != PathAccess::Hidden && at.starts_with(real))
+    }
+
+    /// Writable directories around a rule's path that have no rule of their own, nearest first.
+    /// Whoever renames one takes the path out of its rule, so a sandbox holds them in place.
+    pub(crate) fn around<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a Path> {
+        path.ancestors().skip(1).filter(|up| {
+            self.access(up) == PathAccess::Write && !self.rules.iter().any(|(at, _)| at == up)
+        })
     }
 
     /// Whether everything below a real path has the access of the path itself.

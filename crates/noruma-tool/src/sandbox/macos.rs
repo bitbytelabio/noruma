@@ -61,6 +61,12 @@ pub(crate) fn build_sbpl_profile(cfg: &SandboxConfig, view: &PathView) -> String
     // The last matching rule decides, and the view lists parents before children.
     for (path, access) in view.rules() {
         let p = escape_sbpl(&path.to_string_lossy());
+        if *access != PathAccess::Write {
+            for dir in view.around(path) {
+                let dir = escape_sbpl(&dir.to_string_lossy());
+                let _ = writeln!(sb, "(deny file-write-unlink (literal \"{dir}\"))");
+            }
+        }
         if *access == PathAccess::Hidden {
             let _ = writeln!(sb, "(deny file-read* file-write* (subpath \"{p}\"))");
             continue;

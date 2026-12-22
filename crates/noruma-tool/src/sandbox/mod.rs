@@ -21,6 +21,8 @@
 //! - No backend stops a command from talking to a Unix socket it can see (a D-Bus session or a
 //!   container daemon would start programs outside the sandbox). Hide `/run`; only `bwrap` then
 //!   makes the sockets unreachable, Landlock does not check them.
+//! - `bwrap` mounts the writable directories around a stricter path, so that they cannot be renamed;
+//!   `mv` across them copies, and a hard link across them fails.
 //! - A path hidden before it exists is hidden in a running `bwrap` command only when its parent
 //!   is hidden, too.
 //! - Another name of a file (a hard link made outside the sandbox) is a path of its own.

@@ -4,6 +4,8 @@
 //!    user namespaces; ABI v4+ also enforces TCP `bind`/`connect` restrictions).
 
 #[cfg(any(target_os = "linux", test))]
+use std::collections::HashSet;
+#[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 
 #[cfg(any(target_os = "linux", test))]
@@ -41,8 +43,22 @@ pub(crate) fn build_bwrap_args(
     // Parents come before children in the rules, so each mount lies on top of the one around it:
     // an empty file system hides a directory, and a bind shows a part of it again.
     let mut masks = Vec::new();
+    let mut held = HashSet::new();
     for (path, access) in view.rules() {
         let real = path.to_string_lossy().into_owned();
+        if *access != PathAccess::Write && path.exists() {
+            // A mount point cannot be renamed. Under the private `/tmp` the next command finds
+            // nothing of this one, and a bind would show the host's directory.
+            let private = |p: &Path| view.rule_of(p) == Some(Path::new("/tmp"));
+            let mut around: Vec<&Path> = view.around(path).filter(|p| !private(p)).collect();
+            around.reverse();
+            for dir in around {
+                if held.insert(dir) {
+                    let dir = dir.to_string_lossy().into_owned();
+                    args.extend(["--bind".into(), dir.clone(), dir]);
+                }
+            }
+        }
         match access {
             // The private `/tmp` above stands in for the host's.
             PathAccess::Write if path == Path::new("/tmp") => {}

@@ -149,6 +149,53 @@ async fn shell_view(tag: &str, backend: LinuxBackend) {
     assert_no_secret(&format!("[{tag}] a directory made later"), &out);
 }
 
+/// Whether the host has a working `bwrap`, which some guarantees need.
+#[cfg(target_os = "linux")]
+async fn has_bwrap(tree: &Tree) -> bool {
+    let (failed, out) = bash(&tree.context(LinuxBackend::Bwrap), "echo ready").await;
+    let missing = failed && out.contains("sandbox unavailable");
+    let required = std::env::var("NORUMA_REQUIRE_OS_SANDBOX").is_ok_and(|v| v == "1");
+    assert!(!(missing && required), "bwrap required: {out}");
+    !missing
+}
+
+/// What is hidden or read-only stays so for the next command when this one moves the directories
+/// around it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn moving_the_directories_around_a_rule_does_not_lift_it() {
+    for backend in [LinuxBackend::Bwrap, LinuxBackend::Landlock] {
+        let tree = Tree::new(&format!("move-{backend:?}"));
+        if backend == LinuxBackend::Bwrap && !has_bwrap(&tree).await {
+            continue;
+        }
+        fs::create_dir_all(tree.base.join("work/a/b/secret")).expect("fixture");
+        fs::create_dir_all(tree.base.join("work/a/out/fixed")).expect("fixture");
+        fs::write(tree.base.join("work/a/b/secret/exam.py"), SECRET).expect("fixture");
+        fs::write(tree.base.join("work/a/out/fixed/own.py"), "kept").expect("fixture");
+        let mut tc = tree.context(backend);
+        let rules = &mut tc.sandbox.as_mut().expect("sandbox").path_rules;
+        rules.extend([
+            PathRule::hidden(tree.base.join("work/a/b/secret")),
+            PathRule::write(tree.base.join("work/a/out")),
+            PathRule::read(tree.base.join("work/a/out/fixed")),
+        ]);
+        for dir in ["a/b/secret", "a/b", "a/out/fixed", "a/out", "a"] {
+            bash(&tc, &format!("mv {dir} moved")).await;
+            let look = "grep -rs exam_ .; find . -name own.py | xargs sh -c 'echo x > $0'";
+            let (_, out) = bash(&tc, look).await;
+            assert_no_secret(&format!("[{backend:?}] after moving {dir}"), &out);
+        }
+        let fixed = fs::read_to_string(tree.base.join("work/a/out/fixed/own.py"));
+        assert_eq!(fixed.expect("still there"), "kept", "[{backend:?}]");
+        // Landlock cannot take a right back below, so it grants none on these directories.
+        if backend == LinuxBackend::Bwrap {
+            let (failed, out) = bash(&tc, "echo x > a/b/new && mv a/b/new a/newer").await;
+            assert!(!failed, "the rest stays writable: {out}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_shell_keeps_to_the_view() {
     shell_view("auto", LinuxBackend::Auto).await;
