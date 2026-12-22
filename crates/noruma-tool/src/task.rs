@@ -897,6 +897,13 @@ const NON_INTERACTIVE_ENV: [(&str, &str); 4] = [
     ("DEBIAN_FRONTEND", "noninteractive"),
 ];
 
+/// Names of the variables [`with_env`] sets itself.
+pub(crate) fn passed_names(extra: &[String]) -> Vec<String> {
+    let own = NON_INTERACTIVE_ENV.iter().map(|(k, _)| (*k).to_owned());
+    let extra = extra.iter().filter_map(|s| split_kv(s));
+    own.chain(extra.map(|(k, _)| k)).collect()
+}
+
 /// Layers process env < non-interactive defaults < `extra` (`KEY=VALUE`).
 pub fn with_env(sys: &dyn Sys, extra: &[String]) -> Vec<(String, String)> {
     let extra_pairs: Vec<(String, String)> = extra.iter().filter_map(|s| split_kv(s)).collect();
@@ -968,6 +975,7 @@ pub(crate) fn shell_command(
         cmd.dir = Some(d.to_path_buf());
     }
     cmd.env = Some(with_env(sys, env));
+    cmd.passed_env = passed_names(env);
     cmd.setpgid = detached;
     cmd.sys_attr = detached;
     cmd

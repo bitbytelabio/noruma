@@ -323,6 +323,7 @@ pub fn prepare_shell_command(
         env.push(("PWD".to_owned(), pwd.to_string_lossy().into_owned()));
     }
     env.extend(extra_env.iter().cloned());
+    cmd.passed_env = extra_env.iter().map(|(name, _)| name.clone()).collect();
     cmd.env = Some(env);
     let inner = wrap_command(&OsSys, cmd, sandbox, working_dir, false)?;
     Ok(PreparedShellCommand { inner })
@@ -349,8 +350,10 @@ pub(crate) fn wrap_command(
     let mut cmd = cmd;
     if let Some(keep) = &cfg.keep_env {
         let host = sys.environ();
+        let passed = &cmd.passed_env;
         let env = cmd.env.get_or_insert_with(|| host.clone());
-        env.retain(|var| keep.contains(&var.0) || !host.contains(var));
+        // By name, too: a variable passed for the command may have the host's own value.
+        env.retain(|var| keep.contains(&var.0) || passed.contains(&var.0) || !host.contains(var));
     }
     wrap_platform(sys, cmd, cfg, &view, is_pty)
 }
@@ -468,6 +471,7 @@ mod tests {
                 vec![
                     ("PATH".into(), "/bin".into()),
                     ("API_KEY".into(), "secret".into()),
+                    ("OFFLINE".into(), "1".into()),
                 ]
             }
         }
@@ -480,13 +484,14 @@ mod tests {
         let mut env = Env.environ();
         env.push(("GIVEN".into(), "x".into()));
         cmd.env = Some(env);
+        cmd.passed_env = vec!["OFFLINE".into()];
         let kept = wrap_command(&Env, cmd, Some(&cfg), None, false)
             .expect("wrap")
             .cmd
             .env
             .expect("env");
         let names: Vec<&str> = kept.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(names, ["PATH", "GIVEN"]);
+        assert_eq!(names, ["PATH", "OFFLINE", "GIVEN"]);
     }
 
     #[test]

@@ -18,6 +18,8 @@ pub(crate) struct ProcessCommand {
     args: Vec<String>,
     pub dir: Option<PathBuf>,
     pub env: Option<Vec<(String, String)>>,
+    /// Names of the variables in `env` that were passed for this command, not inherited.
+    pub passed_env: Vec<String>,
     pub setpgid: bool,
     pub sys_attr: bool,
 }
@@ -35,6 +37,7 @@ pub(crate) fn command(sys: &dyn Sys, name: &str, args: &[&str]) -> ProcessComman
         args: args.iter().map(|a| (*a).to_owned()).collect(),
         dir: None,
         env: None,
+        passed_env: Vec::new(),
         setpgid: false,
         sys_attr: false,
     }
