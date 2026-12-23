@@ -1,7 +1,7 @@
 //! Anthropic Messages API provider adapter, including Claude Code OAuth shaping.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use bytes::Bytes;
 use futures::future::BoxFuture;
@@ -13,16 +13,17 @@ use serde_json::{Value, json};
 use xxhash_rust::xxh64::xxh64;
 
 use crate::boundary::paired_for_wire;
-use crate::context::{BoxStream, Ctx};
+use crate::context::{BoxStream, Ctx, Response};
 use crate::credentials::{ResolvedKey, install_id, is_anthropic_oauth_token, sha256_hex};
 use crate::error::{LlmError, Result};
 use crate::provider::{Completion, Core, Provider, RequestThinking, join_system};
+use crate::rejected::LeftOut;
 use crate::retry::{BuiltRequest, do_stream};
 use crate::sse::SseScanner;
 use crate::thinking::{
     ANTHROPIC_DEFAULT_BUDGETS, ANTHROPIC_MIN_BUDGET, DisablePolicy, OUTPUT_FALLBACK_BUFFER,
     ResolvedThinking, ThinkingControlMode, ThinkingLevel, adjust_max_tokens_for_thinking,
-    map_anthropic_adaptive_effort,
+    claude_fixes_sampling, claude_thinks_by_default, map_anthropic_adaptive_effort,
 };
 use crate::types::{
     CacheRetention, CompletionRequest, ContentBlock, JsonObject, Message, ProviderFormat, RawJson,
@@ -291,7 +292,7 @@ fn patch_cch(body: &mut [u8]) {
     body[idx + 4..idx + 9].copy_from_slice(hex.as_bytes());
 }
 
-fn build_oauth_metadata_user_id(req: &CompletionRequest, key: &ResolvedKey) -> String {
+fn build_oauth_metadata_user_id(req: &CompletionRequest, account_id: Option<&str>) -> String {
     if let Some(uid) = req.metadata_user_id.as_deref().filter(|s| !s.is_empty()) {
         return uid.to_owned();
     }
@@ -304,10 +305,10 @@ fn build_oauth_metadata_user_id(req: &CompletionRequest, key: &ResolvedKey) -> S
     let mut obj = serde_json::Map::new();
     obj.insert("device_id".into(), Value::String(device_id));
     obj.insert("session_id".into(), Value::String(session_id));
-    if let Some(acct) = &key.account_id
+    if let Some(acct) = account_id
         && !acct.is_empty()
     {
-        obj.insert("account_uuid".into(), Value::String(acct.clone()));
+        obj.insert("account_uuid".into(), Value::String(acct.to_owned()));
     }
     Value::Object(obj).to_string()
 }
@@ -321,13 +322,143 @@ fn encode_tool_choice(tc: &ToolChoice, oauth: bool) -> Value {
     }
 }
 
+/// What an encoded body depends on besides the request; the rest of a credential only reaches the
+/// headers.
+#[derive(PartialEq, Eq)]
+struct BodyIdentity {
+    /// The Claude Code version an OAuth body is shaped for; `None` for an API key.
+    cc_version: Option<String>,
+    /// The account named in an OAuth body's `metadata.user_id`.
+    account_id: Option<String>,
+}
+
+impl BodyIdentity {
+    fn of(key: &ResolvedKey) -> Self {
+        let oauth = key.oauth || is_anthropic_oauth_token(&key.token);
+        Self {
+            cc_version: oauth.then(claude_code_version),
+            account_id: key.account_id.clone().filter(|_| oauth),
+        }
+    }
+}
+
+/// An encoded request body and what the headers must agree on with it.
+struct WireBody {
+    identity: BodyIdentity,
+    bytes: Bytes,
+    thinking_enabled: bool,
+    has_effort: bool,
+    cache_retention: CacheRetention,
+}
+
+/// Sends `req`. Its body is encoded once and sent again as is on transient retries; a credential
+/// or Claude Code version the body depends on encodes a new one, and so does thinking of the
+/// history the endpoint refuses to read.
+async fn send(
+    ctx: &Ctx,
+    core: &Core,
+    req: &CompletionRequest,
+    stream: bool,
+) -> Result<(Response, ResolvedKey)> {
+    let mut left_out = core
+        .rejected
+        .known(req.session_id.as_deref(), &req.messages);
+    loop {
+        let last = Mutex::new(None);
+        let sent = do_stream(
+            ctx,
+            core,
+            ProviderFormat::Anthropic,
+            req.session_id.as_deref().unwrap_or(""),
+            |key| build_request(core, req, &left_out, key, stream, &last),
+            "anthropic",
+        )
+        .await;
+        match sent {
+            Err(err)
+                if refuses_thinking(&err)
+                    && core.rejected.reject_all(&mut left_out, &req.messages) =>
+            {
+                tracing::warn!(
+                    model = core.cfg.model_for(req),
+                    "[llm] the endpoint refused earlier thinking; sending the request without it"
+                );
+            }
+            sent => return sent,
+        }
+    }
+}
+
+/// Whether `err` is a 400 about the signed thinking of the history: made by another provider,
+/// or for a conversation that changed since.
+fn refuses_thinking(err: &LlmError) -> bool {
+    err.as_http_status().is_some_and(|h| {
+        h.status == 400
+            && h.body.contains("thinking` block")
+            && ["Invalid `", "cannot be modified", "different conversation"]
+                .iter()
+                .any(|reason| h.body.contains(reason))
+    })
+}
+
+/// The request for `key`, reusing the body in `last` when it was encoded for the same identity.
 fn build_request(
     core: &Core,
     req: &CompletionRequest,
+    left_out: &LeftOut<'_>,
     key: &ResolvedKey,
     stream: bool,
+    last: &Mutex<Option<WireBody>>,
 ) -> Result<BuiltRequest> {
-    let oauth = key.oauth || is_anthropic_oauth_token(&key.token);
+    let identity = BodyIdentity::of(key);
+    let mut last = last.lock().expect("no code panics while encoding a body");
+    let body = match last.take() {
+        Some(body) if body.identity == identity => last.insert(body),
+        _ => last.insert(build_body(core, req, left_out, identity, stream)?),
+    };
+
+    let cc_version = body.identity.cc_version.as_deref();
+    let oauth = cc_version.is_some();
+    let base = core.cfg.base_url_str().trim_end_matches('/');
+    let base = base.strip_suffix("/v1").unwrap_or(base);
+    let url = if oauth {
+        format!("{base}/v1/messages?beta=true")
+    } else {
+        format!("{base}/v1/messages")
+    };
+    let accept = if oauth || !stream {
+        "application/json"
+    } else {
+        "text/event-stream"
+    };
+    let headers = build_headers(
+        core,
+        req,
+        key,
+        oauth,
+        cc_version,
+        body.thinking_enabled || body.has_effort,
+        body.has_effort,
+        body.cache_retention == CacheRetention::Long,
+        accept,
+    );
+    Ok(BuiltRequest {
+        url,
+        headers,
+        body: body.bytes.clone(),
+        sent_cc_version: body.identity.cc_version.clone(),
+    })
+}
+
+fn build_body(
+    core: &Core,
+    req: &CompletionRequest,
+    left_out: &LeftOut<'_>,
+    identity: BodyIdentity,
+    stream: bool,
+) -> Result<WireBody> {
+    let cc_version = identity.cc_version.as_deref();
+    let oauth = cc_version.is_some();
     let mut max_tokens = req.max_tokens.unwrap_or(8192);
     let tool_choice = (!req.tools.is_empty())
         .then_some(req.tool_choice.as_ref())
@@ -339,8 +470,15 @@ fn build_request(
         unified_level,
         legacy_effort: legacy_effort_raw,
     } = core.cfg.request_thinking(req)?;
+    let model = core.cfg.model_for(req);
     let raw_req_thinking = req.thinking.as_deref().filter(|s| !s.is_empty());
     let raw_cfg_thinking = core.cfg.thinking_type.as_deref().filter(|s| !s.is_empty());
+    // Some models answer a raw `disabled` with a 400: the profile knows what they take instead.
+    let translated_off = raw_req_thinking.or(raw_cfg_thinking) == Some("disabled")
+        && matches!(
+            profile.resolve(ThinkingLevel::Off),
+            ResolvedThinking::Enabled { .. } | ResolvedThinking::Off(DisablePolicy::BetweenTools)
+        );
 
     let mut thinking_type_str: Option<String> = None;
     let mut thinking_budget: Option<u32> = None;
@@ -353,12 +491,12 @@ fn build_request(
         if raw_req_thinking.is_none() && raw_cfg_thinking.is_none() {
             legacy_effort_raw.and_then(|s| s.parse::<ThinkingLevel>().ok())
         } else {
-            None
+            translated_off.then_some(ThinkingLevel::Off)
         }
     });
 
     if let Some(level) = effective_unified {
-        let boost_headroom = unified_level.is_some();
+        let boost_headroom = unified_level.is_some() || translated_off;
         match profile.resolve(level) {
             ResolvedThinking::Unsupported => {}
             ResolvedThinking::Off(policy) => match policy {
@@ -370,7 +508,10 @@ fn build_request(
                 }
                 _ => {}
             },
-            ResolvedThinking::Enabled { level: clamped, .. } => {
+            ResolvedThinking::Enabled {
+                level: clamped,
+                forced_floor,
+            } => {
                 if !forced_tool_choice {
                     let budget_est = profile.resolve_budget(
                         clamped,
@@ -384,11 +525,9 @@ fn build_request(
                             thinking_type_str = Some("adaptive".to_owned());
                             thinking_enabled = true;
                             if profile.supports_display {
-                                thinking_display = Some(if req.hide_thinking_summary {
-                                    "omitted"
-                                } else {
-                                    "summarized"
-                                });
+                                let hide = req.hide_thinking_summary || forced_floor;
+                                thinking_display =
+                                    Some(if hide { "omitted" } else { "summarized" });
                             }
                             effort_str =
                                 Some(map_anthropic_adaptive_effort(&profile, clamped).to_owned());
@@ -484,7 +623,6 @@ fn build_request(
         }
     }
 
-    let cc_version = oauth.then(claude_code_version);
     let cache_retention = req
         .cache_retention
         .or(core.cfg.cache_retention)
@@ -493,7 +631,7 @@ fn build_request(
 
     let user_system = build_system(req, oauth, cc.as_ref());
     let mut system = Vec::new();
-    if let Some(ver) = &cc_version {
+    if let Some(ver) = cc_version {
         system.push(SystemBlock {
             r#type: "text",
             text: create_billing_header(first_user_message_text(&req.messages), ver),
@@ -510,8 +648,10 @@ fn build_request(
     }
     system.extend(user_system);
 
+    let thinks =
+        thinking_enabled || (thinking_type_str.is_none() && claude_thinks_by_default(model));
     let wire_msgs = paired_for_wire(&req.messages);
-    let mut messages = prepare_anthropic_messages(&wire_msgs, thinking_enabled);
+    let mut messages = prepare_anthropic_messages(&wire_msgs, thinks, left_out);
     if oauth {
         for m in &mut messages {
             for b in &mut m.content {
@@ -550,7 +690,7 @@ fn build_request(
 
     let metadata = if oauth {
         Some(Metadata {
-            user_id: build_oauth_metadata_user_id(req, key),
+            user_id: build_oauth_metadata_user_id(req, identity.account_id.as_deref()),
         })
     } else {
         req.metadata_user_id
@@ -561,11 +701,7 @@ fn build_request(
             })
     };
 
-    let model = req
-        .model
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&core.cfg.model);
+    let sampling = !thinks && !claude_fixes_sampling(model);
     let body_struct = AnthropicReq {
         model,
         system,
@@ -573,9 +709,9 @@ fn build_request(
         tools,
         tool_choice: tool_choice.map(|tc| encode_tool_choice(tc, oauth)),
         max_tokens,
-        temperature: (!thinking_enabled).then_some(req.temperature).flatten(),
-        top_p: (!thinking_enabled).then_some(req.top_p).flatten(),
-        top_k: (!thinking_enabled).then_some(req.top_k).flatten(),
+        temperature: sampling.then_some(req.temperature).flatten(),
+        top_p: sampling.then_some(req.top_p).flatten(),
+        top_k: sampling.then_some(req.top_k).flatten(),
         stop_sequences: &req.stop,
         thinking: thinking_type_str.as_deref().map(|t| AnthropicThinking {
             r#type: t,
@@ -592,39 +728,12 @@ fn build_request(
         patch_cch(&mut bytes);
     }
 
-    let base = core.cfg.base_url_str().trim_end_matches('/');
-    let base = base.strip_suffix("/v1").unwrap_or(base);
-    let url = if oauth {
-        format!("{base}/v1/messages?beta=true")
-    } else {
-        format!("{base}/v1/messages")
-    };
-
-    let accept = if oauth || !stream {
-        "application/json"
-    } else {
-        "text/event-stream"
-    };
-    let has_effort = effort_str.is_some();
-    let thinking_or_effort = thinking_enabled || has_effort;
-    let long_cache_ttl = cache_retention == CacheRetention::Long;
-    let headers = build_headers(
-        core,
-        req,
-        key,
-        oauth,
-        cc_version.as_deref(),
-        thinking_or_effort,
-        has_effort,
-        long_cache_ttl,
-        accept,
-    );
-
-    Ok(BuiltRequest {
-        url,
-        headers,
-        body: Bytes::from(bytes),
-        sent_cc_version: cc_version,
+    Ok(WireBody {
+        bytes: Bytes::from(bytes),
+        thinking_enabled,
+        has_effort: effort_str.is_some(),
+        cache_retention,
+        identity,
     })
 }
 
@@ -930,18 +1039,7 @@ impl Provider for AnthropicProvider {
     fn stream(&self, ctx: &Ctx, req: CompletionRequest) -> BoxStream<StreamEvent> {
         let (core, ctx) = (Arc::clone(&self.0), ctx.clone());
         Box::pin(async_stream::stream! {
-            let build = |key: &ResolvedKey| build_request(&core, &req, key, true);
-            let session_id = req.session_id.as_deref().unwrap_or("");
-            let (resp, used_key) = match do_stream(
-                &ctx,
-                &core,
-                ProviderFormat::Anthropic,
-                session_id,
-                build,
-                "anthropic",
-            )
-            .await
-            {
+            let (resp, used_key) = match send(&ctx, &core, &req, true).await {
                 Ok(r) => r,
                 Err(e) => { yield Err(e); return; }
             };
@@ -951,7 +1049,9 @@ impl Provider for AnthropicProvider {
             loop {
                 let frame = match scan.next().await {
                     Ok(Some(f)) => f,
-                    Ok(None) => return,
+                    // Some compatible endpoints leave `message_stop` out.
+                    Ok(None) if state.stopping => { yield Ok(StreamEvent::MessageStop); return; }
+                    Ok(None) => { yield Err(LlmError::unexpected_eof("anthropic")); return; }
                     Err(e) => { yield Err(e); return; }
                 };
                 if frame.data.is_empty() {
@@ -978,18 +1078,7 @@ impl Provider for AnthropicProvider {
         req: CompletionRequest,
     ) -> BoxFuture<'a, Result<Completion>> {
         Box::pin(async move {
-            let core = &self.0;
-            let build = |key: &ResolvedKey| build_request(core, &req, key, false);
-            let session_id = req.session_id.as_deref().unwrap_or("");
-            let (mut resp, used_key) = do_stream(
-                ctx,
-                core,
-                ProviderFormat::Anthropic,
-                session_id,
-                build,
-                "anthropic",
-            )
-            .await?;
+            let (mut resp, used_key) = send(ctx, &self.0, &req, false).await?;
             let oauth = used_key.oauth || is_anthropic_oauth_token(&used_key.token);
             let raw = resp.read_all().await?;
             parse_response(&raw, oauth)
@@ -1000,9 +1089,13 @@ impl Provider for AnthropicProvider {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct AnthropicUsage {
+    #[serde(deserialize_with = "de_null_default")]
     input_tokens: u64,
+    #[serde(deserialize_with = "de_null_default")]
     output_tokens: u64,
+    #[serde(deserialize_with = "de_null_default")]
     cache_read_input_tokens: u64,
+    #[serde(deserialize_with = "de_null_default")]
     cache_creation_input_tokens: u64,
 }
 
@@ -1183,6 +1276,12 @@ struct AnthropicStreamState {
     tool_index_by_block: HashMap<i64, usize>,
     next_tool_index: usize,
     active_unindexed_tool: Option<usize>,
+    /// The last event ended a thinking block with its signature.
+    signed_thinking: bool,
+    /// Output tokens reported so far.
+    output_tokens: u64,
+    /// A stop reason arrived: the answer is complete.
+    stopping: bool,
 }
 
 impl AnthropicStreamState {
@@ -1201,6 +1300,10 @@ impl AnthropicStreamState {
         } else {
             f.r#type.as_str()
         };
+        let after_signature = self.signed_thinking;
+        if matches!(kind, "content_block_start" | "content_block_delta") {
+            self.signed_thinking = f.delta.r#type == "signature_delta";
+        }
         Ok(match kind {
             "message_start" => f.message.usage.map(|u| {
                 let mut usage = u.norm();
@@ -1228,12 +1331,14 @@ impl AnthropicStreamState {
                     self.active_unindexed_tool = None;
                     Some(StreamEvent::RedactedThinking(f.content_block.data))
                 }
-                _ => {
+                kind => {
                     if let Some(block_idx) = f.index {
                         self.tool_index_by_block.remove(&block_idx);
                     }
                     self.active_unindexed_tool = None;
-                    None
+                    // Tells two signatures without text between them apart.
+                    (kind == "thinking" && after_signature)
+                        .then(|| StreamEvent::ThinkingDelta(String::new()))
                 }
             },
             "content_block_delta" => match f.delta.r#type.as_str() {
@@ -1259,14 +1364,22 @@ impl AnthropicStreamState {
                 self.active_unindexed_tool = None;
                 None
             }
-            "message_delta" => Some(StreamEvent::MessageDelta {
-                stop_reason: (!f.delta.stop_reason.is_empty()).then_some(f.delta.stop_reason),
-                usage: f
+            "message_delta" => {
+                let mut usage = f
                     .usage
                     .as_ref()
                     .map(AnthropicUsage::norm)
-                    .unwrap_or_default(),
-            }),
+                    .unwrap_or_default();
+                // The API reports the count so far, `StreamEvent` carries the increment.
+                let total = usage.output_tokens.max(self.output_tokens);
+                usage.output_tokens = total - self.output_tokens;
+                self.output_tokens = total;
+                self.stopping |= !f.delta.stop_reason.is_empty();
+                Some(StreamEvent::MessageDelta {
+                    stop_reason: (!f.delta.stop_reason.is_empty()).then_some(f.delta.stop_reason),
+                    usage,
+                })
+            }
             "message_stop" => Some(StreamEvent::MessageStop),
             "error" => {
                 let msg = match f.error {
@@ -1284,13 +1397,16 @@ impl AnthropicStreamState {
     }
 }
 
-fn is_valid_anthropic_thinking(b: &ContentBlock) -> bool {
+fn is_valid_anthropic_thinking(b: &ContentBlock, left_out: &LeftOut<'_>) -> bool {
     match b {
         ContentBlock::Thinking { signature, .. } => {
             let sig = signature.trim();
-            !sig.is_empty() && sig != "reasoning_content" && !sig.starts_with('{')
+            !sig.is_empty()
+                && sig != "reasoning_content"
+                && !sig.starts_with('{')
+                && !left_out.contains(signature)
         }
-        ContentBlock::RedactedThinking { data } => !data.is_empty(),
+        ContentBlock::RedactedThinking { data } => !data.is_empty() && !left_out.contains(data),
         _ => false,
     }
 }
@@ -1342,14 +1458,18 @@ fn sanitize_anthropic_block(
     }
 }
 
-fn filter_thinking_blocks(msgs: &[Message], thinking_enabled: bool) -> Vec<Message> {
+fn filter_thinking_blocks(
+    msgs: &[Message],
+    keep_thinking: bool,
+    left_out: &LeftOut<'_>,
+) -> Vec<Message> {
     msgs.iter()
         .filter_map(|m| {
             let mut hoisted = Vec::new();
             let mut content: Vec<ContentBlock> = Vec::with_capacity(m.blocks().len());
             for b in m.blocks() {
                 if b.is_thinking() {
-                    if thinking_enabled && is_valid_anthropic_thinking(b) {
+                    if keep_thinking && is_valid_anthropic_thinking(b, left_out) {
                         content.push(b.clone());
                     }
                     continue;
@@ -1378,29 +1498,22 @@ fn merge_adjacent_same_role(msgs: Vec<Message>) -> Vec<Message> {
     out
 }
 
-fn prepare_anthropic_messages(msgs: &[Message], thinking_enabled: bool) -> Vec<Message> {
-    let mut merged = merge_adjacent_same_role(filter_thinking_blocks(msgs, thinking_enabled));
-    if thinking_enabled {
-        for m in &mut merged {
-            let (mut thinking, other): (Vec<ContentBlock>, Vec<ContentBlock>) =
-                std::mem::take(&mut m.content)
-                    .into_iter()
-                    .partition(ContentBlock::is_thinking);
-            thinking.extend(other);
-            m.content = thinking;
-        }
-    }
-    merged
+/// The history as the Messages API takes it. Blocks keep their order: the API answers thinking
+/// that was moved with a 400.
+fn prepare_anthropic_messages(
+    msgs: &[Message],
+    keep_thinking: bool,
+    left_out: &LeftOut<'_>,
+) -> Vec<Message> {
+    merge_adjacent_same_role(filter_thinking_blocks(msgs, keep_thinking, left_out))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use futures::StreamExt as _;
 
     use super::*;
-    use crate::context::{HttpClient, Request, Response, RoundTripper};
+    use crate::context::{HttpClient, Request, RoundTripper};
     use crate::credentials::{CredentialResolver, KeyAttempt};
     use crate::provider::{ProviderConfig, RetryPolicy};
     use crate::types::ToolSchema;
@@ -1420,8 +1533,9 @@ mod tests {
             Message::new(Role::Assistant, vec![]),
             Message::user_text("bye"),
         ];
-        assert_eq!(filter_thinking_blocks(&msgs, false).len(), 2);
-        let kept = filter_thinking_blocks(&msgs, true);
+        let none = LeftOut::default();
+        assert_eq!(filter_thinking_blocks(&msgs, false, &none).len(), 2);
+        let kept = filter_thinking_blocks(&msgs, true, &none);
         assert_eq!(kept.len(), 3);
         assert_eq!(kept[1].blocks().len(), 1);
         assert!(matches!(
@@ -1435,9 +1549,10 @@ mod tests {
                 Message::new(Role::Assistant, vec![think, ContentBlock::text("second")]),
             ],
             true,
+            &none,
         );
         assert_eq!(merged_think.len(), 1);
-        assert!(merged_think[0].blocks()[0].is_thinking());
+        assert!(merged_think[0].blocks()[1].is_thinking());
         let history = vec![
             Message::new(Role::Assistant, vec![ContentBlock::text("calling")]),
             Message::new(
@@ -1447,7 +1562,7 @@ mod tests {
             Message::new(Role::Assistant, vec![]),
             Message::user_text("continue"),
         ];
-        let merged = merge_adjacent_same_role(filter_thinking_blocks(&history, false));
+        let merged = merge_adjacent_same_role(filter_thinking_blocks(&history, false, &none));
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[1].blocks().len(), 2);
     }
@@ -1903,6 +2018,149 @@ mod tests {
             }
         }
         n
+    }
+
+    /// A request exercising every body field that depends on the credential kind.
+    fn wire_request() -> CompletionRequest {
+        CompletionRequest {
+            system: vec!["static rules".into(), "dynamic notes".into()],
+            dynamic_boundary: Some(1),
+            messages: vec![
+                Message::user_text("find the \"bug\" in src/a.rs"),
+                Message::new(
+                    Role::Assistant,
+                    vec![
+                        ContentBlock::thinking("hmm", "sig-1"),
+                        ContentBlock::tool_use(
+                            "t1",
+                            "Read",
+                            Some(raw_json_or_empty(
+                                r#"{ "path": "src/a.rs",  "limit": 1.50 }"#,
+                            )),
+                        ),
+                    ],
+                ),
+                Message::new(
+                    Role::User,
+                    vec![ContentBlock::tool_result_text("t1", "line\t1\n", false)],
+                ),
+            ],
+            tools: vec![
+                ToolSchema {
+                    name: "Read".into(),
+                    description: "read a file".into(),
+                    ..Default::default()
+                },
+                ToolSchema {
+                    name: "web_search".into(),
+                    description: "search".into(),
+                    ..Default::default()
+                },
+            ],
+            thinking_level: Some(ThinkingLevel::High),
+            max_tokens: Some(4096),
+            cache_retention: Some(CacheRetention::Long),
+            session_id: Some("sess-1".into()),
+            ..Default::default()
+        }
+    }
+
+    fn test_core(model: &str) -> Core {
+        Core {
+            cfg: ProviderConfig {
+                base_url: Some("https://api.anthropic.com".into()),
+                model: model.into(),
+                ..ProviderConfig::default()
+            },
+            client: HttpClient::new(Arc::new(ScriptedTransport {
+                seen: Arc::default(),
+                replies: Mutex::default(),
+            })),
+            limiter: None,
+            rejected: Default::default(),
+        }
+    }
+
+    fn wire_key(token: &str, account_id: Option<&str>) -> ResolvedKey {
+        ResolvedKey {
+            token: token.into(),
+            credential_id: None,
+            account_id: account_id.map(str::to_owned),
+            oauth: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_retries_resend_the_bytes_a_fresh_encoding_has() {
+        for token in ["sk-ant-api03-test", "sk-ant-oat01-test"] {
+            let ok = br#"{"type":"message","content":[{"type":"text","text":"ok"}]}"#;
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let mut core = test_core("claude-sonnet-4-6");
+            core.cfg.api_key = Some(token.into());
+            core.cfg.retry_interval = Some(std::time::Duration::from_nanos(1));
+            core.client = HttpClient::new(Arc::new(ScriptedTransport {
+                seen: Arc::clone(&seen),
+                replies: Mutex::new(vec![
+                    (503, HeaderMap::new(), b"overloaded".to_vec()),
+                    (529, HeaderMap::new(), b"overloaded".to_vec()),
+                    (200, HeaderMap::new(), ok.to_vec()),
+                ]),
+            }));
+            AnthropicProvider::new(core)
+                .complete(&Ctx::background(), wire_request())
+                .await
+                .unwrap();
+
+            let fresh = build_request(
+                &test_core("claude-sonnet-4-6"),
+                &wire_request(),
+                &LeftOut::default(),
+                &wire_key(token, None),
+                false,
+                &Mutex::new(None),
+            )
+            .unwrap();
+            let sent = seen.lock().unwrap();
+            assert_eq!(sent.len(), 3);
+            for r in sent.iter() {
+                assert_eq!(r.body, fresh.body);
+                assert_eq!(r.header, fresh.headers);
+                assert_eq!(r.body.as_ptr(), sent[0].body.as_ptr(), "encoded again");
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_is_reused_only_for_the_identity_it_was_encoded_for() {
+        let core = test_core("claude-sonnet-4-6");
+        let build = |key: &ResolvedKey, last: &Mutex<Option<WireBody>>| {
+            build_request(&core, &wire_request(), &LeftOut::default(), key, true, last).unwrap()
+        };
+        let last = Mutex::new(None);
+        let first = build(&wire_key("sk-ant-oat01-a", Some("acct-1")), &last);
+
+        let refreshed = build(&wire_key("sk-ant-oat01-b", Some("acct-1")), &last);
+        assert_eq!(refreshed.body.as_ptr(), first.body.as_ptr());
+        assert_ne!(refreshed.headers, first.headers, "the new token is sent");
+
+        for key in [
+            wire_key("sk-ant-oat01-c", Some("acct-2")),
+            wire_key("sk-ant-api03-d", Some("acct-2")),
+        ] {
+            let got = build(&key, &last);
+            assert_eq!(got.body, build(&key, &Mutex::new(None)).body);
+            assert_ne!(got.body, first.body);
+        }
+
+        // An adopted Claude Code version changes the billing header and its hash.
+        let key = wire_key("sk-ant-oat01-a", Some("acct-1"));
+        let mut old = BodyIdentity::of(&key);
+        old.cc_version = Some("1.0.0".into());
+        let old = build_body(&core, &wire_request(), &LeftOut::default(), old, true).unwrap();
+        let old_bytes = old.bytes.clone();
+        let got = build(&key, &Mutex::new(Some(old)));
+        assert_ne!(got.body, old_bytes);
+        assert_eq!(got.body, first.body);
     }
 
     #[tokio::test]

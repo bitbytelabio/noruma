@@ -15,7 +15,7 @@ use crate::accumulate::Accumulator;
 use crate::boundary::paired_for_wire;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::ResolvedKey;
-use crate::error::Result;
+use crate::error::{LlmError, Result};
 use crate::provider::{Completion, Core, Provider, RequestThinking};
 use crate::responses_common::{
     InputItem, OrTool, ResponsesStreamState, encode_responses_tool_choice, to_responses_input,
@@ -207,7 +207,7 @@ fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes> {
         .map(encode_responses_tool_choice);
 
     let body = CodexReq {
-        model: &core.cfg.model,
+        model: core.cfg.model_for(req),
         stream: true,
         store: false,
         instructions,
@@ -297,7 +297,7 @@ fn build_headers(core: &Core, req: &CompletionRequest, key: &ResolvedKey) -> Hea
     insert_hdr(
         &mut h,
         HeaderName::from_static("x-codex-routing-hint"),
-        &format!("model={}", core.cfg.model),
+        &format!("model={}", core.cfg.model_for(req)),
     );
     h
 }
@@ -340,10 +340,7 @@ impl Provider for OpenAiCodexProvider {
             loop {
                 let frame = match scan.next().await {
                     Ok(Some(f)) => f,
-                    Ok(None) => {
-                        yield Err(crate::LlmError::message("openai-codex: unexpected EOF before terminal response"));
-                        return;
-                    }
+                    Ok(None) => { yield Err(LlmError::unexpected_eof("openai-codex")); return; }
                     Err(e) => { yield Err(e); return; }
                 };
                 if frame.data.is_empty() || frame.data.trim() == "[DONE]" {
@@ -629,6 +626,7 @@ mod tests {
             },
             client: crate::provider::default_http_client(None).unwrap(),
             limiter: None,
+            rejected: Default::default(),
         }
     }
 

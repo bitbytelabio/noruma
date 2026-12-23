@@ -509,7 +509,7 @@ fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Byte
         .map(encode_chat_tool_choice);
     let allow_sampling = profile.supports_sampling_params;
     let body = OaReq {
-        model: &core.cfg.model,
+        model: core.cfg.model_for(req),
         messages: msgs,
         tools,
         tool_choice,
@@ -573,7 +573,8 @@ impl Provider for OpenAiProvider {
                     Err(e) => { yield Err(e); return; }
                 };
                 let mut scan = SseScanner::new(resp.body);
-                let mut started = HashMap::new();
+                let mut calls = ToolCalls::default();
+                let mut done = false;
                 let mut stop_reason = String::new();
                 let mut usage = Usage::default();
                 let mut emitted = false;
@@ -590,9 +591,10 @@ impl Provider for OpenAiProvider {
                         continue;
                     }
                     if data == "[DONE]" {
+                        done = true;
                         break;
                     }
-                    let parsed = match parse_frame(data, &mut started) {
+                    let parsed = match parse_frame(data, &mut calls) {
                         Ok(p) => p,
                         Err(e) => {
                             yield Err(e);
@@ -637,6 +639,10 @@ impl Provider for OpenAiProvider {
                     }
                     attempt += 1;
                     continue;
+                }
+                if !done && stop_reason.is_empty() {
+                    yield Err(LlmError::unexpected_eof("openai"));
+                    return;
                 }
                 yield Ok(StreamEvent::MessageDelta {
                     stop_reason: (!stop_reason.is_empty()).then_some(stop_reason),
@@ -737,13 +743,18 @@ struct ChunkChoice {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct PromptDetails {
+    #[serde(deserialize_with = "de_null_default")]
     cached_tokens: u64,
+    #[serde(deserialize_with = "de_null_default")]
+    cache_write_tokens: u64,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct OaUsage {
+    #[serde(deserialize_with = "de_null_default")]
     prompt_tokens: u64,
+    #[serde(deserialize_with = "de_null_default")]
     completion_tokens: u64,
     #[serde(deserialize_with = "de_null_default")]
     prompt_tokens_details: PromptDetails,
@@ -755,7 +766,7 @@ impl OaUsage {
             input_tokens: self.prompt_tokens,
             output_tokens: self.completion_tokens,
             cache_read_tokens: self.prompt_tokens_details.cached_tokens,
-            cache_write_tokens: 0,
+            cache_write_tokens: self.prompt_tokens_details.cache_write_tokens,
         }
     }
 }
@@ -817,6 +828,7 @@ fn parse_response(raw: &[u8]) -> Result<Completion> {
         let msg = body_msg("openai: empty response (no choices; body: ", raw);
         return Err(LlmError::message(msg));
     };
+    let stop_reason = map_finish(&ch.finish_reason)?;
     let m = ch.message;
     let mut blocks = Vec::new();
     let think = pick_reasoning([&m.reasoning_content, &m.reasoning, &m.reasoning_text]);
@@ -859,7 +871,7 @@ fn parse_response(raw: &[u8]) -> Result<Completion> {
     }
     Ok(Completion {
         message: Message::new(Role::Assistant, blocks),
-        stop_reason: map_finish(&ch.finish_reason),
+        stop_reason,
         usage,
     })
 }
@@ -879,7 +891,36 @@ struct ParsedFrame {
     usage: Option<Usage>,
 }
 
-fn parse_frame(data: &str, started: &mut HashMap<usize, bool>) -> Result<ParsedFrame> {
+/// The tool calls of one stream.
+#[derive(Default)]
+struct ToolCalls {
+    /// The call an index of the wire stands for: its place in the answer, and its id.
+    by_index: HashMap<usize, (usize, String)>,
+    count: usize,
+}
+
+impl ToolCalls {
+    /// The place of the call `tc` belongs to, and whether `tc` starts it. Some endpoints send
+    /// every parallel call under index 0: another id with a name is another call.
+    fn place(&mut self, tc: &OaToolCall) -> (usize, bool) {
+        let named = !tc.function.name.is_empty();
+        let starts = match self.by_index.get(&tc.index) {
+            Some((_, id)) => named && !tc.id.is_empty() && tc.id != *id,
+            None => named || !tc.id.is_empty(),
+        };
+        if starts {
+            self.by_index.insert(tc.index, (self.count, tc.id.clone()));
+            self.count += 1;
+        }
+        let place = self
+            .by_index
+            .get(&tc.index)
+            .map_or(self.count.saturating_sub(1), |(place, _)| *place);
+        (place, starts)
+    }
+}
+
+fn parse_frame(data: &str, calls: &mut ToolCalls) -> Result<ParsedFrame> {
     let mut out = ParsedFrame {
         events: Vec::new(),
         stop_reason: String::new(),
@@ -908,12 +949,10 @@ fn parse_frame(data: &str, started: &mut HashMap<usize, bool>) -> Result<ParsedF
         out.events.push(StreamEvent::TextDelta(d.refusal));
     }
     for tc in &d.tool_calls {
-        if !started.get(&tc.index).copied().unwrap_or(false)
-            && (!tc.id.is_empty() || !tc.function.name.is_empty())
-        {
-            started.insert(tc.index, true);
+        let (index, starts) = calls.place(tc);
+        if starts {
             out.events.push(StreamEvent::ToolUseStart {
-                index: tc.index,
+                index,
                 id: if tc.id.is_empty() {
                     synth_tool_call_id()
                 } else {
@@ -924,32 +963,41 @@ fn parse_frame(data: &str, started: &mut HashMap<usize, bool>) -> Result<ParsedF
         }
         if !tc.function.arguments.is_empty() {
             out.events.push(StreamEvent::ToolInputJson {
-                index: tc.index,
+                index,
                 partial_json: tc.function.arguments.clone(),
             });
         }
         let sig = thought_signature(tc);
         if !sig.is_empty() {
             out.events.push(StreamEvent::ToolUseSignature {
-                index: tc.index,
+                index,
                 signature: sig.to_owned(),
             });
         }
     }
     if !ch.finish_reason.is_empty() {
-        out.stop_reason = map_finish(&ch.finish_reason);
+        out.stop_reason = map_finish(&ch.finish_reason)?;
     }
     Ok(out)
 }
 
-fn map_finish(r: &str) -> String {
-    match r {
+/// The normalized stop reason; an error when the endpoint broke the generation off (DeepSeek's
+/// `insufficient_system_resource` and `aborted`, OpenRouter's `error`), since what arrived is no
+/// answer.
+fn map_finish(r: &str) -> Result<String> {
+    Ok(match r {
         "tool_calls" => "tool_use",
         "stop" => "end_turn",
         "length" => "max_tokens",
+        "insufficient_system_resource" | "aborted" | "error" => {
+            return Err(LlmError::provider(
+                "openai",
+                format!("generation interrupted with finish_reason: {r}"),
+            ));
+        }
         other => other,
     }
-    .to_owned()
+    .to_owned())
 }
 
 #[cfg(test)]
@@ -1016,16 +1064,16 @@ mod tests {
 
     #[test]
     fn frames_and_finish() {
-        let mut started = HashMap::new();
+        let mut calls = ToolCalls::default();
         let f = parse_frame(
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"Read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
-            &mut started,
+            &mut calls,
         )
         .unwrap();
         assert_eq!(f.events.len(), 2);
         assert_eq!(f.stop_reason, "tool_use");
         assert!(
-            parse_frame("garbage", &mut started)
+            parse_frame("garbage", &mut calls)
                 .unwrap()
                 .events
                 .is_empty()
@@ -1033,11 +1081,11 @@ mod tests {
         assert!(
             parse_frame(
                 r#"{"error":{"message":"upstream down","code":502}}"#,
-                &mut started
+                &mut calls
             )
             .is_err()
         );
-        assert_eq!(map_finish("weird"), "weird");
+        assert_eq!(map_finish("weird").unwrap(), "weird");
     }
 
     #[test]

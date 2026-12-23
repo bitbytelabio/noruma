@@ -19,6 +19,7 @@ use futures::StreamExt as _;
 use crate::context::{BoxFuture, BoxStream, Ctx};
 use crate::error::{CtxError, HttpStatusError, LlmError, find_in_source_chain};
 use crate::provider::{Completion, Provider};
+use crate::retry::is_account_rejection;
 use crate::types::{CompletionRequest, ContentBlock, ProviderFormat, StreamEvent};
 
 /// The rank the caller gives the chain head (the active model, or an explicitly bound one) so it
@@ -36,6 +37,13 @@ const BACKOFF: [Duration; 3] = [
 /// The default number of consecutive transient failures (429 / 5xx / network)
 /// that trip the breaker; deterministic failures trip on the first.
 const SOFT_TRIP_AFTER: i64 = 3;
+
+/// How often in a row a member may break off its answer to one session before the session's next
+/// request tries the others first. Below the harness's three repeats of such an answer.
+const CUTS_BEFORE_SPARE: u32 = 2;
+
+/// How many sessions with a broken-off answer the registry remembers; past it, it starts over.
+const CUT_SESSIONS: usize = 1024;
 
 /// Why the pool could not serve a request. The pool's final [`LlmError`] carries it as its
 /// source, so callers find it with [`LlmError::downcast_source`].
@@ -139,6 +147,10 @@ impl Pool {
             return self.members[..1].to_vec();
         }
         rotate_groups(&mut open, self.rr.fetch_add(1, Ordering::Relaxed));
+        if let Some(session) = req.session_id.as_deref() {
+            // A stable sort: the others keep their order.
+            open.sort_by_cached_key(|m| self.health.keeps_cutting(session, &m.id));
+        }
         open
     }
 }
@@ -164,9 +176,13 @@ impl Provider for Pool {
     /// 5xx) surface while the request is established, inside that safe window. A leading
     /// `MessageStart` carries no output: it is held back until the member yields more, so an
     /// overload right after it still fails over.
+    ///
+    /// A failure after output still counts against the member, so that a caller asking again
+    /// gets another one when it keeps breaking off.
     fn stream(&self, ctx: &Ctx, req: CompletionRequest) -> BoxStream<StreamEvent> {
         let order = self.order(&req);
         let health = Arc::clone(&self.health);
+        let session = req.session_id.clone().unwrap_or_default();
         let ctx = ctx.clone();
         Box::pin(async_stream::stream! {
             let mut req = req;
@@ -194,6 +210,11 @@ impl Provider for Pool {
                                 failed = Some(e); // safe window: nothing reached the caller
                                 break;
                             }
+                            if emitted && should_failover(&ctx, &e) {
+                                let text = e.to_string();
+                                let (tripped, msg) = health.record_cut(&session, &m.id, &text);
+                                log_attempt(m, None, tripped, &msg, &text);
+                            }
                             if let Some(start) = held.take() {
                                 yield Ok(start);
                             }
@@ -210,6 +231,7 @@ impl Provider for Pool {
                 }
                 let Some(err) = failed else {
                     health.record_call(&ctx, &m.id, /* stream= */ true, /* committed= */ false, None);
+                    health.answered(&session);
                     return;
                 };
                 let (tripped, msg) = health.record_call(&ctx, &m.id, true, false, Some(&err));
@@ -305,16 +327,23 @@ fn status_of(err: &(dyn StdError + 'static)) -> u16 {
     find_in_source_chain::<HttpStatusError>(err).map_or(0, |h| h.status)
 }
 
+/// Whether the error is a 400 about the account rather than the request.
+fn is_account_error(err: &(dyn StdError + 'static)) -> bool {
+    find_in_source_chain::<HttpStatusError>(err)
+        .is_some_and(|h| is_account_rejection(h.status, &h.body))
+}
+
 /// Whether a failure justifies trying the next member. Never on cancellation (the user stopping a
 /// task, or its timeout: burning a backup key would waste credit and blur the diagnosis), never on
-/// a 400 (a bad request fails the same everywhere); always on a transport failure (no status).
+/// a 400 (a bad request fails the same everywhere) unless it is about the member's account; always
+/// on a transport failure (no status).
 fn should_failover(ctx: &Ctx, err: &(dyn StdError + 'static)) -> bool {
     if ctx.err().is_some() || find_in_source_chain::<CtxError>(err).is_some() {
         return false;
     }
     match status_of(err) {
         0 => true,
-        400 => false,
+        400 => is_account_error(err),
         401 | 402 | 403 | 404 | 408 | 429 => true,
         code => code >= 500,
     }
@@ -323,7 +352,7 @@ fn should_failover(ctx: &Ctx, err: &(dyn StdError + 'static)) -> bool {
 /// Whether `err` is a deterministic failure (the member keeps failing until a human fixes it),
 /// which opens the breaker on the first occurrence.
 fn is_hard_failure(err: &(dyn StdError + 'static)) -> bool {
-    matches!(status_of(err), 401..=404)
+    matches!(status_of(err), 401..=404) || is_account_error(err)
 }
 
 /// An error text for logs and the UI, newlines as spaces, trimmed, and cut at 300
@@ -420,6 +449,9 @@ pub type Forget = Box<dyn Fn(&str) + Send + Sync>;
 #[derive(Default)]
 struct Inner {
     m: HashMap<String, State>,
+    // Per session, how often each member broke off since the session's last whole answer. Apart
+    // from `State`: a member that serves short answers well clears that all the time.
+    cuts: HashMap<String, HashMap<String, u32>>,
     // Operator overrides; 0 / zero means the built-in default / ladder.
     soft_trip: i64,
     cooldown: Duration,
@@ -572,7 +604,8 @@ impl Registry {
     /// - success (`err` is `None`) passes;
     /// - a failure that does not fail over (cancellation, a deterministic 4xx) is ignored on a
     ///   stream and passes on an atomic call;
-    /// - a failover-eligible failure trips, unless the stream already committed output.
+    /// - a failover-eligible failure trips; one that broke off a committed stream is transient,
+    ///   whatever its text.
     ///
     /// An empty member id is a no-op. Returns whether the breaker opened, and the shortened
     /// error.
@@ -597,16 +630,47 @@ impl Registry {
             }
             return (false, Vec::new());
         }
-        if stream && committed {
-            return (false, Vec::new());
-        }
+        let hard = !(stream && committed) && is_hard_failure(err);
         let msg = trim_err(err.to_string().as_bytes());
-        (self.trip(member_id, &msg, is_hard_failure(err)), msg)
+        (self.trip(member_id, &msg, hard), msg)
+    }
+
+    /// Records that a member broke off its answer to `session` (empty: unknown) after output
+    /// reached the caller: a transient failure, whatever its text. Returns like
+    /// [`Self::record_call`].
+    fn record_cut(&self, session: &str, member_id: &str, err: &str) -> (bool, Vec<u8>) {
+        if !session.is_empty() {
+            let mut g = self.lock();
+            if g.cuts.len() >= CUT_SESSIONS && !g.cuts.contains_key(session) {
+                g.cuts.clear();
+            }
+            let members = g.cuts.entry(session.to_owned()).or_default();
+            *members.entry(member_id.to_owned()).or_default() += 1;
+        }
+        let msg = trim_err(err.as_bytes());
+        (self.trip(member_id, &msg, false), msg)
+    }
+
+    /// Whether the member broke off this session's answer too often to be asked first again.
+    fn keeps_cutting(&self, session: &str, member_id: &str) -> bool {
+        self.lock()
+            .cuts
+            .get(session)
+            .and_then(|members| members.get(member_id))
+            .is_some_and(|&n| n >= CUTS_BEFORE_SPARE)
+    }
+
+    /// Records that `session` got a whole answer: the next one starts at the head again.
+    fn answered(&self, session: &str) {
+        self.lock().cuts.remove(session);
     }
 
     /// Clears one member's state (the UI's "Recover now") and forgets it.
     pub fn reset(&self, member_id: &str) {
         let mut g = self.lock();
+        for members in g.cuts.values_mut() {
+            members.remove(member_id);
+        }
         g.m.remove(member_id);
         if let Some(forget) = &self.forget {
             forget(member_id);

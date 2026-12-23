@@ -2,18 +2,23 @@
 
 #![cfg(feature = "sqlite")]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{Form, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures::future::join_all;
+use futures::FutureExt as _;
+use futures::future::{BoxFuture, join_all};
 use noruma_auth::blocks::{SCOPE_AUTH, provider_key};
 use noruma_auth::{AuthProvider, OAuthCredential, Pool, PoolOptions};
 use serde_json::{Value, json};
+use sqlx::Connection as _;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 
 enum TokenMode {
     Ok,
@@ -217,4 +222,148 @@ async fn transient_refresh_error_blocks_auth_five_minutes_without_disabling() {
         (290_000..=310_000).contains(&delta_ms),
         "expected ~5m auth block, got {delta_ms}ms"
     );
+}
+
+/// An issuer whose refresh tokens work once: using a spent one is an `invalid_grant`.
+struct Rotating {
+    /// The number of the only valid refresh token, `ref-<n>`.
+    current: AtomicUsize,
+    /// Runs between spending a token and answering with the next one.
+    meanwhile: Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
+}
+
+async fn rotating_handler(
+    State(issuer): State<Arc<Rotating>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let n = issuer.current.load(Ordering::SeqCst);
+    if form["refresh_token"] != format!("ref-{n}") {
+        return (StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant"}"#).into_response();
+    }
+    let next = n + 1;
+    issuer.current.store(next, Ordering::SeqCst);
+    (issuer.meanwhile)().await;
+    Json(json!({
+        "access_token": format!("tok-{next}"),
+        "refresh_token": format!("ref-{next}"),
+        "expires_in": 3600
+    }))
+    .into_response()
+}
+
+/// A pool with one expired account at an issuer of single-use refresh tokens, and the account's
+/// id. `meanwhile` makes what happens while the issuer answers.
+async fn rotating_pool(
+    name: &str,
+    meanwhile: impl FnOnce(&Pool, i64) -> Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
+) -> (Pool, i64) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let pool = pool_at(&base, name).await;
+    let id = pool
+        .store()
+        .upsert(
+            AuthProvider::OpenAiCodex,
+            &OAuthCredential {
+                access: "tok-0".into(),
+                refresh: "ref-0".into(),
+                expires: noruma_auth::store::now_ms() - 10_000,
+                email: Some("rot@example.com".into()),
+                account_id: Some("acct-rot".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("upsert");
+    let issuer = Arc::new(Rotating {
+        current: AtomicUsize::new(0),
+        meanwhile: meanwhile(&pool, id),
+    });
+    let app = Router::new()
+        .route("/oauth/token", post(rotating_handler))
+        .with_state(issuer);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (pool, id)
+}
+
+async fn resolve(pool: &Pool) -> Option<String> {
+    pool.resolve(AuthProvider::OpenAiCodex, "gpt-5.3-codex", "s1", false)
+        .await
+        .map(|key| key.token)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_canceled_during_the_exchange_does_not_lose_the_new_refresh_token() {
+    let (pool, id) = rotating_pool("canceled", |_, _| {
+        Box::new(|| tokio::time::sleep(Duration::from_millis(200)).boxed())
+    })
+    .await;
+    let canceled = tokio::time::timeout(Duration::from_millis(100), resolve(&pool)).await;
+    assert!(canceled.is_err(), "the caller left in the middle");
+
+    assert_eq!(resolve(&pool).await.as_deref(), Some("tok-1"));
+    let row = pool.store().get(id).await.unwrap().unwrap();
+    assert_eq!(row.disabled_cause, None);
+    assert_eq!(row.cred.refresh, "ref-1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_fails_for_a_moment_does_not_lose_the_new_refresh_token() {
+    let (pool, id) = rotating_pool("db-fails", |pool, _| {
+        let path = pool.db_path().expect("a database file");
+        Box::new(move || {
+            let path = path.clone();
+            async move {
+                let opts = SqliteConnectOptions::new().filename(path);
+                let mut db = SqliteConnection::connect_with(&opts).await.expect("opens");
+                sqlx::raw_sql(
+                    "CREATE TRIGGER full BEFORE UPDATE ON auth_credentials
+                     BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+                )
+                .execute(&mut db)
+                .await
+                .expect("writes fail from now on");
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    sqlx::raw_sql("DROP TRIGGER full")
+                        .execute(&mut db)
+                        .await
+                        .expect("writes work again");
+                });
+            }
+            .boxed()
+        })
+    })
+    .await;
+    assert_eq!(resolve(&pool).await.as_deref(), Some("tok-1"));
+    let row = pool.store().get(id).await.unwrap().unwrap();
+    assert_eq!(row.cred.refresh, "ref-1");
+}
+
+/// A stalled process loses its lease while the issuer answers; its new token is still the only
+/// valid one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_lost_during_the_exchange_does_not_lose_the_new_refresh_token() {
+    let (pool, id) = rotating_pool("lease-lost", |pool, id| {
+        let store = pool.store().clone();
+        Box::new(move || {
+            let store = store.clone();
+            async move {
+                let later = noruma_auth::store::now_ms() + 60_000;
+                let taken = store
+                    .lease_acquire(id, "another process", 60_000, later)
+                    .await;
+                assert!(taken.expect("lease table answers"));
+            }
+            .boxed()
+        })
+    })
+    .await;
+    assert_eq!(resolve(&pool).await.as_deref(), Some("tok-1"));
+    let row = pool.store().get(id).await.unwrap().unwrap();
+    assert_eq!(row.cred.refresh, "ref-1");
 }

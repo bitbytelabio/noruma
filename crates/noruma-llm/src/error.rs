@@ -72,7 +72,7 @@ pub enum LlmError {
     UnknownFormat(String),
 
     /// Proxy URL could not be parsed or constructed.
-    #[error("llm: invalid proxy {proxy:?}: {source}")]
+    #[error("llm: invalid proxy {:?}: {source}", redact_userinfo(proxy))]
     InvalidProxy {
         proxy: String,
         #[source]
@@ -146,6 +146,12 @@ impl LlmError {
         Self::External(Box::new(err))
     }
 
+    /// The error of a stream that ended before the event that completes the answer: a server or
+    /// proxy that closes the connection early ends the body without a transport error.
+    pub(crate) fn unexpected_eof(provider: &str) -> Self {
+        Self::provider(provider, "unexpected EOF before terminal response")
+    }
+
     /// Attaches a formatted context string while keeping `self` as `source()`.
     #[must_use]
     pub fn with_context(self, context: impl Into<String>) -> Self {
@@ -189,6 +195,15 @@ impl LlmError {
     #[must_use]
     pub fn downcast_source<T: StdError + 'static>(&self) -> Option<&T> {
         find_in_source_chain(self)
+    }
+}
+
+/// `url` without the user and password it may carry.
+pub(crate) fn redact_userinfo(url: &str) -> String {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    match url[start..].rfind('@') {
+        Some(at) => format!("{}***{}", &url[..start], &url[start + at..]),
+        None => url.to_owned(),
     }
 }
 

@@ -49,6 +49,10 @@ impl Accumulator {
                     .push_str(&text);
             }
             StreamEvent::ThinkingDelta(text) => {
+                // A signature ends its block: what follows is another one, with its own.
+                if !self.think_sig.is_empty() {
+                    self.flush_thinking();
+                }
                 if self.think_buf.is_none() {
                     self.flush_text();
                 }
@@ -120,6 +124,10 @@ impl Accumulator {
                 self.text_buf.get_or_insert_with(String::new).push_str(text);
             }
             StreamEvent::ThinkingDelta(text) => {
+                // A signature ends its block: what follows is another one, with its own.
+                if !self.think_sig.is_empty() {
+                    self.flush_thinking();
+                }
                 if self.think_buf.is_none() {
                     self.flush_text();
                 }

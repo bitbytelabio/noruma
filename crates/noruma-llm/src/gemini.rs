@@ -18,10 +18,11 @@ use serde_json::{Map, Value, json};
 
 use crate::anthropic::body_msg;
 use crate::boundary::paired_for_wire;
-use crate::context::{BoxStream, Ctx};
+use crate::context::{BoxStream, Ctx, Response};
 use crate::credentials::ResolvedKey;
 use crate::error::{LlmError, Result};
 use crate::provider::{Completion, Core, Provider, RequestThinking, join_system};
+use crate::rejected::LeftOut;
 use crate::retry::{BuiltRequest, backoff_sleep, do_stream};
 use crate::sse::SseScanner;
 use crate::thinking::{
@@ -242,10 +243,15 @@ struct GeminiFunctionCallIn {
 #[derive(Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
 struct GeminiUsage {
+    #[serde(deserialize_with = "de_null_default")]
     prompt_token_count: u64,
+    #[serde(deserialize_with = "de_null_default")]
     candidates_token_count: u64,
+    #[serde(deserialize_with = "de_null_default")]
     thoughts_token_count: u64,
+    #[serde(deserialize_with = "de_null_default")]
     total_token_count: u64,
+    #[serde(deserialize_with = "de_null_default")]
     cached_content_token_count: u64,
 }
 
@@ -556,7 +562,8 @@ fn build_tool_config(tc: &ToolChoice) -> Option<GeminiToolConfig> {
     }
 }
 
-fn convert_messages(msgs: &[Message], model: &str) -> Vec<GeminiContent> {
+fn convert_messages(msgs: &[Message], model: &str, left_out: &LeftOut<'_>) -> Vec<GeminiContent> {
+    let usable = |sig: &str| is_valid_base64_signature(sig) && !left_out.contains(sig);
     let gemini_3_plus = is_gemini_3_or_newer(model);
     let mut contents: Vec<GeminiContent> = Vec::with_capacity(msgs.len());
     let mut call_names: HashMap<String, String> = HashMap::new();
@@ -595,7 +602,7 @@ fn convert_messages(msgs: &[Message], model: &str) -> Vec<GeminiContent> {
                         thinking,
                         signature,
                     } => {
-                        let sig = is_valid_base64_signature(signature).then(|| signature.clone());
+                        let sig = usable(signature).then(|| signature.clone());
                         if thinking.trim().is_empty() && sig.is_none() {
                             continue;
                         }
@@ -622,7 +629,7 @@ fn convert_messages(msgs: &[Message], model: &str) -> Vec<GeminiContent> {
                             .and_then(|r| serde_json::from_str::<Value>(r.get()).ok())
                             .filter(Value::is_object)
                             .unwrap_or_else(|| json!({}));
-                        let sig = if is_valid_base64_signature(thought_signature) {
+                        let sig = if usable(thought_signature) {
                             Some(thought_signature.clone())
                         } else if gemini_3_plus {
                             Some(SKIP_THOUGHT_SIGNATURE.to_owned())
@@ -786,8 +793,8 @@ fn convert_messages(msgs: &[Message], model: &str) -> Vec<GeminiContent> {
     contents
 }
 
-fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes> {
-    let model = normalize_model(&core.cfg.model);
+fn build_body(core: &Core, req: &CompletionRequest, left_out: &LeftOut<'_>) -> Result<Bytes> {
+    let model = normalize_model(core.cfg.model_for(req));
     let system_text = join_system(&req.system);
     let system_instruction = (!system_text.is_empty()).then(|| GeminiContent {
         role: None,
@@ -861,7 +868,7 @@ fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes> {
     };
     let generation_config = (!gen_cfg.is_empty()).then_some(gen_cfg);
     let wire_msgs = paired_for_wire(&req.messages);
-    let contents = convert_messages(&wire_msgs, model);
+    let contents = convert_messages(&wire_msgs, model, left_out);
 
     let body = GeminiRequest {
         contents,
@@ -874,9 +881,9 @@ fn build_body(core: &Core, req: &CompletionRequest) -> Result<Bytes> {
     Ok(Bytes::from(serde_json::to_vec(&body)?))
 }
 
-fn build_url(core: &Core, stream: bool) -> String {
+fn build_url(core: &Core, req: &CompletionRequest, stream: bool) -> String {
     let base = core.cfg.base_url_str().trim_end_matches('/');
-    let model = normalize_model(&core.cfg.model);
+    let model = normalize_model(core.cfg.model_for(req));
     if stream {
         format!("{base}/models/{model}:streamGenerateContent?alt=sse")
     } else {
@@ -910,6 +917,61 @@ fn build_headers(req: &CompletionRequest, key: &ResolvedKey, accept: &str) -> He
         }
     }
     h
+}
+
+/// Sends `req`; when the endpoint refuses a thought signature of the history (another provider
+/// made it), sends it again without the signatures.
+async fn send(ctx: &Ctx, core: &Core, req: &CompletionRequest, stream: bool) -> Result<Response> {
+    let url = build_url(core, req, stream);
+    let accept = if stream {
+        "text/event-stream"
+    } else {
+        "application/json"
+    };
+    let mut left_out = core
+        .rejected
+        .known(req.session_id.as_deref(), &req.messages);
+    loop {
+        let body = build_body(core, req, &left_out)?;
+        let build = |key: &ResolvedKey| {
+            Ok(BuiltRequest {
+                url: url.clone(),
+                headers: build_headers(req, key, accept),
+                body: body.clone(),
+                sent_cc_version: None,
+            })
+        };
+        let sent = do_stream(
+            ctx,
+            core,
+            ProviderFormat::Gemini,
+            req.session_id.as_deref().unwrap_or(""),
+            build,
+            "gemini",
+        )
+        .await;
+        match sent {
+            Err(err)
+                if refuses_signature(&err)
+                    && core.rejected.reject_all(&mut left_out, &req.messages) =>
+            {
+                tracing::warn!(
+                    model = core.cfg.model_for(req),
+                    "[llm] the endpoint refused a thought signature; sending the request without"
+                );
+            }
+            sent => return sent.map(|(resp, _)| resp),
+        }
+    }
+}
+
+/// Whether `err` is a 400 about a thought signature of the history.
+fn refuses_signature(err: &LlmError) -> bool {
+    err.as_http_status().is_some_and(|h| {
+        let body = h.body.to_ascii_lowercase();
+        h.status == 400
+            && (body.contains("thought signature") || body.contains("thought_signature"))
+    })
 }
 
 fn map_finish_reason(reason: &str, saw_tool_use: bool) -> Result<String> {
@@ -1168,30 +1230,9 @@ impl Provider for GeminiProvider {
     fn stream(&self, ctx: &Ctx, req: CompletionRequest) -> BoxStream<StreamEvent> {
         let (core, ctx) = (Arc::clone(&self.0), ctx.clone());
         Box::pin(async_stream::stream! {
-            let body = match build_body(&core, &req) {
-                Ok(b) => b,
-                Err(e) => { yield Err(e); return; }
-            };
-            let url = build_url(&core, true);
-            let session_id = req.session_id.as_deref().unwrap_or("");
             let mut attempt: u32 = 0;
             loop {
-                let build = |key: &ResolvedKey| Ok(BuiltRequest {
-                    url: url.clone(),
-                    headers: build_headers(&req, key, "text/event-stream"),
-                    body: body.clone(),
-                    sent_cc_version: None,
-                });
-                let (resp, _) = match do_stream(
-                    &ctx,
-                    &core,
-                    ProviderFormat::Gemini,
-                    session_id,
-                    build,
-                    "gemini",
-                )
-                .await
-                {
+                let resp = match send(&ctx, &core, &req, true).await {
                     Ok(r) => r,
                     Err(e) => { yield Err(e); return; }
                 };
@@ -1231,6 +1272,10 @@ impl Provider for GeminiProvider {
                     attempt += 1;
                     continue;
                 }
+                if state.stop_reason.is_empty() {
+                    yield Err(LlmError::unexpected_eof("gemini"));
+                    return;
+                }
 
                 yield Ok(StreamEvent::MessageDelta {
                     stop_reason: (!state.stop_reason.is_empty()).then_some(state.stop_reason),
@@ -1249,28 +1294,9 @@ impl Provider for GeminiProvider {
     ) -> BoxFuture<'a, Result<Completion>> {
         Box::pin(async move {
             let core = &self.0;
-            let body = build_body(core, &req)?;
-            let url = build_url(core, false);
-            let session_id = req.session_id.as_deref().unwrap_or("");
             let mut attempt: u32 = 0;
             loop {
-                let build = |key: &ResolvedKey| {
-                    Ok(BuiltRequest {
-                        url: url.clone(),
-                        headers: build_headers(&req, key, "application/json"),
-                        body: body.clone(),
-                        sent_cc_version: None,
-                    })
-                };
-                let (mut resp, _) = do_stream(
-                    ctx,
-                    core,
-                    ProviderFormat::Gemini,
-                    session_id,
-                    build,
-                    "gemini",
-                )
-                .await?;
+                let mut resp = send(ctx, core, &req, false).await?;
                 let raw = resp.read_all().await?;
                 let comp = parse_complete_response(&raw)?;
                 if !has_meaningful_completion(&comp)

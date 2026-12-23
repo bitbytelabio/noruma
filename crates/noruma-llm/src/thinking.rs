@@ -189,7 +189,7 @@ pub enum DisablePolicy {
     Omit,
     /// Emit `thinking: { "type": "disabled" }` (Anthropic, Z.ai).
     ThinkingDisabled,
-    /// Emit `thinking: { "type": "between_tools" }` (Claude Sonnet 5.5+).
+    /// Emit `thinking: { "type": "between_tools" }` (Claude Sonnet 5.5).
     BetweenTools,
     /// Emit `effort: "none"` (`reasoning_effort: "none"` / `reasoning: { "effort": "none" }`).
     NoneEffort,
@@ -557,13 +557,37 @@ fn parse_claude_revision(model: &str) -> Option<(u32, u32)> {
     None
 }
 
+fn is_fable_or_mythos(model: &str) -> bool {
+    model.contains("fable") || model.contains("mythos")
+}
+
+/// Whether the revision of a Claude model is at least `since`; Fable and Mythos start at 5.
+fn claude_is_at_least(model: &str, since: (u32, u32)) -> bool {
+    let id = normalize_model_id(model);
+    is_fable_or_mythos(&id)
+        || (["claude", "opus", "sonnet", "haiku"]
+            .iter()
+            .any(|f| id.contains(f))
+            && parse_claude_revision(&id).is_some_and(|rev| rev >= since))
+}
+
+/// Whether `model` answers any `temperature`, `top_p` or `top_k` but its default with a 400,
+/// thinking or not (Claude 4.7 and later).
+pub(crate) fn claude_fixes_sampling(model: &str) -> bool {
+    claude_is_at_least(model, (4, 7))
+}
+
+/// Whether `model` thinks when the request does not mention thinking (Claude 5 and later).
+pub(crate) fn claude_thinks_by_default(model: &str) -> bool {
+    claude_is_at_least(model, (5, 0))
+}
+
 fn infer_anthropic(model: &str) -> ThinkingProfile {
     let is_claude = model.contains("claude")
         || model.contains("opus")
         || model.contains("sonnet")
         || model.contains("haiku")
-        || model.contains("fable")
-        || model.contains("mythos");
+        || is_fable_or_mythos(model);
 
     if !is_claude {
         // Third-party Anthropic-compatible models (MiniMax, GLM via Anthropic endpoint, etc.).
@@ -597,11 +621,11 @@ fn infer_anthropic(model: &str) -> ThinkingProfile {
         };
     }
 
-    let rev = parse_claude_revision(model);
+    let is_fable_or_mythos = is_fable_or_mythos(model);
+    let rev = parse_claude_revision(model).or(is_fable_or_mythos.then_some((5, 0)));
     let is_opus = model.contains("opus");
     let is_sonnet = model.contains("sonnet");
     let is_haiku = model.contains("haiku");
-    let is_fable_or_mythos = model.contains("fable") || model.contains("mythos");
 
     if let Some((maj, min)) = rev {
         if (maj, min) < (3, 7) {
@@ -626,7 +650,13 @@ fn infer_anthropic(model: &str) -> ThinkingProfile {
         }
         // Claude >= 4.7 (Opus/Sonnet 4.7+, Haiku 5.5+, Fable/Mythos 5+)
         if (maj, min) >= (4, 7) || is_fable_or_mythos {
-            let disable = if is_sonnet && (maj, min) >= (5, 5) {
+            // These answer every way to turn thinking off with a 400; low effort is the least.
+            let always_thinks = is_fable_or_mythos
+                || (is_opus && (maj, min) >= (5, 5))
+                || (is_sonnet && (maj, min) >= (5, 6));
+            let disable = if always_thinks {
+                DisablePolicy::ClampToLowest
+            } else if is_sonnet && (maj, min) == (5, 5) {
                 DisablePolicy::BetweenTools
             } else {
                 DisablePolicy::ThinkingDisabled
@@ -641,6 +671,7 @@ fn infer_anthropic(model: &str) -> ThinkingProfile {
                     ThinkingLevel::Max,
                 ],
                 disable,
+                requires_effort: always_thinks,
                 supports_display: true,
                 supports_sampling_params: false,
                 default_budgets: Some(ANTHROPIC_DEFAULT_BUDGETS),
