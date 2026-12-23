@@ -1,7 +1,12 @@
 //! Minimal JSON-Schema subset for validating tool inputs.
 
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::Map;
 pub use serde_json::Value;
+use serde_json::value::RawValue;
 
 /// Tool input JSON Schema object (`serde_json::Map<String, Value>`).
 pub type Schema = Map<String, Value>;
@@ -43,6 +48,159 @@ pub fn validate_input(schema: Option<&Schema>, raw: &str) -> Result<(), String> 
     validate_value(schema, &v, "")
 }
 
+/// `raw` as `schema` takes it: `None` when it is valid as it is, else with every field once and the
+/// values in it that only have the wrong JSON type written as asked (`7` as `"7"`, `"7"` as `7`,
+/// `"[1]"` or `1` as `[1]`). A value that fits keeps its text, so no long id or `1.10` loses a
+/// digit. The error is that of [`validate_input`] on `raw`.
+pub fn fit_input(schema: Option<&Schema>, raw: &str) -> Result<Option<String>, String> {
+    let once = each_field_once(raw, MAX_DEPTH);
+    let text = once.as_deref().unwrap_or(raw);
+    let Err(err) = validate_input(schema, text) else {
+        return Ok(once);
+    };
+    schema
+        .and_then(|schema| refit(schema, text.trim()))
+        .filter(|fitted| validate_input(schema, fitted).is_ok())
+        .map(Some)
+        .ok_or(err)
+}
+
+/// How deep input may nest: `serde_json` reads no deeper either.
+const MAX_DEPTH: usize = 128;
+
+/// The JSON text `raw` with the last of several fields of one name, which is the one that most
+/// readers take, while a derived `Deserialize` takes none. `None` when no object repeats a name.
+fn each_field_once(raw: &str, depth: usize) -> Option<String> {
+    let depth = depth.checked_sub(1)?;
+    let mut is_changed = false;
+    let mut once = |value: &'_ RawValue| match each_field_once(value.get(), depth) {
+        Some(text) => {
+            is_changed = true;
+            text
+        }
+        None => value.get().to_owned(),
+    };
+    let text = match raw.trim_start().as_bytes().first()? {
+        b'{' => {
+            let Fields { by_name, repeats } = serde_json::from_str(raw).ok()?;
+            let fields: Vec<String> = by_name
+                .into_iter()
+                .map(|(name, value)| format!("{}:{}", Value::from(name), once(value)))
+                .collect();
+            is_changed |= repeats;
+            format!("{{{}}}", fields.join(","))
+        }
+        b'[' => {
+            let items: Vec<&RawValue> = serde_json::from_str(raw).ok()?;
+            let items: Vec<String> = items.into_iter().map(once).collect();
+            format!("[{}]", items.join(","))
+        }
+        _ => return None,
+    };
+    is_changed.then_some(text)
+}
+
+/// The fields of a JSON object, the last of each name.
+struct Fields<'raw> {
+    by_name: BTreeMap<String, &'raw RawValue>,
+    /// Whether a name came more than once.
+    repeats: bool,
+}
+
+impl<'de> Deserialize<'de> for Fields<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldsVisitor;
+
+        impl<'de> Visitor<'de> for FieldsVisitor {
+            type Value = Fields<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Fields<'de>, A::Error> {
+                let mut fields = Fields {
+                    by_name: BTreeMap::new(),
+                    repeats: false,
+                };
+                while let Some((name, value)) = map.next_entry::<String, _>()? {
+                    fields.repeats |= fields.by_name.insert(name, value).is_some();
+                }
+                Ok(fields)
+            }
+        }
+
+        deserializer.deserialize_map(FieldsVisitor)
+    }
+}
+
+/// The JSON text `raw` with every value in it that has the wrong type written as `schema` asks;
+/// `None` when nothing in it can be.
+fn refit(schema: &Schema, raw: &str) -> Option<String> {
+    let typ = schema.get("type").and_then(Value::as_str).unwrap_or("");
+    let own = match (typ, raw.as_bytes().first()?) {
+        ("string", b'0'..=b'9' | b'-' | b't' | b'f') => Some(format!("\"{raw}\"")),
+        ("integer" | "number", b'"') => text_in(raw, Value::is_number),
+        ("boolean", b'"') => text_in(raw, Value::is_boolean),
+        ("object", b'"') => text_in(raw, Value::is_object),
+        ("array", b'"') => text_in(raw, Value::is_array).or_else(|| {
+            // A blank stands for a parameter the model has nothing to put in.
+            let is_blank = serde_json::from_str::<String>(raw).is_ok_and(|s| s.trim().is_empty());
+            Some(if is_blank {
+                "[]".to_owned()
+            } else {
+                format!("[{raw}]")
+            })
+        }),
+        ("array", b'0'..=b'9' | b'-' | b'{') => Some(format!("[{raw}]")),
+        _ => None,
+    };
+    refit_parts(schema, own.as_deref().unwrap_or(raw)).or(own)
+}
+
+/// [`refit`] on the fields of an object or the items of an array.
+fn refit_parts(schema: &Schema, raw: &str) -> Option<String> {
+    let mut is_refitted = false;
+    let mut part = |schema: Option<&Value>, value: &RawValue| {
+        let fitted = schema
+            .and_then(Value::as_object)
+            .and_then(|schema| refit(schema, value.get()));
+        is_refitted |= fitted.is_some();
+        fitted.unwrap_or_else(|| value.get().to_owned())
+    };
+    let text = match raw.as_bytes().first()? {
+        b'{' => {
+            let props = schema.get("properties")?;
+            let fields: BTreeMap<String, &RawValue> = serde_json::from_str(raw).ok()?;
+            let fields: Vec<String> = fields
+                .into_iter()
+                .map(|(name, value)| {
+                    let value = part(props.get(&name), value);
+                    format!("{}:{value}", Value::String(name))
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        b'[' => {
+            let items: Vec<&RawValue> = serde_json::from_str(raw).ok()?;
+            let items: Vec<String> = items
+                .into_iter()
+                .map(|item| part(schema.get("items"), item))
+                .collect();
+            format!("[{}]", items.join(","))
+        }
+        _ => return None,
+    };
+    is_refitted.then_some(text)
+}
+
+/// The JSON text that the string `raw` holds, when it is a value `is_wanted` takes.
+fn text_in(raw: &str, is_wanted: fn(&Value) -> bool) -> Option<String> {
+    let text: String = serde_json::from_str(raw).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    is_wanted(&value).then(|| text.trim().to_owned())
+}
+
 fn validate_value(schema: &Schema, v: &Value, path: &str) -> Result<(), String> {
     let typ = match schema.get("type") {
         Some(Value::String(t)) => t.as_str(),
@@ -69,7 +227,7 @@ fn validate_value(schema: &Schema, v: &Value, path: &str) -> Result<(), String> 
             keys.sort();
             let closed = matches!(schema.get("additionalProperties"), Some(Value::Bool(false)));
             for key in keys {
-                if closed && !props.is_some_and(|p| p.contains_key(key)) {
+                if closed && !props.is_some_and(|p| p.contains_key(key)) && !says_nothing(&m[key]) {
                     let mut known: Vec<&str> = props
                         .map(|p| p.keys().map(String::as_str).collect())
                         .unwrap_or_default();
@@ -123,6 +281,18 @@ fn validate_value(schema: &Schema, v: &Value, path: &str) -> Result<(), String> 
     Ok(())
 }
 
+/// Whether a value is what a model fills a parameter with that it has nothing to put in. Under a
+/// name the tool does not have, it asks for nothing the call would leave out.
+fn says_nothing(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
 fn to_strings(v: Option<&Value>) -> Vec<&str> {
     match v {
         Some(Value::Array(arr)) => arr
@@ -163,6 +333,112 @@ mod tests {
         }
     }
 
+    /// Regression: a call was refused for `"task_id": 1`, and the model spent a turn on the quotes.
+    #[test]
+    fn a_value_of_the_wrong_json_type_is_written_as_asked() {
+        let schema = schema(
+            r#"{"type":"object","required":["id"],"properties":{
+                "id":{"type":"string"},"limit":{"type":"integer"},"ratio":{"type":"number"},
+                "all":{"type":"boolean"},"hosts":{"type":"array","items":{"type":"string"}},
+                "group":{"type":"array","items":{"type":"object","properties":{"n":{"type":"integer"}}}},
+                "opts":{"type":"object","properties":{"n":{"type":"integer"}}},"any":{}}}"#,
+        );
+        let fit = |raw: &str| fit_input(Some(&schema), raw);
+        let whole = r#"{"id":"1","limit":5,"hosts":["a"],"any":"7"}"#;
+        assert_eq!(fit(whole), Ok(None));
+        for (raw, want) in [
+            (r#"{"id":1}"#, r#"{"id":"1"}"#),
+            (
+                r#"{"id":"a","limit":"5","ratio":"0.5","all":"true"}"#,
+                r#"{"id":"a","limit":5,"ratio":0.5,"all":true}"#,
+            ),
+            (
+                r#"{"id":"a","hosts":"x.test"}"#,
+                r#"{"id":"a","hosts":["x.test"]}"#,
+            ),
+            (
+                r#"{"id":"a","hosts":"[\"x.test\", 1]"}"#,
+                r#"{"id":"a","hosts":["x.test","1"]}"#,
+            ),
+            (
+                r#"{"id":"a","group":{"n":"2"}}"#,
+                r#"{"id":"a","group":[{"n":2}]}"#,
+            ),
+            (
+                r#"{"id":"a","opts":"{\"n\":\"2\"}"}"#,
+                r#"{"id":"a","opts":{"n":2}}"#,
+            ),
+            // No digit is lost, neither in the value nor next to it.
+            (
+                r#"{"id":1.10,"any":[123456789012345678901234567890, 0.10]}"#,
+                r#"{"id":"1.10","any":[123456789012345678901234567890, 0.10]}"#,
+            ),
+            (
+                r#"{"id": -123456789012345678901234567890 }"#,
+                r#"{"id":"-123456789012345678901234567890"}"#,
+            ),
+            // `""` is what a model fills a parameter with that it does not use.
+            (r#"{"id":"a","hosts":" "}"#, r#"{"id":"a","hosts":[]}"#),
+        ] {
+            let fitted = fit(raw).expect("fits").expect("another text");
+            let mut want: BTreeMap<String, Box<RawValue>> =
+                serde_json::from_str(want).expect("json");
+            for (name, value) in
+                serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(&fitted).expect("json")
+            {
+                let want = want.remove(&name).expect("a field of the input");
+                assert_eq!(
+                    value.get().replace(' ', ""),
+                    want.get().replace(' ', ""),
+                    "{raw}"
+                );
+            }
+            assert!(want.is_empty(), "{raw}: {fitted}");
+        }
+        for (raw, says) in [
+            (r#"{"limit":"5"}"#, "missing required property \"id\""),
+            (r#"{"id":"a","limit":"five"}"#, "limit: expected integer"),
+            (r#"{"id":["a"]}"#, "id: expected string"),
+            (r#"{"id":"a","all":"yes"}"#, "all: expected boolean"),
+            (r#"{"id":"a""#, "not valid JSON"),
+        ] {
+            let err = fit(raw).expect_err(raw);
+            assert!(err.contains(says), "{raw}: {err}");
+        }
+    }
+
+    /// Regression: a model that ended a report of 8 KB with the `finding_id` it had begun it with
+    /// was told "duplicate field", and wrote all of it again.
+    #[test]
+    fn a_field_given_twice_counts_once() {
+        let schema = schema(
+            r#"{"type":"object","properties":{"id":{"type":"integer"},"note":{"type":"string"}}}"#,
+        );
+        let fit = |raw: &str| fit_input(Some(&schema), raw);
+        for (raw, want) in [
+            (r#"{"id":1,"note":"a","id":1}"#, r#"{"id":1,"note":"a"}"#),
+            (r#"{"id":1,"id":"2"}"#, r#"{"id":2}"#),
+            (r#"{"id":"x","\u0069d":2}"#, r#"{"id":2}"#),
+            (
+                r#" {"a":[{"b":1.10,"c":" \u00e9\n","b":[2]}],"note":"{\"a\":1,\"a\":2}"}"#,
+                r#"{"a":[{"b":[2],"c":" \u00e9\n"}],"note":"{\"a\":1,\"a\":2}"}"#,
+            ),
+        ] {
+            assert_eq!(fit(raw), Ok(Some(want.to_owned())), "{raw}");
+            assert_eq!(fit(want), Ok(None), "{want}");
+        }
+        assert_eq!(
+            fit_input(None, r#"{"a":1,"a":2}"#),
+            Ok(Some(r#"{"a":2}"#.to_owned()))
+        );
+        // Input that is no JSON, or too deep to be read, is left to the check.
+        let deep = format!("{}{}", "[".repeat(200_000), "]".repeat(200_000));
+        for raw in ["", "{", r#"{"id":1,"id":}"#, &deep] {
+            assert_eq!(fit_input(None, raw), Ok(None));
+        }
+        assert!(fit(&deep).is_err());
+    }
+
     #[test]
     fn closed_objects_reject_unknown_properties_and_name_the_valid_ones() {
         let s = schema(
@@ -174,6 +450,15 @@ mod tests {
             err.contains("\"sumary\"") && err.contains("summary"),
             "{err}"
         );
+        // `report_finding` was refused, evidence and all, for `"cve": ""`.
+        for empty in ["\"\"", "\" \"", "null", "[]", "{}"] {
+            let input = format!(r#"{{"summary":"x","cve":{empty}}}"#);
+            assert_eq!(validate_input(Some(&s), &input), Ok(()), "{input}");
+        }
+        for given in ["\"CVE-2026-1\"", "0", "false", "[1]"] {
+            let input = format!(r#"{{"summary":"x","cve":{given}}}"#);
+            assert!(validate_input(Some(&s), &input).is_err(), "{input}");
+        }
         let open = schema(r#"{"type":"object","properties":{"summary":{"type":"string"}}}"#);
         assert!(
             validate_input(Some(&open), r#"{"extra":1}"#).is_ok(),

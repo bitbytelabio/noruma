@@ -288,6 +288,8 @@ pub fn task_stop_tool() -> Tool {
                     prop("string", "The id of the task to stop. Empty stops all running tasks."),
                 )])),
             ),
+            // A misnamed `task_id` would read as "stop everything".
+            ("additionalProperties", Value::Bool(false)),
         ])),
         read_only: None,
         concurrent: None,
@@ -347,6 +349,15 @@ mod tests {
             "Nothing to wait for: no background task is running."
         );
         m.cleanup();
+    }
+
+    #[test]
+    fn a_misnamed_task_id_does_not_stop_every_task() {
+        let tool = task_stop_tool();
+        let check = |input| crate::schema::validate_input(tool.input_schema(), input);
+        assert!(check(r#"{"id":"task_3"}"#).is_err_and(|e| e.contains("task_id")));
+        assert_eq!(check(r#"{"task_id":"task_3"}"#), Ok(()));
+        assert_eq!(check("{}"), Ok(()));
     }
 
     struct TmpDirSys(std::path::PathBuf);

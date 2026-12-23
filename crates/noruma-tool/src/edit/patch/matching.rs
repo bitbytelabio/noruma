@@ -4,6 +4,8 @@
 use std::cell::OnceCell;
 use std::fmt;
 
+use crate::edit::fuzzy::Budget;
+
 use super::normalize::{
     count_leading_whitespace, normalize_for_fuzzy, normalize_unicode, trim, trim_end, trim_start,
     truncate_line, utf16_len,
@@ -433,15 +435,23 @@ fn find_best_fuzzy_match_core(
     let mut best_score = -1.0;
     let mut second_best_score = -1.0;
     let mut above_threshold_count = 0;
+    let budget = Budget::start();
     for start in 0..=content_lines.len() - target_lines.len() {
+        if budget.is_spent() {
+            return BestFuzzyMatch {
+                best: best.map(|b| FuzzyMatch {
+                    confidence: b.confidence.min(threshold - f64::EPSILON),
+                    ..b
+                }),
+                above_threshold_count: 0,
+                second_best_score,
+            };
+        }
         let window = &content_lines[start..start + target_lines.len()];
         let window_normalized = normalize_lines(window, include_depth);
-        let score = target_normalized
-            .iter()
-            .zip(&window_normalized)
-            .map(|(t, w)| similarity(t, w))
-            .sum::<f64>()
-            / target_lines.len() as f64;
+        // A window below this is neither the best one nor close enough to it to matter.
+        let floor = f64::min(best_score, threshold - DOMINANT_FUZZY_DELTA);
+        let score = fuzzy_score_at(&window_normalized, &target_normalized, 0, floor);
         if score >= threshold {
             above_threshold_count += 1;
         }
@@ -725,11 +735,15 @@ pub fn seek_sequence<L: AsRef<str>, P: AsRef<str>>(
         match_indices: Vec::new(),
     };
     let (lines_norm, pattern_norm) = (get_lines_norm(), get_pattern_norm());
+    let budget = Budget::start();
     // Positions scoring below this can neither become a fuzzy match nor affect the
     // dominant-fuzzy gap test.
     let fuzzy_bail = SEQUENCE_FUZZY_THRESHOLD - DOMINANT_FUZZY_DELTA;
     let mut score_fuzzy_range = |range: std::ops::RangeInclusive<usize>| {
         for i in range {
+            if budget.is_spent() {
+                return;
+            }
             let score = fuzzy_score_at(lines_norm, pattern_norm, i, fuzzy_bail);
             if score >= SEQUENCE_FUZZY_THRESHOLD {
                 fuzzy_matches.first_match.get_or_insert(i);
@@ -754,6 +768,7 @@ pub fn seek_sequence<L: AsRef<str>, P: AsRef<str>>(
 
     if let Some(index) = best_index
         && best_score >= SEQUENCE_FUZZY_THRESHOLD
+        && !budget.is_spent()
     {
         let dominant = fuzzy_matches.match_count > 1
             && best_score >= DOMINANT_FUZZY_MIN_CONFIDENCE
@@ -842,9 +857,13 @@ pub fn find_closest_sequence_match<L: AsRef<str>, P: AsRef<str>>(
         .collect();
     let mut best_index = None;
     let mut best_score = 0.0;
+    let budget = Budget::start();
     // The running best is an exact bail threshold: a bailed position scores strictly below it.
     let mut scan = |range: std::ops::Range<usize>| {
         for i in range {
+            if budget.is_spent() {
+                return;
+            }
             let score = fuzzy_score_at(&lines_norm, &pattern_norm, i, best_score);
             if score > best_score {
                 best_score = score;

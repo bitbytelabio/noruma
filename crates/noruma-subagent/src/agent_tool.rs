@@ -19,7 +19,7 @@ use serde_json::value::RawValue;
 use super::definition::AgentDefinition;
 use super::prompts::{AGENT_DESCRIPTION, agent_prompt};
 use super::registry::{AgentInfo, AgentStatus};
-use super::run::{AgentReport, Launch, register_background, run_one};
+use super::run::{AgentReport, Launch, claim_output, register_background, run_one};
 use super::runtime::{AgentTree, ChildOutcome, RUNTIME_CLOSED, Subagents};
 
 #[derive(Deserialize, Default)]
@@ -404,11 +404,12 @@ async fn run_agent(
         info.isolated = item.isolated;
         info.background = item.background;
         let (fctx, cancel) = ctx.with_cancel();
-        let id = tree.registry.reserve(
+        let id = tree.registry.reserve_free(
             item.name.as_deref(),
             info,
             Arc::clone(&inbox),
             (!item.background).then_some(cancel),
+            |id| claim_output(&tree, id),
         );
         let launch = Launch {
             id: id.clone(),

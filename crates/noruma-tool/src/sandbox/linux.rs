@@ -18,13 +18,8 @@ pub(crate) fn build_bwrap_args(
     roots: &SandboxRoots,
     orig_path: &Path,
     orig_args: &[String],
-    is_pty: bool,
 ) -> Vec<String> {
     let mut args: Vec<String> = vec!["--die-with-parent".into()];
-    if !is_pty {
-        // `--new-session` creates a fresh session that would detach a PTY's controlling terminal.
-        args.push("--new-session".into());
-    }
     args.extend([
         "--ro-bind".into(),
         "/".into(),
@@ -445,8 +440,13 @@ mod linux_impl {
         let try_bwrap = matches!(cfg.linux_backend, LinuxBackend::Auto | LinuxBackend::Bwrap);
         if try_bwrap && let Some(bwrap_bin) = bwrap_available(sys) {
             let orig_path = cmd.resolved_path().map_err(str::to_owned)?;
-            let args = build_bwrap_args(cfg, roots, orig_path, cmd.args(), is_pty);
-            return Ok((cmd.into_wrapped(bwrap_bin, "bwrap", args), None));
+            let args = build_bwrap_args(cfg, roots, orig_path, cmd.args());
+            let mut cmd = cmd.into_wrapped(bwrap_bin, "bwrap", args);
+            // A session of its own keeps the command from typing into our terminal; that of a PTY
+            // has one already. bwrap's `--new-session` would start one inside: nothing we know of
+            // would then lead to what the command leaves behind.
+            cmd.setsid = !is_pty;
+            return Ok((cmd, None));
         }
         if cfg.linux_backend == LinuxBackend::Bwrap {
             return Err(

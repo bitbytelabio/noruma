@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use noruma_harness::Inbox;
+use noruma_harness::{Inbox, TerminalReason};
 use noruma_llm::context::CancelFn;
 use noruma_llm::types::Usage;
 
@@ -156,16 +156,28 @@ impl AgentRegistry {
     pub fn reserve(
         &self,
         name: Option<&str>,
+        info: AgentInfo,
+        inbox: Arc<Inbox>,
+        cancel: Option<CancelFn>,
+    ) -> String {
+        self.reserve_free(name, info, inbox, cancel, |_| true)
+    }
+
+    /// [`AgentRegistry::reserve`], skipping ids `claim` reports as taken outside the registry.
+    pub(crate) fn reserve_free(
+        &self,
+        name: Option<&str>,
         mut info: AgentInfo,
         inbox: Arc<Inbox>,
         cancel: Option<CancelFn>,
+        claim: impl Fn(&str) -> bool,
     ) -> String {
         let mut st = self.lock();
         let id = match name {
             Some(n) => {
                 let mut id = n.to_owned();
                 let mut k = 2;
-                while st.entries.contains_key(&id) {
+                while st.entries.contains_key(&id) || !claim(&id) {
                     id = format!("{n}-{k}");
                     k += 1;
                 }
@@ -175,7 +187,7 @@ impl AgentRegistry {
                 let c = st.counters.entry(info.agent.clone()).or_insert(0);
                 *c += 1;
                 let id = format!("{}-{c}", info.agent);
-                if !st.entries.contains_key(&id) {
+                if !st.entries.contains_key(&id) && claim(&id) {
                     break id;
                 }
             },
@@ -201,6 +213,28 @@ impl AgentRegistry {
     pub(crate) fn update(&self, id: &str, f: impl FnOnce(&mut AgentInfo)) {
         if let Some(e) = self.lock().entries.get_mut(id) {
             f(&mut e.info);
+        }
+    }
+
+    /// Completed runs of `id`.
+    pub(crate) fn runs(&self, id: &str) -> u32 {
+        self.lock().entries.get(id).map_or(0, |e| e.info.runs)
+    }
+
+    /// Marks `id` failed when the run that began after `runs` completed ones never finished.
+    pub(crate) fn fail_unreported(&self, id: &str, runs: u32) {
+        let unfinished = self
+            .lock()
+            .entries
+            .get(id)
+            .is_some_and(|e| e.info.status == AgentStatus::Running && e.info.runs == runs);
+        if unfinished {
+            let outcome = ChildOutcome {
+                reason: TerminalReason::ModelError,
+                error: Some("ended without a report".into()),
+                ..ChildOutcome::default()
+            };
+            self.finish(id, AgentStatus::Failed, &outcome, None);
         }
     }
 

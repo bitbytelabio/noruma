@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::time::Duration;
 
+use base64::Engine as _;
 use noruma_llm::context::Ctx;
 use noruma_llm::types::{ContentBlock, Message};
 use serde::Deserialize;
@@ -15,10 +16,14 @@ use tokio::task::{Id, JoinSet};
 use tokio::time::{Instant, sleep_until};
 
 use super::{INTERRUPT_GRACE, MAX_TIMEOUT};
+use crate::deferred::EXECUTE_EXTRA_TOOL_NAME;
+use crate::files::check_image;
 use crate::tool::{self, ToolContext, ToolResult};
 
 /// Concurrent nested tool calls one cell may have in flight.
 pub(crate) const MAX_NESTED_CALLS: usize = 32;
+/// Time canceled nested calls get to stop what they started.
+const CALL_CLEANUP: Duration = Duration::from_secs(10);
 /// Reply sent to tool calls cut off by a timeout or cancel.
 pub(crate) const INTERRUPTED: &str = "eval cell was interrupted";
 
@@ -100,8 +105,9 @@ struct Calls {
 }
 
 impl Calls {
-    /// Aborts every call and answers each pending one with [`INTERRUPTED`].
-    async fn abort<P: CellPort>(&mut self, port: &mut P) {
+    /// Answers every pending call with [`INTERRUPTED`]. The calls themselves, whose context the
+    /// caller has canceled, keep running until they have cleaned up.
+    async fn refuse_pending<P: CellPort>(&mut self, port: &mut P) {
         for (_, call) in self.ids.drain() {
             let _ = port
                 .reply(
@@ -113,7 +119,21 @@ impl Calls {
                 )
                 .await;
         }
-        self.set.abort_all();
+    }
+
+    /// Waits in the background for calls whose context is canceled: aborting them at once would
+    /// drop them before they stop what they started (a Bash command would run on). Whatever is
+    /// left after [`CALL_CLEANUP`] is aborted.
+    fn finish_in_background(mut self) {
+        if self.set.is_empty() {
+            return;
+        }
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(CALL_CLEANUP, async {
+                while self.set.join_next().await.is_some() {}
+            })
+            .await;
+        });
     }
 }
 
@@ -122,6 +142,18 @@ fn refuse(text: &str) -> ToolReply {
         ok: false,
         text: text.to_owned(),
     }
+}
+
+/// Whether a nested call runs `Eval`, directly or through `ExecuteExtraTool`: it would wait for
+/// the kernel its own cell holds.
+fn runs_eval(name: &str, args: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    struct Deferred {
+        tool_name: String,
+    }
+    name == "Eval"
+        || (name == EXECUTE_EXTRA_TOOL_NAME
+            && serde_json::from_str::<Deferred>(args.get()).is_ok_and(|d| d.tool_name == "Eval"))
 }
 
 /// Runs one cell whose request the caller has already sent. The timeout clock stops while
@@ -167,7 +199,7 @@ pub(crate) async fn run_cell<P: CellPort>(
                 Some(PortEvent::ToolCall { call, name, args }) => {
                     let refusal = if !running {
                         Some(INTERRUPTED)
-                    } else if name == "Eval" {
+                    } else if runs_eval(&name, &args) {
                         Some("Eval cannot be called from inside an Eval cell")
                     } else if dispatch.is_none() {
                         Some("tool calls are unavailable: the host did not provide a tool dispatcher")
@@ -230,13 +262,13 @@ pub(crate) async fn run_cell<P: CellPort>(
         }
         if let Some(end) = end {
             cancel_calls.cancel();
-            calls.abort(port).await;
+            calls.refuse_pending(port).await;
             port.interrupt();
             interrupting = Some((end, Instant::now() + INTERRUPT_GRACE));
         }
     };
     cancel_calls.cancel();
-    calls.set.abort_all();
+    calls.finish_in_background();
     CellRun { outcome, nested }
 }
 
@@ -249,6 +281,24 @@ pub(crate) fn canceled(ctx: &Ctx) -> String {
     )
 }
 
+/// The content block of an image the cell shows. Providers refuse a request holding an unusable
+/// image, and it would stay in every later request of the session, so `Err` says why it is not
+/// one.
+fn image_block(image: &CellImage) -> Result<ContentBlock, String> {
+    let engine = base64::engine::general_purpose::STANDARD;
+    // Base64 from a data URL or a file is often wrapped.
+    let compact: String = image.data.split_whitespace().collect();
+    let data = engine
+        .decode(&compact)
+        .map_err(|e| format!("invalid base64: {e}"))?;
+    let mime = check_image(&data)?;
+    Ok(ContentBlock::image(json!({
+        "type": "base64",
+        "media_type": mime,
+        "data": compact,
+    })))
+}
+
 /// Builds the Eval result: the text, then the cell's images, then images from nested calls.
 pub(crate) fn finish(
     text: String,
@@ -256,14 +306,21 @@ pub(crate) fn finish(
     images: Vec<CellImage>,
     nested: Nested,
 ) -> ToolResult {
+    let mut text = text;
+    let mut shown = Vec::new();
+    for (n, image) in images.into_iter().enumerate() {
+        match image_block(&image) {
+            Ok(b) => shown.push(b),
+            Err(why) => {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                let _ = write!(text, "[image {} not shown: {why}]", n + 1);
+            }
+        }
+    }
     let mut content = vec![ContentBlock::text(text)];
-    content.extend(images.into_iter().filter(|i| !i.data.is_empty()).map(|i| {
-        ContentBlock::image(json!({
-            "type": "base64",
-            "media_type": if i.media_type.is_empty() { "image/png" } else { &i.media_type },
-            "data": i.data,
-        }))
-    }));
+    content.append(&mut shown);
     content.extend(nested.images);
     ToolResult {
         content,

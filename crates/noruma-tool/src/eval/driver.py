@@ -26,6 +26,9 @@ sys.stdin = open(os.devnull, encoding="utf-8")
 
 FLAGS = ast.PyCF_ALLOW_TOP_LEVEL_AWAIT
 CELL = "<cell>"
+# The host's limits (`cell.rs`), counted in characters here.
+MAX_CELL_TEXT = 8 << 20
+MAX_CELL_IMAGES = 20
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
@@ -126,13 +129,23 @@ def display_image(data, media_type="image/png"):
         raise TypeError("display_image expects bytes, a base64 string, or an object with savefig()")
     if not b64:
         raise ValueError("display_image: empty image")
+    if len(images) >= MAX_CELL_IMAGES:
+        raise ValueError(f"display_image: more than {MAX_CELL_IMAGES} images in one cell; show the rest in the next one")
     images.append({"data": b64, "media_type": str(media_type)})
+
+
+def cap_text(s):
+    if len(s) <= MAX_CELL_TEXT:
+        return s
+    return f"{s[:MAX_CELL_TEXT]}\n[{len(s) - MAX_CELL_TEXT} more characters dropped; write big output to a file]\n"
 
 
 class Out(io.TextIOBase):
     def __init__(self, stream):
         self.stream = stream
         self.parts = []
+        self.room = MAX_CELL_TEXT
+        self.dropped = 0
         self.unsent = []
         self.last = 0.0
 
@@ -141,7 +154,11 @@ class Out(io.TextIOBase):
 
     def write(self, s):
         s = str(s)
-        self.parts.append(s)
+        kept = s[: self.room]
+        if kept:
+            self.parts.append(kept)
+            self.room -= len(kept)
+        self.dropped += len(s) - len(kept)
         if self.stream and current_id is not None:
             self.unsent.append(s)
             now = time.monotonic()
@@ -152,7 +169,8 @@ class Out(io.TextIOBase):
         return len(s)
 
     def getvalue(self):
-        return "".join(self.parts)
+        note = f"\n[{self.dropped} more characters dropped; write big output to a file]\n" if self.dropped else ""
+        return "".join(self.parts) + note
 
 
 def __noruma_sh(cmd):
@@ -233,11 +251,11 @@ def main():
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 v = run(req.get("code", ""))
             if v is not None:
-                resp["value"] = repr(v)
+                resp["value"] = cap_text(repr(v))
         except KeyboardInterrupt:
             resp["error"] = "KeyboardInterrupt"
         except BaseException as e:  # noqa: BLE001 - every cell failure is reported
-            resp["error"] = format_error(e)
+            resp["error"] = cap_text(format_error(e))
         finally:
             current_id = None
             for fut in pending.values():

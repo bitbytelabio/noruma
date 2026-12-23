@@ -568,4 +568,70 @@ mod tests {
         assert!(!d.exists("a.txt"));
         assert_eq!(d.read("bom.txt"), "\u{FEFF}FOO\r\nbar\r\n");
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn move_keeps_the_file_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = TestDir::new("patch-mode");
+        d.write("run.sh", "#!/bin/sh\necho 1\n");
+        std::fs::set_permissions(d.path("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let env = EditEnv::new(EditSettings::default(), None);
+        let tool = &crate::edit::tools::apply_patch_tools(&env)[0];
+        let patch = "*** Begin Patch\n*** Update File: run.sh\n*** Move to: bin/start.sh\n@@\n-echo 1\n+echo 2\n*** End Patch";
+        let out = call(tool, &d, serde_json::json!({ "input": patch })).await;
+        assert!(!out.is_error, "{}", out.flatten());
+        let mode = std::fs::metadata(d.path("bin/start.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    #[tokio::test]
+    async fn patch_keeps_bytes_and_line_endings_of_other_lines() {
+        let d = TestDir::new("patch-bytes");
+        d.write("a.txt", b"one\r\ntwo\nthree \xe9\r\nfour\n");
+        let env = EditEnv::new(EditSettings::default(), None);
+        let tool = &crate::edit::tools::apply_patch_tools(&env)[0];
+        let patch = "*** Begin Patch\n*** Update File: a.txt\n@@\n-one\n+ONE\n*** End Patch";
+        let out = call(tool, &d, serde_json::json!({ "input": patch })).await;
+        assert!(!out.is_error, "{}", out.flatten());
+        assert_eq!(
+            std::fs::read(d.path("a.txt")).unwrap(),
+            b"ONE\r\ntwo\nthree \xe9\r\nfour\n"
+        );
+    }
+
+    /// Hunks whose lines are not in a large file fail in reasonable time.
+    #[test]
+    fn a_miss_in_a_large_file_is_quick() {
+        let text: String = (0..20_000)
+            .map(|i| {
+                format!("    let value_{i} = compute_something({i}, \"argument number {i}\");\n")
+            })
+            .collect();
+        let lines = |sign: char| -> String {
+            (0..40)
+                .map(|i| {
+                    format!(
+                        "{sign}    let other_{i} = compute_nothing({i}, \"argument number {i}\");\n"
+                    )
+                })
+                .collect()
+        };
+        let options = ApplyPatchOptions::new("/w");
+        for diff in [
+            format!("@@\n{}+x\n", lines('-')),
+            format!("@@\n{}-gone\n+x\n", lines(' ')),
+        ] {
+            let mut fs = MemoryFileSystem::default();
+            fs.files.insert(PathBuf::from("/w/x.rs"), text.clone());
+            let start = std::time::Instant::now();
+            apply_patch(&update("x.rs", &diff), &options, &mut fs).expect_err("no such lines");
+            let took = start.elapsed();
+            eprintln!("took {took:?}");
+            assert!(took.as_secs() < 20, "{took:?} for {}", &diff[..20]);
+        }
+    }
 }

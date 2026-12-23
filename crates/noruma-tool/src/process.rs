@@ -2,11 +2,20 @@
 //! groups, and signal delivery via `rustix`.
 
 use std::collections::HashSet;
+use std::io::{self, PipeReader, PipeWriter, Read as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 
-use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::Mode;
+use rustix::io::Errno;
+use rustix::process::{
+    Pid, Signal, WaitId, WaitIdOptions, kill_process, kill_process_group, test_kill_process,
+    test_kill_process_group, waitid,
+};
 
 use super::sys::{self, Sys};
 
@@ -19,6 +28,8 @@ pub(crate) struct ProcessCommand {
     pub dir: Option<PathBuf>,
     pub env: Option<Vec<(String, String)>>,
     pub setpgid: bool,
+    /// It leads a session of its own, which has no terminal.
+    pub setsid: bool,
     pub sys_attr: bool,
 }
 
@@ -36,6 +47,7 @@ pub(crate) fn command(sys: &dyn Sys, name: &str, args: &[&str]) -> ProcessComman
         dir: None,
         env: None,
         setpgid: false,
+        setsid: false,
         sys_attr: false,
     }
 }
@@ -69,7 +81,7 @@ impl ProcessCommand {
     }
 
     /// Replaces the executable + args with a wrapper binary (e.g. `sandbox-exec` or `bwrap`)
-    /// while preserving `dir`, `env`, `setpgid`, and `sys_attr`.
+    /// while preserving `dir`, `env`, `setpgid`, `setsid`, and `sys_attr`.
     pub(crate) fn into_wrapped(
         mut self,
         wrapper_path: PathBuf,
@@ -108,7 +120,19 @@ impl ProcessCommand {
         for (k, v) in &env {
             cmd.env(k, v);
         }
-        if self.setpgid {
+        if self.setsid {
+            #[expect(
+                unsafe_code,
+                reason = "std has no stable way to start a session in the child"
+            )]
+            // SAFETY: only the async-signal-safe setsid runs between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    rustix::process::setsid()?;
+                    Ok(())
+                });
+            }
+        } else if self.setpgid {
             cmd.process_group(0);
         }
         Ok(cmd)
@@ -116,6 +140,12 @@ impl ProcessCommand {
 
     /// Formats a spawn failure.
     pub(crate) fn spawn_error(&self, e: &std::io::Error) -> String {
+        // The kernel reports a missing working directory like a missing program.
+        if let Some(dir) = &self.dir
+            && let Err(e) = sys::stat(dir)
+        {
+            return sys::path_error("chdir", dir, &e);
+        }
         sys::path_error("fork/exec", self.path(), e)
     }
 
@@ -167,19 +197,303 @@ pub(crate) fn split_kv(kv: &str) -> Option<(String, String)> {
     Some((k.to_owned(), v.to_owned()))
 }
 
-/// Sends SIGKILL to the process group, falling back to the single process.
+fn to_pid(pid: u32) -> Option<Pid> {
+    i32::try_from(pid).ok().and_then(Pid::from_raw)
+}
+
+/// SIGKILLs everything the command led by `pid` started: its process group, its session (the
+/// jobs of a PTY shell run in groups of their own) and its other descendants (`setsid`). Falls back
+/// to the single process where there is no group.
 pub(crate) fn tree_kill(pid: u32) {
-    let Some(p) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+    let Some(p) = to_pid(pid) else {
         return;
     };
+    // Stopped first, so that none of them forks a process this never sees; each round looks for
+    // what was forked during the one before. The bound keeps a fork bomb from holding us here.
+    let _ = kill_process_group(p, Signal::STOP);
+    let mut stray: Vec<Pid> = Vec::new();
+    for _ in 0..8 {
+        let found: Vec<Pid> = strays(p)
+            .into_iter()
+            .filter(|q| !stray.contains(q))
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        for q in &found {
+            let _ = kill_process(*q, Signal::STOP);
+        }
+        stray.extend(found);
+    }
     if kill_process_group(p, Signal::KILL).is_err() {
         let _ = kill_process(p, Signal::KILL);
     }
+    for q in stray {
+        let _ = kill_process(q, Signal::KILL);
+    }
+}
+
+/// Live processes in the session of `leader` or descending from it that a signal to its process
+/// group does not reach.
+#[cfg(target_os = "linux")]
+fn strays(leader: Pid) -> Vec<Pid> {
+    let leader = leader.as_raw_nonzero().get();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    // pid → (parent, group, session)
+    let mut all = std::collections::HashMap::new();
+    for e in dir.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read(e.path().join("stat")) else {
+            continue;
+        };
+        // The command name between the parentheses may hold anything, `)` included.
+        let Some(end) = stat.iter().rposition(|&b| b == b')') else {
+            continue;
+        };
+        let rest = String::from_utf8_lossy(&stat[end + 1..]);
+        let mut f = rest.split_ascii_whitespace();
+        if matches!(f.next(), None | Some("Z" | "X")) {
+            continue;
+        }
+        let mut num = || f.next().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+        all.insert(pid, (num(), num(), num()));
+    }
+    let descends = |mut pid: i32| {
+        // Bounded: the snapshot is not atomic, so parents read at different times may form a loop.
+        for _ in 0..all.len() {
+            match all.get(&pid) {
+                Some(&(parent, ..)) if parent == leader => return true,
+                Some(&(parent, ..)) => pid = parent,
+                None => return false,
+            }
+        }
+        false
+    };
+    all.iter()
+        .filter(|&(&pid, &(_, group, session))| {
+            pid != leader && group != leader && (session == leader || descends(pid))
+        })
+        .filter_map(|(&pid, _)| Pid::from_raw(pid))
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn strays(_leader: Pid) -> Vec<Pid> {
+    Vec::new()
+}
+
+/// The first process of a command, leader of its process group. It is reaped under the lock
+/// [`Leader::kill`] takes, so a kill can never hit a stranger that got its pid.
+#[derive(Debug)]
+pub(crate) struct Leader {
+    pid: u32,
+    /// It leads a session too: a PTY shell, whose jobs have process groups of their own, or a
+    /// sandboxed command.
+    has_session: bool,
+    child: Mutex<Option<Child>>,
+}
+
+impl Leader {
+    /// Spawns `c` on a thread that waits for the process and then runs `on_exit`. The process
+    /// must not come from the caller's thread: a sandbox wrapper asks the kernel to be killed
+    /// when the *thread* that started it ends, and a runtime ends its threads when it likes.
+    pub(crate) fn start(
+        mut c: Command,
+        has_session: bool,
+        on_exit: impl FnOnce() + Send + 'static,
+    ) -> io::Result<Arc<Leader>> {
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new().spawn(move || {
+            let spawned = c.spawn();
+            // Our copies of the pipe ends the process got.
+            drop(c);
+            let leader = spawned.map(|child| {
+                Arc::new(Leader {
+                    pid: child.id(),
+                    has_session,
+                    child: Mutex::new(Some(child)),
+                })
+            });
+            let started = leader.as_ref().ok().cloned();
+            let _ = tx.send(leader);
+            if let Some(l) = started {
+                l.wait_exited();
+                on_exit();
+            }
+        })?;
+        rx.recv()
+            .unwrap_or_else(|_| Err(io::Error::other("the spawning thread died")))
+    }
+
+    fn child(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+        self.child
+            .lock()
+            .expect("no code panics while holding the child lock")
+    }
+
+    /// Blocks until the process has exited, without reaping it.
+    fn wait_exited(&self) {
+        let Some(p) = to_pid(self.pid) else {
+            return;
+        };
+        let opts = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+        while matches!(waitid(WaitId::Pid(p), opts), Err(Errno::INTR)) {}
+    }
+
+    /// Reaps the process, waiting for it if it still runs.
+    pub(crate) fn reap(&self) -> io::Result<ExitStatus> {
+        self.wait_exited();
+        match self.child().take() {
+            Some(mut c) => c.wait(),
+            None => Err(io::Error::other("already reaped")),
+        }
+    }
+
+    /// Kills the command and everything it started; after its exit, what it left behind.
+    pub(crate) fn kill(&self) {
+        let child = self.child();
+        if child.is_some() || self.pid_is_free() {
+            tree_kill(self.pid);
+        }
+    }
+
+    /// Kills the command's process group only: jobs a shell started with `&` stay.
+    pub(crate) fn kill_group(&self) {
+        let child = self.child();
+        if (child.is_some() || self.pid_is_free())
+            && let Some(p) = to_pid(self.pid)
+            && kill_process_group(p, Signal::KILL).is_err()
+        {
+            let _ = kill_process(p, Signal::KILL);
+        }
+    }
+
+    /// After the reap: no process has the pid, so its group and session are still the command's.
+    fn pid_is_free(&self) -> bool {
+        to_pid(self.pid).is_some_and(|p| test_kill_process(p) == Err(Errno::SRCH))
+    }
+
+    /// Whether the command, once ended or killed, left processes running (`server &`).
+    pub(crate) fn left_behind(&self) -> bool {
+        let reaped = self.child().is_none();
+        let Some(p) = to_pid(self.pid).filter(|_| !reaped || self.pid_is_free()) else {
+            return false;
+        };
+        (reaped && test_kill_process_group(p) != Err(Errno::SRCH))
+            || (self.has_session && !strays(p).is_empty())
+    }
+}
+
+/// Size of a command's output pipe. Some programs (Node) write to a pipe without waiting and lose
+/// what does not fit when they exit; at the default size that is all beyond 64 KiB.
+#[cfg(target_os = "linux")]
+const OUTPUT_PIPE_BYTES: usize = 1 << 20;
+
+/// The two ends of a command's output pipe. A program that opens `/dev/stdout` or `/dev/stderr`
+/// opens the pipe itself again, which also has to work after the command gave up its user id:
+/// hence the mode. Only processes of the command can name the pipe.
+pub(crate) fn output_pipe() -> io::Result<(PipeReader, PipeWriter)> {
+    let (r, w) = io::pipe()?;
+    let _ = rustix::fs::fchmod(&w, Mode::from_raw_mode(0o622));
+    // The system limits what the pipes of one user may hold together.
+    #[cfg(target_os = "linux")]
+    let _ = rustix::pipe::fcntl_setpipe_size(&w, OUTPUT_PIPE_BYTES);
+    Ok((r, w))
+}
+
+/// Hands what a command writes to `pipe` to `sink` until every writer is gone. `exited` hangs up
+/// when the command itself has exited: what the pipe holds by then still counts as its output,
+/// after that `drained` runs. Children it left behind may keep the pipe open for as long as they
+/// live, so nothing may wait for its end.
+pub(crate) fn pump_output(
+    mut pipe: PipeReader,
+    exited: &PipeReader,
+    mut sink: impl FnMut(&[u8]),
+    drained: impl FnOnce(),
+) {
+    let mut drained = Some(drained);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let mut fds = [
+            PollFd::new(&pipe, PollFlags::IN),
+            PollFd::new(exited, PollFlags::IN),
+        ];
+        let watched = if drained.is_some() { 2 } else { 1 };
+        match poll(&mut fds[..watched], None) {
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
+            Ok(_) => {}
+        }
+        let has_exited = watched == 2 && !fds[1].revents().is_empty();
+        let mut left = if has_exited {
+            rustix::io::ioctl_fionread(&pipe).map_or(0, |n| usize::try_from(n).unwrap_or(0))
+        } else {
+            buf.len()
+        };
+        let mut eof = false;
+        while left > 0 {
+            let want = left.min(buf.len());
+            match pipe.read(&mut buf[..want]) {
+                Ok(0) => eof = true,
+                Ok(n) => {
+                    sink(&buf[..n]);
+                    left -= n;
+                    if has_exited {
+                        continue;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => eof = true,
+            }
+            break;
+        }
+        if has_exited && let Some(f) = drained.take() {
+            f();
+        }
+        if eof {
+            break;
+        }
+    }
+    if let Some(f) = drained.take() {
+        f();
+    }
+}
+
+/// Whether `pid` is a live process (a zombie is not).
+#[cfg(test)]
+pub(crate) fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            s.rsplit_once(')')
+                .map(|(_, r)| !r.trim_start().starts_with(['Z', 'X']))
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Node writes to a pipe without waiting; `process.exit()` drops what does not fit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_pipe_holds_more_than_the_default() {
+        use std::io::Write as _;
+
+        let (_r, w) = output_pipe().expect("a pipe");
+        // Best effort: a user whose pipes hold too much already gets no more.
+        if rustix::pipe::fcntl_setpipe_size(&w, OUTPUT_PIPE_BYTES).is_err() {
+            return;
+        }
+        let (_r, mut w) = output_pipe().expect("a pipe");
+        rustix::io::ioctl_fionbio(&w, true).expect("a pipe can be non-blocking");
+        assert_eq!(w.write(&vec![b'x'; 800_000]).ok(), Some(800_000));
+    }
 
     #[test]
     fn dedup_keeps_last_and_order() {

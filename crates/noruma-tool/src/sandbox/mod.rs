@@ -54,7 +54,7 @@ pub enum SandboxFallback {
     /// Refuse to execute the command (fail-closed, recommended).
     #[default]
     FailClosed,
-    /// Emit a warning and execute unsandboxed.
+    /// Execute unsandboxed; the output of a session's first command starts with a warning.
     WarnAndRunUnsandboxed,
 }
 
@@ -176,6 +176,9 @@ pub fn default_deny_read_paths() -> Vec<PathBuf> {
 /// Must stay alive until after `Command::spawn` returns so any kernel ruleset fd remains open.
 pub(crate) struct PreparedSandbox {
     pub(crate) cmd: ProcessCommand,
+    /// Set when the command runs without the sandbox it was meant to have; a line for its
+    /// output.
+    pub(crate) warning: Option<String>,
     #[cfg(target_os = "linux")]
     landlock: Option<linux::LandlockGuard>,
 }
@@ -184,6 +187,7 @@ impl PreparedSandbox {
     pub(crate) fn passthrough(cmd: ProcessCommand) -> Self {
         Self {
             cmd,
+            warning: None,
             #[cfg(target_os = "linux")]
             landlock: None,
         }
@@ -352,6 +356,7 @@ fn wrap_platform(
     match linux::wrap(sys, cmd.clone(), cfg, roots, is_pty) {
         Ok((wrapped, landlock)) => Ok(PreparedSandbox {
             cmd: wrapped,
+            warning: None,
             landlock,
         }),
         Err(reason) => handle_unavailable(cmd, cfg, &reason),
@@ -376,7 +381,12 @@ fn handle_unavailable(
 ) -> Result<PreparedSandbox, String> {
     match cfg.fallback {
         SandboxFallback::FailClosed => Err(format!("sandbox unavailable (fail-closed): {reason}")),
-        SandboxFallback::WarnAndRunUnsandboxed => Ok(PreparedSandbox::passthrough(cmd)),
+        SandboxFallback::WarnAndRunUnsandboxed => Ok(PreparedSandbox {
+            warning: Some(format!(
+                "[warning: no OS sandbox, commands run without it: {reason}]\n"
+            )),
+            ..PreparedSandbox::passthrough(cmd)
+        }),
     }
 }
 
@@ -460,7 +470,7 @@ mod tests {
     }
 
     #[test]
-    fn bwrap_args_cover_modes_network_and_pty() {
+    fn bwrap_args_cover_modes_and_network() {
         let dir = std::env::temp_dir().join(format!("noruma-bwrap-args-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
@@ -479,9 +489,7 @@ mod tests {
             &roots,
             Path::new("/bin/bash"),
             &["-c".into(), "id".into()],
-            false,
         );
-        assert!(args.iter().any(|a| a == "--new-session"));
         assert!(args.iter().any(|a| a == "--unshare-net"));
         assert!(args.iter().any(|a| a == "--ro-bind"));
         let bind_idx = args
@@ -497,15 +505,13 @@ mod tests {
             "deny masks must come after writable binds"
         );
 
-        let pty_args = linux::build_bwrap_args(
+        let args = linux::build_bwrap_args(
             &SandboxConfig::redteam(),
             &roots,
             Path::new("/bin/bash"),
             &["-c".into(), "id".into()],
-            true,
         );
-        assert!(!pty_args.iter().any(|a| a == "--new-session"));
-        assert!(!pty_args.iter().any(|a| a == "--unshare-net"));
+        assert!(!args.iter().any(|a| a == "--unshare-net"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use noruma_llm::context::Ctx;
 use noruma_tool::ToolError;
 use noruma_tool::http::CheckRedirect;
-use noruma_tool::webfetch::{WebFetchConfig, web_fetch_tool};
+use noruma_tool::webfetch::{WebFetchConfig, redirect_within_rules, web_fetch_tool};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -214,6 +214,37 @@ async fn check_redirect_refusal_ends_the_fetch() {
     let (is_err, out) = fetch(&cfg, &format!("http://{a}/a")).await;
     assert!(is_err, "{out}");
     assert!(out.contains("redirect blocked"), "{out}");
+}
+
+#[tokio::test]
+async fn redirects_are_held_to_the_permission_rules() {
+    let ([a, b, _], [_, reached, _]) = cross_chain().await;
+    let rule = |url: String| vec![format!("WebFetch({url})")];
+    for (allowed, disallowed) in [
+        (Vec::new(), rule(format!("http://{b}/*"))),
+        (rule(format!("http://{a}/*")), Vec::new()),
+    ] {
+        let cfg = WebFetchConfig {
+            check_redirect: Some(redirect_within_rules(allowed, disallowed, None)),
+            ..WebFetchConfig::default()
+        };
+        let (is_err, out) = fetch(&cfg, &format!("http://{a}/a")).await;
+        assert!(is_err && out.contains("do not cover the redirect"), "{out}");
+    }
+    assert!(reached.lock().unwrap().is_empty(), "the hop was requested");
+
+    let (check, hops) = hop_recorder();
+    let cfg = WebFetchConfig {
+        check_redirect: Some(redirect_within_rules(Vec::new(), Vec::new(), Some(check))),
+        ..WebFetchConfig::default()
+    };
+    let (is_err, out) = fetch(&cfg, &format!("http://{a}/a")).await;
+    assert!(!is_err && out.contains("final page"), "{out}");
+    assert_eq!(
+        hops.lock().unwrap().len(),
+        2,
+        "the host's own check still runs"
+    );
 }
 
 #[tokio::test]

@@ -45,7 +45,10 @@ impl Sys for OsSys {
     }
 
     fn environ(&self) -> Vec<(String, String)> {
-        std::env::vars().collect()
+        // `std::env::vars` panics on a variable that is not UTF-8.
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .collect()
     }
 }
 
@@ -608,6 +611,30 @@ mod tests {
         assert_eq!(
             join(&[Path::new("a"), Path::new(""), Path::new("../b")]),
             PathBuf::from("b")
+        );
+    }
+
+    /// A variable that is not UTF-8 does not take every command down with it.
+    #[test]
+    fn environ_skips_what_is_not_text() {
+        use std::os::unix::ffi::OsStrExt as _;
+        const CHILD: &str = "NORUMA_TEST_ENVIRON";
+        if std::env::var_os(CHILD).is_some() {
+            let env = OsSys.environ();
+            assert!(env.iter().any(|(k, _)| k == CHILD));
+            assert!(!env.iter().any(|(k, _)| k == "BROKEN"));
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sys::tests::environ_skips_what_is_not_text"])
+            .env(CHILD, "1")
+            .env("BROKEN", std::ffi::OsStr::from_bytes(b"caf\xe9"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
         );
     }
 }

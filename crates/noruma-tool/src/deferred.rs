@@ -15,11 +15,15 @@ use serde_json::value::RawValue;
 
 use crate::input::decode_lenient;
 use crate::registry::Registry;
-use crate::schema::{Value, any_strings, map, prop, s, validate_input};
+use crate::schema::{Value, any_strings, fit_input, map, prop, s, validate_input};
 use crate::tool::{Spec, Tool, ToolResult, build, constant, error_result, run_fn, text};
 
 pub const SEARCH_EXTRA_TOOLS_NAME: &str = "SearchExtraTools";
 pub const EXECUTE_EXTRA_TOOL_NAME: &str = "ExecuteExtraTool";
+
+/// Hosts and hooks that check a deferred call look at the tool it names, one level deep.
+const NESTED_RUNNER: &str =
+    "Error: ExecuteExtraTool cannot run itself; name the tool to run in tool_name";
 
 /// Deferred-tool names currently unlocked for `ExecuteExtraTool`.
 #[derive(Debug, Default)]
@@ -133,6 +137,14 @@ pub fn search_extra_tools_tool(reg: Weak<Registry>, deferred: &[String]) -> Tool
     })
 }
 
+/// Bytes of tool documentation one search returns. Tools past them are only named: a result too
+/// long for the model is cut in the middle of a schema.
+const MAX_SEARCH_DOCS: usize = 9_000;
+/// Tools a search names without their documentation.
+const MAX_SEARCH_NAMES: usize = 20;
+/// Tools of the model's own list a search points to.
+const MAX_SEARCH_DIRECT: usize = 3;
+
 fn search(
     reg: &Registry,
     deferred: &HashSet<String>,
@@ -144,86 +156,182 @@ fn search(
     if q.is_empty() {
         return error_result("Error: query is required");
     }
-    let mut acc = Acc {
-        reg,
-        deferred,
-        seen: HashSet::new(),
-        matches: Vec::new(),
+    let found = match q.strip_prefix("select:") {
+        Some(names) => by_name(reg, deferred, ordered, names),
+        None => by_keywords(reg, deferred, ordered, q),
     };
-    if let Some(sel) = q.strip_prefix("select:") {
-        for part in sel.split(',') {
-            acc.add_by_query(part, ordered);
-        }
-    } else {
-        let lower_q = q.to_lowercase();
-        let tokens: Vec<&str> = lower_q.split_whitespace().collect();
-        for name in ordered {
-            let Some(t) = reg.get(name) else {
-                continue;
-            };
-            let haystack = format!("{} {}", t.name(), t.description())
-                .to_lowercase()
-                .replace("__", " ");
-            if tokens.iter().all(|tok| haystack.contains(tok)) {
-                acc.add_by_full_name(name);
+    text(found.render(q))
+}
+
+/// What a search came up with.
+#[derive(Default)]
+struct Found {
+    matches: Vec<Tool>,
+    /// Tools that match only a part of the keywords.
+    close: Vec<Tool>,
+    /// Tools of the model's own list that it seems to look for.
+    direct: Vec<String>,
+    /// Names no tool has.
+    unknown: Vec<String>,
+}
+
+impl Found {
+    fn render(&self, q: &str) -> String {
+        let mut b = String::new();
+        let mut named = Vec::new();
+        if self.matches.is_empty() {
+            let _ = writeln!(b, "No matching deferred tools for query: {q}");
+        } else {
+            let _ = writeln!(
+                b,
+                "Found {} deferred tool(s). Invoke with {EXECUTE_EXTRA_TOOL_NAME}({{\"tool_name\":\"<name>\",\"params\":{{...}}}}):",
+                self.matches.len()
+            );
+            let start = b.len();
+            for t in &self.matches {
+                let doc = document(t);
+                if b.len() == start || b.len() + doc.len() <= start + MAX_SEARCH_DOCS {
+                    b.push_str(&doc);
+                } else {
+                    named.push(t);
+                }
             }
         }
+        for (title, tools) in [
+            ("More that match", named),
+            ("Closest", self.close.iter().collect()),
+        ] {
+            if tools.is_empty() {
+                continue;
+            }
+            let _ = writeln!(b, "\n{title} (query \"select:<name>\" shows one in full):");
+            for t in tools.iter().take(MAX_SEARCH_NAMES) {
+                let _ = writeln!(b, "- {}: {}", t.name(), first_words(t.description()));
+            }
+            if tools.len() > MAX_SEARCH_NAMES {
+                let _ = writeln!(b, "- and {} more", tools.len() - MAX_SEARCH_NAMES);
+            }
+        }
+        if !self.direct.is_empty() {
+            let _ = writeln!(
+                b,
+                "\nIn your tool list already, call directly: {}",
+                self.direct.join(", ")
+            );
+        }
+        if !self.unknown.is_empty() {
+            let _ = writeln!(b, "\nNo tool here is named: {}", self.unknown.join(", "));
+        }
+        b.truncate(b.trim_end().len());
+        b
     }
-    let matches = acc.matches;
-    if matches.is_empty() {
-        return text(format!("No matching deferred tools for query: {q}"));
+}
+
+/// All the model needs to know to call `t`.
+fn document(t: &Tool) -> String {
+    let mut b = format!("\n## {}\n{}\n", t.name(), t.description());
+    // A tool in the model's list carries its prompt in the description.
+    if !t.prompt().is_empty() {
+        let _ = writeln!(b, "{}", t.prompt());
     }
-    let mut b = format!(
-        "Found {} deferred tool(s). Invoke with {EXECUTE_EXTRA_TOOL_NAME}({{\"tool_name\":\"<name>\",\"params\":{{...}}}}):\n",
-        matches.len()
-    );
-    for t in &matches {
-        let schema = serde_json::to_string(&t.input_schema()).unwrap_or_default();
-        let _ = writeln!(
-            b,
-            "\n## {}\n{}\nparams schema: {schema}",
-            t.name(),
-            t.description()
+    let schema = serde_json::to_string(&t.input_schema()).unwrap_or_default();
+    let _ = writeln!(b, "params schema: {schema}");
+    b
+}
+
+/// The start of a description, on one line.
+fn first_words(description: &str) -> String {
+    let line = description.lines().find(|l| !l.trim().is_empty());
+    let line = line.unwrap_or_default().trim();
+    let line = line.strip_prefix("<purpose>").unwrap_or(line);
+    let end = line.floor_char_boundary(160);
+    let cut = if end < line.len() { "…" } else { "" };
+    format!("{}{cut}", line[..end].trim_end_matches("</purpose>"))
+}
+
+/// The tools a comma-separated list names, exactly or by a part of their name.
+fn by_name(reg: &Registry, deferred: &HashSet<String>, ordered: &[String], names: &str) -> Found {
+    let mut found = Found::default();
+    let mut seen = HashSet::new();
+    for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let lower = name.to_lowercase();
+        let wanted: Vec<&str> = if deferred.contains(name) {
+            vec![name]
+        } else {
+            let is_meant = |full: &&String| full.to_lowercase().contains(&lower);
+            ordered
+                .iter()
+                .filter(is_meant)
+                .map(String::as_str)
+                .collect()
+        };
+        let tools: Vec<Tool> = wanted.iter().filter_map(|n| reg.get(n)).collect();
+        if tools.is_empty() {
+            let direct = reg.get(name).map(|t| t.name().to_owned());
+            match direct.or_else(|| reg.respelled(name)) {
+                Some(direct) => found.direct.push(direct),
+                None => found.unknown.push(name.to_owned()),
+            }
+        }
+        found.matches.extend(
+            tools
+                .into_iter()
+                .filter(|t| seen.insert(t.name().to_owned())),
         );
     }
-    text(b)
+    found
 }
 
-struct Acc<'a> {
-    reg: &'a Registry,
-    deferred: &'a HashSet<String>,
-    seen: HashSet<String>,
-    matches: Vec<Tool>,
-}
+/// The tools whose name or description has every word of `q`, best first. If there are none, the
+/// ones with the most of them.
+fn by_keywords(reg: &Registry, deferred: &HashSet<String>, ordered: &[String], q: &str) -> Found {
+    let lower = q.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty())
+        .collect();
+    // How many words a tool has, and how many of them in its name.
+    let rank = |t: &Tool| {
+        let name = t.name().to_lowercase();
+        let description = t.description().to_lowercase();
+        let in_name = words.iter().filter(|w| name.contains(**w)).count();
+        let has = |w: &&&str| name.contains(**w) || description.contains(**w);
+        (words.iter().filter(has).count(), in_name)
+    };
+    let mut ranked: Vec<_> = ordered
+        .iter()
+        .filter_map(|n| reg.get(n))
+        .map(|t| (rank(&t), t))
+        .filter(|((has, _), _)| *has > 0)
+        .collect();
+    // Stable: tools that match equally well stay in the order of their names.
+    ranked.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    let (all, some): (Vec<_>, Vec<_>) = ranked
+        .into_iter()
+        .partition(|((has, _), _)| *has == words.len());
 
-impl Acc<'_> {
-    fn add_by_full_name(&mut self, name: &str) {
-        if self.seen.contains(name) || !self.deferred.contains(name) {
-            return;
-        }
-        if let Some(t) = self.reg.get(name) {
-            self.seen.insert(name.to_owned());
-            self.matches.push(t);
-        }
-    }
-
-    fn add_by_query(&mut self, token: &str, ordered: &[String]) {
-        let token = token.trim();
-        if token.is_empty() {
-            return;
-        }
-        self.add_by_full_name(token);
-        if self.seen.contains(token) {
-            return;
-        }
-        let lower = token.to_lowercase();
-        let suffix = format!("__{lower}");
-        for name in ordered {
-            let lname = name.to_lowercase();
-            if lname == lower || lname.ends_with(&suffix) || lname.contains(&lower) {
-                self.add_by_full_name(name);
-            }
-        }
+    let mut own: Vec<_> = reg
+        .list()
+        .into_iter()
+        .filter(|t| !deferred.contains(t.name()))
+        .filter(|t| ![SEARCH_EXTRA_TOOLS_NAME, EXECUTE_EXTRA_TOOL_NAME].contains(&t.name()))
+        .map(|t| (rank(&t), t))
+        .filter(|((has, in_name), _)| *in_name > 0 && 2 * has >= words.len())
+        .collect();
+    own.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    let tools = |ranked: Vec<(_, Tool)>| ranked.into_iter().map(|(_, t)| t);
+    Found {
+        close: if all.is_empty() {
+            tools(some).take(5).collect()
+        } else {
+            Vec::new()
+        },
+        matches: tools(all).collect(),
+        direct: tools(own)
+            .take(MAX_SEARCH_DIRECT)
+            .map(|t| t.name().to_owned())
+            .collect(),
+        unknown: Vec::new(),
     }
 }
 
@@ -232,6 +340,33 @@ impl Acc<'_> {
 struct ExecuteIn {
     tool_name: String,
     params: Option<RawJson>,
+}
+
+/// The input `raw` for `tool` as [`fit_input`] writes it and, for the runner of deferred tools,
+/// with its `params` as the tool of `reg` they are for takes them. A host fits a call before it
+/// judges it, so that what it judged is what runs.
+pub fn fit_call(reg: &Registry, tool: &Tool, raw: &str) -> Result<Option<String>, String> {
+    let fitted = fit_input(tool.input_schema(), raw)?;
+    if tool.name() != EXECUTE_EXTRA_TOOL_NAME {
+        return Ok(fitted);
+    }
+    let call = serde_json::from_str::<ExecuteIn>(fitted.as_deref().unwrap_or(raw)).ok();
+    let params = call.and_then(|call| {
+        let wrapped = reg.get(&call.tool_name)?;
+        if wrapped.accepts_raw_input() {
+            return None;
+        }
+        // The runner refuses params that cannot be fitted, and says why.
+        let params = fit_input(wrapped.input_schema(), call.params?.get()).ok()??;
+        Some((call.tool_name, params))
+    });
+    Ok(match params {
+        Some((name, params)) => Some(format!(
+            r#"{{"tool_name":{},"params":{params}}}"#,
+            Value::String(name)
+        )),
+        None => fitted,
+    })
 }
 
 /// Always-loaded invoker of deferred tools. `unlock` gates only names in `deferred`; other
@@ -279,6 +414,8 @@ pub fn execute_extra_tool(
                 ])),
             ),
             ("required", any_strings(&["tool_name"])),
+            // Parameters put next to `params` would be lost without a word.
+            ("additionalProperties", Value::Bool(false)),
         ])),
         read_only: Some(Arc::new(move |input: &RawValue| {
             let args: ExecuteIn = decode_lenient(input);
@@ -327,6 +464,9 @@ pub fn execute_extra_tool(
                 if args.tool_name.is_empty() {
                     return Decision::deny("Error: tool_name is required");
                 }
+                if args.tool_name == EXECUTE_EXTRA_TOOL_NAME {
+                    return Decision::deny(NESTED_RUNNER);
+                }
                 let Some(reg) = reg_perm.upgrade() else {
                     return Decision::deny("Error: tool registry is no longer available");
                 };
@@ -374,6 +514,9 @@ pub fn execute_extra_tool(
                 if args.tool_name.is_empty() {
                     return Ok(error_result("Error: tool_name is required"));
                 }
+                if args.tool_name == EXECUTE_EXTRA_TOOL_NAME {
+                    return Ok(error_result(NESTED_RUNNER));
+                }
                 let Some(t) = reg.get(&args.tool_name) else {
                     return Ok(error_result(format!(
                         "Error: unknown tool {}; call SearchExtraTools to find the exact name",
@@ -393,7 +536,10 @@ pub fn execute_extra_tool(
                     .params
                     .filter(|p| !p.get().trim().is_empty())
                     .unwrap_or_else(empty_raw_json);
-                if let Err(e) = validate_input(t.input_schema(), params.get()) {
+                // Not fitted here: what the host judged is what has to run (see `fit_call`).
+                if !t.accepts_raw_input()
+                    && let Err(e) = validate_input(t.input_schema(), params.get())
+                {
                     return Ok(error_result(format!(
                         "Error: invalid params for {}: {e}",
                         args.tool_name
@@ -510,12 +656,70 @@ mod tests {
             .flatten();
         assert!(out.starts_with("Found 1 deferred tool(s)."), "{out}");
 
-        let r = call(&t, r#"{"query":"select:Other"}"#).await;
+        let r = call(&t, r#"{"query":"select:other, echo ,nope"}"#).await;
         assert!(!r.is_error);
+        let out = r.flatten();
+        assert!(out.starts_with("Found 1 deferred tool(s)."), "{out}");
+        assert!(out.contains("call directly: Other"), "{out}");
+        assert!(out.ends_with("No tool here is named: nope"), "{out}");
+
+        let out = call(&t, r#"{"query":"select:Other"}"#).await.flatten();
         assert_eq!(
-            r.flatten(),
-            "No matching deferred tools for query: select:Other"
+            out,
+            "No matching deferred tools for query: select:Other\n\nIn your tool list already, call directly: Other"
         );
+    }
+
+    /// Agents describe the tool they look for in words that no single description has.
+    #[tokio::test]
+    async fn a_search_points_to_what_comes_closest() {
+        let reg = Arc::new(Registry::new([
+            tool("Browser", "Opens pages: navigate, snapshot, click", None),
+            tool("browser_trace", "Records what a page runs", None),
+            tool("list_facts", "Lists the facts", None),
+            tool("waf", "Names the firewall", None),
+        ]));
+        let deferred = ["browser_trace".to_owned(), "waf".to_owned()];
+        let t = search_extra_tools_tool(Arc::downgrade(&reg), &deferred);
+        let ask = async |q: &str| {
+            let input = serde_json::json!({ "query": q }).to_string();
+            call(&t, &input).await.flatten()
+        };
+
+        let out = ask("browser navigate snapshot click fill").await;
+        assert!(out.starts_with("No matching deferred tools"), "{out}");
+        assert!(out.contains("- browser_trace: Records what"), "{out}");
+        assert!(out.contains("call directly: Browser"), "{out}");
+        assert!(!out.contains("waf") && !out.contains("list_facts"), "{out}");
+
+        let out = ask("facts list").await;
+        assert!(out.ends_with("call directly: list_facts"), "{out}");
+        assert_eq!(
+            ask("zzz").await,
+            "No matching deferred tools for query: zzz"
+        );
+    }
+
+    /// A broad word matches many tools: the best are shown in full, the others named.
+    #[tokio::test]
+    async fn a_broad_search_stays_short() {
+        let names: Vec<String> = (0..30).map(|i| format!("scan_{i:02}")).collect();
+        let long = format!("Scans things.\n{}", "é".repeat(1_500));
+        let mut tools: Vec<Tool> = names.iter().map(|n| tool(n, &long, None)).collect();
+        tools.push(tool("zz_scan_things", "Scans things.", None));
+        let reg = Arc::new(Registry::new(tools));
+        let mut deferred = names.clone();
+        deferred.push("zz_scan_things".to_owned());
+        let t = search_extra_tools_tool(Arc::downgrade(&reg), &deferred);
+
+        let out = call(&t, r#"{"query":"scan things"}"#).await.flatten();
+        assert!(out.starts_with("Found 31 deferred tool(s)."), "{out}");
+        let first = out.find("## ").map(|at| &out[at..at + 17]);
+        assert_eq!(first, Some("## zz_scan_things"), "the name has both words");
+        assert!(out.contains("## scan_00") && !out.contains("## scan_05"));
+        assert!(out.contains("- scan_05: Scans things.\n"), "{out}");
+        assert!(out.contains("more"), "{out}");
+        assert!(out.len() < 12_000, "{} bytes", out.len());
     }
 
     #[tokio::test]
@@ -533,6 +737,70 @@ mod tests {
             assert!(r.is_error);
             assert_eq!(r.flatten(), "Error: query is required");
         }
+    }
+
+    #[tokio::test]
+    async fn search_finds_a_full_name_without_select_and_shows_the_prompt() {
+        let reg = registry();
+        reg.add(build(Spec {
+            name: "mcp__srv__paged".into(),
+            description: "Lists rows".into(),
+            prompt: "Pass skip for the next page.".into(),
+            schema: None,
+            read_only: None,
+            concurrent: None,
+            permissions: None,
+            run: run_fn(|_, _, _| Box::pin(async { Ok(text("")) })),
+            raw_input: false,
+        }));
+        let t = search_extra_tools_tool(Arc::downgrade(&reg), &["mcp__srv__paged".into()]);
+        let out = call(&t, r#"{"query":"mcp__srv__paged"}"#).await.flatten();
+        assert!(out.starts_with("Found 1 deferred tool(s)."), "{out}");
+        assert!(out.contains("Pass skip for the next page."), "{out}");
+    }
+
+    #[tokio::test]
+    async fn execute_never_runs_itself() {
+        let reg = registry();
+        let exec = execute_extra_tool(Arc::downgrade(&reg), None, &[]);
+        reg.add(Arc::clone(&exec));
+        let nested = r#"{"tool_name":"ExecuteExtraTool","params":{"tool_name":"Other"}}"#;
+        let pc = PermissionContext {
+            mode: noruma_permission::PermissionMode::BypassPermissions,
+            ..PermissionContext::default()
+        };
+        let d = exec.check_permissions(&Ctx::background(), &raw(nested), &pc);
+        assert_eq!(d.behavior, Behavior::Deny);
+        let r = call(&exec, nested).await;
+        assert!(r.is_error, "{}", r.flatten());
+        assert_eq!(r.flatten(), NESTED_RUNNER);
+    }
+
+    #[tokio::test]
+    async fn execute_checks_input_like_a_direct_call() {
+        let strict = map([("type", s("object")), ("required", any_strings(&["q"]))]);
+        let reg = Arc::new(Registry::new([build(Spec {
+            name: "Raw".into(),
+            description: String::new(),
+            prompt: String::new(),
+            schema: Some(strict),
+            read_only: None,
+            concurrent: None,
+            permissions: None,
+            run: run_fn(|_, input, _| {
+                let got = input.get().to_owned();
+                Box::pin(async move { Ok(text(got)) })
+            }),
+            raw_input: true,
+        })]));
+        let exec = execute_extra_tool(Arc::downgrade(&reg), None, &[]);
+        let r = call(&exec, r#"{"tool_name":"Raw","params":{"other":1}}"#).await;
+        assert_eq!(r.flatten(), r#"{"other":1}"#, "the tool decodes on its own");
+
+        let misplaced = r#"{"tool_name":"Raw","q":"x"}"#;
+        let err = crate::schema::validate_input(exec.input_schema(), misplaced)
+            .expect_err("a parameter outside `params` never reaches the tool");
+        assert!(err.contains("\"q\"") && err.contains("params"), "{err}");
     }
 
     #[tokio::test]

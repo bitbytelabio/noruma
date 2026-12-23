@@ -22,6 +22,7 @@ use super::engine::{
 use super::js_rewrite::{preprocess_js_with, rewrite_js_cell};
 use super::ts_strip::strip_types;
 use super::{EvalOptions, working_dir};
+use crate::big_stack;
 use crate::tool::{ToolContext, ToolResult, error_result};
 
 const PRELUDE: &str = include_str!("prelude.js");
@@ -169,7 +170,7 @@ fn register(ctx: &rquickjs::Ctx<'_>, kc: &Rc<KernelCtx>) -> rquickjs::Result<()>
                             return json!({"stdout": "", "stderr": e, "exitCode": -1}).to_string();
                         }
                     };
-                    let o = run_sh(&cmd, &cwd, &env, &k.launcher, &k.interrupt).await;
+                    let o = run_sh(&cmd, None, &cwd, &env, &k.launcher, &k.interrupt).await;
                     json!({"stdout": o.stdout, "stderr": o.stderr, "exitCode": o.exit_code})
                         .to_string()
                 }
@@ -185,7 +186,7 @@ fn register(ctx: &rquickjs::Ctx<'_>, kc: &Rc<KernelCtx>) -> rquickjs::Result<()>
                 let k = Rc::clone(&k);
                 async move {
                     let Ok((cwd, env)) = k.cell_env() else { return };
-                    let o = run_sh(&cmd, &cwd, &env, &k.launcher, &k.interrupt).await;
+                    let o = run_sh(&cmd, None, &cwd, &env, &k.launcher, &k.interrupt).await;
                     k.out(&o.stdout);
                     k.err(&o.stderr);
                 }
@@ -196,10 +197,7 @@ fn register(ctx: &rquickjs::Ctx<'_>, kc: &Rc<KernelCtx>) -> rquickjs::Result<()>
     g.set(
         "__n_read",
         Function::new(ctx.clone(), move |path: String| {
-            match k
-                .cell_env()
-                .and_then(|(cwd, _)| read_text(&cwd, &k.launcher, &path))
-            {
+            match read_text(&k, &path) {
                 Ok(text) => json_reply(true, &text),
                 Err(e) => json_reply(false, &e),
             }
@@ -208,15 +206,13 @@ fn register(ctx: &rquickjs::Ctx<'_>, kc: &Rc<KernelCtx>) -> rquickjs::Result<()>
     let k = Rc::clone(kc);
     g.set(
         "__n_write",
-        Function::new(ctx.clone(), move |path: String, text: String| {
-            match k
-                .cell_env()
-                .and_then(|(cwd, _)| write_text(&cwd, &k.launcher, &path, &text))
-            {
+        Function::new(
+            ctx.clone(),
+            move |path: String, text: String| match write_text(&k, &path, &text) {
                 Ok(()) => json_reply(true, ""),
                 Err(e) => json_reply(false, &e),
-            }
-        })?,
+            },
+        )?,
     )?;
     let k = Rc::clone(kc);
     g.set(
@@ -357,6 +353,47 @@ async fn serve(
     }
 }
 
+/// Stack per token of the cell for parsing it and walking its tree: about four times what the
+/// deepest nesting per token takes in an unoptimized build.
+const STACK_PER_TOKEN: usize = 4 * 1024;
+/// Largest stack given to one cell.
+const MAX_COMPILE_STACK: usize = 512 << 20;
+
+/// Upper bound of the number of tokens of `code`, and so of the depth of its syntax tree.
+fn max_tokens(code: &str) -> usize {
+    let mut in_word = false;
+    code.bytes()
+        .filter(|&b| {
+            let word = b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii();
+            let starts = !b.is_ascii_whitespace() && !(word && in_word);
+            in_word = word;
+            starts
+        })
+        .count()
+}
+
+/// The source the engine evaluates for a cell: types stripped, top-level bindings kept global.
+/// The compiler recurses along the syntax tree (obfuscated code nests or chains thousands of
+/// expressions), so it runs on a stack sized for the cell.
+async fn compile_cell(code: String) -> Result<String, String> {
+    const MIN_STACK: usize = 2 << 20;
+    let stack = max_tokens(&code).saturating_mul(STACK_PER_TOKEN) + MIN_STACK;
+    if stack > MAX_COMPILE_STACK {
+        return Err(
+            "Eval (js): the cell is too large; read big data from a file or tool instead"
+                .to_owned(),
+        );
+    }
+    big_stack::run(stack, move || {
+        format!(
+            "__noruma_run(() => ({}))",
+            rewrite_js_cell(&strip_types(&code), false)
+        )
+    })
+    .await
+    .ok_or_else(|| "Eval (js): cannot compile the cell".to_owned())
+}
+
 /// Executes a single JS/TS cell against the persistent engine in `slot`.
 pub(crate) async fn run_js_eval(
     opts: &EvalOptions,
@@ -372,10 +409,10 @@ pub(crate) async fn run_js_eval(
         Ok(p) => p,
         Err(e) => return error_result(e),
     };
-    let src = format!(
-        "__noruma_run(() => ({}))",
-        rewrite_js_cell(&strip_types(&prep.code), false)
-    );
+    let src = match compile_cell(prep.code).await {
+        Ok(c) => c,
+        Err(e) => return error_result(e),
+    };
     let memory_limit = opts.js_memory_limit;
     let launcher: Arc<[String]> = opts.launcher.clone().into();
     run_embedded(
@@ -464,6 +501,32 @@ mod tests {
         handle.shutdown();
     }
 
+    /// Such cells overflowed the stack of the calling thread, which ends the whole process.
+    #[tokio::test]
+    async fn deeply_nested_cells_do_not_overflow_the_stack() {
+        let d = TestDir::new("eval-js-deep");
+        let (tool, handle) = eval_tool_with_handle(EvalOptions::js_default());
+        for (open, mid, close) in [
+            ("(", "1", ")"),
+            ("[", "", ""),
+            ("[]+", "[]", ""),
+            ("- ", "1", ""),
+            ("f(", "", ")"),
+            ("()=>", "1", ""),
+        ] {
+            let n = 30_000;
+            let code = format!("{}{mid}{}", open.repeat(n), close.repeat(n));
+            // Either answer will do: a value, or the engine's own error.
+            call(&tool, &d, json!({ "code": code })).await;
+            let out = call(&tool, &d, json!({"code": "1 + 1"})).await;
+            assert_eq!(out.flatten(), "→ 2", "after {open}");
+        }
+        let huge = "1,".repeat(200_000) + "1";
+        let out = call(&tool, &d, json!({ "code": huge })).await;
+        assert!(out.is_error && out.flatten().contains("too large"));
+        handle.shutdown();
+    }
+
     #[tokio::test]
     async fn js_timeout_interrupts_and_keeps_state() {
         let d = TestDir::new("eval-js-timeout");
@@ -489,6 +552,54 @@ mod tests {
         handle.shutdown();
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_are_read_and_written_through_the_launcher() {
+        let d = TestDir::new("eval-js-launcher");
+        let seen = d.path("seen");
+        let launcher = d.path("launcher");
+        std::fs::write(
+            &launcher,
+            format!("#!/bin/sh\necho run >> '{}'\nexec \"$@\"\n", seen.display()),
+        )
+        .expect("write the launcher");
+        let mode = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755);
+        std::fs::set_permissions(&launcher, mode).expect("make it executable");
+        let (tool, handle) = eval_tool_with_handle(EvalOptions {
+            launcher: vec![launcher.display().to_string()],
+            ..EvalOptions::js_default()
+        });
+
+        let code = "writeFile(\"it's a $HOME.txt\", \"a 'b'\\n\\\\n €\\n\"); readFile(\"it's a $HOME.txt\")";
+        let out = call(&tool, &d, json!({ "code": code })).await;
+        assert_eq!(out.flatten(), "→ 'a \\'b\\'\n\\\\n €\n'", "{out:?}");
+        let written = std::fs::read_to_string(d.path("it's a $HOME.txt"));
+        assert_eq!(written.expect("the file is there"), "a 'b'\n\\n €\n");
+        let runs = std::fs::read_to_string(&seen).expect("the launcher ran");
+        assert_eq!(runs.lines().count(), 2, "one run per file");
+
+        let out = call(&tool, &d, json!({"code": "readFile('missing.txt')"})).await;
+        assert!(out.is_error, "{out:?}");
+        assert!(out.flatten().contains("No such file"), "{}", out.flatten());
+        let out = call(&tool, &d, json!({"code": "%load missing.js"})).await;
+        assert!(
+            out.is_error && out.flatten().contains("readFile"),
+            "{out:?}"
+        );
+
+        // A file that never ends does not outlive its cell.
+        let out = call(
+            &tool,
+            &d,
+            json!({"code": "readFile('/dev/zero')", "timeout": 1}),
+        )
+        .await;
+        assert!(out.is_error, "{out:?}");
+        let out = call(&tool, &d, json!({"code": "1 + 1"})).await;
+        assert_eq!(out.flatten(), "→ 2", "{out:?}");
+        handle.shutdown();
+    }
+
     #[tokio::test]
     async fn js_tool_loopback() {
         let d = TestDir::new("eval-js-tools");
@@ -500,6 +611,9 @@ mod tests {
         let bg = noruma_llm::context::Ctx::background();
 
         let out = call_tc(&tool, &tc, &bg, json!({"code": "await tool.Echo({a: 1})"})).await;
+        let by_name = json!({"code": "await tool(\"Echo\", {a: 1})"});
+        let same = call_tc(&tool, &tc, &bg, by_name).await;
+        assert_eq!(same.flatten(), out.flatten(), "{same:?}");
         assert_eq!(out.flatten(), "→ 'echo:{\"a\":1}'", "{out:?}");
         let out = call_tc(
             &tool,

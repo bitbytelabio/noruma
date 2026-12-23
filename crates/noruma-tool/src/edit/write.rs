@@ -2,8 +2,11 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{PoisonError, RwLock};
 
 use super::env::EditEnv;
+use super::fuzzy::diff_slices_runs;
+use super::normalize::{Decoded, detect_eol};
 use crate::error::{Result, ToolError};
 use crate::sys;
 use crate::tool::ToolContext;
@@ -65,6 +68,109 @@ pub fn display_path(tc: Option<&ToolContext>, path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Held while files are written, and shared while one is read to be edited, so that no agent of
+/// this process sees or replaces a half-written file.
+static FILES: RwLock<()> = RwLock::new(());
+
+/// Reads a file whose edit will end in [`commit`].
+pub(crate) fn read_for_edit(path: &Path) -> std::io::Result<Vec<u8>> {
+    // A FIFO would block here until someone writes to it.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let _shared = FILES.read().unwrap_or_else(PoisonError::into_inner);
+    sys::read_file(path)
+}
+
+/// [`sys::write_file`] that waits for commits and edits' reads to finish.
+pub(crate) fn write_whole(path: &Path, data: &[u8], perm: u32) -> std::io::Result<()> {
+    // Not for a FIFO: it may block, and nobody edits it.
+    let special = std::fs::metadata(path).is_ok_and(|m| !m.is_file());
+    let _exclusive = (!special).then(|| FILES.write().unwrap_or_else(PoisonError::into_inner));
+    sys::write_file(path, data, perm)
+}
+
+/// The bytes of a file after an edit from `before` to `after` (LF texts decoded from `raw`).
+/// Lines the edit does not touch keep their bytes: their own line ending in a file that mixes
+/// them, and what is not UTF-8.
+fn encode_edit(w: &PlannedWrite, raw: &[u8], before: &str, after: &str) -> Result<Vec<u8>> {
+    let encoded = w.encode(after).into_bytes();
+    if !before.contains('\r') && w.encode(before).as_bytes() == raw {
+        return Ok(encoded);
+    }
+    let was = Decoded::new(&String::from_utf8_lossy(raw));
+    // apply_patch passes the texts as they are in the file when they do not fit one encoding.
+    let (before, after) = if before.contains('\r') || (was.bom && !w.bom) {
+        (Decoded::new(before).text, Decoded::new(after).text)
+    } else {
+        (before.to_owned(), after.to_owned())
+    };
+    if was.text != before {
+        return Err(ToolError::message(format!(
+            "{} changed while it was being edited; read it again and repeat the edit",
+            w.path.display()
+        )));
+    }
+    let body = raw.strip_prefix("\u{FEFF}".as_bytes()).unwrap_or(raw);
+    let eol = detect_eol(&String::from_utf8_lossy(body)).as_bytes();
+    let old_raw = raw_lines(body);
+    let old: Vec<&str> = before.split('\n').collect();
+    let new: Vec<&str> = after.split('\n').collect();
+    let mut out = Vec::with_capacity(encoded.len());
+    if was.bom {
+        out.extend_from_slice("\u{FEFF}".as_bytes());
+    }
+    let (mut o, mut n) = (0, 0);
+    for run in diff_slices_runs(&old, &new) {
+        if run.removed {
+            o += run.count;
+            continue;
+        }
+        for _ in 0..run.count {
+            let (line, own_end) = if run.added {
+                if new[n].contains('\u{FFFD}') && std::str::from_utf8(raw).is_err() {
+                    return Err(ToolError::message(format!(
+                        "{}: the edited lines hold bytes that are not valid UTF-8 and would be lost; change them with a script instead",
+                        w.path.display()
+                    )));
+                }
+                (new[n].as_bytes(), eol)
+            } else {
+                o += 1;
+                old_raw[o - 1]
+            };
+            n += 1;
+            let end: &[u8] = match if own_end.is_empty() { eol } else { own_end } {
+                _ if n == new.len() => b"",
+                // After a line that ends in CR, an empty one ending in LF would make it a CRLF.
+                b"\n" if line.is_empty() && out.ends_with(b"\r") => b"\r\n",
+                own => own,
+            };
+            out.extend_from_slice(line);
+            out.extend_from_slice(end);
+        }
+    }
+    Ok(out)
+}
+
+/// Splits at every line ending [`Decoded`] knows (CRLF, LF, CR) into lines and their endings.
+fn raw_lines(raw: &[u8]) -> Vec<(&[u8], &[u8])> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while let Some(at) = rest.iter().position(|b| matches!(b, b'\n' | b'\r')) {
+        let end = at
+            + if rest[at..].starts_with(b"\r\n") {
+                2
+            } else {
+                1
+            };
+        out.push((&rest[..at], &rest[at..end]));
+        rest = &rest[end..];
+    }
+    out.push((rest, &[]));
+    out
+}
+
 fn path_io(op: &'static str, path: &Path, source: std::io::Error) -> ToolError {
     ToolError::PathIo {
         op,
@@ -87,13 +193,13 @@ fn create_parents(dir: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
     }
     Ok(())
 }
-fn write_one(w: &PlannedWrite, text: &str, created_dirs: &mut Vec<PathBuf>) -> Result<()> {
+
+fn write_one(w: &PlannedWrite, bytes: &[u8], created_dirs: &mut Vec<PathBuf>) -> Result<()> {
     if let Some(parent) = w.path.parent() {
         create_parents(parent, created_dirs)?;
     }
     // Existing files keep their mode: `write_file` applies `perm` only on create.
-    sys::write_file(&w.path, w.encode(text).as_bytes(), 0o644)
-        .map_err(|e| path_io("write", &w.path, e))
+    sys::write_file(&w.path, bytes, 0o644).map_err(|e| path_io("write", &w.path, e))
 }
 
 fn write_raw(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -175,15 +281,21 @@ struct RollbackEntry {
 /// Snapshot raw pre-commit bytes and Unix mode for rollback and checkpoint recording.
 fn snapshot_existing(p: &Path) -> (Option<Vec<u8>>, Option<u32>) {
     match std::fs::symlink_metadata(p) {
-        Ok(meta) => (sys::read_file(p).ok(), file_mode(&meta)),
+        Ok(meta) => {
+            let is_file = std::fs::metadata(p).is_ok_and(|m| m.is_file());
+            let bytes = is_file.then(|| sys::read_file(p).ok()).flatten();
+            (bytes, file_mode(&meta))
+        }
         Err(_) => (None, None),
     }
 }
 
-/// Writes every planned change or none: preflight checks run first, and a failed write or
-/// move-source removal rolls back every modified path to its exact pre-commit bytes. Updates the
-/// env's snapshot store for every path touched.
+/// Writes every planned change or none: preflight checks run first (a file that no longer holds
+/// the text an edit started from is one), and a failed write or move-source removal rolls back
+/// every modified path to its exact pre-commit bytes. Updates the env's snapshot store for every
+/// path touched.
 pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrite>> {
+    let _exclusive = FILES.write().unwrap_or_else(PoisonError::into_inner);
     let mut seen_dest: HashSet<PathBuf> = HashSet::with_capacity(files.len());
     let mut written_paths: HashSet<PathBuf> = HashSet::new();
     let mut removed_paths: HashSet<PathBuf> = HashSet::new();
@@ -257,6 +369,23 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
         }
     }
 
+    let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(files.len());
+    for w in &files {
+        let Some(after) = &w.after else {
+            encoded.push(Vec::new());
+            continue;
+        };
+        let source = sys::clean(w.move_from.as_deref().unwrap_or(&w.path));
+        let raw = rollback_log
+            .iter()
+            .find(|e| e.path == source)
+            .and_then(|e| e.orig.as_deref());
+        encoded.push(match (raw, &w.before) {
+            (Some(raw), Some(before)) => encode_edit(w, raw, before, after)?,
+            _ => w.encode(after).into_bytes(),
+        });
+    }
+
     let mut created_dirs = Vec::new();
 
     let mut touched: HashSet<PathBuf> = HashSet::new();
@@ -271,7 +400,11 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
 
     // Phase 2: write all creates/updates/moves.
     let mut removed_move_sources: HashSet<PathBuf> = HashSet::new();
-    for w in files.iter().filter(|w| w.after.is_some()) {
+    for (w, bytes) in files
+        .iter()
+        .zip(&encoded)
+        .filter(|(w, _)| w.after.is_some())
+    {
         // If an ancestor is a move source that is not being overwritten (e.g. Move f -> g + Add
         // f/child), remove it once its destination has been written.
         let mut dir = w.path.parent();
@@ -291,11 +424,21 @@ pub fn commit(env: &EditEnv, files: Vec<PlannedWrite>) -> Result<Vec<PlannedWrit
             }
             dir = d.parent();
         }
-        let text = w.after.as_deref().expect("filtered to Some");
-        if let Err(e) = write_one(w, text, &mut created_dirs) {
+        let written = write_one(w, bytes, &mut created_dirs);
+        touched.insert(sys::clean(&w.path));
+        if let Err(e) = written {
             return Err(rollback(&rollback_log, &touched, &created_dirs, e));
         }
-        touched.insert(sys::clean(&w.path));
+        // A moved script stays executable.
+        if let Some(src) = &w.move_from {
+            let entry = |p: &Path| rollback_log.iter().find(|e| e.path == sys::clean(p));
+            if entry(&w.path).is_some_and(|e| e.mode.is_none())
+                && let Some(mode) = entry(src).and_then(|e| e.mode)
+                && let Err(e) = sys::chmod(&w.path, mode).map_err(|e| path_io("chmod", &w.path, e))
+            {
+                return Err(rollback(&rollback_log, &touched, &created_dirs, e));
+            }
+        }
     }
 
     // Phase 3: remove move sources that were NOT overwritten as destinations in the same batch
@@ -460,5 +603,46 @@ mod tests {
             "hi\n"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The disk fills up (here: a file size limit) while a file is rewritten.
+    #[test]
+    fn failed_write_restores_the_file() {
+        const DIR: &str = "NORUMA_TEST_SMALL_FILES";
+        if let Some(dir) = std::env::var_os(DIR) {
+            let dir = PathBuf::from(dir);
+            let env = EditEnv::new(EditSettings::default(), None);
+            let big = Some("y".repeat(10_000));
+            let kept = PlannedWrite::new(dir.join("a.txt"), Some("original\n".into()), big.clone());
+            let new = PlannedWrite::new(dir.join("new.txt"), None, big);
+            for w in [kept, new] {
+                commit(&env, vec![w]).expect_err("over the limit");
+            }
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("noruma-edit-enospc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "original\n").unwrap();
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg("trap '' XFSZ; ulimit -f 1; exec \"$0\" --exact edit::write::tests::failed_write_restores_the_file")
+            .arg(std::env::current_exe().unwrap())
+            .env(DIR, &dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "original\n"
+        );
+        assert!(
+            !dir.join("new.txt").exists(),
+            "a half-written new file is removed"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

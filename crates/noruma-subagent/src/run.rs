@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,7 +23,7 @@ use super::prompts::{
     ChildPrompt, MISSING_SUBMIT_WARNING, SCHEMA_OVERRIDE_WARNING, child_system_prompt,
     submit_reminder,
 };
-use super::registry::AgentStatus;
+use super::registry::{AgentRegistry, AgentStatus};
 use super::runtime::{AgentTree, ChildOutcome, ChildSession, ChildSpec, Subagents, ToolObserver};
 use super::submit::{SubmitSlot, Submitted};
 
@@ -137,6 +137,44 @@ pub(crate) fn output_file(tree: &AgentTree, id: &str) -> PathBuf {
     tree.artifacts_dir.join(format!("{id}.md"))
 }
 
+/// Creates the output file of `id`; false when it exists. Sessions of one task share the
+/// directory, and each of them numbers its agents from one.
+pub(crate) fn claim_output(tree: &AgentTree, id: &str) -> bool {
+    let created = fs::create_dir_all(&tree.artifacts_dir).and_then(|()| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output_file(tree, id))
+    });
+    // Without the file the agent still runs; `start_log` reports the error.
+    !matches!(created, Err(e) if e.kind() == io::ErrorKind::AlreadyExists)
+}
+
+/// Marks an agent failed whose run ends without a report: its code panicked, or the call that
+/// waited for it was dropped. Otherwise it would count as running, and take messages, forever.
+struct Unreported<'a> {
+    registry: &'a AgentRegistry,
+    id: String,
+    /// Runs the registry had counted before this one.
+    runs: u32,
+}
+
+impl<'a> Unreported<'a> {
+    fn new(tree: &'a AgentTree, id: &str) -> Self {
+        Self {
+            registry: &tree.registry,
+            id: id.to_owned(),
+            runs: tree.registry.runs(id),
+        }
+    }
+}
+
+impl Drop for Unreported<'_> {
+    fn drop(&mut self) {
+        self.registry.fail_unreported(&self.id, self.runs);
+    }
+}
+
 fn early(
     id: &str,
     agent: &str,
@@ -181,6 +219,7 @@ pub(crate) async fn run_one(
     ctx: &Ctx,
     mut l: Launch,
 ) -> AgentReport {
+    let _unreported = Unreported::new(tree, &l.id);
     let ext = l.ext.take();
     let finish_early = |r: AgentReport, ext: Option<ExternalTask>| {
         let outcome = ChildOutcome {
@@ -325,6 +364,7 @@ pub(crate) struct Drive {
 /// Runs `d.input` on `d.session`, classifies the outcome, writes the output file and records
 /// the run in the registry.
 pub(crate) async fn drive(tree: &AgentTree, ctx: &Ctx, mut d: Drive) -> AgentReport {
+    let _unreported = Unreported::new(tree, &d.id);
     let observer = observer(d.log.clone(), d.emit.clone(), &d.id);
     let mut outcome = if ctx.err().is_some() {
         ChildOutcome {
@@ -353,6 +393,27 @@ pub(crate) async fn drive(tree: &AgentTree, ctx: &Ctx, mut d: Drive) -> AgentRep
             outcome.reason = more.reason;
             outcome.error = more.error;
         }
+    }
+    // A message that arrived as the child stopped: its sender was told that it is delivered.
+    let inbox = tree.registry.inbox(&d.id);
+    while let Some(inbox) = &inbox
+        && outcome.reason == TerminalReason::Completed
+        && outcome.error.is_none()
+        && ctx.err().is_none()
+        && !inbox.is_empty()
+    {
+        let messages = inbox.drain().join("\n\n");
+        let more = d.session.run(ctx, messages, Arc::clone(&observer)).await;
+        outcome.usage += more.usage;
+        outcome.turns = outcome.turns.saturating_add(more.turns);
+        if !more.text.trim().is_empty() {
+            if !outcome.text.trim().is_empty() {
+                outcome.text.push_str("\n\n");
+            }
+            outcome.text.push_str(&more.text);
+        }
+        outcome.reason = more.reason;
+        outcome.error = more.error;
     }
     let submitted = d.slot.as_ref().and_then(|s| s.take());
     let status = classify(ctx, &outcome, submitted.as_ref(), d.worktree.is_some());

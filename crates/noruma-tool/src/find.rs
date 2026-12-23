@@ -23,7 +23,7 @@ use crate::schema::{Value, any_strings, map, prop, s};
 use crate::tool::{
     Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, error_result, run_fn, text,
 };
-use crate::walk::{PathSpec, WalkOpts, default_root, walk_files};
+use crate::walk::{PathSpec, WalkOpts, default_root, walk_files_until};
 
 /// Find configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -296,37 +296,63 @@ impl Passage {
     }
 }
 
+/// The part of a line around its first keyword that a sketch has room for; `None` when no keyword
+/// is in it.
+fn keyword_window(line: &str, kws: &[String]) -> Option<String> {
+    let low = line.to_lowercase();
+    let at = kws.iter().filter_map(|k| low.find(k.as_str())).min()?;
+    if line.len() <= SKETCH_BYTES {
+        return Some(line.to_owned());
+    }
+    // Lowercasing may move offsets a little; the window is wide enough for that.
+    let start = line.floor_char_boundary(at.saturating_sub(SKETCH_BYTES / 4));
+    let end = line.floor_char_boundary(start + SKETCH_BYTES);
+    Some(line[start..end].to_owned())
+}
+
+/// Cuts `content` into windows of at most [`PASSAGE_LINES`] lines and [`PASSAGE_MAX_BYTES`]
+/// bytes. A longer line (a minified bundle is a single one) becomes several windows.
 fn passages(file: usize, content: &str, kws: &[String]) -> Vec<Passage> {
     let body = content.strip_suffix('\n').unwrap_or(content);
     let lines: Vec<&str> = body.split('\n').collect();
     let mut out = Vec::new();
+    let mut push = |start: usize, end: usize, text: String, hits: Vec<(usize, String)>| {
+        if !text.trim().is_empty() {
+            out.push(Passage {
+                file,
+                start,
+                end,
+                text,
+                hits,
+            });
+        }
+    };
     let mut i = 0;
     while i < lines.len() {
+        if lines[i].len() > PASSAGE_MAX_BYTES {
+            let mut rest = lines[i];
+            i += 1;
+            while !rest.is_empty() {
+                let (part, tail) = rest.split_at(rest.floor_char_boundary(PASSAGE_MAX_BYTES));
+                rest = tail;
+                let hits = keyword_window(part, kws).map(|w| (i, w));
+                push(i, i, part.to_owned(), hits.into_iter().collect());
+            }
+            continue;
+        }
         let start = i;
         let mut bytes = 0;
         let mut hits = Vec::new();
         while i < lines.len() && i - start < PASSAGE_LINES {
             let l = lines[i];
-            if bytes + l.len() + 1 > PASSAGE_MAX_BYTES && i > start {
+            if bytes + l.len() > PASSAGE_MAX_BYTES {
                 break;
             }
             bytes += l.len() + 1;
-            let low = l.to_lowercase();
-            if kws.iter().any(|k| low.contains(k.as_str())) {
-                hits.push((i + 1, l.to_owned()));
-            }
+            hits.extend(keyword_window(l, kws).map(|w| (i + 1, w)));
             i += 1;
         }
-        let text = lines[start..i].join("\n");
-        if !text.trim().is_empty() {
-            out.push(Passage {
-                file,
-                start: start + 1,
-                end: i,
-                text,
-                hits,
-            });
-        }
+        push(start + 1, i, lines[start..i].join("\n"), hits);
     }
     out
 }
@@ -485,12 +511,16 @@ async fn run_find(
         format!(" in {}", display_path(tc, &root))
     };
     let single_file = root.is_file();
+    let (deadline_ctx, cancel) = ctx.with_timeout(opts.timeout);
+    // The stage the deadline expired in, for the timeout message.
+    let mut stage = None;
     let spec = PathSpec::root(root.clone());
     let opts_walk = WalkOpts {
         hidden: false,
         ..WalkOpts::default()
     };
-    let files = match walk_files(tc, &spec, opts_walk, &[]) {
+    let out_of_time = || deadline_ctx.err().is_some();
+    let files = match walk_files_until(tc, &spec, opts_walk, &[], &out_of_time) {
         Ok(f) => f,
         Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
@@ -499,6 +529,11 @@ async fn run_find(
     let mut cands: Vec<Cand> = Vec::new();
     let mut counts: Vec<Vec<usize>> = Vec::new();
     for f in files {
+        // Reading is synchronous; let other tasks of the runtime run in between.
+        tokio::task::yield_now().await;
+        if out_of_time() {
+            break;
+        }
         let rel = display_path(tc, &f.path);
         if !not_secret(Path::new(&f.rel)) || (!single_file && !eligible(&f.rel)) {
             continue;
@@ -518,6 +553,9 @@ async fn run_find(
             lex: 0.0,
             name_p: None,
         });
+    }
+    if out_of_time() {
+        stage = Some("reading files");
     }
     let listed = cands.len();
     let n = listed as f64;
@@ -545,15 +583,12 @@ async fn run_find(
     cands.sort_by(|a, b| b.lex.total_cmp(&a.lex).then_with(|| a.rel.cmp(&b.rel)));
     cands.truncate(CANDIDATES);
 
-    let (deadline_ctx, cancel) = ctx.with_timeout(opts.timeout);
     let judge = Judge {
         provider: provider.as_ref(),
         ctx: deadline_ctx,
         query,
         stats: Stats::default(),
     };
-    // The stage the deadline expired in, for the timeout message.
-    let mut stage = None;
 
     // Filename ranking picks the files to read.
     let mut scored_names = 0;
@@ -602,8 +637,8 @@ async fn run_find(
         };
         read_bytes += content.len();
         let mut ps = passages(ci, &content, &kws);
+        ps.sort_by_key(|p| std::cmp::Reverse(p.hits.len()));
         if !single_file {
-            ps.sort_by_key(|p| std::cmp::Reverse(p.hits.len()));
             let hit = ps.iter().filter(|p| !p.hits.is_empty()).count();
             if hit == 0 {
                 ps.sort_by_key(|p| p.start);
@@ -615,6 +650,7 @@ async fn run_find(
         all.extend(ps);
     }
     let files_read = read_set.len();
+    let passages_read = all.len();
 
     // Sketch scoring narrows to the passages worth verifying.
     let to_verify: Vec<Passage> = if single_file {
@@ -771,6 +807,9 @@ async fn run_find(
             "no hits for \"{q}\"{scope} (τ {:.2})",
             opts.threshold
         ));
+        if single_file && passages_read > VERIFY_MAX {
+            out.push(format!("not exhaustive: {VERIFY_MAX} of {passages_read} passages of the file were judged, those with a keyword first. Add likely verbatim terms to `grep_keywords`, or use Grep."));
+        }
         if files_read < listed {
             out.push(format!("not exhaustive: passages were verified in {files_read} of {listed} eligible files; the others may still match. Narrow `path` or use Grep."));
         }
@@ -1014,5 +1053,93 @@ mod tests {
             ),
             [Some(0.8)]
         );
+    }
+
+    /// A judge that finds `needle` and notes the size of the largest request it got.
+    fn needle_judge(needle: &'static str) -> (Arc<FakeProvider>, Arc<AtomicUsize>) {
+        let largest = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&largest);
+        let p = FakeProvider::new(move |req| {
+            let body = req.messages[0].text();
+            seen.fetch_max(body.len(), Ordering::Relaxed);
+            Ok(item_ids(&body, |t| t.contains(needle)))
+        });
+        (Arc::new(p), largest)
+    }
+
+    /// A minified bundle is one line of megabytes; the judge gets pieces of it.
+    #[tokio::test]
+    async fn long_lines_are_judged_in_pieces() {
+        let d = TestDir::new("find-minified");
+        let filler = "var a=function(){return 1};".repeat(40_000);
+        d.write("a.js", format!("{filler}refreshOauthToken(){filler}"));
+        d.write("b.js", "x\n");
+        d.write("c.js", "y\n");
+        for path in ["", "a.js"] {
+            let (judge, largest) = needle_judge("refreshOauthToken");
+            let out = call(
+                &find_tool(judge, FindOptions::default()),
+                &d,
+                serde_json::json!({"query":"where is the token refreshed","grep_keywords":["refreshOauthToken"],"path":path}),
+            )
+            .await
+            .flatten();
+            assert!(out.contains("  a.js:1  0.90"), "{out}");
+            let n = largest.load(Ordering::Relaxed);
+            assert!(n < 60_000, "path {path:?}: a request of {n} bytes");
+        }
+    }
+
+    /// In a named file larger than one search verifies, the passages with keywords come first,
+    /// and the result says when some were left out.
+    #[tokio::test]
+    async fn a_large_named_file_is_not_judged_by_its_beginning() {
+        let d = TestDir::new("find-large");
+        let mut body = String::new();
+        for i in 0..4000 {
+            body.push_str(&if i == 3500 {
+                "refresh_token();\n".into()
+            } else {
+                format!("line{i}\n")
+            });
+        }
+        d.write("big.rs", body);
+        let (judge, _) = needle_judge("refresh_token");
+        let tool = find_tool(judge, FindOptions::default());
+        let ask = async |kw: &str| {
+            call(
+                &tool,
+                &d,
+                serde_json::json!({"query":"zzz","grep_keywords":[kw],"path":"big.rs"}),
+            )
+            .await
+            .flatten()
+        };
+        let out = ask("refresh_token").await;
+        assert!(out.contains("big.rs:3481-3520"), "{out}");
+        let out = ask("nowhere").await;
+        assert!(out.contains("not exhaustive: 40 of 100 passages"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn the_budget_covers_the_lexical_pass() {
+        let d = tree();
+        let (judge, _) = needle_judge("x");
+        let opts = FindOptions {
+            timeout: Duration::ZERO,
+            ..FindOptions::default()
+        };
+        let out = call(
+            &find_tool(judge, opts),
+            &d,
+            serde_json::json!({"query":"refresh token","grep_keywords":[]}),
+        )
+        .await
+        .flatten();
+        assert!(
+            out.starts_with("find timed out after 0.0s at \"reading files\""),
+            "{out}"
+        );
+        assert!(out.contains("listed 0 "), "{out}");
     }
 }

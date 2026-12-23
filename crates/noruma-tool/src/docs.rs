@@ -64,13 +64,20 @@ fn read_capped(r: &mut dyn std::io::Read, what: &str) -> Result<Vec<u8>> {
 
 #[cfg(feature = "doc-readers")]
 mod imp {
+    use std::collections::HashMap;
     use std::fmt::Write as _;
     use std::io::Cursor;
+    use std::sync::LazyLock;
+    use std::time::{Duration, Instant};
 
+    use regex::bytes::Regex;
+
+    use crate::big_stack;
     use crate::error::{Result, ToolError};
 
     use super::{
-        Container, DOC_TIMEOUT, MAX_ARCHIVE_ENTRIES, MAX_GZIP_STREAM_BYTES, Path, read_capped,
+        Container, DOC_TIMEOUT, MAX_ARCHIVE_ENTRIES, MAX_EXPANDED_BYTES, MAX_GZIP_STREAM_BYTES,
+        Path, read_capped,
     };
 
     fn zip_archive(data: &[u8]) -> Result<zip::ZipArchive<Cursor<&[u8]>>> {
@@ -230,22 +237,17 @@ mod imp {
         Ok(out.trim_end_matches('\n').to_owned())
     }
 
-    /// Text of a PDF. Extraction runs on a blocking thread with a hard timeout, which also
-    /// contains a panic from malformed input to that thread.
+    /// Text of a PDF. Extraction runs on its own thread with a hard timeout, which also contains
+    /// a panic from malformed input to that thread.
     pub(crate) async fn pdf_text(data: Vec<u8>) -> Result<String> {
         match tokio::time::timeout(
             DOC_TIMEOUT,
-            tokio::task::spawn_blocking(move || pdf_extract::extract_text_from_mem(&data)),
+            big_stack::run(PDF_STACK_BYTES, move || extract_pdf(&data)),
         )
         .await
         {
-            Ok(Ok(Ok(t))) => Ok(t),
-            Ok(Ok(Err(e))) => Err(ToolError::Document(format!(
-                "PDF text extraction failed: {e}"
-            ))),
-            Ok(Err(_)) => Err(ToolError::Document(
-                "PDF text extraction failed: malformed PDF".into(),
-            )),
+            Ok(Some(res)) => res,
+            Ok(None) => Err(pdf_error(&"malformed PDF")),
             Err(_) => Err(ToolError::Document(format!(
                 "PDF text extraction timed out after {}s",
                 DOC_TIMEOUT.as_secs()
@@ -253,39 +255,319 @@ mod imp {
         }
     }
 
-    async fn connect(path: &Path) -> Result<sqlx::SqliteConnection> {
+    fn pdf_error(e: &dyn std::fmt::Display) -> ToolError {
+        ToolError::Document(format!(
+            "PDF text extraction failed: {e}. Another program (pdftotext, mutool) may still read it."
+        ))
+    }
+
+    /// Longest chain of page-tree parents, and of form XObjects drawing one another.
+    const MAX_PDF_DEPTH: usize = 32;
+    /// Enough for [`MAX_PDF_DEPTH`] nested forms in an unoptimized build.
+    const PDF_STACK_BYTES: usize = 64 * 1024 * 1024;
+    /// Largest amount of page content interpreted, each drawing of a form counted.
+    const MAX_PDF_CONTENT_BYTES: u64 = 256 * 1024 * 1024;
+
+    /// Sink refusing more than [`MAX_EXPANDED_BYTES`].
+    #[derive(Default)]
+    struct BoundedText(Vec<u8>);
+
+    impl std::io::Write for BoundedText {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if (self.0.len() + buf.len()) as u64 > MAX_EXPANDED_BYTES {
+                return Err(std::io::ErrorKind::FileTooLarge.into());
+            }
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn extract_pdf(data: &[u8]) -> Result<String> {
+        check_pdf_object_streams(data)?;
+        let mut doc = pdf_extract::Document::load_mem(data).map_err(|e| pdf_error(&e))?;
+        if doc.is_encrypted() {
+            doc.decrypt("").map_err(|e| pdf_error(&e))?;
+        }
+        check_pdf_pages(&doc)?;
+        let mut text = BoundedText::default();
+        let sink: &mut dyn std::io::Write = &mut text;
+        pdf_extract::output_doc(&doc, &mut pdf_extract::PlainTextOutput::new(sink))
+            .map_err(|e| pdf_error(&e))?;
+        Ok(String::from_utf8_lossy(&text.0).into_owned())
+    }
+
+    /// Bytes `r` yields before its end or an error, counted up to one more than `limit`.
+    fn inflated_len(r: &mut dyn std::io::Read, limit: u64) -> u64 {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut len = 0;
+        while len <= limit
+            && let Ok(n @ 1..) = r.read(&mut buf)
+        {
+            len += n as u64;
+        }
+        len.min(limit + 1)
+    }
+
+    /// Whether `b`, the text between an entry of a dictionary and a `stream` keyword, ends that
+    /// dictionary and holds nothing else: the entry is then one of the stream's own.
+    fn is_dictionary_end(b: &[u8]) -> bool {
+        let (mut i, mut open) = (0, 1);
+        while let Some(&c) = b.get(i) {
+            let is_pair = b.get(i + 1) == Some(&c);
+            i += 1;
+            match c {
+                b'%' => {
+                    while b.get(i).is_some_and(|c| !matches!(c, b'\n' | b'\r')) {
+                        i += 1;
+                    }
+                }
+                _ if open == 0 => {
+                    if !matches!(c, 0 | b'\t' | b'\n' | 0x0c | b'\r' | b' ') {
+                        return false;
+                    }
+                }
+                b'<' if is_pair => {
+                    open += 1;
+                    i += 1;
+                }
+                b'<' => {
+                    while b.get(i).is_some_and(|&c| c != b'>') {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                b'>' if is_pair => {
+                    open -= 1;
+                    i += 1;
+                }
+                b'(' => {
+                    let mut parens = 1;
+                    while parens > 0
+                        && let Some(&c) = b.get(i)
+                    {
+                        match c {
+                            b'\\' => i += 1,
+                            b'(' => parens += 1,
+                            b')' => parens -= 1,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        open == 0
+    }
+
+    /// Refuses object streams that inflate beyond [`MAX_PDF_CONTENT_BYTES`] together: loading the
+    /// document inflates all of them.
+    fn check_pdf_object_streams(data: &[u8]) -> Result<()> {
+        static STREAM: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"stream\r?\n").expect("fixed pattern compiles"));
+        // Any letter of the name may be written as a hex escape.
+        static OBJECT_STREAM: LazyLock<Regex> = LazyLock::new(|| {
+            let letters = "ObjStm"
+                .bytes()
+                .map(|b| format!("(?:{}|#(?i:{b:02x}))", char::from(b)));
+            Regex::new(&format!("/{}", letters.collect::<String>()))
+                .expect("fixed pattern compiles")
+        });
+
+        let mut left = MAX_PDF_CONTENT_BYTES;
+        for keyword in STREAM.find_iter(data) {
+            let at = keyword.start();
+            let before = &data[at.saturating_sub(1024)..at];
+            if !OBJECT_STREAM
+                .find_iter(before)
+                .any(|name| is_dictionary_end(&before[name.end()..]))
+            {
+                continue;
+            }
+            let mut inflate = flate2::read::ZlibDecoder::new(&data[keyword.end()..]);
+            // A stream that does not inflate is the parser's to report.
+            let inflated = inflated_len(&mut inflate, left);
+            left = left
+                .checked_sub(inflated)
+                .ok_or_else(|| pdf_error(&"object streams inflate beyond 256 MiB"))?;
+        }
+        Ok(())
+    }
+
+    /// Refuses documents pdf-extract would not get through: it follows page-tree parents and
+    /// drawn forms recursively, so a loop overflows the stack, which ends the process.
+    fn check_pdf_pages(doc: &pdf_extract::Document) -> Result<()> {
+        let mut forms = PdfForms {
+            doc,
+            cost: HashMap::new(),
+            path: Vec::new(),
+        };
+        let mut total = 0u64;
+        for id in doc.page_iter() {
+            let Ok(page) = doc.get_dictionary(id) else {
+                continue;
+            };
+            let mut resources = None;
+            let mut node = Some(page);
+            for _ in 0..MAX_PDF_DEPTH {
+                let Some(n) = node else { break };
+                resources = resources.or_else(|| forms.dict(n, b"Resources"));
+                node = forms.parent(n);
+            }
+            if node.is_some() {
+                return Err(pdf_error(&"the page tree loops or is too deep"));
+            }
+            for content in doc.get_page_contents(id) {
+                if let Ok(stream) = doc.get_object(content).and_then(|o| o.as_stream()) {
+                    total = total.saturating_add(forms.content_cost(stream, resources)?);
+                }
+            }
+            if total > MAX_PDF_CONTENT_BYTES {
+                return Err(pdf_error(&"page content expands beyond 256 MiB"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Walks the form XObjects a page draws.
+    struct PdfForms<'doc> {
+        doc: &'doc pdf_extract::Document,
+        /// Content bytes interpreted when the form is drawn once.
+        cost: HashMap<pdf_extract::ObjectId, u64>,
+        path: Vec<pdf_extract::ObjectId>,
+    }
+
+    impl<'doc> PdfForms<'doc> {
+        fn dict(
+            &self,
+            from: &'doc pdf_extract::Dictionary,
+            key: &[u8],
+        ) -> Option<&'doc pdf_extract::Dictionary> {
+            let (_, o) = self.doc.dereference(from.get(key).ok()?).ok()?;
+            o.as_dict().ok()
+        }
+
+        fn parent(
+            &self,
+            node: &'doc pdf_extract::Dictionary,
+        ) -> Option<&'doc pdf_extract::Dictionary> {
+            let id = node.get(b"Parent").ok()?.as_reference().ok()?;
+            self.doc.get_dictionary(id).ok()
+        }
+
+        /// Bytes interpreted for `stream` and every form it draws.
+        fn content_cost(
+            &mut self,
+            stream: &pdf_extract::Stream,
+            resources: Option<&'doc pdf_extract::Dictionary>,
+        ) -> Result<u64> {
+            let data = pdf_stream_bytes(stream)?;
+            let mut cost = data.len() as u64 + 1;
+            // Undecodable content fails in the extraction itself.
+            let Ok(content) = pdf_extract::content::Content::decode(&data) else {
+                return Ok(cost);
+            };
+            drop(data);
+            let xobjects = resources.and_then(|r| self.dict(r, b"XObject"));
+            for op in content.operations.iter().filter(|op| op.operator == "Do") {
+                let drawn = op.operands.first().and_then(|o| o.as_name().ok());
+                let (Some(xobjects), Some(name)) = (xobjects, drawn) else {
+                    continue;
+                };
+                let form = xobjects.get(name).and_then(|o| self.doc.dereference(o));
+                if let Ok((Some(id), pdf_extract::Object::Stream(form))) = form {
+                    cost = cost.saturating_add(self.form_cost(id, form, resources)?);
+                }
+            }
+            Ok(cost)
+        }
+
+        fn form_cost(
+            &mut self,
+            id: pdf_extract::ObjectId,
+            form: &'doc pdf_extract::Stream,
+            outer: Option<&'doc pdf_extract::Dictionary>,
+        ) -> Result<u64> {
+            if let Some(&known) = self.cost.get(&id) {
+                return Ok(known);
+            }
+            if self.path.contains(&id) || self.path.len() >= MAX_PDF_DEPTH {
+                return Err(pdf_error(&"form XObjects draw themselves or nest too deep"));
+            }
+            self.path.push(id);
+            let own = self.dict(&form.dict, b"Resources");
+            let cost = self.content_cost(form, own.or(outer))?;
+            self.path.pop();
+            self.cost.insert(id, cost);
+            Ok(cost)
+        }
+    }
+
+    /// Decoded bytes of a content stream; refused beyond [`MAX_EXPANDED_BYTES`].
+    fn pdf_stream_bytes(stream: &pdf_extract::Stream) -> Result<Vec<u8>> {
+        if stream
+            .filters()
+            .is_ok_and(|f| f.first() == Some(&&b"FlateDecode"[..]))
+        {
+            let mut inflate = flate2::read::ZlibDecoder::new(stream.content.as_slice());
+            if inflated_len(&mut inflate, MAX_EXPANDED_BYTES) > MAX_EXPANDED_BYTES {
+                return Err(pdf_error(&"a content stream inflates beyond 32 MiB"));
+            }
+        }
+        Ok(stream
+            .decompressed_content()
+            .unwrap_or_else(|_| stream.content.clone()))
+    }
+
+    /// Opens `path` for queries that end by `deadline`: they run on a thread of the connection,
+    /// which a dropped future does not stop (a view of the database may never yield a row).
+    async fn connect(path: &Path, deadline: Instant) -> Result<sqlx::SqliteConnection> {
         use sqlx::Connection as _;
+        let failed = |e| ToolError::Document(format!("cannot open SQLite database: {e}"));
         let opts = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(path)
             .read_only(true);
-        sqlx::SqliteConnection::connect_with(&opts)
+        let mut conn = sqlx::SqliteConnection::connect_with(&opts)
             .await
-            .map_err(|e| ToolError::Document(format!("cannot open SQLite database: {e}")))
+            .map_err(failed)?;
+        conn.lock_handle()
+            .await
+            .map_err(failed)?
+            .set_progress_handler(10_000, move || Instant::now() < deadline);
+        Ok(conn)
     }
 
     fn quote_ident(name: &str) -> String {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
 
-    async fn timed<T>(fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
-        tokio::time::timeout(DOC_TIMEOUT, fut)
+    /// Awaits the query `run` starts, given the time by which it must end.
+    async fn timed<T, F: Future<Output = Result<T>>>(
+        limit: Duration,
+        run: impl FnOnce(Instant) -> F,
+    ) -> Result<T> {
+        tokio::time::timeout(limit, run(Instant::now() + limit))
             .await
             .unwrap_or_else(|_| {
                 Err(ToolError::Document(format!(
                     "SQLite query timed out after {}s",
-                    DOC_TIMEOUT.as_secs()
+                    limit.as_secs()
                 )))
             })
     }
 
     /// `table {name} ({rows} rows)\n  {create sql}` per table.
     pub(crate) async fn sqlite_tables(path: &Path) -> Result<String> {
-        timed(sqlite_tables_inner(path)).await
+        timed(DOC_TIMEOUT, |deadline| sqlite_tables_inner(path, deadline)).await
     }
 
-    async fn sqlite_tables_inner(path: &Path) -> Result<String> {
+    async fn sqlite_tables_inner(path: &Path, deadline: Instant) -> Result<String> {
         use sqlx::Row as _;
-        let mut conn = connect(path).await?;
+        let mut conn = connect(path, deadline).await?;
         let tables = sqlx::query(
             "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
         )
@@ -349,17 +631,21 @@ mod imp {
         offset: i64,
         limit: i64,
     ) -> Result<String> {
-        timed(sqlite_rows_inner(path, table, offset, limit)).await
+        timed(DOC_TIMEOUT, |deadline| {
+            sqlite_rows_inner(path, table, offset, limit, deadline)
+        })
+        .await
     }
 
-    async fn sqlite_rows_inner(
+    pub(super) async fn sqlite_rows_inner(
         path: &Path,
         table: &str,
         offset: i64,
         limit: i64,
+        deadline: Instant,
     ) -> Result<String> {
         use sqlx::{Column as _, Row as _};
-        let mut conn = connect(path).await?;
+        let mut conn = connect(path, deadline).await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT * FROM {} LIMIT ? OFFSET ?",
             quote_ident(table)
@@ -444,6 +730,192 @@ mod tests {
     use std::io::Write as _;
 
     use super::*;
+
+    /// A PDF file made of `objects`, numbered from 1 with the catalog first.
+    fn pdf(objects: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            writeln!(out, "{} 0 obj", i + 1).expect("write to a Vec");
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        let size = objects.len() + 1;
+        writeln!(out, "xref\n0 {size}\n0000000000 65535 f ").expect("write to a Vec");
+        for o in offsets {
+            writeln!(out, "{o:010} 00000 n ").expect("write to a Vec");
+        }
+        writeln!(
+            out,
+            "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
+        )
+        .expect("write to a Vec");
+        out
+    }
+
+    fn stream(dict: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = format!("<< {dict} /Length {} >>\nstream\n", body.len()).into_bytes();
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendstream");
+        out
+    }
+
+    fn deflated_zeros(mib: usize) -> Vec<u8> {
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        for _ in 0..mib {
+            z.write_all(&[0; 1 << 20]).expect("write to a Vec");
+        }
+        z.finish().expect("write to a Vec")
+    }
+
+    /// Page 3 with content 4, font 5 and the XObject resources `forms`.
+    fn page_pdf(pages: &str, forms: &str, content: &[u8], more: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut objects = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            format!("<< /Type /Pages /Kids [3 0 R] /Count 1 {pages} >>").into_bytes(),
+            format!(
+                "<< /Type /Page /Parent 2 0 R /Contents 4 0 R \
+                 /Resources << /Font << /F 5 0 R >> /XObject << {forms} >> >> >>"
+            )
+            .into_bytes(),
+            stream("", content),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ];
+        objects.extend(more);
+        pdf(&objects)
+    }
+
+    const MEDIA_BOX: &str = "/MediaBox [0 0 200 200]";
+
+    #[tokio::test]
+    async fn pdf_text_follows_forms() {
+        let show = |s: &str| format!("BT /F 12 Tf 10 100 Td ({s}) Tj ET").into_bytes();
+        let file = page_pdf(
+            MEDIA_BOX,
+            "/A 6 0 R",
+            b"/A Do",
+            vec![stream("/Type /XObject /Subtype /Form", &show("inside"))],
+        );
+        let text = pdf_text(file).await.expect("a valid PDF");
+        assert_eq!(text.trim(), "inside");
+    }
+
+    #[tokio::test]
+    async fn only_an_object_streams_own_dictionary_counts() {
+        let show = b"BT /F 12 Tf 10 100 Td (scan) Tj ET";
+        // Together beyond the limit, were they object streams.
+        let noise = vec![b"#"[0]; 200];
+        let mut images = vec![stream("/Type /ObjStm /N 0 /First 0", b"")];
+        for _ in 0..5 {
+            let mut data = deflated_zeros(60);
+            data.extend_from_slice(&noise);
+            images.push(stream(
+                "/Type /XObject /Subtype /Image /Filter /FlateDecode",
+                &data,
+            ));
+        }
+        let text = pdf_text(page_pdf(MEDIA_BOX, "", show, images)).await;
+        assert_eq!(text.expect("a scanned PDF").trim(), "scan");
+
+        for dict in [
+            "/Type /Obj#53tm /N 1 /First 4 /Filter /FlateDecode",
+            "/Type /ObjStm /X (>> \\) stream\n) /Y << /Z <3e3e> >> /Filter /FlateDecode",
+        ] {
+            let bomb = vec![stream(dict, &deflated_zeros(300))];
+            let err = pdf_text(page_pdf(MEDIA_BOX, "", show, bomb)).await;
+            let err = err.expect_err(dict).to_string();
+            assert!(err.contains("object streams inflate"), "{dict}: {err}");
+        }
+    }
+
+    /// Each of these overflowed the stack (ending the process) or ran without a bound.
+    #[tokio::test]
+    async fn hostile_pdfs_are_refused() {
+        let form = |body: &str| stream("/Type /XObject /Subtype /Form", body.as_bytes());
+        // Form k draws form k + 1 ten times: 10^20 drawings of the last one.
+        let fan_out: String = (6..26).map(|n| format!("/X{n} {n} 0 R ")).collect();
+        let fan = (7..27)
+            .map(|n| form(&format!("/X{n} Do ").repeat(if n == 26 { 0 } else { 10 })))
+            .collect();
+        for (file, why) in [
+            (
+                page_pdf(MEDIA_BOX, "/A 6 0 R", b"/A Do", vec![form("/A Do")]),
+                "draw themselves",
+            ),
+            (
+                page_pdf("/Parent 2 0 R", "", b"BT ET", vec![]),
+                "page tree loops",
+            ),
+            (
+                page_pdf(MEDIA_BOX, &fan_out, b"/X6 Do", fan),
+                "beyond 256 MiB",
+            ),
+            (
+                page_pdf(
+                    MEDIA_BOX,
+                    "",
+                    b"",
+                    vec![stream(
+                        "/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+                        &deflated_zeros(300),
+                    )],
+                ),
+                "object streams inflate",
+            ),
+            (
+                page_pdf(
+                    MEDIA_BOX,
+                    "/A 6 0 R",
+                    b"/A Do",
+                    vec![stream(
+                        "/Type /XObject /Subtype /Form /Filter /FlateDecode",
+                        &deflated_zeros(40),
+                    )],
+                ),
+                "inflates beyond 32 MiB",
+            ),
+        ] {
+            let err = pdf_text(file).await.expect_err(why).to_string();
+            assert!(err.contains(why), "{why}: {err}");
+        }
+    }
+
+    /// A view of a hostile database may compute forever.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sqlite_query_stops_at_its_deadline() {
+        use sqlx::Connection as _;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("noruma-sqlite-loop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("loop.db");
+        let opts = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let mut conn = sqlx::SqliteConnection::connect_with(&opts)
+            .await
+            .expect("create");
+        sqlx::query(
+            "CREATE VIEW v AS WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
+             SELECT max(x) FROM c",
+        )
+        .execute(&mut conn)
+        .await
+        .expect("create view");
+        conn.close().await.expect("close");
+
+        let limit = Duration::from_millis(300);
+        let started = Instant::now();
+        // Not cut off by a dropped future: the query itself has to end.
+        imp::sqlite_rows_inner(&path, "v", 0, 10, started + limit)
+            .await
+            .expect_err("the view never yields a row");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn oversized_archive_member_is_refused() {

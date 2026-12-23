@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-use super::engine::FILES_DISABLED;
+use super::engine::NO_LOAD;
 
 /// Maximum nested `%load` expansion depth (guards against cyclic or deeply nested includes).
 const MAX_LOAD_DEPTH: usize = 8;
@@ -212,7 +212,7 @@ fn preprocess_js_inner(
             return Err(UNSUPPORTED.to_owned());
         }
         if !allow_load {
-            return Err(FILES_DISABLED.to_owned());
+            return Err(NO_LOAD.to_owned());
         }
         if depth >= MAX_LOAD_DEPTH {
             return Err(format!(
@@ -639,7 +639,7 @@ await inc(x) + a + renamed
 
         let err = preprocess_js_with(&format!("%load {}", self_file.display()), &tmp, false)
             .expect_err("%load must be blocked when allow_load=false");
-        assert!(err.contains("disabled"), "{err}");
+        assert_eq!(err, NO_LOAD);
 
         let err = preprocess_js_with(&format!("%load {}", self_file.display()), &tmp, true)
             .expect_err("self-referencing %load must fail");

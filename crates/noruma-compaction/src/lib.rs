@@ -6,7 +6,7 @@ pub mod summarizer;
 
 pub use compaction::{
     Compactor, Config, DEFAULT_CONTEXT_WINDOW, DEFAULT_KEEP_RECENT, DEFAULT_MAX_OUTPUT_TOKENS,
-    PreCompactionContextFn, Summarizer, estimate_tokens, is_overflow, summarizer,
+    History, PreCompactionContextFn, Summarizer, estimate_tokens, is_overflow, summarizer,
 };
 pub use error::{CompactionError, Result};
 pub use summarizer::provider_summarizer;

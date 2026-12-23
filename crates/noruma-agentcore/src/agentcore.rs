@@ -21,13 +21,13 @@ use noruma_compaction::compaction::{Compactor as Compaction, Config, PreCompacti
 use noruma_compaction::summarizer::metered_summarizer;
 #[cfg(feature = "dap")]
 use noruma_dap::{DebugManager, DebugOptions};
-use noruma_harness::Inbox;
 use noruma_harness::error::HarnessError;
 use noruma_harness::event::{Event, Terminal, TerminalReason};
 use noruma_harness::query::{
     Compactor, GoalGate, HookRunner, ModeFn, QueryDeps, QueryInput, Recorder, Settlement,
     TtsrRunner, query,
 };
+use noruma_harness::{Inbox, frame_untrusted};
 use noruma_llm::boundary::{BoundaryMeta, pair_tool_blocks};
 use noruma_llm::context::{BoxFuture, Ctx};
 #[cfg(test)]
@@ -75,7 +75,7 @@ use noruma_tool::task_tools::{
 };
 use noruma_tool::todo::TodoStore;
 use noruma_tool::tool::Tool;
-use noruma_tool::webfetch::{WebFetchConfig, web_fetch_tool};
+use noruma_tool::webfetch::{WebFetchConfig, redirect_within_rules, web_fetch_tool};
 use noruma_tool::websearch::{WebSearchConfig, web_search_tool};
 use noruma_transcript::transcript::{
     RewindMode, Store as TranscriptStore, Writer, generate_session_id,
@@ -862,7 +862,11 @@ impl Session {
                 proxy: opts.web_fetch_proxy.clone(),
                 ca_cert: opts.web_fetch_ca_cert.clone(),
                 insecure_tls: opts.web_fetch_insecure_tls,
-                check_redirect: opts.web_fetch_check_redirect.clone(),
+                check_redirect: Some(redirect_within_rules(
+                    opts.allowed_tools.clone(),
+                    opts.disallowed_tools.clone(),
+                    opts.web_fetch_check_redirect.clone(),
+                )),
                 resolver: opts.web_fetch_resolver.clone(),
                 disable_direct_retry: opts.web_fetch_disable_direct_retry,
             }));
@@ -1497,6 +1501,10 @@ impl Session {
                     ),
                 );
             }
+            // Its clears and failure budget belong to the conversation that is gone.
+            if let Some(c) = &self.compactor {
+                c.reset();
+            }
             if let Some(ctrl) = &self.autolearn_ctrl {
                 ctrl.reset_turn();
             }
@@ -1513,6 +1521,15 @@ impl Session {
             }
         }
         Ok(plan.report)
+    }
+
+    /// `text` written by a subagent, framed when the session treats tool output as untrusted.
+    fn framed(&self, text: String) -> String {
+        if self.opts.untrusted_output_boundary {
+            frame_untrusted(&text)
+        } else {
+            text
+        }
     }
 
     fn hook_ctx(&self, base: &Ctx) -> Ctx {
@@ -1991,7 +2008,7 @@ impl Session {
                     .iter()
                     .map(noruma_tool::task::Notification::render)
                     .collect();
-                let nm = Message::user_text(rendered.join("\n"));
+                let nm = Message::user_text(self.framed(rendered.join("\n")));
                 if let Some(w) = &self.writer {
                     w.record_message(&nm, Usage::default());
                 }
@@ -2001,7 +2018,13 @@ impl Session {
         if let Some(inbox) = &self.inbox {
             let msgs = inbox.drain();
             if !msgs.is_empty() {
-                let im = Message::user_text(msgs.join("\n\n"));
+                let mut text = msgs.join("\n\n");
+                // Only its subagents write to the main session; a subagent is steered by its
+                // spawner.
+                if self.link.is_none() {
+                    text = self.framed(text);
+                }
+                let im = Message::user_text(text);
                 if let Some(w) = &self.writer {
                     w.record_message(&im, Usage::default());
                 }
@@ -2660,6 +2683,7 @@ fn build_builtin_compactor(
         Some(cap),
         non_streaming,
         noruma_harness::query::AuxiliaryUsage::record,
+        noruma_harness::query::RequestPrefix::of,
     );
     let mut c = Compaction::new(cfg, Some(sum));
     if let Some(mb) = memory_backend {

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
-use noruma_llm::context::Ctx;
+use noruma_llm::context::{CancelFn, Ctx};
 use noruma_llm::types::{ContentBlock, Message, RawJson, empty_raw_json};
 use noruma_tool::tool::{EmitFn, ProgressInfo};
 use tokio::sync::Notify;
@@ -27,6 +27,9 @@ struct Tracked {
     block: ContentBlock,
     tool_id: String,
     safe: bool,
+    /// May run while the model still streams and a rule could discard the whole turn: safe next
+    /// to other calls is not enough, a subagent started then would go on unknown to anyone.
+    early: bool,
     status: Status,
     result: Option<ContentBlock>,
     extra: Vec<Message>,
@@ -34,6 +37,8 @@ struct Tracked {
 }
 
 pub(crate) struct StreamExec {
+    /// Cancels the tool context.
+    cancel: CancelFn,
     inner: Arc<Inner>,
 }
 
@@ -52,8 +57,14 @@ fn lock(m: &Mutex<Vec<Tracked>>) -> MutexGuard<'_, Vec<Tracked>> {
 }
 
 impl StreamExec {
-    pub(crate) fn new(sh: Arc<Shared>, tool_ctx: Ctx, defer_mutating: bool) -> Self {
+    pub(crate) fn new(
+        sh: Arc<Shared>,
+        tool_ctx: Ctx,
+        cancel: CancelFn,
+        defer_mutating: bool,
+    ) -> Self {
         Self {
+            cancel,
             inner: Arc::new(Inner {
                 sh,
                 tool_ctx,
@@ -65,23 +76,38 @@ impl StreamExec {
         }
     }
 
-    pub(crate) fn add(&self, block: ContentBlock) {
-        let (tool_id, safe) = match &block {
+    /// Queues `block` for execution, or settles it at once with the error `refusal`.
+    pub(crate) fn add(&self, block: ContentBlock, refusal: Option<String>) {
+        let (tool_id, safe, early) = match &block {
             ContentBlock::ToolUse {
                 id, name, input, ..
             } => {
                 let raw = input.as_deref().unwrap_or(EMPTY_RAW.as_ref());
-                let safe = registry(&self.inner.sh)
-                    .get(name)
-                    .is_some_and(|t| t.is_concurrency_safe(raw));
-                (id.clone(), safe)
+                let tool = registry(&self.inner.sh).get(name);
+                let safe = tool.as_ref().is_some_and(|t| t.is_concurrency_safe(raw));
+                let early = safe && tool.is_some_and(|t| t.is_read_only(raw));
+                (id.clone(), safe, early)
             }
-            _ => (String::new(), false),
+            _ => (String::new(), false, false),
         };
+        if let Some(msg) = refusal {
+            lock(&self.inner.tools).push(Tracked {
+                block,
+                result: Some(ContentBlock::tool_result_text(tool_id.clone(), msg, true)),
+                tool_id,
+                safe,
+                early,
+                status: Status::Completed,
+                extra: Vec::new(),
+                prog: Vec::new(),
+            });
+            return;
+        }
         lock(&self.inner.tools).push(Tracked {
             block,
             tool_id,
             safe,
+            early,
             status: Status::Queued,
             result: None,
             extra: Vec::new(),
@@ -90,8 +116,8 @@ impl StreamExec {
         Inner::process_queue(&self.inner);
     }
 
-    /// Releases deferred non-concurrency-safe (mutating) tools once the model stream finishes
-    /// cleanly without a TTSR mid-stream interrupt.
+    /// Releases the deferred tools (all but read-only, concurrency-safe ones) once the model
+    /// stream finishes cleanly without a TTSR mid-stream interrupt.
     pub(crate) fn release_mutating(&self) {
         if !self.inner.mutating_released.swap(true, Ordering::AcqRel) {
             Inner::process_queue(&self.inner);
@@ -168,7 +194,22 @@ impl StreamExec {
         }
     }
 
+    /// Settles the calls a broken model stream cut off. The model goes on from these answers, so
+    /// they tell a call that was running, whose effects may stand, from one that never started.
+    pub(crate) async fn drain_broken(&self, co: &Co) {
+        self.settle_pending(
+            co,
+            "model stream failed: this call did not run",
+            "model stream failed: this call was interrupted while it ran and may have taken effect. Check before you repeat it.",
+        )
+        .await;
+    }
+
     pub(crate) async fn drain_synthetic_with(&self, co: &Co, msg: &str) {
+        self.settle_pending(co, msg, msg).await;
+    }
+
+    async fn settle_pending(&self, co: &Co, queued: &str, running: &str) {
         let evs = {
             let mut ts = lock(&self.inner.tools);
             let mut evs = Vec::new();
@@ -177,6 +218,11 @@ impl StreamExec {
                     Status::Yielded => continue,
                     Status::Completed => {}
                     Status::Queued | Status::Executing => {
+                        let msg = if t.status == Status::Queued {
+                            queued
+                        } else {
+                            running
+                        };
                         t.result =
                             Some(ContentBlock::tool_result_text(t.tool_id.clone(), msg, true));
                     }
@@ -224,18 +270,34 @@ impl StreamExec {
 }
 
 impl Drop for StreamExec {
+    /// The run was dropped in the middle of the turn when tools are still pending: end them too.
     fn drop(&mut self) {
         self.close();
+        if self.pending() {
+            self.cancel.cancel();
+        }
     }
 }
 
-struct CrashOnPanic;
+/// Answers the call of a tool that panics. The panic ends the tool's own task; without an answer
+/// the loop would wait for that task forever.
+struct SettleOnPanic {
+    inner: Arc<Inner>,
+    i: usize,
+}
 
-impl Drop for CrashOnPanic {
+impl Drop for SettleOnPanic {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            std::process::abort();
+        if !std::thread::panicking() {
+            return;
         }
+        let (id, name) = match &lock(&self.inner.tools)[self.i].block {
+            ContentBlock::ToolUse { id, name, .. } => (id.clone(), name.clone()),
+            _ => Default::default(),
+        };
+        let msg = format!("Error: {name} crashed on this input. Try it another way.");
+        let result = ContentBlock::tool_result_text(id, msg, true);
+        self.inner.settle(self.i, result, Vec::new());
     }
 }
 
@@ -253,7 +315,7 @@ impl Inner {
                     continue;
                 }
                 let safe = ts[i].safe;
-                if !safe && !mutating_released {
+                if !ts[i].early && !mutating_released {
                     break;
                 }
                 let can_start = !ts
@@ -275,7 +337,6 @@ impl Inner {
     }
 
     async fn run(self: Arc<Self>, i: usize) {
-        let _crash = CrashOnPanic;
         let _permit = self.sh.sem.acquire().await;
         if self.closed.load(Ordering::Acquire) || self.tool_ctx.err().is_some() {
             return;
@@ -286,7 +347,16 @@ impl Inner {
             lock(&me.tools)[i].prog.push(p.message);
             me.notify.notify_one();
         });
+        let unsettled = SettleOnPanic {
+            inner: Arc::clone(&self),
+            i,
+        };
         let (result, extra) = exec_one(&self.sh, &self.tool_ctx, &block, Some(emit)).await;
+        drop(unsettled);
+        self.settle(i, result, extra);
+    }
+
+    fn settle(self: &Arc<Self>, i: usize, result: ContentBlock, extra: Vec<Message>) {
         {
             let mut ts = lock(&self.tools);
             if ts[i].status == Status::Yielded {
@@ -297,6 +367,6 @@ impl Inner {
             ts[i].status = Status::Completed;
         }
         self.notify.notify_one();
-        Inner::process_queue(&self);
+        Inner::process_queue(self);
     }
 }
