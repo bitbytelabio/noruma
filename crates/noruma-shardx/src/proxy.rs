@@ -263,46 +263,12 @@ pub async fn probe_udp_reach(entry: &ParsedProxy, timeout_ms: u64, both: bool) -
     probe_udp_via(entry, timeout_ms, v4.ok(), v6.ok(), both).await
 }
 
-async fn probe_udp_via(
+/// The SOCKS5 handshake up to UDP_ASSOCIATE on a fresh connection: where the relay listens.
+async fn socks5_associate(
+    tcp: &mut tokio::net::TcpStream,
     entry: &ParsedProxy,
-    timeout_ms: u64,
-    stun_v4: Option<SocketAddr>,
-    stun_v6: Option<SocketAddr>,
-    both: bool,
-) -> Result<UdpReach> {
+) -> Result<SocketAddr> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpStream, UdpSocket};
-    use tokio::time::{Duration, Instant, timeout, timeout_at};
-
-    if entry.scheme == ProxyScheme::Http {
-        return probe_bind(entry, timeout_ms, stun_v4, stun_v6, both).await;
-    }
-    if entry.scheme == ProxyScheme::Https {
-        let sticky = crate::proxy_tls::default_sticky_path();
-        let tls = probe_tls_via(
-            entry,
-            timeout_ms,
-            stun_v4,
-            stun_v6,
-            both,
-            &sticky,
-            &TlsSetup::default(),
-        )
-        .await?;
-        return match tls.udp_error {
-            Some(e) if tls.udp.ms().is_none() => Err(anyhow!(e)),
-            _ => Ok(tls.udp),
-        };
-    }
-    let dur = Duration::from_millis(timeout_ms);
-    let started = Instant::now();
-    let mut tcp = timeout(
-        dur,
-        TcpStream::connect(format!("{}:{}", entry.host, entry.port)),
-    )
-    .await
-    .context("connect timeout")??;
-
     let auth_method: u8 = if entry.username.is_empty() {
         0x00
     } else {
@@ -315,6 +281,9 @@ async fn probe_udp_via(
         return Err(anyhow!("no acceptable auth method"));
     }
     if auth_method == 0x02 {
+        if entry.username.len().max(entry.password.len()) > 255 {
+            return Err(anyhow!("SOCKS5 takes logins of at most 255 bytes"));
+        }
         let mut buf = vec![0x01u8];
         buf.push(entry.username.len() as u8);
         buf.extend_from_slice(entry.username.as_bytes());
@@ -356,7 +325,52 @@ async fn probe_udp_via(
     } else {
         ip
     };
-    let bind_addr = SocketAddr::new(ip, u16::from_be_bytes(p));
+    Ok(SocketAddr::new(ip, u16::from_be_bytes(p)))
+}
+
+async fn probe_udp_via(
+    entry: &ParsedProxy,
+    timeout_ms: u64,
+    stun_v4: Option<SocketAddr>,
+    stun_v6: Option<SocketAddr>,
+    both: bool,
+) -> Result<UdpReach> {
+    use tokio::net::{TcpStream, UdpSocket};
+    use tokio::time::{Duration, Instant, timeout, timeout_at};
+
+    if entry.scheme == ProxyScheme::Http {
+        return probe_bind(entry, timeout_ms, stun_v4, stun_v6, both).await;
+    }
+    if entry.scheme == ProxyScheme::Https {
+        let sticky = crate::proxy_tls::default_sticky_path();
+        let tls = probe_tls_via(
+            entry,
+            timeout_ms,
+            stun_v4,
+            stun_v6,
+            both,
+            &sticky,
+            &TlsSetup::default(),
+        )
+        .await?;
+        return match tls.udp_error {
+            Some(e) if tls.udp.ms().is_none() => Err(anyhow!(e)),
+            _ => Ok(tls.udp),
+        };
+    }
+    let dur = Duration::from_millis(timeout_ms);
+    let started = Instant::now();
+    let mut tcp = timeout(
+        dur,
+        TcpStream::connect(format!("{}:{}", entry.host, entry.port)),
+    )
+    .await
+    .context("connect timeout")??;
+
+    // The relay's address. A port that takes connections and never answers is no SOCKS5 proxy.
+    let bind_addr = timeout(dur, socks5_associate(&mut tcp, entry))
+        .await
+        .context("no answer to the SOCKS5 handshake")??;
 
     let udp = UdpSocket::bind(if bind_addr.is_ipv6() {
         "[::]:0"
@@ -799,6 +813,19 @@ mod udp_tests {
         let r = probe_fake(false, true).await.unwrap();
         assert_eq!(r.families(), ["ipv6"]);
         assert!(r.quic() && !r.webrtc());
+    }
+
+    #[tokio::test]
+    async fn a_port_that_never_answers_ends_the_probe() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let p = parse_proxy(&format!("socks5://127.0.0.1:{port}")).unwrap();
+        let probe = probe_udp_via(&p, 200, STUN4.parse().ok(), None, false);
+        let err = tokio::time::timeout(std::time::Duration::from_secs(10), probe)
+            .await
+            .expect("the probe ends")
+            .unwrap_err();
+        assert!(err.to_string().contains("SOCKS5 handshake"), "{err}");
     }
 
     #[tokio::test]

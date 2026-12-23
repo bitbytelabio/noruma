@@ -212,9 +212,7 @@ pub fn build_snapshot(ax_response: &Value, interactive_only: bool, max_chars: us
         truncated: false,
     };
 
-    for root in roots {
-        ctx.visit(root, 0);
-    }
+    ctx.walk(&roots);
 
     if ctx.truncated {
         let _ = write!(
@@ -246,24 +244,25 @@ struct WalkCtx<'a> {
 }
 
 impl<'a> WalkCtx<'a> {
-    fn visit(&mut self, node_id: &'a str, depth: usize) {
-        if !self.visited.insert(node_id) {
-            return;
-        }
-        let Some(node) = self.by_id.get(node_id).copied() else {
-            return;
-        };
-
-        let skip = should_skip_wrapper(node, self.interactive_only);
-        let child_depth = if skip {
-            depth
-        } else {
-            self.emit_node(node, depth);
-            depth + 1
-        };
-
-        for child_id in &node.child_ids {
-            self.visit(child_id.as_str(), child_depth);
+    /// Emits the trees under `roots` in document order. The page decides how deep they are, so
+    /// the open nodes are kept on the heap.
+    fn walk(&mut self, roots: &[&'a str]) {
+        let mut open: Vec<(&'a str, usize)> = roots.iter().rev().map(|id| (*id, 0)).collect();
+        while let Some((node_id, depth)) = open.pop() {
+            if !self.visited.insert(node_id) {
+                continue;
+            }
+            let Some(node) = self.by_id.get(node_id).copied() else {
+                continue;
+            };
+            let child_depth = if should_skip_wrapper(node, self.interactive_only) {
+                depth
+            } else {
+                self.emit_node(node, depth);
+                depth + 1
+            };
+            let children = node.child_ids.iter().rev();
+            open.extend(children.map(|id| (id.as_str(), child_depth)));
         }
     }
 

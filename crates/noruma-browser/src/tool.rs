@@ -290,16 +290,19 @@ fn schema() -> Schema {
         ("target_id", "switch_tab/close_tab: CDP targetId"),
         (
             "wait_until",
-            "navigate/reload: load (default), domcontentloaded, or none",
+            "navigate/new_tab/back/forward/reload: load (default), domcontentloaded, or none",
         ),
         (
             "selector",
             "CSS selector for click/fill/type/drag/select/scroll/wait_for/get_text/get_html/screenshot",
         ),
-        ("state", "wait_for: visible (default), attached, or hidden"),
+        (
+            "state",
+            "wait_for with `selector`: visible (default), attached, or hidden. wait_for without selector, text or expression waits until the page has loaded and its requests are answered",
+        ),
         (
             "text",
-            "wait_for substring, type text, fill fallback text, or handle_dialog promptText",
+            "wait_for text on the page (any case), type text, fill fallback text, or handle_dialog promptText",
         ),
         (
             "expression",
@@ -432,7 +435,10 @@ fn schema() -> Schema {
             "interactive_only",
             "snapshot: include only interactive roles",
         ),
-        ("full_page", "screenshot: capture full scrollable page"),
+        (
+            "full_page",
+            "screenshot: capture the full scrollable page (of a long one the image shows the first 3000 pixels; `path` saves all of it)",
+        ),
         (
             "outer",
             "get_html: outerHTML (true, default) or innerHTML (false)",

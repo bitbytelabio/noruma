@@ -91,6 +91,19 @@ pub fn host_spec() -> Result<HostSpec> {
     ))
 }
 
+/// For the manifest and the archives. A server that stops answering ends the install, which
+/// otherwise holds the lock every other launch waits for.
+fn http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .build()
+        .unwrap_or_default()
+}
+
+/// Longest wait for the manifest: without it the installed engine is used as it is.
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Default per-user cache dir (mirrors the Node SDK layout, `shardx-sdk`).
 #[allow(clippy::needless_return)]
 pub fn default_cache_dir() -> PathBuf {
@@ -215,6 +228,13 @@ impl Runtime {
             cdn: PUB_BASE.to_string(),
             hooks: Hooks::default(),
         })
+    }
+
+    /// This runtime with the engine on disk taken as installed and current.
+    #[cfg(test)]
+    pub(crate) fn into_checked(self) -> Self {
+        self.checked.store(true, Ordering::Relaxed);
+        self
     }
 
     /// GREASE `(brand, version)` from the manifest (set on install()).
@@ -783,7 +803,7 @@ impl Runtime {
         fs::create_dir_all(dest)?;
         let tmp = dest.join(format!(".{}.tmp", archive.key));
 
-        let mut resp = reqwest::Client::new()
+        let mut resp = http()
             .get(&url)
             .send()
             .await?
@@ -920,7 +940,12 @@ fn version_lt(a: &str, b: &str) -> bool {
 /// against R2/S3. Empty/None when unreachable.
 async fn fetch_manifest(url: &str) -> RemoteManifest {
     async fn inner(url: &str) -> Option<RemoteManifest> {
-        let resp = reqwest::Client::new().get(url).send().await.ok()?;
+        let resp = http()
+            .get(url)
+            .timeout(MANIFEST_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
         if !resp.status().is_success() {
             return None;
         }
@@ -2456,6 +2481,25 @@ mod swap_tests {
         );
         assert_eq!(m["widevine_etag"], "w1");
         assert!(!staging(&rt).exists() && !r.0.join(".install.lock").exists());
+    }
+
+    /// The clock is paused, so it runs to the next timer whenever nothing else can go on.
+    #[tokio::test(start_paused = true)]
+    async fn a_manifest_that_never_comes_leaves_the_installed_engine() {
+        let r = root();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let Some(mut rt) = Runtime::new(Some(r.0.clone()), None, None).ok() else {
+            return;
+        };
+        // It takes the connection and says nothing.
+        rt.manifest_url = format!("http://{}/runtime.json", listener.local_addr().unwrap());
+        installed(&r.0, &rt.spec, "156.0.0.1");
+        tokio::time::timeout(Duration::from_secs(3600), rt.install(false))
+            .await
+            .expect("the install ends")
+            .unwrap();
+        assert_eq!(rt.chromium_version(), "156.0.0.1");
+        assert!(!r.0.join(".install.lock").exists());
     }
 
     async fn check_stays(body: impl FnOnce(&HostSpec) -> Vec<u8>) {

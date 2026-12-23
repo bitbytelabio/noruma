@@ -289,9 +289,9 @@ fn handle_mock_cdp(
         "Page.reload" => {
             if let Some(sid) = session_id {
                 let _ = ev_tx.send(json!({
-                    "method": "Page.loadEventFired",
+                    "method": "Page.frameNavigated",
                     "sessionId": sid,
-                    "params": { "timestamp": 2.0 }
+                    "params": { "frame": { "id": "F1", "url": "https://example.com/" } }
                 }));
             }
             ok(json!({}))
@@ -303,7 +303,22 @@ fn handle_mock_cdp(
                 { "id": 11, "url": "https://example.com/page2", "title": "Page 2" }
             ]
         })),
-        "Page.navigateToHistoryEntry" => ok(json!({})),
+        "Page.navigateToHistoryEntry" => {
+            if let Some(sid) = session_id {
+                let _ = ev_tx.send(json!({
+                    "method": "Page.frameNavigated",
+                    "sessionId": sid,
+                    "params": { "frame": { "id": "F1", "url": "https://example.com/start" } }
+                }));
+            }
+            ok(json!({}))
+        }
+        "Page.getLayoutMetrics" => ok(json!({
+            "cssVisualViewport": {
+                "pageX": 0, "pageY": 0, "clientWidth": 1280, "clientHeight": 800
+            },
+            "cssContentSize": { "x": 0, "y": 0, "width": 1280, "height": 800 }
+        })),
         "Accessibility.getFullAXTree" => ok(json!({
             "nodes": [
                 {
@@ -383,6 +398,11 @@ fn handle_mock_cdp(
                 ok(json!({ "result": { "value": true } }))
             } else if expr == "1 + 41" {
                 ok(json!({ "result": { "value": 42 } }))
+            } else if expr == "await answer()" && params["replMode"] != true {
+                let said = "SyntaxError: await is only valid in async functions and the top level bodies of modules";
+                ok(json!({ "exceptionDetails": { "exception": { "description": said } } }))
+            } else if expr == "await answer()" {
+                ok(json!({ "result": { "value": "answered" } }))
             } else if expr.contains("innerText") {
                 ok(json!({ "result": { "value": "Hello Mock Page" } }))
             } else if expr.contains("outerHTML") {
@@ -945,6 +965,13 @@ async fn browser_tool_full_flow_motion_fallback_multimodal_and_isolation() {
     )
     .await;
     assert_eq!(eval_res.flatten().trim(), "42");
+    let awaited = run_tool(
+        &tool,
+        Some(&tc),
+        json!({ "action": "evaluate", "profile": "shardx-sim", "expression": "await answer()" }),
+    )
+    .await;
+    assert_eq!(awaited.flatten().trim(), "\"answered\"");
 
     // Push console, network, and dialog events from the mock server.
     srv_motion.push_event(json!({
@@ -1130,6 +1157,197 @@ async fn open_dialog_fails_page_actions_fast_until_handled() {
 }
 
 // ---------------------------------------------------------------- Trusted CA & MITM TLS Tests
+
+/// A manager connected to `server` as profile `p`, and its tool.
+async fn connected(server: &MockCdpServer) -> (Arc<BrowserManager>, Tool) {
+    let mgr = BrowserManager::new(BrowserOptions {
+        default_timeout: Duration::from_secs(5),
+        human_motion: false,
+        ..BrowserOptions::default()
+    });
+    let tool = mgr.tool();
+    let connect = json!({ "action": "connect", "profile": "p", "url": server.ws_url });
+    let out = run_tool(&tool, None, connect).await;
+    assert!(!out.is_error, "{}", out.flatten());
+    (mgr, tool)
+}
+
+/// Runs `body` until its result satisfies `done`: events arrive on their own.
+async fn eventually(tool: &Tool, body: Value, done: impl Fn(&str, bool) -> bool) -> String {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let out = run_tool(tool, None, body.clone()).await;
+        if done(&out.flatten(), out.is_error) || Instant::now() > until {
+            return out.flatten();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn events_of_a_foreign_session_leave_the_tab_alone() {
+    let server = MockCdpServer::start(false).await;
+    let (_mgr, tool) = connected(&server).await;
+    // A session the host attached itself, on this page or on a pop-up.
+    server.push_event(json!({
+        "method": "Page.javascriptDialogOpening",
+        "sessionId": "HOST",
+        "params": { "type": "alert", "message": "hi", "url": "https://other.test/" }
+    }));
+    server.push_event(json!({
+        "method": "Runtime.consoleAPICalled",
+        "sessionId": "S-T1",
+        "params": { "type": "log", "args": [{ "value": "own" }] }
+    }));
+    let console = eventually(&tool, json!({ "action": "console" }), |out, _| {
+        out.contains("own")
+    })
+    .await;
+    assert!(console.contains("own"), "{console}");
+    let out = run_tool(&tool, None, json!({ "action": "get_text" })).await;
+    assert!(!out.is_error, "{}", out.flatten());
+}
+
+#[tokio::test]
+async fn refs_end_with_their_document() {
+    let server = MockCdpServer::start(false).await;
+    let (_mgr, tool) = connected(&server).await;
+    let click = json!({ "action": "click", "ref": "@e2" });
+    run_tool(&tool, None, json!({ "action": "snapshot" })).await;
+    let out = run_tool(&tool, None, click.clone()).await;
+    assert!(!out.is_error, "{}", out.flatten());
+    // The page went elsewhere by itself: node 102 is another element now.
+    server.push_event(json!({
+        "method": "Page.frameNavigated",
+        "sessionId": "S-T1",
+        "params": { "frame": { "id": "F1", "url": "https://example.com/next" } }
+    }));
+    let out = eventually(&tool, click, |_, failed| failed).await;
+    assert!(out.contains("unknown element ref"), "{out}");
+}
+
+#[tokio::test]
+async fn network_log_keeps_the_status_of_a_redirect() {
+    let server = MockCdpServer::start(false).await;
+    let (_mgr, tool) = connected(&server).await;
+    let sent = |url: &str, redirect: Value| {
+        json!({
+            "method": "Network.requestWillBeSent",
+            "sessionId": "S-T1",
+            "params": {
+                "requestId": "R1",
+                "request": { "url": url, "method": "GET" },
+                "redirectResponse": redirect
+            }
+        })
+    };
+    server.push_event(sent("https://example.com/login", Value::Null));
+    server.push_event(sent(
+        "https://example.com/home",
+        json!({ "status": 302, "statusText": "Found", "mimeType": "" }),
+    ));
+    let log = eventually(&tool, json!({ "action": "network" }), |out, _| {
+        out.contains("/home")
+    })
+    .await;
+    let log: Value = serde_json::from_str(&log).unwrap();
+    assert_eq!(log["entries"][0]["url"], "https://example.com/login");
+    assert_eq!(log["entries"][0]["status"], 302);
+    assert_eq!(log["entries"][1]["status"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_tab_its_page_closed_is_gone() {
+    let server = MockCdpServer::start(false).await;
+    let (mgr, tool) = connected(&server).await;
+    run_tool(&tool, None, json!({ "action": "new_tab" })).await;
+    server.push_event(json!({
+        "method": "Target.detachedFromTarget",
+        "params": { "sessionId": "S-T2", "targetId": "T2" }
+    }));
+    let text = eventually(&tool, json!({ "action": "tabs" }), |out, _| {
+        !out.contains("T2")
+    })
+    .await;
+    assert!(!text.contains("T2"), "{text}");
+    let tabs = mgr.session_tabs(None).unwrap();
+    assert_eq!((tabs[0].target_id.as_str(), tabs[0].active), ("T1", true));
+}
+
+#[tokio::test]
+async fn a_dead_session_does_not_block_its_profile() {
+    let first = MockCdpServer::start(false).await;
+    let (_mgr, tool) = connected(&first).await;
+    let second = MockCdpServer::start(false).await;
+    let again = json!({ "action": "connect", "profile": "p", "url": second.ws_url });
+    let out = run_tool(&tool, None, again.clone()).await;
+    assert!(
+        out.flatten().contains("already running"),
+        "{}",
+        out.flatten()
+    );
+    drop(first);
+    let out = eventually(&tool, again, |_, failed| !failed).await;
+    assert!(out.contains("cdp_url"), "{out}");
+}
+
+#[tokio::test]
+async fn a_profile_is_started_once() {
+    let (a, b) = (
+        MockCdpServer::start(false).await,
+        MockCdpServer::start(false).await,
+    );
+    let mgr = BrowserManager::new(BrowserOptions::default());
+    let tool = mgr.tool();
+    let connect = |url: &str| {
+        let body = json!({ "action": "connect", "profile": "p", "url": url });
+        run_tool(&tool, None, body)
+    };
+    let (one, two) = tokio::join!(connect(&a.ws_url), connect(&b.ws_url));
+    assert_ne!(one.is_error, two.is_error, "both runs hold the profile");
+}
+
+#[tokio::test]
+async fn punctuation_is_not_pressed_as_another_key() {
+    let server = MockCdpServer::start(false).await;
+    let (_mgr, tool) = connected(&server).await;
+    for key in [".", "'", "A"] {
+        run_tool(&tool, None, json!({ "action": "press", "key": key })).await;
+    }
+    let state = server.state.lock().unwrap();
+    let codes: Vec<i64> = state
+        .calls
+        .iter()
+        .filter(|c| c.params["type"] == "keyDown")
+        .map(|c| c.params["windowsVirtualKeyCode"].as_i64().unwrap())
+        .collect();
+    // 46 is Delete, 39 the right arrow.
+    assert_eq!(codes, [0, 0, 65]);
+}
+
+#[test]
+fn snapshot_of_a_very_deep_tree() {
+    let depth = 200_000;
+    let nodes: Vec<Value> = (0..depth)
+        .map(|i| {
+            json!({
+                "nodeId": i.to_string(),
+                "role": { "value": "generic" },
+                "childIds": [(i + 1).to_string()],
+                "parentId": (i > 0).then(|| (i - 1).to_string()),
+            })
+        })
+        .chain([json!({
+            "nodeId": depth.to_string(),
+            "parentId": (depth - 1).to_string(),
+            "role": { "value": "button" },
+            "name": { "value": "Deep" },
+            "backendDOMNodeId": 7
+        })])
+        .collect();
+    let snap = build_snapshot(&json!({ "nodes": nodes }), false, 24_000);
+    assert_eq!(snap.refs["@e1"], 7);
+}
 
 #[test]
 fn trusted_ca_spki_matches_openssl_der_pem_bundle_and_launch_args() {

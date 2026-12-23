@@ -90,22 +90,21 @@ impl Profile {
         for &v in vectors {
             assert!(NOISE_VECTORS.contains(&v), "unknown noise vector: {v}");
         }
-        let obj = self
-            .config
-            .as_object_mut()
-            .expect("profile config must be a JSON object");
-        let noise = obj
-            .entry("noise")
-            .or_insert_with(|| Value::Object(Map::new()))
-            .as_object_mut()
-            .expect("noise must be a JSON object");
+        /// `v` as an object, made one when an override put something else there.
+        fn object(v: &mut Value) -> &mut Map<String, Value> {
+            if !v.is_object() {
+                *v = Value::Object(Map::new());
+            }
+            v.as_object_mut().expect("made an object above")
+        }
+        let noise = object(
+            object(&mut self.config)
+                .entry("noise")
+                .or_insert(Value::Null),
+        );
         for v in NOISE_VECTORS {
             let on = vectors.contains(&v);
-            let block = noise
-                .entry(v)
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-                .expect("noise vector must be a JSON object");
+            let block = object(noise.entry(v).or_insert(Value::Null));
             block.insert("enabled".into(), Value::Bool(on));
             block.entry("seed").or_insert_with(|| Value::from(0));
             if on {
@@ -770,6 +769,28 @@ pub fn user_data_dir(runtime: &Runtime, profile_id: &str, base: Option<&Path>) -
     let d = root.join(profile_id);
     fs::create_dir_all(&d)?;
     Ok(d)
+}
+
+#[cfg(test)]
+mod noise_tests {
+    use super::Profile;
+    use serde_json::json;
+
+    /// `{"canvas": true}` is what a caller writes who does not know the blocks.
+    #[test]
+    fn noise_is_set_over_overrides_of_any_shape() {
+        for noise in [
+            json!({ "canvas": true, "audio": { "enabled": true, "seed": 7 } }),
+            json!("canvas"),
+            json!(null),
+        ] {
+            let mut p =
+                Profile::new(json!({}), Some("p".into())).with_override(json!({ "noise": noise }));
+            p.set_noise(&["canvas"]);
+            assert_eq!(p.config["noise"]["canvas"]["enabled"], true);
+            assert_eq!(p.config["noise"]["audio"]["enabled"], false);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 //! Multi-profile browser session manager built on `shardx` + [`CdpClient`] + [`MotionClient`].
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -132,6 +132,15 @@ pub(crate) struct NetworkEntry {
     pub error_text: Option<String>,
 }
 
+impl NetworkEntry {
+    fn record_response(&mut self, resp: &Value) {
+        let text = |key: &str| resp.get(key).and_then(Value::as_str).map(str::to_owned);
+        self.status = resp.get("status").and_then(Value::as_i64);
+        self.status_text = text("statusText");
+        self.mime_type = text("mimeType");
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct DialogState {
     pub dialog_type: String,
@@ -153,6 +162,12 @@ struct TabState {
     console: VecDeque<ConsoleEntry>,
     network: VecDeque<NetworkEntry>,
     pending_dialog: Option<DialogState>,
+    /// Requests of the document that are not answered yet: id to URL.
+    in_flight: HashMap<String, String>,
+    /// Counts the documents the tab has shown; `refs` belong to one of them.
+    document: u64,
+    /// The renderer is gone: only a navigation brings the page back.
+    crashed: bool,
 }
 
 impl TabState {
@@ -175,6 +190,9 @@ impl TabState {
             console: VecDeque::new(),
             network: VecDeque::new(),
             pending_dialog: None,
+            in_flight: HashMap::new(),
+            document: 0,
+            crashed: false,
         }
     }
 
@@ -191,17 +209,18 @@ struct SessionRuntimeState {
 }
 
 impl SessionRuntimeState {
+    /// The tab an event belongs to. Events of other sessions on the connection (a host's own, a
+    /// tab not registered yet) belong to none.
     fn tab_for_event_mut(&mut self, session_id: Option<&str>) -> Option<&mut TabState> {
-        if let Some(sid) = session_id
-            && let Some(tid) = self
-                .tabs
-                .iter()
-                .find_map(|(k, t)| (t.session_id == sid).then(|| k.clone()))
-        {
-            return self.tabs.get_mut(&tid);
+        let sid = session_id.unwrap_or_default();
+        self.tabs.values_mut().find(|t| t.session_id == sid)
+    }
+
+    fn remove_tab(&mut self, target_id: &str) {
+        self.tabs.remove(target_id);
+        if self.active_tab.as_deref() == Some(target_id) {
+            self.active_tab = self.tabs.keys().next().cloned();
         }
-        let active = self.active_tab.clone()?;
-        self.tabs.get_mut(&active)
     }
 
     fn active_tab(&self) -> Option<&TabState> {
@@ -220,6 +239,86 @@ impl SessionRuntimeState {
         let first = self.tabs.keys().next()?.clone();
         self.active_tab = Some(first.clone());
         self.tabs.get_mut(&first)
+    }
+}
+
+/// Longest side of a screenshot shown to the model, in pixels. Providers refuse larger images
+/// in requests with many of them, and with one such image every later request of the session.
+const MAX_IMAGE_SIDE: f64 = 3000.0;
+
+/// Longest base64 of a screenshot shown to the model: the lowest limit of the providers.
+const MAX_IMAGE_BASE64: usize = 5_000_000;
+
+/// A rectangle of the document, in CSS pixels.
+#[derive(Clone, Copy, Debug)]
+struct Region {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl Region {
+    fn viewport(metrics: &Value) -> Self {
+        Self::read(
+            &metrics["cssVisualViewport"],
+            ["pageX", "pageY", "clientWidth", "clientHeight"],
+        )
+    }
+
+    fn content(metrics: &Value) -> Self {
+        Self::read(&metrics["cssContentSize"], ["x", "y", "width", "height"])
+    }
+
+    fn read(from: &Value, keys: [&str; 4]) -> Self {
+        let [x, y, width, height] = keys.map(|k| from[k].as_f64().unwrap_or(0.0));
+        Self {
+            x,
+            y,
+            width: width.max(1.0),
+            height: height.max(1.0),
+        }
+    }
+}
+
+/// Width and height of a base64 PNG, JPEG or WebP image, from its header.
+fn image_size(data: &str) -> Option<(u32, u32)> {
+    // Chromium writes the size near the start in all three formats.
+    let head = &data.as_bytes()[..data.len().min(16 << 10) / 4 * 4];
+    let head = BASE64.decode(head).ok()?;
+    let bytes = |at: usize| head.get(at..at + 4)?.try_into().ok();
+    let be16 = |at: usize| {
+        Some(u32::from(u16::from_be_bytes([
+            *head.get(at)?,
+            *head.get(at + 1)?,
+        ])))
+    };
+    let le14 = |at: usize| Some(u32::from_le_bytes(bytes(at)?) & 0x3fff);
+    match head.get(..16)? {
+        [0x89, b'P', b'N', b'G', ..] => Some((
+            u32::from_be_bytes(bytes(16)?),
+            u32::from_be_bytes(bytes(20)?),
+        )),
+        [.., b'W', b'E', b'B', b'P', b'V', b'P', b'8', b' '] => Some((le14(26)?, le14(28)?)),
+        [.., b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'L'] => {
+            let bits = u32::from_le_bytes(bytes(21)?);
+            Some(((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1))
+        }
+        [.., b'W', b'E', b'B', b'P', b'V', b'P', b'8', b'X'] => {
+            let le24 = |at| Some((u32::from_le_bytes(bytes(at)?) & 0xff_ffff) + 1);
+            Some((le24(24)?, le24(27)?))
+        }
+        [0xff, 0xd8, ..] => {
+            let mut at = 2;
+            loop {
+                let marker = be16(at)?;
+                if matches!(marker, 0xffc0..=0xffc3) {
+                    return Some((be16(at + 7)?, be16(at + 5)?));
+                }
+                at += 2 + be16(at + 2)? as usize;
+            }
+        }
+        _ => None,
     }
 }
 
@@ -287,13 +386,31 @@ struct ManagerRegistry {
     sessions: BTreeMap<String, Arc<ProfileSession>>,
     active_profile: Option<String>,
     remote_seq: u64,
+    /// Keys of sessions being started: a profile runs once.
+    starting: HashSet<String>,
+}
+
+/// Holds a session key in [`ManagerRegistry::starting`].
+struct Starting {
+    registry: Arc<Mutex<ManagerRegistry>>,
+    key: String,
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .starting
+            .remove(&self.key);
+    }
 }
 
 /// Manages concurrent isolated ShardX / remote CDP browser sessions and exposes the `Browser` tool.
 pub struct BrowserManager {
     opts: BrowserOptions,
     profiles: ProfileStore,
-    registry: Mutex<ManagerRegistry>,
+    registry: Arc<Mutex<ManagerRegistry>>,
 }
 
 impl std::fmt::Debug for BrowserManager {
@@ -313,7 +430,7 @@ impl BrowserManager {
         Arc::new(Self {
             opts,
             profiles,
-            registry: Mutex::new(ManagerRegistry::default()),
+            registry: Arc::default(),
         })
     }
 
@@ -427,6 +544,29 @@ impl BrowserManager {
         )
     }
 
+    /// Claims `key` for a session about to start, removing a dead session that still has it.
+    ///
+    /// # Errors
+    /// [`BrowserError::ProfileAlreadyRunning`] (with `name`) when it runs or is being started.
+    async fn claim_session(&self, key: &str, name: &str) -> Result<Starting> {
+        let dead = {
+            let mut reg = self.lock_registry();
+            let running = reg.sessions.get(key).is_some_and(|s| !s.cdp.is_closed());
+            if running || !reg.starting.insert(key.to_owned()) {
+                return Err(BrowserError::ProfileAlreadyRunning(name.to_owned()));
+            }
+            reg.sessions.remove(key)
+        };
+        let claim = Starting {
+            registry: Arc::clone(&self.registry),
+            key: key.to_owned(),
+        };
+        if let Some(dead) = dead {
+            Self::stop_profile_session(&dead).await;
+        }
+        Ok(claim)
+    }
+
     /// Resolves a running [`ProfileSession`] by alias, profile ID, or active default.
     fn resolve_running_session(&self, profile: Option<&str>) -> Result<Arc<ProfileSession>> {
         let reg = self.lock_registry();
@@ -508,6 +648,9 @@ impl BrowserManager {
         "storage",
     ];
 
+    /// Page actions that replace the document, and so work on a crashed page.
+    const NAVIGATING_ACTIONS: [&str; 4] = ["navigate", "back", "forward", "reload"];
+
     /// Dispatches one decoded `Browser` tool invocation.
     ///
     /// Page actions fail fast while the active tab has an open JavaScript dialog, and are
@@ -522,9 +665,62 @@ impl BrowserManager {
         tc: Option<&ToolContext>,
         input: BrowserIn,
     ) -> Result<ToolResult> {
+        match self.dispatch_guarded(ctx, tc, &input).await {
+            Err(e) => Err(self.with_new_refs(ctx, &input, e).await),
+            res => res,
+        }
+    }
+
+    /// `err`; when it is about a ref the page no longer has, with a snapshot of what it has.
+    async fn with_new_refs(&self, ctx: &Ctx, input: &BrowserIn, err: BrowserError) -> BrowserError {
+        let Some(tag) = input.ref_id.as_ref().or(input.to_ref.as_ref()) else {
+            return err;
+        };
+        let why = match &err {
+            BrowserError::CdpProtocol { message, .. }
+                if message.contains("with given id") || message.contains("Could not find node") =>
+            {
+                format!("the page changed and element {tag} is gone")
+            }
+            BrowserError::Transport(m) if m.contains("was removed from the page") => {
+                format!("the page changed and element {tag} is gone")
+            }
+            BrowserError::InvalidInput(m) if m.starts_with(UNKNOWN_REF) => {
+                let number = tag.trim().trim_start_matches('@').strip_prefix('e');
+                if number.is_none_or(|n| n.parse::<u32>().is_err()) {
+                    return BrowserError::InvalidInput(format!(
+                        "{tag:?} is not a ref of a snapshot (@e1, @e2, ...); pass a CSS selector \
+                         as `selector`"
+                    ));
+                }
+                m.split(';').next().unwrap_or(m).to_owned()
+            }
+            _ => return err,
+        };
+        let look = BrowserIn {
+            profile: input.profile.clone(),
+            interactive_only: Some(true),
+            max_chars: Some(6000),
+            ..BrowserIn::default()
+        };
+        match self.act_snapshot(ctx, &look, Duration::from_secs(5)).await {
+            Ok(page) => BrowserError::InvalidInput(format!(
+                "{why}. The page now, with its new refs:\n{}",
+                page.flatten()
+            )),
+            Err(_) => BrowserError::InvalidInput(format!("{why}; run `snapshot` for its new refs")),
+        }
+    }
+
+    async fn dispatch_guarded(
+        &self,
+        ctx: &Ctx,
+        tc: Option<&ToolContext>,
+        input: &BrowserIn,
+    ) -> Result<ToolResult> {
         let timeout = self.effective_timeout(input.timeout);
         if !Self::DIALOG_GUARDED_ACTIONS.contains(&input.action.as_str()) {
-            return self.run_action(ctx, tc, &input, timeout).await;
+            return self.run_action(ctx, tc, input, timeout).await;
         }
         // Without a running session or tab the action reports its own error.
         let Some((session, target_id)) = self
@@ -535,15 +731,32 @@ impl BrowserManager {
                 Some((s, tid))
             })
         else {
-            return self.run_action(ctx, tc, &input, timeout).await;
+            return self.run_action(ctx, tc, input, timeout).await;
         };
         if let Some(d) = session.pending_dialog(&target_id) {
             return Err(dialog_error(d));
         }
+        if session.cdp.is_closed() {
+            return Err(BrowserError::Transport(
+                "the browser exited or its connection broke; `launch` starts it again".into(),
+            ));
+        }
+        let crashed = |t: &TabState| t.crashed;
+        if !Self::NAVIGATING_ACTIONS.contains(&input.action.as_str())
+            && session
+                .lock_runtime()
+                .tabs
+                .get(&target_id)
+                .is_some_and(crashed)
+        {
+            return Err(BrowserError::Transport(
+                "the page crashed; `reload` or `navigate` brings the tab back".into(),
+            ));
+        }
 
         let mut events = session.cdp.subscribe();
         let (action_ctx, cancel) = ctx.with_cancel();
-        let action = self.run_action(&action_ctx, tc, &input, timeout);
+        let action = self.run_action(&action_ctx, tc, input, timeout);
         tokio::pin!(action);
         let res = tokio::select! {
             res = &mut action => res,
@@ -819,7 +1032,11 @@ impl BrowserManager {
             BrowserError::InvalidInput("delete_profile requires `profile`".into())
         })?;
         let (resolved_id, _) = self.profiles.resolve_name_or_id(target)?;
-        if self.lock_registry().sessions.contains_key(&resolved_id) {
+        let busy = {
+            let reg = self.lock_registry();
+            reg.sessions.contains_key(&resolved_id) || reg.starting.contains(&resolved_id)
+        };
+        if busy {
             return Err(BrowserError::ProfileAlreadyRunning(format!(
                 "{target} ({resolved_id}); call `close` first"
             )));
@@ -885,11 +1102,9 @@ impl BrowserManager {
                 .await?
         };
 
-        if self.lock_registry().sessions.contains_key(&profile.id) {
-            return Err(BrowserError::ProfileAlreadyRunning(
-                alias.unwrap_or_else(|| profile.id.clone()),
-            ));
-        }
+        let starting = self
+            .claim_session(&profile.id, alias.as_deref().unwrap_or(&profile.id))
+            .await?;
 
         // Merge trusted CA config: BrowserOptions -> per-profile sidecar -> per-launch override.
         let mut saved_ca = self.profiles.load_profile_trusted_ca(&profile.id)?;
@@ -964,10 +1179,18 @@ impl BrowserManager {
         let profile_id = profile.id.clone();
 
         let sdk = self.profiles.sdk()?;
-        let mut engine = sdk
-            .launch_cdp(profile, launch_opts)
-            .await
-            .map_err(|e| BrowserError::ShardX(e.to_string()))?;
+        // A task of its own: a launch may install the engine first, which must not be cut short.
+        // Given up on, it ends the engine it started and only then lets the profile go.
+        let launch = tokio::spawn(async move {
+            let engine = sdk.launch_cdp(profile, launch_opts).await;
+            (engine, starting)
+        });
+        let (engine, _starting) = tokio::select! {
+            launched = launch => launched
+                .map_err(|e| BrowserError::ShardX(format!("the launch failed: {e}")))?,
+            () = ctx.done() => return Err(BrowserError::Cancelled),
+        };
+        let mut engine = engine.map_err(|e| BrowserError::ShardX(e.to_string()))?;
 
         let runtime = Arc::new(Mutex::new(SessionRuntimeState {
             max_log_entries: self.opts.max_log_entries,
@@ -1040,6 +1263,7 @@ impl BrowserManager {
             reg.active_profile = Some(profile_id.clone());
         }
 
+        let mut navigation_error = None;
         if let Some(ref initial_url) = input.url {
             let nav_in = BrowserIn {
                 action: "navigate".into(),
@@ -1048,7 +1272,12 @@ impl BrowserManager {
                 wait_until: input.wait_until.clone(),
                 ..BrowserIn::default()
             };
-            let _ = self.act_navigate(ctx, &nav_in, timeout).await?;
+            // The browser runs now whether its first page loads or not.
+            navigation_error = self
+                .act_navigate(ctx, &nav_in, timeout)
+                .await
+                .err()
+                .map(|e| e.to_string());
         }
 
         let trusted_ca_info = (!resolved_tls.is_empty()).then(|| {
@@ -1074,6 +1303,7 @@ impl BrowserManager {
             "webrtc_mode": webrtc_mode,
             "geo": geo,
             "trusted_ca": trusted_ca_info,
+            "navigation_error": navigation_error,
         }))?))
     }
 
@@ -1097,23 +1327,16 @@ impl BrowserManager {
         }
         let resolved_tls = merged_ca.resolve(working_dir)?;
 
-        let key = {
-            let mut reg = self.lock_registry();
-            if let Some(name) = input
-                .profile
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if reg.sessions.contains_key(name) {
-                    return Err(BrowserError::ProfileAlreadyRunning(name.to_owned()));
-                }
-                name.to_owned()
-            } else {
+        let named = input.profile.as_deref().map(str::trim);
+        let key = match named.filter(|s| !s.is_empty()) {
+            Some(name) => name.to_owned(),
+            None => {
+                let mut reg = self.lock_registry();
                 reg.remote_seq += 1;
                 format!("remote-{}", reg.remote_seq)
             }
         };
+        let _starting = self.claim_session(&key, &key).await?;
 
         let runtime = Arc::new(Mutex::new(SessionRuntimeState {
             max_log_entries: self.opts.max_log_entries,
@@ -1210,6 +1433,8 @@ impl BrowserManager {
         timeout: Duration,
     ) -> Result<ToolResult> {
         let session = self.resolve_running_session(input.profile.as_deref())?;
+        // Tabs the page opened itself (pop-ups, links with a target): `switch_tab` attaches them.
+        let mut unattached = Vec::new();
         // Refresh metadata from `Target.getTargets` when available.
         if let Ok(res) = session
             .cdp
@@ -1232,6 +1457,14 @@ impl BrowserManager {
                     if let Some(t) = info.get("title").and_then(Value::as_str) {
                         tab.title = t.to_owned();
                     }
+                } else {
+                    unattached.push(json!({
+                        "target_id": tid,
+                        "url": info.get("url"),
+                        "title": info.get("title"),
+                        "active": false,
+                        "attached": false,
+                    }));
                 }
             }
         }
@@ -1251,6 +1484,7 @@ impl BrowserManager {
                     "has_dialog": t.pending_dialog.is_some(),
                 })
             })
+            .chain(unattached)
             .collect();
         Ok(ToolResult::text(serde_json::to_string_pretty(&json!({
             "profile": session.alias.as_deref().unwrap_or(&session.key),
@@ -1275,7 +1509,7 @@ impl BrowserManager {
                 ctx,
                 None,
                 "Target.createTarget",
-                json!({ "url": url }),
+                json!({ "url": "about:blank" }),
                 timeout,
             )
             .await?;
@@ -1284,26 +1518,36 @@ impl BrowserManager {
             .and_then(Value::as_str)
             .ok_or_else(|| BrowserError::Transport("Target.createTarget missing targetId".into()))?
             .to_owned();
-        let sid = attach_page_target(ctx, &session.cdp, &tid, timeout).await?;
-        {
-            let mut rt = session.lock_runtime();
-            rt.tabs.insert(
-                tid.clone(),
-                TabState::new(
-                    tid.clone(),
-                    sid.clone(),
-                    url.to_owned(),
-                    String::new(),
-                    session.is_shardx,
-                ),
-            );
-            rt.active_tab = Some(tid.clone());
+        let tab = TabState::new(
+            tid.clone(),
+            String::new(),
+            url.to_owned(),
+            String::new(),
+            session.is_shardx,
+        );
+        let mut dialogs = session.cdp.subscribe();
+        let sid = attach_page_target(ctx, &session.cdp, &session.runtime, tab, timeout).await?;
+        session.lock_runtime().active_tab = Some(tid.clone());
+        let mut out = json!({ "target_id": tid, "session_id": sid, "url": url });
+        if url != "about:blank" {
+            // Only now, so that the tab's console, network and dialogs are recorded from the start.
+            let opened = tokio::select! {
+                opened = open_in_blank_tab(ctx, &session.cdp, &sid, url, input, timeout) => opened,
+                // The page waits for an answer to its dialog, and so would its loading.
+                () = dialog_opened(&session, &mut dialogs, &tid) => Ok(false),
+            };
+            match opened {
+                Ok(loaded) => out["loaded"] = json!(loaded),
+                Err(BrowserError::Cancelled) => return Err(BrowserError::Cancelled),
+                Err(e) => out["navigation_error"] = json!(e.to_string()),
+            }
         }
-        Ok(ToolResult::text(serde_json::to_string_pretty(&json!({
-            "target_id": tid,
-            "session_id": sid,
-            "url": url,
-        }))?))
+        let mut res = ToolResult::text(serde_json::to_string_pretty(&out)?);
+        if let Some(d) = session.pending_dialog(&tid) {
+            res.content
+                .push(ContentBlock::text(format!("\n\n[{}]", dialog_error(d))));
+        }
+        Ok(res)
     }
 
     async fn act_switch_tab(
@@ -1321,18 +1565,14 @@ impl BrowserManager {
         let exists = session.lock_runtime().tabs.contains_key(tid);
         if !exists {
             // Try attaching to an untracked page target ID reported by Target.getTargets.
-            let sid = attach_page_target(ctx, &session.cdp, tid, timeout).await?;
-            let mut rt = session.lock_runtime();
-            rt.tabs.insert(
+            let tab = TabState::new(
                 tid.to_owned(),
-                TabState::new(
-                    tid.to_owned(),
-                    sid,
-                    String::new(),
-                    String::new(),
-                    session.is_shardx,
-                ),
+                String::new(),
+                String::new(),
+                String::new(),
+                session.is_shardx,
             );
+            attach_page_target(ctx, &session.cdp, &session.runtime, tab, timeout).await?;
         }
         let _ = session
             .cdp
@@ -1377,10 +1617,7 @@ impl BrowserManager {
             .await?;
         let next_active = {
             let mut rt = session.lock_runtime();
-            rt.tabs.remove(&tid);
-            if rt.active_tab.as_deref() == Some(tid.as_str()) {
-                rt.active_tab = rt.tabs.keys().next().cloned();
-            }
+            rt.remove_tab(&tid);
             rt.active_tab.clone()
         };
         Ok(ToolResult::text(serde_json::to_string_pretty(&json!({
@@ -1408,13 +1645,8 @@ impl BrowserManager {
             session_id: sid,
             ..
         } = session.active_tab_snapshot()?;
-        let wait_event = match input.wait_until.as_deref().unwrap_or("load") {
-            "none" => None,
-            "domcontentloaded" => Some("Page.domContentEventFired"),
-            _ => Some("Page.loadEventFired"),
-        };
-
-        let rx = wait_event.map(|_| session.cdp.subscribe());
+        let wait_until = WaitUntil::parse(input.wait_until.as_deref());
+        let mut events = session.cdp.subscribe();
         let nav = session
             .cdp
             .call(
@@ -1433,11 +1665,20 @@ impl BrowserManager {
             )));
         }
 
-        if let (Some(event_name), Some(mut events)) = (wait_event, rx) {
-            let _ = wait_for_cdp_event(ctx, &mut events, sid.as_deref(), event_name, timeout).await;
-        }
+        // Without a loader the URL led elsewhere in the same document, and nothing loads.
+        let same_document = nav.get("loaderId").is_none();
+        let loaded = same_document
+            || wait_for_document(
+                ctx,
+                &session.cdp,
+                &mut events,
+                sid.as_deref(),
+                wait_until,
+                timeout,
+            )
+            .await;
 
-        // Clear stale `@eN` refs after navigation and capture live URL/title.
+        // Capture live URL/title.
         let (live_url, title) = read_location_title(ctx, &session.cdp, sid.as_deref(), timeout)
             .await
             .unwrap_or_else(|| (url.to_owned(), String::new()));
@@ -1446,13 +1687,16 @@ impl BrowserManager {
             if let Some(tab) = rt.tabs.get_mut(&tid) {
                 tab.url = live_url.clone();
                 tab.title = title.clone();
-                tab.refs.clear();
+                if !same_document {
+                    tab.refs.clear();
+                }
             }
         }
         Ok(ToolResult::text(serde_json::to_string_pretty(&json!({
             "url": live_url,
             "title": title,
             "frame_id": nav.get("frameId"),
+            "loaded": loaded,
         }))?))
     }
 
@@ -1503,6 +1747,7 @@ impl BrowserManager {
         if let Some(url) = entry.get("url").and_then(Value::as_str) {
             self.check_origin(url)?;
         }
+        let mut events = session.cdp.subscribe();
         session
             .cdp
             .call(
@@ -1513,6 +1758,15 @@ impl BrowserManager {
                 timeout,
             )
             .await?;
+        let loaded = wait_for_commit(
+            ctx,
+            &session.cdp,
+            &mut events,
+            sid.as_deref(),
+            WaitUntil::parse(input.wait_until.as_deref()),
+            timeout,
+        )
+        .await;
         if let Some(tab) = session.lock_runtime().tabs.get_mut(&tid) {
             tab.refs.clear();
             if let Some(u) = entry.get("url").and_then(Value::as_str) {
@@ -1523,6 +1777,7 @@ impl BrowserManager {
             "url": entry.get("url"),
             "title": entry.get("title"),
             "index": next_idx,
+            "loaded": loaded,
         }))?))
     }
 
@@ -1538,12 +1793,7 @@ impl BrowserManager {
             session_id: sid,
             ..
         } = session.active_tab_snapshot()?;
-        let wait_event = match input.wait_until.as_deref().unwrap_or("load") {
-            "none" => None,
-            "domcontentloaded" => Some("Page.domContentEventFired"),
-            _ => Some("Page.loadEventFired"),
-        };
-        let rx = wait_event.map(|_| session.cdp.subscribe());
+        let mut events = session.cdp.subscribe();
         session
             .cdp
             .call(
@@ -1554,14 +1804,20 @@ impl BrowserManager {
                 timeout,
             )
             .await?;
-        if let (Some(event_name), Some(mut events)) = (wait_event, rx) {
-            let _ = wait_for_cdp_event(ctx, &mut events, sid.as_deref(), event_name, timeout).await;
-        }
+        let loaded = wait_for_commit(
+            ctx,
+            &session.cdp,
+            &mut events,
+            sid.as_deref(),
+            WaitUntil::parse(input.wait_until.as_deref()),
+            timeout,
+        )
+        .await;
         if let Some(tab) = session.lock_runtime().tabs.get_mut(&tid) {
             tab.refs.clear();
         }
         Ok(ToolResult::text(serde_json::to_string_pretty(
-            &json!({ "reloaded": true }),
+            &json!({ "reloaded": true, "loaded": loaded }),
         )?))
     }
 
@@ -1577,25 +1833,22 @@ impl BrowserManager {
         } = session.active_tab_snapshot()?;
 
         let predicate_js = if let Some(ref expr) = input.expression {
-            format!("Boolean((() => ({expr}))())")
+            format!("(async () => Boolean(await ({expr})))()")
         } else if let Some(ref sel) = input.selector {
             let sel_json = serde_json::to_string(sel)?;
+            // Any match counts: a page often holds a hidden copy of what it shows.
+            let shown =
+                format!("[...document.querySelectorAll({sel_json})].some({ELEMENT_SHOWN_JS})");
             match input.state.as_deref().unwrap_or("visible") {
                 "attached" => format!("Boolean(document.querySelector({sel_json}))"),
-                "hidden" => format!(
-                    "(() => {{ const e = document.querySelector({sel_json}); if (!e) return true; const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return s.visibility === 'hidden' || s.display === 'none' || (r.width === 0 && r.height === 0); }})()"
-                ),
-                _ => format!(
-                    "(() => {{ const e = document.querySelector({sel_json}); if (!e) return false; const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && (r.width > 0 || r.height > 0); }})()"
-                ),
+                "hidden" => format!("!{shown}"),
+                _ => shown,
             }
         } else if let Some(ref text) = input.text {
             let needle = serde_json::to_string(text)?;
-            format!("Boolean(document.body && document.body.innerText.includes({needle}))")
+            format!("({TEXT_SHOWN_JS})({needle})")
         } else {
-            return Err(BrowserError::InvalidInput(
-                "wait_for requires `selector`, `text`, or `expression`".into(),
-            ));
+            return self.wait_until_settled(ctx, &session, timeout).await;
         };
 
         let deadline = Instant::now() + timeout;
@@ -1605,12 +1858,12 @@ impl BrowserManager {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(BrowserError::Timeout {
-                    op: "wait_for".into(),
+                return Err(BrowserError::WaitTimeout {
                     secs: timeout.as_secs().max(1),
+                    page: page_now(ctx, &session.cdp, sid.as_deref(), input).await,
                 });
             }
-            let eval = eval_js_value(
+            let eval = match eval_js_value(
                 ctx,
                 &session.cdp,
                 sid.as_deref(),
@@ -1618,7 +1871,14 @@ impl BrowserManager {
                 true,
                 remaining.min(Duration::from_secs(5)),
             )
-            .await?;
+            .await
+            {
+                Ok(v) => v,
+                // The page is busy, or went to another document under the question: ask again.
+                Err(BrowserError::Timeout { .. }) => continue,
+                Err(BrowserError::CdpProtocol { code: -32000, .. }) => Value::Null,
+                Err(e) => return Err(e),
+            };
             if eval.as_bool() == Some(true) {
                 return Ok(ToolResult::text(serde_json::to_string_pretty(&json!({
                     "matched": true,
@@ -1634,6 +1894,79 @@ impl BrowserManager {
 
     // ---------------------------------------------------------------- Inspection
 
+    /// Waits until the page is loaded and has requested nothing for a moment. A page that never
+    /// comes to rest is no error: the result says what it is busy with.
+    async fn wait_until_settled(
+        &self,
+        ctx: &Ctx,
+        session: &ProfileSession,
+        timeout: Duration,
+    ) -> Result<ToolResult> {
+        let ActiveTabInfo {
+            target_id: tid,
+            session_id: sid,
+            ..
+        } = session.active_tab_snapshot()?;
+        let deadline = Instant::now() + timeout;
+        let mut quiet_since = None;
+        let mut state = Value::Null;
+        let settled = loop {
+            if ctx.err().is_some() {
+                return Err(BrowserError::Cancelled);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break false;
+            }
+            let ask = "document.readyState";
+            let limit = left.min(Duration::from_secs(5));
+            state = match eval_js_value(ctx, &session.cdp, sid.as_deref(), ask, false, limit).await
+            {
+                Ok(state) => state,
+                Err(
+                    BrowserError::Timeout { .. } | BrowserError::CdpProtocol { code: -32000, .. },
+                ) => Value::Null,
+                Err(e) => return Err(e),
+            };
+            let idle = {
+                let rt = session.lock_runtime();
+                rt.tabs.get(&tid).is_none_or(|t| t.in_flight.is_empty())
+            };
+            if state != "complete" || !idle {
+                quiet_since = None;
+            } else if quiet_since.get_or_insert_with(Instant::now).elapsed() >= SETTLED_AFTER {
+                break true;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(100).min(left)) => {}
+                () = ctx.done() => return Err(BrowserError::Cancelled),
+            }
+        };
+        let live =
+            read_location_title(ctx, &session.cdp, sid.as_deref(), Duration::from_secs(2)).await;
+        let (url, title, busy) = {
+            let rt = session.lock_runtime();
+            let tab = rt.tabs.get(&tid);
+            let (url, title) = live
+                .or_else(|| tab.map(|t| (t.url.clone(), t.title.clone())))
+                .unwrap_or_default();
+            let busy: Vec<String> = tab
+                .map(|t| t.in_flight.values().take(5).cloned().collect())
+                .unwrap_or_default();
+            (url, title, busy)
+        };
+        let mut out = json!({ "settled": settled, "url": url, "title": title });
+        if !settled {
+            out["load_state"] = state;
+            out["busy_with"] = json!(busy);
+            out["note"] = json!(format!(
+                "still busy after {}s; the page may be usable all the same",
+                timeout.as_secs()
+            ));
+        }
+        Ok(ToolResult::text(serde_json::to_string_pretty(&out)?))
+    }
+
     async fn act_snapshot(
         &self,
         ctx: &Ctx,
@@ -1646,16 +1979,29 @@ impl BrowserManager {
             session_id: sid,
             ..
         } = session.active_tab_snapshot()?;
-        let ax = session
-            .cdp
-            .call(
-                ctx,
-                sid.as_deref(),
-                "Accessibility.getFullAXTree",
-                json!({}),
-                timeout,
-            )
-            .await?;
+        let document = |session: &ProfileSession| {
+            let rt = session.lock_runtime();
+            rt.tabs.get(&tid).map(|t| t.document)
+        };
+        let mut attempts = 0;
+        let (ax, taken_of) = loop {
+            let before = document(&session);
+            let ax = session
+                .cdp
+                .call(
+                    ctx,
+                    sid.as_deref(),
+                    "Accessibility.getFullAXTree",
+                    json!({}),
+                    timeout,
+                )
+                .await?;
+            // The refs of a document that is gone by now would name elements of the next one.
+            attempts += 1;
+            if document(&session) == before || attempts == 3 {
+                break (ax, before);
+            }
+        };
         let snap = build_snapshot(
             &ax,
             input.interactive_only.unwrap_or(false),
@@ -1673,7 +2019,9 @@ impl BrowserManager {
         {
             let mut rt = session.lock_runtime();
             if let Some(tab) = rt.tabs.get_mut(&tid) {
-                tab.refs = snap.refs;
+                if Some(tab.document) == taken_of {
+                    tab.refs = snap.refs;
+                }
                 tab.url = url.clone();
                 tab.title = title.clone();
             }
@@ -1716,58 +2064,134 @@ impl BrowserManager {
             "webp" => "webp",
             _ => "png",
         };
-        let mime = match format {
-            "jpeg" => "image/jpeg",
-            "webp" => "image/webp",
-            _ => "image/png",
+        let element = if input.ref_id.is_some() || input.selector.is_some() {
+            Some(
+                self.resolve_element_box(ctx, &session, &tid, sid.as_deref(), input, timeout)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        // In CSS pixels of the document, which is what a clip is measured in.
+        let measure = async || -> Result<Region> {
+            let metrics = session
+                .cdp
+                .call(
+                    ctx,
+                    sid.as_deref(),
+                    "Page.getLayoutMetrics",
+                    json!({}),
+                    timeout,
+                )
+                .await?;
+            Ok(match &element {
+                Some(target) => {
+                    let view = Region::viewport(&metrics);
+                    Region {
+                        x: view.x + target.left,
+                        y: view.y + target.top,
+                        width: target.width.max(1.0),
+                        height: target.height.max(1.0),
+                    }
+                }
+                None if input.full_page == Some(true) => Region::content(&metrics),
+                None => Region::viewport(&metrics),
+            })
+        };
+        let beyond_viewport = input.full_page == Some(true) || element.is_some();
+        let quality = input.quality.unwrap_or(85);
+        let shoot = async |format: &str, quality, clip: Option<(Region, f64)>| -> Result<String> {
+            let mut params = Map::new();
+            params.insert("format".into(), json!(format));
+            params.insert("fromSurface".into(), json!(true));
+            if format != "png" {
+                params.insert("quality".into(), json!(quality));
+            }
+            if beyond_viewport {
+                params.insert("captureBeyondViewport".into(), json!(true));
+            }
+            if let Some((r, scale)) = clip {
+                params.insert(
+                    "clip".into(),
+                    json!({
+                        "x": r.x,
+                        "y": r.y,
+                        "width": r.width,
+                        "height": r.height,
+                        "scale": scale,
+                    }),
+                );
+            }
+            let mut res = session
+                .cdp
+                .call(
+                    ctx,
+                    sid.as_deref(),
+                    "Page.captureScreenshot",
+                    Value::Object(params),
+                    timeout,
+                )
+                .await?;
+            match res.get_mut("data").map(Value::take) {
+                Some(Value::String(data)) => Ok(data),
+                _ => Err(BrowserError::Transport(
+                    "Page.captureScreenshot missing `data`".into(),
+                )),
+            }
         };
 
-        let mut params = Map::new();
-        params.insert("format".into(), json!(format));
-        params.insert("fromSurface".into(), json!(true));
-        if format != "png" {
-            params.insert("quality".into(), json!(input.quality.unwrap_or(85)));
+        // The file gets the whole region; the inline image has to stay one a model accepts.
+        // A plain screenshot is measured only when it has to be scaled: a page with a navigation
+        // pending gives its picture, but not its metrics.
+        let mut whole = None;
+        let mut clip = None;
+        if beyond_viewport {
+            let all = measure().await?;
+            let mut first = all;
+            if input.path.is_none() {
+                first.height = first.height.min(MAX_IMAGE_SIDE);
+            }
+            whole = Some(all);
+            clip = Some((first, 1.0));
         }
-        if input.full_page == Some(true) {
-            params.insert("captureBeyondViewport".into(), json!(true));
+        let shot = shoot(format, quality, clip).await?;
+        let (width, height) = image_size(&shot).unwrap_or_default();
+        let mut data = None;
+        if f64::from(width.max(height)) > MAX_IMAGE_SIDE {
+            let (region, fit) = if let Some(whole) = whole {
+                // Keep the text readable: the width decides the scale, and the rest is cut off.
+                let fit = MAX_IMAGE_SIDE / f64::from(width).max(MAX_IMAGE_SIDE);
+                let css_height = MAX_IMAGE_SIDE / (f64::from(width) / whole.width * fit);
+                let height = whole.height.min(css_height);
+                (Region { height, ..whole }, fit)
+            } else {
+                let fit = MAX_IMAGE_SIDE / f64::from(width.max(height));
+                (measure().await?, fit)
+            };
+            clip = Some((region, fit));
+            data = Some(shoot(format, quality, clip).await?);
         }
-
-        if input.ref_id.is_some() || input.selector.is_some() {
-            let target = self
-                .resolve_element_box(ctx, &session, &tid, sid.as_deref(), input, timeout)
-                .await?;
-            params.insert(
-                "clip".into(),
-                json!({
-                    "x": target.left,
-                    "y": target.top,
-                    "width": target.width.max(1.0),
-                    "height": target.height.max(1.0),
-                    "scale": 1.0,
-                }),
-            );
+        let mut shown_format = format;
+        // At a quarter of the pixels even noise fits.
+        for (most, scale) in [(85, 1.0), (50, 1.0), (50, 0.5)] {
+            if data.as_ref().unwrap_or(&shot).len() <= MAX_IMAGE_BASE64 {
+                break;
+            }
+            if scale < 1.0 {
+                let (region, fit) = match clip {
+                    Some(clip) => clip,
+                    None => (measure().await?, 1.0),
+                };
+                clip = Some((region, fit * scale));
+            }
+            shown_format = "jpeg";
+            data = Some(shoot(shown_format, quality.min(most), clip).await?);
         }
-
-        let res = session
-            .cdp
-            .call(
-                ctx,
-                sid.as_deref(),
-                "Page.captureScreenshot",
-                Value::Object(params),
-                timeout,
-            )
-            .await?;
-        let data = res
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or_else(|| BrowserError::Transport("Page.captureScreenshot missing `data`".into()))?
-            .to_owned();
 
         let saved_path = if let Some(ref raw_path) = input.path {
             let resolved = resolve_fs_path(tc, raw_path);
             let bytes = BASE64
-                .decode(&data)
+                .decode(&shot)
                 .map_err(|e| BrowserError::Transport(format!("invalid screenshot base64: {e}")))?;
             if let Some(parent) = resolved.parent()
                 && !parent.as_os_str().is_empty()
@@ -1780,21 +2204,38 @@ impl BrowserManager {
             None
         };
 
-        let approx_bytes = data.len() * 3 / 4;
-        let summary = match saved_path {
+        let approx_bytes = shot.len() * 3 / 4;
+        let mut summary = match saved_path {
             Some(p) => format!(
                 "Captured {format} screenshot (~{approx_bytes} bytes), saved to {}",
                 p.display()
             ),
             None => format!("Captured {format} screenshot (~{approx_bytes} bytes)"),
         };
+        if shown_format != format {
+            let _ = write!(
+                summary,
+                "; shown as JPEG, the {format} being too large to show (`path` saves it)"
+            );
+        }
+        if let (Some(whole), Some((shown, _))) = (whole, clip)
+            && shown.height < whole.height
+        {
+            let _ = write!(
+                summary,
+                "; the image shows the first {:.0} of {:.0} CSS pixels of its height: scroll, or \
+                 name an element, for the rest",
+                shown.height, whole.height
+            );
+        }
+        let data = data.unwrap_or(shot);
 
         Ok(ToolResult {
             content: vec![
                 ContentBlock::text(summary),
                 ContentBlock::image(json!({
                     "type": "base64",
-                    "media_type": mime,
+                    "media_type": format!("image/{shown_format}"),
                     "data": data,
                 })),
             ],
@@ -1966,7 +2407,19 @@ impl BrowserManager {
                     json!({ "requestId": req_id }),
                     timeout,
                 )
-                .await?;
+                .await
+                .map_err(|e| match e {
+                    BrowserError::CdpProtocol { message, .. }
+                        if message.contains("No resource with given identifier") =>
+                    {
+                        BrowserError::InvalidInput(format!(
+                            "the browser no longer has the body of request {req_id:?}: the page \
+                             went on to another document, or the body was dropped; load the page \
+                             again and read it before leaving"
+                        ))
+                    }
+                    e => e,
+                })?;
             return Ok(ToolResult::text(serde_json::to_string_pretty(&json!({
                 "request_id": req_id,
                 "base64_encoded": body.get("base64Encoded").and_then(Value::as_bool).unwrap_or(false),
@@ -2637,16 +3090,20 @@ impl BrowserManager {
         let ActiveTabInfo {
             session_id: sid, ..
         } = session.active_tab_snapshot()?;
-        let val = eval_js_value(
-            ctx,
-            &session.cdp,
-            sid.as_deref(),
-            expr,
-            input.await_promise.unwrap_or(true),
-            timeout,
-        )
-        .await?;
-        Ok(ToolResult::text(serde_json::to_string_pretty(&val)?))
+        let mut script = Script {
+            expression: expr,
+            await_promise: input.await_promise.unwrap_or(true),
+            like_the_console: false,
+        };
+        let mut val = eval_script(ctx, &session.cdp, sid.as_deref(), &script, timeout).await;
+        // Nothing of a script with a syntax error ran. The same error out of an `eval` in one that
+        // did comes with its stack.
+        let is_unread = |e: &str| e.contains(TOP_LEVEL_AWAIT) && !e.contains("\n    at ");
+        if matches!(&val, Err(BrowserError::Transport(e)) if is_unread(e)) {
+            script.like_the_console = true;
+            val = eval_script(ctx, &session.cdp, sid.as_deref(), &script, timeout).await;
+        }
+        Ok(ToolResult::text(serde_json::to_string_pretty(&val?)?))
     }
 
     async fn act_cookies(
@@ -3144,7 +3601,7 @@ impl BrowserManager {
                 &session.cdp,
                 sid,
                 backend_id,
-                "function() { const r = this.getBoundingClientRect(); return { left: r.left, top: r.top, width: r.width, height: r.height }; }",
+                &format!("function() {{ return ({ELEMENT_RECT_JS})(this); }}"),
                 timeout,
             )
             .await?;
@@ -3158,7 +3615,7 @@ impl BrowserManager {
                 &session.cdp,
                 sid,
                 &format!(
-                    "(() => {{ const e = document.querySelector({sel_json}); if (!e) throw new Error('element not found: ' + {sel_json}); e.scrollIntoView({{ block: 'center', inline: 'center' }}); const r = e.getBoundingClientRect(); return {{ left: r.left, top: r.top, width: r.width, height: r.height }}; }})()"
+                    "(() => {{ const e = document.querySelector({sel_json}); if (!e) throw new Error('element not found: ' + {sel_json}); e.scrollIntoView({{ block: 'center', inline: 'center' }}); return ({ELEMENT_RECT_JS})(e); }})()"
                 ),
                 true,
                 timeout,
@@ -3172,6 +3629,22 @@ impl BrowserManager {
         ))
     }
 }
+
+/// The box of an element in the viewport. A hidden element, or one no longer in the page, has
+/// none: its all-zero rectangle would send a click to the corner of the page.
+/// Whether an element is shown.
+const ELEMENT_SHOWN_JS: &str = "e => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && (r.width > 0 || r.height > 0) }";
+
+/// Whether the page shows a text; case and spacing do not count, for styles change both.
+const TEXT_SHOWN_JS: &str = "t => { const n = s => s.toLowerCase().replace(/\\s+/g, ' ').trim(); return Boolean(document.body) && n(document.body.innerText).includes(n(t)) }";
+
+/// Most requests followed at once to tell whether a page has settled.
+const MAX_IN_FLIGHT: usize = 1000;
+
+/// How long nothing may be loading for a page to count as settled.
+const SETTLED_AFTER: Duration = Duration::from_millis(500);
+
+const ELEMENT_RECT_JS: &str = "e => { if (!e.isConnected) throw new Error('the element was removed from the page'); if (!e.getClientRects().length) throw new Error('the element is not shown (hidden, or removed from the page)'); const r = e.getBoundingClientRect(); return { left: r.left, top: r.top, width: r.width, height: r.height }; }";
 
 struct ResolvedBox {
     left: f64,
@@ -3246,6 +3719,9 @@ fn box_from_rect(rect: &Value, backend_node_id: Option<i64>) -> Result<ResolvedB
     })
 }
 
+/// How the error about a ref the last snapshot did not give starts.
+const UNKNOWN_REF: &str = "unknown element ref";
+
 fn lookup_ref(session: &ProfileSession, tid: &str, raw_ref: &str) -> Result<i64> {
     let trimmed = raw_ref.trim();
     let normalized = if trimmed.starts_with('@') {
@@ -3260,7 +3736,7 @@ fn lookup_ref(session: &ProfileSession, tid: &str, raw_ref: &str) -> Result<i64>
         .and_then(|t| t.refs.get(&normalized).copied())
         .ok_or_else(|| {
             BrowserError::InvalidInput(format!(
-                "unknown element ref {raw_ref:?}; run `snapshot` first to refresh @eN refs"
+                "{UNKNOWN_REF} {raw_ref:?}; run `snapshot` first to refresh @eN refs"
             ))
         })
 }
@@ -3329,15 +3805,12 @@ async fn attach_initial_page(
     }
 
     if let Some((tid, url, title)) = page_target {
-        let sid = attach_page_target(ctx, cdp, &tid, timeout).await?;
-        let mut rt = runtime
+        let tab = TabState::new(tid.clone(), String::new(), url, title, motion_supported);
+        attach_page_target(ctx, cdp, runtime, tab, timeout).await?;
+        runtime
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        rt.tabs.insert(
-            tid.clone(),
-            TabState::new(tid.clone(), sid, url, title, motion_supported),
-        );
-        rt.active_tab = Some(tid);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_tab = Some(tid);
     } else {
         // Direct page-level WebSocket endpoint (no Target domain).
         enable_page_domains(ctx, cdp, None, timeout).await;
@@ -3359,10 +3832,12 @@ async fn attach_initial_page(
     Ok(())
 }
 
+/// Attaches to the target of `tab` and registers it, before its first event; returns the session.
 async fn attach_page_target(
     ctx: &Ctx,
     cdp: &CdpClient,
-    target_id: &str,
+    runtime: &Mutex<SessionRuntimeState>,
+    mut tab: TabState,
     timeout: Duration,
 ) -> Result<String> {
     let attached = cdp
@@ -3370,7 +3845,7 @@ async fn attach_page_target(
             ctx,
             None,
             "Target.attachToTarget",
-            json!({ "targetId": target_id, "flatten": true }),
+            json!({ "targetId": tab.target_id, "flatten": true }),
             timeout,
         )
         .await?;
@@ -3379,6 +3854,12 @@ async fn attach_page_target(
         .and_then(Value::as_str)
         .ok_or_else(|| BrowserError::Transport("Target.attachToTarget missing `sessionId`".into()))?
         .to_owned();
+    tab.session_id.clone_from(&sid);
+    runtime
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .tabs
+        .insert(tab.target_id.clone(), tab);
     enable_page_domains(ctx, cdp, Some(&sid), timeout).await;
     Ok(sid)
 }
@@ -3390,16 +3871,16 @@ async fn enable_page_domains(
     timeout: Duration,
 ) {
     let short = timeout.min(Duration::from_secs(5));
-    for method in [
+    let enable = [
         "Page.enable",
         "Runtime.enable",
         "Network.enable",
         "DOM.enable",
         "Accessibility.enable",
         "Log.enable",
-    ] {
-        let _ = cdp.call(ctx, session_id, method, json!({}), short).await;
-    }
+    ]
+    .map(|method| cdp.call(ctx, session_id, method, json!({}), short));
+    futures::future::join_all(enable).await;
 }
 
 fn build_event_hook(runtime: Arc<Mutex<SessionRuntimeState>>) -> EventHook {
@@ -3412,9 +3893,16 @@ fn build_event_hook(runtime: Arc<Mutex<SessionRuntimeState>>) -> EventHook {
         if ev.method == "Target.targetDestroyed"
             && let Some(tid) = ev.params.get("targetId").and_then(Value::as_str)
         {
-            rt.tabs.remove(tid);
-            if rt.active_tab.as_deref() == Some(tid) {
-                rt.active_tab = rt.tabs.keys().next().cloned();
+            rt.remove_tab(tid);
+            return;
+        }
+        // Without target discovery this is all that tells of a tab closed by its page or user.
+        if ev.method == "Target.detachedFromTarget"
+            && let Some(sid) = ev.params.get("sessionId").and_then(Value::as_str)
+        {
+            let gone = rt.tabs.values().find(|t| t.session_id == sid);
+            if let Some(tid) = gone.map(|t| t.target_id.clone()) {
+                rt.remove_tab(&tid);
             }
             return;
         }
@@ -3507,6 +3995,12 @@ fn build_event_hook(runtime: Arc<Mutex<SessionRuntimeState>>) -> EventHook {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                // A redirect goes on under the same id; its response comes only here.
+                if let Some(resp) = ev.params.get("redirectResponse")
+                    && let Some(entry) = last_request(&mut tab.network, &req_id)
+                {
+                    entry.record_response(resp);
+                }
                 let url = ev
                     .params
                     .pointer("/request/url")
@@ -3524,6 +4018,13 @@ fn build_event_hook(runtime: Arc<Mutex<SessionRuntimeState>>) -> EventHook {
                     .get("type")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                // These stay open, or nothing on the page waits for them.
+                let aside = ["EventSource", "WebSocket", "Ping", "Media", "Prefetch"];
+                if tab.in_flight.len() < MAX_IN_FLIGHT
+                    && resource_type.as_deref().is_none_or(|t| !aside.contains(&t))
+                {
+                    tab.in_flight.insert(req_id.clone(), url.clone());
+                }
                 push_bounded(
                     &mut tab.network,
                     NetworkEntry {
@@ -3541,44 +4042,30 @@ fn build_event_hook(runtime: Arc<Mutex<SessionRuntimeState>>) -> EventHook {
                 );
             }
             "Network.responseReceived" => {
-                if let Some(req_id) = ev.params.get("requestId").and_then(Value::as_str)
-                    && let Some(entry) = tab
-                        .network
-                        .iter_mut()
-                        .rev()
-                        .find(|e| e.request_id == req_id)
+                let id = ev.params.get("requestId").and_then(Value::as_str);
+                // Not at its end, which never comes for a body the page does not read.
+                tab.in_flight.remove(id.unwrap_or_default());
+                if let Some(req_id) = id
+                    && let Some(entry) = last_request(&mut tab.network, req_id)
                 {
-                    let resp = &ev.params["response"];
-                    entry.status = resp.get("status").and_then(Value::as_i64);
-                    entry.status_text = resp
-                        .get("statusText")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    entry.mime_type = resp
-                        .get("mimeType")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+                    entry.record_response(&ev.params["response"]);
                 }
             }
             "Network.loadingFinished" => {
-                if let Some(req_id) = ev.params.get("requestId").and_then(Value::as_str)
-                    && let Some(entry) = tab
-                        .network
-                        .iter_mut()
-                        .rev()
-                        .find(|e| e.request_id == req_id)
+                let id = ev.params.get("requestId").and_then(Value::as_str);
+                tab.in_flight.remove(id.unwrap_or_default());
+                if let Some(req_id) = id
+                    && let Some(entry) = last_request(&mut tab.network, req_id)
                 {
                     entry.encoded_data_length =
                         ev.params.get("encodedDataLength").and_then(Value::as_f64);
                 }
             }
             "Network.loadingFailed" => {
-                if let Some(req_id) = ev.params.get("requestId").and_then(Value::as_str)
-                    && let Some(entry) = tab
-                        .network
-                        .iter_mut()
-                        .rev()
-                        .find(|e| e.request_id == req_id)
+                let id = ev.params.get("requestId").and_then(Value::as_str);
+                tab.in_flight.remove(id.unwrap_or_default());
+                if let Some(req_id) = id
+                    && let Some(entry) = last_request(&mut tab.network, req_id)
                 {
                     entry.error_text = ev
                         .params
@@ -3624,14 +4111,36 @@ fn build_event_hook(runtime: Arc<Mutex<SessionRuntimeState>>) -> EventHook {
                     .pointer("/frame/parentId")
                     .and_then(Value::as_str)
                     .is_none();
-                if is_top && let Some(url) = ev.params.pointer("/frame/url").and_then(Value::as_str)
-                {
-                    tab.url = url.to_owned();
+                if is_top {
+                    if let Some(url) = ev.params.pointer("/frame/url").and_then(Value::as_str) {
+                        tab.url = url.to_owned();
+                    }
+                    // Node ids start over in a new document: an old ref would name another element.
+                    tab.refs.clear();
+                    // Of the requests before it only its own goes on.
+                    let own = ev.params.pointer("/frame/loaderId").and_then(Value::as_str);
+                    tab.in_flight.retain(|id, _| Some(id.as_str()) == own);
+                    tab.document += 1;
+                    tab.crashed = false;
+                    // A dialog goes with its page.
+                    tab.pending_dialog = None;
                 }
+            }
+            "Inspector.targetCrashed" => {
+                tab.crashed = true;
+                tab.pending_dialog = None;
             }
             _ => {}
         }
     })
+}
+
+/// The latest entry of request `id`.
+fn last_request<'a>(
+    network: &'a mut VecDeque<NetworkEntry>,
+    id: &str,
+) -> Option<&'a mut NetworkEntry> {
+    network.iter_mut().rev().find(|e| e.request_id == id)
 }
 
 fn push_bounded<T>(buf: &mut VecDeque<T>, item: T, cap: usize) {
@@ -3678,35 +4187,221 @@ async fn dialog_opened(
     }
 }
 
-async fn wait_for_cdp_event(
+/// How far a document has to load before a navigation counts as done.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitUntil {
+    None,
+    DomContentLoaded,
+    Load,
+}
+
+impl WaitUntil {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw {
+            Some("none") => Self::None,
+            Some("domcontentloaded") => Self::DomContentLoaded,
+            _ => Self::Load,
+        }
+    }
+}
+
+/// What a page is, for the caller of a wait that failed: its address, state and first text, and
+/// what it has of what was waited for.
+async fn page_now(
     ctx: &Ctx,
-    rx: &mut tokio::sync::broadcast::Receiver<CdpEvent>,
+    cdp: &CdpClient,
     session_id: Option<&str>,
-    method: &str,
+    input: &BrowserIn,
+) -> String {
+    let (selector, text) = (json!(input.selector), json!(input.text));
+    let ask = format!(
+        "(() => {{ const sel = {selector}, text = {text}, body = document.body;\
+         const found = sel ? [...document.querySelectorAll(sel)] : [];\
+         const label = e => ['placeholder', 'aria-label', 'value', 'title']\
+         .some(a => (e.getAttribute(a) || '').toLowerCase().includes(text.toLowerCase()));\
+         return {{ url: location.href, title: document.title, state: document.readyState,\
+         found: found.length, shown: found.filter({ELEMENT_SHOWN_JS}).length,\
+         labels: text ? [...document.querySelectorAll('[placeholder],[aria-label],[value],[title]')].filter(label).length : 0,\
+         frames: document.querySelectorAll('iframe').length,\
+         text: body ? body.innerText.replace(/\\s+/g, ' ').trim().slice(0, 300) : '' }} }})()"
+    );
+    let limit = Duration::from_secs(2);
+    let Ok(page) = eval_js_value(ctx, cdp, session_id, &ask, false, limit).await else {
+        return "The page does not answer: its scripts are busy or another page is loading".into();
+    };
+    let get = |key: &str| page[key].as_str().unwrap_or_default().to_owned();
+    let count = |key: &str| page[key].as_u64().unwrap_or_default();
+    let mut out = format!(
+        "Page now: {} {:?}, {}",
+        get("url"),
+        get("title"),
+        get("state")
+    );
+    if input.selector.is_some() && input.expression.is_none() {
+        let _ = match (count("found"), count("shown")) {
+            (0, _) => write!(out, "; no element matches the selector"),
+            (1, 0) => write!(out, "; 1 element matches, none visible"),
+            (n, 0) => write!(out, "; {n} elements match, none visible"),
+            (n, shown) => write!(out, "; {n} match, {shown} visible"),
+        };
+    }
+    if count("labels") > 0 {
+        let _ = write!(
+            out,
+            "; the text is only in the placeholder, label or value of {} element(s): wait for a selector",
+            count("labels")
+        );
+    }
+    if count("frames") > 0 {
+        let _ = write!(out, "; {} iframe(s), not searched", count("frames"));
+    }
+    let _ = match get("text") {
+        text if text.is_empty() => write!(out, "; no visible text"),
+        text => write!(out, "; its text starts: {text:?}"),
+    };
+    out
+}
+
+/// Opens `url` in a new tab that shows `about:blank`, which leaves the tab's history; whether
+/// the page loaded as far as asked.
+async fn open_in_blank_tab(
+    ctx: &Ctx,
+    cdp: &CdpClient,
+    session_id: &str,
+    url: &str,
+    input: &BrowserIn,
     timeout: Duration,
-) -> Result<()> {
-    let sleep = tokio::time::sleep(timeout);
-    tokio::pin!(sleep);
-    loop {
+) -> Result<bool> {
+    let sid = Some(session_id);
+    let until = WaitUntil::parse(input.wait_until.as_deref());
+    let mut events = cdp.subscribe();
+    let nav = cdp
+        .call(ctx, sid, "Page.navigate", json!({ "url": url }), timeout)
+        .await?;
+    if let Some(e) = nav.get("errorText").and_then(Value::as_str)
+        && !e.is_empty()
+    {
+        return Err(BrowserError::Transport(e.to_owned()));
+    }
+    let start = Instant::now();
+    // Without a loader the URL led elsewhere in the blank document.
+    if let Some(loader) = nav.get("loaderId") {
+        // The reply comes a moment before the page is there, and the blank one may still come.
+        let shown = page_event(&mut events, sid, |ev| {
+            ev.method == "Page.frameNavigated"
+                && ev.params.pointer("/frame/loaderId") == Some(loader)
+        });
         tokio::select! {
-            ev = rx.recv() => {
-                match ev {
-                    Ok(e) if e.method == method && (session_id.is_none() || e.session_id.as_deref() == session_id) => {
-                        return Ok(());
-                    }
-                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        return Err(BrowserError::Transport("CDP event stream closed".into()));
-                    }
-                }
-            }
+            _ = tokio::time::timeout(timeout, shown) => {}
             () = ctx.done() => return Err(BrowserError::Cancelled),
-            () = &mut sleep => {
-                return Err(BrowserError::Timeout {
-                    op: format!("waiting for {method}"),
-                    secs: timeout.as_secs().max(1),
-                });
+        }
+        // Refused while the page still takes the place of the blank one, a few milliseconds.
+        for _ in 0..50 {
+            let reset = cdp.call(ctx, sid, "Page.resetNavigationHistory", json!({}), timeout);
+            match reset.await {
+                Err(BrowserError::CdpProtocol { code: -32000, .. }) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                _ => break,
             }
+        }
+    }
+    let left = timeout.saturating_sub(start.elapsed());
+    Ok(wait_for_document(ctx, cdp, &mut events, sid, until, left).await)
+}
+
+/// Waits until the committed document of a page has loaded as far as `until`; `false` when it had
+/// not within `timeout`, or the page went away.
+///
+/// It asks the document itself: a load event may be the one of the previous document, or have
+/// come before anyone listened.
+async fn wait_for_document(
+    ctx: &Ctx,
+    cdp: &CdpClient,
+    events: &mut tokio::sync::broadcast::Receiver<CdpEvent>,
+    session_id: Option<&str>,
+    until: WaitUntil,
+    timeout: Duration,
+) -> bool {
+    if until == WaitUntil::None {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || ctx.err().is_some() {
+            return false;
+        }
+        match eval_js_value(ctx, cdp, session_id, "document.readyState", false, left).await {
+            Ok(state) => match state.as_str() {
+                Some("loading") => {}
+                Some("interactive") if until == WaitUntil::Load => {}
+                _ => return true,
+            },
+            // The document is being replaced.
+            Err(BrowserError::CdpProtocol { code: -32000, .. }) => {}
+            Err(_) => return false,
+        }
+        let progress = page_event(events, session_id, |ev| {
+            matches!(
+                ev.method.as_str(),
+                "Page.loadEventFired" | "Page.domContentEventFired"
+            )
+        });
+        // The events are a hint to ask at once; without them ask from time to time.
+        let _ = tokio::time::timeout(left.min(Duration::from_millis(500)), progress).await;
+    }
+}
+
+/// [`wait_for_document`] after a command that only starts a navigation: first waits until the
+/// page shows the other document.
+async fn wait_for_commit(
+    ctx: &Ctx,
+    cdp: &CdpClient,
+    events: &mut tokio::sync::broadcast::Receiver<CdpEvent>,
+    session_id: Option<&str>,
+    until: WaitUntil,
+    timeout: Duration,
+) -> bool {
+    if until == WaitUntil::None {
+        return true;
+    }
+    let start = Instant::now();
+    let committed = page_event(events, session_id, |ev| match ev.method.as_str() {
+        "Page.frameNavigated" => ev.params.pointer("/frame/parentId").is_none(),
+        "Page.navigatedWithinDocument" => true,
+        _ => false,
+    });
+    let committed = tokio::select! {
+        res = tokio::time::timeout(timeout, committed) => res == Ok(true),
+        () = ctx.done() => false,
+    };
+    committed
+        && wait_for_document(
+            ctx,
+            cdp,
+            events,
+            session_id,
+            until,
+            timeout.saturating_sub(start.elapsed()),
+        )
+        .await
+}
+
+/// Waits for an event of `session_id` that `wanted` accepts, or for events having been missed;
+/// `false` when the connection closed.
+async fn page_event(
+    events: &mut tokio::sync::broadcast::Receiver<CdpEvent>,
+    session_id: Option<&str>,
+    wanted: impl Fn(&CdpEvent) -> bool,
+) -> bool {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        match events.recv().await {
+            Ok(ev) if ev.session_id.as_deref() == session_id && wanted(&ev) => return true,
+            Ok(_) => {}
+            Err(RecvError::Lagged(_)) => return true,
+            Err(RecvError::Closed) => return false,
         }
     }
 }
@@ -3719,15 +4414,43 @@ async fn eval_js_value(
     await_promise: bool,
     timeout: Duration,
 ) -> Result<Value> {
+    let script = Script {
+        expression,
+        await_promise,
+        like_the_console: false,
+    };
+    eval_script(ctx, cdp, session_id, &script, timeout).await
+}
+
+/// What Chrome says of a script with an `await` outside any function.
+const TOP_LEVEL_AWAIT: &str = "await is only valid in async functions";
+
+struct Script<'a> {
+    expression: &'a str,
+    await_promise: bool,
+    /// As in the console of the developer tools: with top-level `await`.
+    like_the_console: bool,
+}
+
+async fn eval_script(
+    ctx: &Ctx,
+    cdp: &CdpClient,
+    session_id: Option<&str>,
+    script: &Script<'_>,
+    timeout: Duration,
+) -> Result<Value> {
     let res = cdp
         .call(
             ctx,
             session_id,
             "Runtime.evaluate",
             json!({
-                "expression": expression,
+                "expression": script.expression,
                 "returnByValue": true,
-                "awaitPromise": await_promise,
+                "awaitPromise": script.await_promise || script.like_the_console,
+                "replMode": script.like_the_console,
+                // An endless loop would hang the page for every later action too.
+                "timeout": u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             }),
             timeout,
         )
