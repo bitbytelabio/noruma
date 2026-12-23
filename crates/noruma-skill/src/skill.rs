@@ -69,6 +69,8 @@ struct Inner {
 #[derive(Clone, Default)]
 pub struct Registry {
     inner: Arc<Mutex<Inner>>,
+    /// Held while the rediscovery hook runs, so a concurrent miss waits for its result.
+    rediscovering: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -161,24 +163,27 @@ impl Registry {
         g.last_rediscover = None;
     }
 
-    fn maybe_rediscover(&self) -> bool {
+    fn maybe_rediscover(&self) {
+        let _running = self
+            .rediscovering
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let hook = {
             let mut g = self.lock();
             let Some(f) = g.rediscover.clone() else {
-                return false;
+                return;
             };
             let now = Instant::now();
             if g.last_rediscover
                 .is_some_and(|prev| now.duration_since(prev) < REDISCOVER_THROTTLE)
             {
-                return false;
+                return;
             }
             g.last_rediscover = Some(now);
             f
         };
         let refreshed = hook();
         self.replace_all(refreshed);
-        true
     }
 
     /// Sorted names of the skills visible to the model (manual-only skills excluded).
@@ -295,8 +300,10 @@ impl Registry {
         }
         let s = match self.get(lookup) {
             Some(s) => s,
-            None if self.maybe_rediscover() => self.get(lookup)?,
-            None => return None,
+            None => {
+                self.maybe_rediscover();
+                self.get(lookup)?
+            }
         };
         let dir_str = s.dir.to_string_lossy();
         let mut body = if dir_str.is_empty() {
@@ -334,30 +341,84 @@ struct InvokeIn {
     args: String,
 }
 
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct Frontmatter {
-    name: String,
-    description: String,
-    license: String,
-    compatibility: String,
-    #[serde(rename = "whenToUse")]
-    when_to_use: String,
-    #[serde(rename = "when_to_use", alias = "when-to-use")]
-    when_to_use_us: String,
-    mcps: StringOrList,
-    mcp: StringOrList,
-    hide: bool,
-    #[serde(
-        rename = "disable-model-invocation",
-        alias = "disableModelInvocation",
-        alias = "disable_model_invocation"
-    )]
-    disable_model_invocation: bool,
+/// Frontmatter fields by key. Values keep their YAML type: a field of an unexpected type is read
+/// as far as it makes sense and never costs the other fields.
+struct Frontmatter(serde_norway::Mapping);
+
+impl Frontmatter {
+    /// Parses `head` as YAML, or line by line when it is not valid YAML (an unquoted `: ` inside a
+    /// description is the usual case).
+    fn parse(head: &str) -> Self {
+        match serde_norway::from_str::<serde_norway::Value>(head) {
+            Ok(serde_norway::Value::Mapping(m)) => Self(m),
+            Ok(_) => Self(serde_norway::Mapping::new()),
+            Err(_) => Self(scalar_lines(head)),
+        }
+    }
+
+    /// The first of `keys` holding a scalar, as text; empty when none does.
+    fn text(&self, keys: &[&str]) -> String {
+        keys.iter()
+            .filter_map(|k| match self.0.get(*k)? {
+                serde_norway::Value::String(s) => Some(s.clone()),
+                serde_norway::Value::Number(n) => Some(n.to_string()),
+                serde_norway::Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            })
+            .find(|s| !s.is_empty())
+            .unwrap_or_default()
+    }
+
+    /// Whether any of `keys` is switched on; YAML 1.1 spellings and quoted booleans count.
+    fn flag(&self, keys: &[&str]) -> bool {
+        matches!(
+            self.text(keys).trim().to_ascii_lowercase().as_str(),
+            "true" | "yes" | "on" | "1"
+        )
+    }
+
+    /// The first of `keys` holding a list of strings, or a comma-separated string.
+    fn list(&self, keys: &[&str]) -> Option<Vec<String>> {
+        keys.iter().find_map(|k| match self.0.get(*k)? {
+            serde_norway::Value::String(s) => parse_list(s),
+            serde_norway::Value::Sequence(seq) => {
+                let items: Option<Vec<&str>> =
+                    seq.iter().map(serde_norway::Value::as_str).collect();
+                let out: Vec<String> = items?
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                (!out.is_empty()).then_some(out)
+            }
+            _ => None,
+        })
+    }
 }
 
-#[derive(Default)]
-struct StringOrList(Option<Vec<String>>);
+/// The unindented `key: value` lines of `head`, values unquoted.
+fn scalar_lines(head: &str) -> serde_norway::Mapping {
+    let mut out = serde_norway::Mapping::new();
+    for line in head.lines() {
+        if line.starts_with([' ', '\t', '#', '-']) {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let (key, value) = (key.trim(), value.trim());
+        if key.is_empty() || value.is_empty() {
+            continue;
+        }
+        let value = ['"', '\'']
+            .iter()
+            .find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q))
+            .unwrap_or(value);
+        out.insert(key.into(), value.into());
+    }
+    out
+}
 
 fn parse_list(v: &str) -> Option<Vec<String>> {
     let v = v.trim().trim_prefix('[').trim_suffix(']');
@@ -368,50 +429,6 @@ fn parse_list(v: &str) -> Option<Vec<String>> {
         .map(str::to_owned)
         .collect();
     if out.is_empty() { None } else { Some(out) }
-}
-
-impl<'de> Deserialize<'de> for StringOrList {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let val = serde_norway::Value::deserialize(deserializer)?;
-        let parsed = match val {
-            serde_norway::Value::String(s) => parse_list(&s),
-            serde_norway::Value::Sequence(seq) => {
-                let mut out = Vec::with_capacity(seq.len());
-                let mut all_str = true;
-                for item in seq {
-                    match item {
-                        serde_norway::Value::String(s) => {
-                            let trimmed = s.trim();
-                            if !trimmed.is_empty() {
-                                out.push(trimmed.to_owned());
-                            }
-                        }
-                        _ => {
-                            all_str = false;
-                            break;
-                        }
-                    }
-                }
-                if all_str && !out.is_empty() {
-                    Some(out)
-                } else {
-                    None
-                }
-            }
-            // Match legacy YAML tolerance: unparseable values leave `mcps` unset
-            // rather than failing deserialization of the entire frontmatter block.
-            _ => None,
-        };
-        Ok(StringOrList(parsed))
-    }
-}
-
-impl StringOrList {
-    fn into_option(self) -> Option<Vec<String>> {
-        self.0
-    }
 }
 
 /// Loads skills from `dir` (sorted by entry name): subdirectories holding `SKILL.md` or `.md` files.
@@ -448,31 +465,36 @@ pub fn load_dir(dir: &Path) -> Result<Registry> {
     Ok(r)
 }
 
-/// Parses YAML frontmatter (via `serde_norway`) and trimmed body. Malformed frontmatter drops
-/// every field while still returning the body.
+/// Parses YAML frontmatter (via `serde_norway`) and trimmed body. Frontmatter that is not valid
+/// YAML still yields its unindented `key: value` lines.
 #[must_use]
 pub fn parse(s: &str) -> Skill {
     let mut sk = Skill::default();
+    let s = s.strip_prefix('\u{feff}').unwrap_or(s);
     let mut body = s;
-    if let Some(after) = s.strip_prefix("---") {
-        let rest = after.trim_start_matches(['\r', '\n']);
-        if let Some(i) = rest.find("\n---") {
-            let head = &rest[..i];
-            body = rest[i + 4..].trim_start_matches(['-', '\r', '\n']);
-            if let Ok(fm) = serde_norway::from_str::<Frontmatter>(head) {
-                sk.name = fm.name;
-                sk.description = fm.description;
-                sk.license = fm.license;
-                sk.compatibility = fm.compatibility;
-                sk.when_to_use = if fm.when_to_use.is_empty() {
-                    fm.when_to_use_us
-                } else {
-                    fm.when_to_use
-                };
-                sk.mcps = fm.mcps.into_option().or_else(|| fm.mcp.into_option());
-                sk.hide = fm.hide || fm.disable_model_invocation;
-            }
-        }
+    if let Some(after) = s.strip_prefix("---")
+        && let Some(i) = after.find("\n---")
+    {
+        // Only the closing line's own dashes belong to the delimiter: the body may start with a
+        // list item.
+        let rest = after[i + 1..].trim_start_matches('-');
+        body = match rest.split_once('\n') {
+            Some((line, below)) if line.trim().is_empty() => below,
+            _ => rest,
+        };
+        let fm = Frontmatter::parse(&after[..i]);
+        sk.name = fm.text(&["name"]);
+        sk.description = fm.text(&["description"]);
+        sk.license = fm.text(&["license"]);
+        sk.compatibility = fm.text(&["compatibility"]);
+        sk.when_to_use = fm.text(&["whenToUse", "when_to_use", "when-to-use"]);
+        sk.mcps = fm.list(&["mcps", "mcp"]);
+        sk.hide = fm.flag(&["hide"])
+            || fm.flag(&[
+                "disable-model-invocation",
+                "disableModelInvocation",
+                "disable_model_invocation",
+            ]);
     }
     sk.instructions = body.trim().to_owned();
     sk
@@ -659,6 +681,69 @@ mod tests {
         assert_eq!(sk.description, "intact");
         assert_eq!(sk.mcps, None);
         assert_eq!(sk.instructions, "Body");
+    }
+
+    #[test]
+    fn odd_field_types_keep_the_other_fields() {
+        for field in [
+            "compatibility: {os: linux}",
+            "license: [a, b]",
+            "whenToUse: 3",
+            "metadata:\n  version: 1.0",
+        ] {
+            let sk = parse(&format!("---\nname: n\ndescription: d\n{field}\n---\nbody"));
+            assert_eq!((&*sk.name, &*sk.description), ("n", "d"), "{field}");
+        }
+        for yes in ["yes", "\"true\"", "on", "True"] {
+            let sk = parse(&format!(
+                "---\nname: n\ndescription: d\ndisable-model-invocation: {yes}\n---\nbody"
+            ));
+            assert!(sk.hide, "{yes}");
+            assert_eq!(sk.description, "d", "{yes}");
+        }
+        assert!(!parse("---\nname: n\nhide: no\n---\nbody").hide);
+    }
+
+    #[test]
+    fn invalid_yaml_keeps_its_plain_lines() {
+        let sk = parse(
+            "---\nname: \"recon\"\ndescription: Use when: a scan is due\nhide: true\n---\nbody",
+        );
+        assert_eq!(sk.name, "recon");
+        assert_eq!(sk.description, "Use when: a scan is due");
+        assert!(sk.hide);
+        assert_eq!(sk.instructions, "body");
+    }
+
+    #[test]
+    fn body_and_delimiters() {
+        let sk = parse("---\nname: n\n---\n- one\n- two\n");
+        assert_eq!(sk.instructions, "- one\n- two");
+        let sk = parse("---\r\nname: n\r\n---\r\n\r\n--flag first\r\n");
+        assert_eq!(sk.instructions, "--flag first");
+        let sk = parse("\u{feff}---\nname: n\n---\nbody");
+        assert_eq!((&*sk.name, &*sk.instructions), ("n", "body"));
+        assert_eq!(parse("---\n---\nbody").instructions, "body");
+    }
+
+    #[test]
+    fn concurrent_miss_waits_for_a_running_rediscovery() {
+        let reg = Registry::default();
+        let (started_tx, started) = std::sync::mpsc::channel();
+        reg.set_rediscover(Some(Arc::new(move || {
+            started_tx.send(()).expect("test receiver");
+            std::thread::sleep(Duration::from_millis(100));
+            vec![Skill {
+                name: "fresh".into(),
+                ..Skill::default()
+            }]
+        })));
+        std::thread::scope(|s| {
+            let first = s.spawn(|| reg.invoke_named("fresh", ""));
+            started.recv().expect("the hook runs");
+            assert!(reg.invoke_named("fresh", "").is_some());
+            assert!(first.join().expect("no panic").is_some());
+        });
     }
 
     #[test]

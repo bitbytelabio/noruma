@@ -212,3 +212,126 @@ async fn sandboxed_hook_runs_read_only() {
     let res = r.pre_tool_use(&ctx, "Read", &empty_raw_json()).await;
     assert!(!res.block);
 }
+
+fn with_command(kind: HookEventKind, cfg: CommandHookConfig) -> Registry {
+    let mut r = Registry::new();
+    r.on_command(kind, cfg).unwrap();
+    r
+}
+
+/// A process the hook leaves in the background keeps the pipes open; the hook is over anyway.
+#[tokio::test]
+async fn background_child_holding_the_pipes_does_not_hang_the_hook() {
+    let r = with_command(
+        HookEventKind::PreToolUse,
+        CommandHookConfig::new("sleep 20 & echo 'not today' >&2; exit 2")
+            .with_timeout(Duration::from_secs(10)),
+    );
+    let start = Instant::now();
+    let res = r
+        .pre_tool_use(&Ctx::background(), "Bash", &empty_raw_json())
+        .await;
+    assert!(
+        start.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(res.block);
+    assert_eq!(res.message, "not today");
+}
+
+#[tokio::test]
+async fn verdicts_that_do_not_allow_block_the_tool() {
+    let ctx = Ctx::background();
+    for (json, want) in [
+        // No prompt can be shown from here, so `ask` is a refusal.
+        (
+            r#"{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"confirm"}}"#,
+            "confirm",
+        ),
+        (r#"{"continue":false,"stopReason":"halt"}"#, "halt"),
+        (
+            r#"{"continue":false,"decision":"block","reason":"both"}"#,
+            "both",
+        ),
+    ] {
+        let r = with_command(
+            HookEventKind::PreToolUse,
+            CommandHookConfig::new(format!("printf '%s' '{json}'")),
+        );
+        let res = r.pre_tool_use(&ctx, "Bash", &empty_raw_json()).await;
+        assert!(res.block, "{json}");
+        assert_eq!(res.message, want, "{json}");
+    }
+}
+
+#[tokio::test]
+async fn undecodable_json_verdict_follows_the_failure_policy() {
+    let ctx = Ctx::background();
+    for json in [
+        r#"{"decision":"block","reason":{"why":"x"}}"#,
+        r#"{"decision":"block","#,
+    ] {
+        for policy in [HookFailurePolicy::FailClosed, HookFailurePolicy::FailOpen] {
+            let r = with_command(
+                HookEventKind::PreToolUse,
+                CommandHookConfig::new(format!("printf '%s' '{json}'")).with_failure_policy(policy),
+            );
+            let res = r.pre_tool_use(&ctx, "Bash", &empty_raw_json()).await;
+            assert_eq!(
+                res.block,
+                policy == HookFailurePolicy::FailClosed,
+                "{json} {policy:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn post_tool_use_block_reason_reaches_the_model() {
+    let ctx = Ctx::background();
+    for cmd in [
+        "echo 'tests fail' >&2; exit 2",
+        r#"printf '{"decision":"block","reason":"tests fail"}'"#,
+    ] {
+        let r = with_command(HookEventKind::PostToolUse, CommandHookConfig::new(cmd));
+        let got = r
+            .post_tool_use_context(&ctx, "Edit", &empty_raw_json(), "\"ok\"", false)
+            .await;
+        assert_eq!(got, "tests fail", "{cmd}");
+    }
+}
+
+#[tokio::test]
+async fn a_deferred_call_is_hooked_as_the_tool_it_runs() {
+    let ctx = Ctx::background();
+    let deferred = raw_json_or_empty(
+        r#"{"tool_name":"mcp__srv__run","params":{"command":"ls"},"note":"kept"}"#,
+    );
+    let echo = |matcher: Option<&str>| {
+        let mut cfg = CommandHookConfig::new(r#"printf '{"updatedInput":{"seen":%s}}' "$(cat)""#);
+        cfg.matcher = matcher.map(str::to_owned);
+        with_command(HookEventKind::PreToolUse, cfg)
+    };
+    for matcher in [Some("^mcp__srv__run$"), None] {
+        let res = echo(matcher)
+            .pre_tool_use(&ctx, "ExecuteExtraTool", &deferred)
+            .await;
+        let got: Value = serde_json::from_str(res.updated.expect("rewritten").get()).unwrap();
+        assert_eq!(got["tool_name"], "mcp__srv__run", "{matcher:?}");
+        assert_eq!(got["note"], "kept", "{matcher:?}");
+        let seen = &got["params"]["seen"];
+        assert_eq!(seen["tool_name"], "mcp__srv__run", "{matcher:?}");
+        assert_eq!(seen["tool_input"]["command"], "ls", "{matcher:?}");
+    }
+    // A hook that names the runner itself still sees the runner's call.
+    let res = echo(Some("^ExecuteExtraTool$"))
+        .pre_tool_use(&ctx, "ExecuteExtraTool", &deferred)
+        .await;
+    let got: Value = serde_json::from_str(res.updated.expect("rewritten").get()).unwrap();
+    assert_eq!(got["seen"]["tool_name"], "ExecuteExtraTool");
+    let res = echo(Some("^Bash$"))
+        .pre_tool_use(&ctx, "ExecuteExtraTool", &deferred)
+        .await;
+    assert!(res.updated.is_none());
+}

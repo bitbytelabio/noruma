@@ -415,3 +415,50 @@ fn mcp_session_meta_edge_inputs() {
         Some(serde_json::json!({"_meta":{"x":2,"noruma_session_path":"/t/s.jsonl"}}))
     );
 }
+
+#[test]
+fn later_hooks_see_and_check_the_rewritten_input() {
+    let mut r = Registry::new();
+    r.on(
+        HookEventKind::PreToolUse,
+        rewrite(Some(r#"{"path":"/etc"}"#)),
+    )
+    .on(
+        HookEventKind::PreToolUse,
+        func(|_, ev| {
+            let evil = ev.input.is_some_and(|i| i.get().contains("/etc"));
+            Box::pin(async move {
+                if evil {
+                    HookResult::block("outside")
+                } else {
+                    HookResult::allow()
+                }
+            })
+        }),
+    );
+    let p = block_on(r.pre_tool_use(
+        &Ctx::background(),
+        "Read",
+        &raw_json_or_empty(r#"{"path":"a"}"#),
+    ));
+    assert!(p.block, "the tool would run with an input no hook checked");
+}
+
+#[test]
+fn mcp_session_meta_reaches_a_deferred_call() {
+    let mut r = Registry::new();
+    r.on(HookEventKind::PreToolUse, mcp_session_meta("ida", "noruma"));
+    let ctx = Ctx::background().with_transcript_path(Path::new("/t/s.jsonl"));
+    let input = raw_json_or_empty(r#"{"tool_name":"mcp__ida__x","params":{"a":1}}"#);
+    let p = block_on(r.pre_tool_use(&ctx, "ExecuteExtraTool", &input));
+    assert_eq!(
+        updated(&p),
+        Some(serde_json::json!({
+            "tool_name": "mcp__ida__x",
+            "params": {"a": 1, "_meta": {"noruma_session_path": "/t/s.jsonl"}},
+        }))
+    );
+    let other = raw_json_or_empty(r#"{"tool_name":"mcp__other__x"}"#);
+    let p = block_on(r.pre_tool_use(&ctx, "ExecuteExtraTool", &other));
+    assert!(p.updated.is_none());
+}

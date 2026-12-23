@@ -8,6 +8,7 @@ use std::sync::Arc;
 use noruma_harness::{HookFirer, HookRunner, PreToolUse, StopOutcome, SubagentStarter};
 use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::types::{Message, RawJson};
+use noruma_tool::deferred::EXECUTE_EXTRA_TOOL_NAME;
 use serde_json::Value;
 use serde_json::value::RawValue;
 
@@ -112,7 +113,8 @@ pub struct HookResult {
     /// Optional rewritten tool input JSON (`PreToolUse`).
     pub updated_input: Option<RawJson>,
     pub additional_context: String,
-    /// On `Stop`, hard-terminates the loop (`stop_hook_prevented`).
+    /// On `Stop`, hard-terminates the loop (`stop_hook_prevented`); on `PreToolUse`, blocks the
+    /// call.
     pub prevent_continuation: bool,
 }
 
@@ -164,17 +166,62 @@ where
     Arc::new(f)
 }
 
+/// A tool event of `ExecuteExtraTool`, seen as the event of the tool it runs.
+pub(crate) struct DeferredCall {
+    pub(crate) event: Event,
+    outer: serde_json::Map<String, Value>,
+}
+
+impl DeferredCall {
+    /// `None` when `ev` is no `ExecuteExtraTool` call that names a tool.
+    pub(crate) fn of(ev: &Event) -> Option<Self> {
+        if ev.tool_name != EXECUTE_EXTRA_TOOL_NAME {
+            return None;
+        }
+        let outer: serde_json::Map<String, Value> =
+            serde_json::from_str(ev.input.as_deref()?.get()).ok()?;
+        let tool_name = outer
+            .get("tool_name")?
+            .as_str()
+            .filter(|n| !n.is_empty())?
+            .to_owned();
+        let params = match outer.get("params") {
+            None | Some(Value::Null) => serde_json::value::to_raw_value(&serde_json::Map::new()),
+            Some(p) => serde_json::value::to_raw_value(p),
+        };
+        let event = Event {
+            tool_name,
+            input: Some(params.ok()?),
+            ..ev.clone()
+        };
+        Some(Self { event, outer })
+    }
+
+    /// The `ExecuteExtraTool` input running the same tool with `params`.
+    pub(crate) fn rewrap(mut self, params: &RawValue) -> Option<RawJson> {
+        self.outer.insert(
+            "params".to_owned(),
+            serde_json::from_str(params.get()).ok()?,
+        );
+        serde_json::value::to_raw_value(&self.outer).ok()
+    }
+}
+
 /// `PreToolUse` hook that links calls to MCP server `server` to the active transcript: it sets
 /// `_meta.<agent>_session_path` in the tool input to the transcript file path from `ctx`
 /// (see [`Ctx::with_transcript_path`]) and drops any other `*_session_path` key already in
-/// `_meta`. Other tools, inputs that are not JSON objects, and contexts without a transcript
+/// `_meta`. A deferred call through `ExecuteExtraTool` gets it in its `params`. Other tools, inputs that are not JSON objects, and contexts without a transcript
 /// path pass through unchanged.
 #[must_use]
 pub fn mcp_session_meta(server: &str, agent: &str) -> Func {
     let prefix = format!("mcp__{server}__");
     let key = format!("{agent}_session_path");
     func(move |ctx, ev| {
-        let out = session_meta_input(ctx, &ev, &prefix, &key);
+        let out = match DeferredCall::of(&ev) {
+            Some(call) => session_meta_input(ctx, &call.event, &prefix, &key)
+                .and_then(|params| call.rewrap(&params)),
+            None => session_meta_input(ctx, &ev, &prefix, &key),
+        };
         Box::pin(async move {
             HookResult {
                 updated_input: out,
@@ -254,31 +301,43 @@ impl Registry {
         out
     }
 
+    /// Runs every `PreToolUse` hook in registration order, each on the input the hooks before it
+    /// left; the first block wins.
     pub async fn pre_tool_use(&self, ctx: &Ctx, name: &str, input: &RawValue) -> PreToolUse {
-        let ev = Event {
+        let mut ev = Event {
             tool_name: name.to_owned(),
             input: Some(input.to_owned()),
             ..Event::new(HookEventKind::PreToolUse)
         };
-        let mut updated = None;
-        for res in self.run(ctx, HookEventKind::PreToolUse, ev).await {
-            if res.is_blocked() {
-                return PreToolUse {
-                    block: true,
-                    message: res.message,
-                    updated: None,
-                };
-            }
-            if let Some(u) = res.updated_input
+        let mut rewritten = false;
+        let mut blocked = None;
+        for f in self
+            .by_kind
+            .get(&HookEventKind::PreToolUse)
+            .into_iter()
+            .flatten()
+        {
+            let res = f(ctx, ev.clone()).await;
+            if res.is_blocked() || res.prevent_continuation {
+                blocked.get_or_insert(res.message);
+            } else if let Some(u) = res.updated_input
                 && !u.get().is_empty()
             {
-                updated = Some(u);
+                ev.input = Some(u);
+                rewritten = true;
             }
         }
-        PreToolUse {
-            block: false,
-            message: String::new(),
-            updated,
+        match blocked {
+            Some(message) => PreToolUse {
+                block: true,
+                message,
+                updated: None,
+            },
+            None => PreToolUse {
+                block: false,
+                message: String::new(),
+                updated: ev.input.filter(|_| rewritten),
+            },
         }
     }
 
@@ -295,8 +354,8 @@ impl Registry {
             .await;
     }
 
-    /// Runs `PostToolUse` (and `PostToolUseFailure` when `is_err`) hooks, concatenating any
-    /// non-empty `additional_context` strings returned by hooks.
+    /// Runs `PostToolUse` (and `PostToolUseFailure` when `is_err`) hooks, concatenating the
+    /// non-empty block messages and `additional_context` strings returned by hooks.
     pub async fn post_tool_use_context(
         &self,
         ctx: &Ctx,
@@ -318,11 +377,15 @@ impl Registry {
         }
         let mut ctx_add = String::new();
         for res in results {
-            if !res.additional_context.is_empty() {
+            let blocked = res.is_blocked().then_some(res.message);
+            for part in blocked.into_iter().chain([res.additional_context]) {
+                if part.is_empty() {
+                    continue;
+                }
                 if !ctx_add.is_empty() {
                     ctx_add.push('\n');
                 }
-                ctx_add.push_str(&res.additional_context);
+                ctx_add.push_str(&part);
             }
         }
         ctx_add
