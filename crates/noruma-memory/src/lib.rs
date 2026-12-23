@@ -18,4 +18,4 @@ pub use learned::{
     MAX_LEARNED_ENTRIES, SaveLearnedResult,
 };
 pub use memory::{INDEX_FILE, Memory, MemoryKind, Store};
-pub use redact::redact_memory_secrets;
+pub use redact::{escape_memories_tag, redact_memory_secrets};

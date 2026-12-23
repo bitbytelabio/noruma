@@ -52,5 +52,45 @@ fn bench_ttsr_hotpaths(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_ttsr_hotpaths);
+/// Streams a 100 KB `Bash` heredoc in 16-byte argument deltas, the size providers send.
+fn bench_tool_arguments(c: &mut Criterion) {
+    let mgr = TtsrManager::new(Settings::default());
+    for i in 0..20 {
+        assert!(mgr.add_rule(Rule::ttsr(
+            format!("rule-{i:02}"),
+            format!(r"forbidden_pattern_{i:02}_\d+"),
+            "Do not emit it.",
+        )));
+    }
+    let line = "echo \"step\" >> out.log\n";
+    let args = serde_json::json!({ "command": line.repeat(100 * 1024 / line.len()) }).to_string();
+    let deltas: Vec<&str> = args
+        .as_bytes()
+        .chunks(16)
+        .map(|c| std::str::from_utf8(c).expect("ascii"))
+        .collect();
+    let ctx = TtsrCheckContext {
+        source: TtsrSource::Tool,
+        stream_key: "call_1",
+        tool_name: "Bash",
+        is_final: false,
+        deferred_only: false,
+    };
+
+    let mut group = c.benchmark_group("ttsr_tool_arguments");
+    group.sample_size(10);
+    group.bench_function("bash_100kb_16b_deltas_20_rules", |b| {
+        b.iter(|| {
+            mgr.reset_attempt();
+            let hits = deltas
+                .iter()
+                .filter(|d| mgr.check_delta(d, &ctx).is_some())
+                .count();
+            black_box(hits)
+        });
+    });
+    group.finish();
+}
+
+criterion_group!(benches, bench_ttsr_hotpaths, bench_tool_arguments);
 criterion_main!(benches);

@@ -29,6 +29,11 @@ use crate::types::{
     ScratchpadEntry, SleepReport, StoreKind, Veracity, WorkingMemoryRow,
 };
 
+/// `text` without secrets and without NUL bytes, for which PostgreSQL refuses the whole row.
+fn storable(text: &str) -> String {
+    redact_memory_secrets(text).replace('\0', "")
+}
+
 /// Core engine backing [`crate::nemo::Nemo`].
 pub struct BeamMemory {
     store: NemoStore,
@@ -118,7 +123,7 @@ impl BeamMemory {
         content: &str,
         opts: RememberOptions,
     ) -> Result<String> {
-        let cleaned = redact_memory_secrets(content);
+        let cleaned = storable(content);
         let trimmed = cleaned.trim();
         if trimmed.is_empty() {
             return Err(NemoError::invalid_input(
@@ -482,7 +487,7 @@ impl BeamMemory {
             if self.store.get_working(bank, &id).await?.is_some() {
                 match req.op {
                     EditOp::Update => {
-                        let cleaned = req.content.as_deref().map(redact_memory_secrets);
+                        let cleaned = req.content.as_deref().map(storable);
                         if let Some(c) = &cleaned
                             && c.trim().is_empty()
                         {
@@ -796,7 +801,7 @@ impl BeamMemory {
                 bank: bank.to_owned(),
                 memory_id: memory_id.to_owned(),
                 key: key.to_owned(),
-                value: redact_memory_secrets(value),
+                value: storable(value),
                 created_at: now_ms(),
             })
             .await?;
@@ -818,7 +823,7 @@ impl BeamMemory {
             .scratchpad_write(&ScratchpadEntry {
                 bank: self.resolve_bank(bank).to_owned(),
                 key: key.to_owned(),
-                value: redact_memory_secrets(value),
+                value: storable(value),
                 updated_at: now_ms(),
             })
             .await

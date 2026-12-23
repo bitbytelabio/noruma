@@ -2,13 +2,14 @@
 //! capped at 100 entries with 2,000-char content and 400-char context limits.
 
 use std::collections::HashSet;
+use std::io;
 
 use chrono::{DateTime, Utc};
 use noruma_tool::sys;
 
 use crate::error::{MemoryError, Result};
-use crate::memory::Store;
-use crate::redact::redact_memory_secrets;
+use crate::memory::{Store, lock_writes, replace_file};
+use crate::redact::{escape_memories_tag, redact_memory_secrets};
 
 /// Filename holding local autolearned lessons inside a [`Store`] directory.
 pub const LEARNED_FILE: &str = "learned.md";
@@ -202,7 +203,14 @@ impl Store {
             .map(|c| sanitize_text(c, MAX_LEARNED_CONTEXT_CHARS))
             .filter(|c| !c.is_empty());
 
-        let existing = self.load_learned_lessons();
+        let _writing = lock_writes();
+        let path = self.dir.join(LEARNED_FILE);
+        let existing = match sys::read_file(&path) {
+            Ok(data) => parse_learned_markdown(&String::from_utf8_lossy(&data)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            // Going on would replace every kept lesson with the new one.
+            Err(e) => return Err(MemoryError::path_io("read", &path, e)),
+        };
         let new_key = normalize_key(&content);
         let mut seen = HashSet::new();
         seen.insert(new_key.clone());
@@ -232,10 +240,7 @@ impl Store {
 
         sys::mkdir_all(&self.dir, 0o755)
             .map_err(|e| MemoryError::path_io("mkdir", &self.dir, e))?;
-        let path = self.dir.join(LEARNED_FILE);
-        let rendered = render_learned_markdown(&merged);
-        sys::write_file(&path, rendered.as_bytes(), 0o644)
-            .map_err(|e| MemoryError::path_io("write", &path, e))?;
+        replace_file(&path, &render_learned_markdown(&merged))?;
 
         Ok(SaveLearnedResult {
             stored: usize::from(!already_present),
@@ -261,10 +266,10 @@ impl Store {
             out.push_str("] ");
             if let Some(ctx) = e.context {
                 out.push('(');
-                out.push_str(&ctx);
+                out.push_str(&escape_memories_tag(&ctx));
                 out.push_str(") ");
             }
-            out.push_str(e.content.trim());
+            out.push_str(&escape_memories_tag(e.content.trim()));
         }
         out.push_str("\n</memories>");
         out

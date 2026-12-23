@@ -378,3 +378,45 @@ async fn writer_error_surfaces_on_flush() {
     assert!(w.flush().await.is_err());
     assert!(w.err().is_some());
 }
+
+/// A disk that was full for a moment must not cost the rest of the run its history.
+#[tokio::test]
+async fn records_of_a_failed_write_are_written_by_the_next_one() {
+    let t = temp_store();
+    let blocked = t.dir.join("sub");
+    std::fs::create_dir_all(&t.dir).expect("mkdir");
+    std::fs::write(&blocked, b"in the way").expect("write");
+    let s = Store::open(&blocked);
+    let w = s.new_writer("sess", "");
+    w.record_message(&Message::user_text("one"), Usage::default());
+    w.record_message(&Message::assistant_text("two"), Usage::default());
+    assert!(w.flush().await.is_err());
+    std::fs::remove_file(&blocked).expect("remove");
+    w.record_message(&Message::user_text("three"), Usage::default());
+    w.flush().await.expect("everything is stored now");
+    let recs = s.load("sess", "").await.expect("load");
+    let texts: Vec<String> = recs
+        .iter()
+        .filter_map(|r| r.message.as_ref().map(Message::text))
+        .collect();
+    assert_eq!(texts, ["one", "two", "three"]);
+    assert_eq!(recs[1].parent_uuid, recs[0].uuid);
+    assert_eq!(recs[2].parent_uuid, recs[1].uuid);
+}
+
+/// One record too long for a line is left out alone.
+#[tokio::test]
+async fn an_oversized_record_does_not_end_the_transcript() {
+    let t = temp_store();
+    let w = t.store.new_writer("sess", "");
+    let huge = "x".repeat(65 * 1024 * 1024);
+    w.record_message(&Message::user_text(huge), Usage::default());
+    w.record_message(&Message::user_text("after"), Usage::default());
+    assert!(w.flush().await.is_err(), "the loss is reported");
+    let recs = t.store.load("sess", "").await.expect("load");
+    assert_eq!(recs.len(), 1);
+    assert_eq!(
+        recs[0].message.as_ref().map(Message::text).as_deref(),
+        Some("after")
+    );
+}
