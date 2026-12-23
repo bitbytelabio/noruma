@@ -26,15 +26,17 @@ use noruma_llm::skillmsg::{is_todo_reminder, todo_reminder_message};
 use noruma_llm::thinking::{ThinkingBudgets, ThinkingLevel};
 use noruma_llm::types::{
     CacheRetention, CompletionRequest, ContentBlock, Message, RawJson, Role, StreamEvent,
-    ToolSchema, Usage, empty_raw_json, raw_json_or_empty,
+    ToolSchema, Usage, empty_raw_json,
 };
 use noruma_permission::PermissionMode;
 use noruma_permission::pipeline::CanUseTool;
+use noruma_tool::deferred::EXECUTE_EXTRA_TOOL_NAME;
 use noruma_tool::registry::Registry;
 use noruma_tool::sandbox::SandboxConfig;
 use noruma_tool::sys::{OsSys, Sys};
 use noruma_tool::task::{Manager, WaitOutcome};
 use noruma_tool::todo::{TodoStore, render_todo_reminder};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -46,7 +48,7 @@ use crate::event::{
 };
 use crate::inbox::Inbox;
 use crate::streaming::StreamExec;
-use crate::untrusted::with_untrusted_note;
+use crate::untrusted::{frame_untrusted, with_untrusted_note};
 
 /// Event stream returned by [`query`]. Errors are delivered inside the final [`Event::Result`].
 pub type EventStream = futures::stream::BoxStream<'static, Event>;
@@ -146,7 +148,8 @@ pub struct QueryInput {
     pub goal: Option<Arc<dyn GoalGate>>,
 }
 
-/// Wrap-up phase run when `max_turns` or `max_duration` is hit.
+/// Wrap-up phase run when `max_turns` or `max_duration` is hit, or a hook ends the run
+/// ([`HookRunner::settle_after_tools`]).
 #[derive(Clone, Debug, Default)]
 pub struct Settlement {
     /// Wrap-up instruction (empty = off).
@@ -273,6 +276,21 @@ impl AuxiliaryUsage {
                 r.record_discarded_usage(usage);
             }
         }
+    }
+}
+
+/// The request a turn is about to send, without its history: the model settings, system prompt,
+/// tools and host reminder. [`Compactor::prepare`] and [`Compactor::reactive`] find it on their
+/// context, so that a summary request can start like the conversation's own requests and read
+/// the conversation from the provider's prompt cache.
+#[derive(Clone)]
+pub struct RequestPrefix(Arc<CompletionRequest>);
+
+impl RequestPrefix {
+    /// The prefix on `ctx`; its `messages` hold only what precedes the history.
+    #[must_use]
+    pub fn of(ctx: &Ctx) -> Option<Arc<CompletionRequest>> {
+        ctx.extension::<Self>().map(|p| Arc::clone(&p.0))
     }
 }
 
@@ -427,6 +445,12 @@ pub trait HookRunner: Send + Sync {
     fn stop_after_tools(&self, _messages: &[Message]) -> bool {
         false
     }
+    /// Asked after each batch of tool results until the wrap-up starts. A text ends the run with
+    /// [`TerminalReason::HookStopped`], after the wrap-up of its [`Settlement`] if it has one:
+    /// the text is told to the model in front of the wrap-up prompt and says why the run ends.
+    fn settle_after_tools(&self, _ctx: &Ctx) -> Option<String> {
+        None
+    }
     fn as_hook_firer(&self) -> Option<&dyn HookFirer> {
         None
     }
@@ -570,7 +594,9 @@ pub fn query(ctx: &Ctx, mut input: QueryInput, mut deps: QueryDeps) -> EventStre
         max_output_tokens_recovery_count: 0,
         has_attempted_reactive_compact: false,
         content_policy_retries: 0,
-        stop_hook_active: false,
+        stream_retries: 0,
+        empty_answers: 0,
+        stop_hook_blocks: 0,
         ttsr_retries_this_turn: 0,
         budget: BudgetTracker::default(),
         last_continue: ContinueReason::NextTurn,
@@ -655,13 +681,22 @@ pub(crate) struct Shared {
 
 impl Shared {
     /// Whether the wrap-up refuses calls to `tool`.
-    pub(crate) fn settlement_refuses(&self, tool: &str) -> bool {
-        self.settling.load(Ordering::Relaxed)
-            && self
-                .input
-                .settlement
-                .as_ref()
-                .is_some_and(|s| s.disabled_tools.iter().any(|d| d == tool))
+    pub(crate) fn settlement_refuses(&self, tool: &str, input: &RawValue) -> bool {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Extra {
+            tool_name: String,
+        }
+        if !self.settling.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(s) = &self.input.settlement else {
+            return false;
+        };
+        let disabled = |name: &str| s.disabled_tools.iter().any(|d| d == name);
+        disabled(tool)
+            || (tool == EXECUTE_EXTRA_TOOL_NAME
+                && serde_json::from_str::<Extra>(input.get()).is_ok_and(|e| disabled(&e.tool_name)))
     }
 
     fn set_tool_ctx(&self, ctx: Ctx) {
@@ -687,11 +722,12 @@ pub(crate) fn registry(sh: &Shared) -> &Registry {
     }
 }
 
-/// Rewrites `name` to the registered spelling when the model got only its ASCII case wrong.
+/// Rewrites `name` to the registered spelling when the model got only its case or its word
+/// separators wrong.
 fn canonicalize_tool_name(sh: &Shared, name: &mut String) {
     // Not `registry()`: with no registry the call must still fail later, at dispatch.
     if let Some(r) = &sh.input.tools
-        && let Some(c) = r.case_insensitive_match(name)
+        && let Some(c) = r.respelled(name)
     {
         *name = c;
     }
@@ -712,13 +748,24 @@ const DEFAULT_MAX_TOKENS: u32 = 32_768;
 const MAX_OUTPUT_TOKENS_RECOVERY_LIMIT: usize = 3;
 const MAX_LOOP_ITERATIONS: usize = 10_000;
 const MAX_TTSR_RETRIES_PER_TURN: usize = 8;
+const MAX_STREAM_RETRIES: u32 = 3;
+const STREAM_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+/// Stop attempts in a row the stop hooks may hold back, so that a hook which always blocks
+/// cannot keep the run going forever.
+const MAX_STOP_HOOK_BLOCKS: usize = 8;
 const DEFAULT_TODO_TURNS: usize = 10;
+/// Stop reason of an answer that ended because the context window was full.
+const WINDOW_EXCEEDED: &str = "model_context_window_exceeded";
+const RESUME_CUT_ANSWER: &str = "Output token limit hit. Resume directly — no apology, no recap of what you already wrote. Continue exactly where you left off.";
+const EMPTY_ANSWER_NUDGE: &str = "Your last answer was empty: no text and no tool call. If work remains, go on with the next tool call. If the task is done, say so in one sentence.";
 
 struct Turn {
     asst: Message,
     exec: StreamExec,
     stop_reason: String,
     err: Option<HarnessError>,
+    /// The provider delivered at least one event of the answer.
+    begun: bool,
     aborted: bool,
     ttsr_interrupt: Option<TtsrMatchOutcome>,
     ttsr_prose_rules: Vec<TtsrRuleInfo>,
@@ -750,7 +797,12 @@ struct Loop {
     max_output_tokens_recovery_count: usize,
     has_attempted_reactive_compact: bool,
     content_policy_retries: u32,
-    stop_hook_active: bool,
+    /// Broken streams asked for again since the last whole answer.
+    stream_retries: u32,
+    /// Answers with neither text nor a call since the last one that had some.
+    empty_answers: u32,
+    /// Stop attempts in a row a stop hook held back.
+    stop_hook_blocks: usize,
     ttsr_retries_this_turn: usize,
     budget: BudgetTracker,
     last_continue: ContinueReason,
@@ -810,7 +862,11 @@ impl Loop {
             .iter()
             .map(noruma_tool::task::Notification::render)
             .collect();
-        self.push(Message::user_text(joined.join("\n")), Usage::default());
+        let mut report = joined.join("\n");
+        if self.sh.input.untrusted_output_boundary {
+            report = frame_untrusted(&report);
+        }
+        self.push(Message::user_text(report), Usage::default());
         true
     }
 
@@ -822,7 +878,12 @@ impl Loop {
         if msgs.is_empty() {
             return false;
         }
-        self.push(Message::user_text(msgs.join("\n\n")), Usage::default());
+        let mut text = msgs.join("\n\n");
+        // Only its subagents write to the main session; a subagent is steered by its spawner.
+        if self.sh.input.untrusted_output_boundary && self.sh.input.agent_id.is_empty() {
+            text = frame_untrusted(&text);
+        }
+        self.push(Message::user_text(text), Usage::default());
         true
     }
 
@@ -867,6 +928,20 @@ impl Loop {
             rec.record_compaction(&meta, &self.messages[i..]);
         }
         self.boundary_count = c;
+    }
+
+    /// Records the working history anew after tool output in it was withheld: a resume from the
+    /// original records would bring the rejected output back.
+    fn record_withheld(&self) {
+        let Some(rec) = &self.sh.input.recorder else {
+            return;
+        };
+        let start = last_boundary_index(&self.messages).unwrap_or(0);
+        let meta = parse_boundary_meta(&self.messages[start]).unwrap_or_else(|| BoundaryMeta {
+            trigger: "content_policy".to_owned(),
+            ..BoundaryMeta::default()
+        });
+        rec.record_compaction(&meta, &self.messages[start..]);
     }
 
     fn collect_auxiliary(&mut self, ctx: &Ctx) {
@@ -998,16 +1073,7 @@ impl Loop {
             }
 
             self.maybe_inject_todo_reminder();
-            let mut system = i.system.clone();
-            if let Some(goal) = i
-                .goal
-                .as_ref()
-                .and_then(|g| g.system_prompt())
-                .filter(|s| !s.is_empty())
-            {
-                system.push(goal);
-            }
-            let req = self.request_shape(&schemas, system);
+            let mut request = Arc::new(self.request_prefix(&schemas));
             if let Some(c) = &i.compactor {
                 let bytes = match schema_size {
                     Some((n, bytes)) if n == schemas.len() => bytes,
@@ -1019,7 +1085,7 @@ impl Loop {
                 };
                 let overhead = (bytes
                     + i.system_reminder.len()
-                    + req.system.iter().map(String::len).sum::<usize>())
+                    + request.system.iter().map(String::len).sum::<usize>())
                 .div_ceil(3) as u64;
                 let mut measured = mem::take(&mut self.last_input_tokens);
                 if measured != 0 {
@@ -1029,22 +1095,19 @@ impl Loop {
                 }
                 prior_overhead = overhead;
                 let msgs = mem::take(&mut self.messages);
+                let ctx = compact_ctx.with_extension(RequestPrefix(Arc::clone(&request)));
                 self.messages = c
-                    .prepare(
-                        &compact_ctx,
-                        msgs,
-                        measured,
-                        measured_extent,
-                        overhead,
-                        &req,
-                    )
+                    .prepare(&ctx, msgs, measured, measured_extent, overhead, &request)
                     .await;
-                self.collect_auxiliary(&compact_ctx);
+                self.collect_auxiliary(&ctx);
                 self.record_new_boundary();
             }
 
             let usage_before = self.usage;
-            let mut turn = self.stream_and_execute(req).await;
+            Arc::make_mut(&mut request)
+                .messages
+                .extend(self.request_messages());
+            let mut turn = self.stream_and_execute(Arc::unwrap_or_clone(request)).await;
             if let Some(outcome) = turn.ttsr_interrupt {
                 if let Some(cerr) = self.ctx_err() {
                     if let Some(r) = &i.recorder {
@@ -1117,9 +1180,7 @@ impl Loop {
                 }
                 let dispatched = turn.exec.has_tools();
                 if dispatched {
-                    turn.exec
-                        .drain_synthetic_with(&self.co, "model stream failed")
-                        .await;
+                    turn.exec.drain_broken(&self.co).await;
                     let ids = turn.exec.emitted_tool_ids();
                     turn.asst.content.retain(|b| match b {
                         ContentBlock::ToolUse { id, .. } => ids.contains(id),
@@ -1144,17 +1205,10 @@ impl Loop {
                 if let Some(c) = &i.compactor
                     && c.is_overflow(&err)
                 {
-                    let retry = if !dispatched && !self.has_attempted_reactive_compact {
-                        self.has_attempted_reactive_compact = true;
-                        let retry = c.reactive(&compact_ctx, &self.messages).await;
-                        self.collect_auxiliary(&compact_ctx);
-                        retry
-                    } else {
-                        None
-                    };
-                    if let Some(msgs) = retry {
-                        self.messages = msgs;
-                        self.record_new_boundary();
+                    if !dispatched
+                        && !mem::replace(&mut self.has_attempted_reactive_compact, true)
+                        && self.compact_now(c.as_ref(), &compact_ctx, &schemas).await
+                    {
                         self.last_continue = ContinueReason::ReactiveCompactRetry;
                         continue;
                     }
@@ -1175,8 +1229,27 @@ impl Loop {
                         i.tool_output_dir.as_deref(),
                     ) > 0
                 {
+                    self.record_withheld();
                     self.content_policy_retries += 1;
                     self.last_continue = ContinueReason::ContentPolicyRetry;
+                    continue;
+                }
+                // The stream broke after its first event, visible or not, and the provider does not
+                // retry it from there. Calls that ran are in the history with their results; a half
+                // without any is dropped.
+                if turn.begun
+                    && self.stream_retries < MAX_STREAM_RETRIES
+                    && matches!(&err, HarnessError::Llm(e) if e.as_http_status().is_none())
+                    && !crate::content_policy::is_content_policy_error(&err)
+                    && !is_request_refusal(&err)
+                {
+                    let backoff = STREAM_RETRY_BACKOFF * 2u32.pow(self.stream_retries);
+                    self.stream_retries += 1;
+                    tokio::select! {
+                        () = tokio::time::sleep(backoff) => {}
+                        () = self.ctx.done() => {}
+                    }
+                    self.last_continue = ContinueReason::StreamRetry;
                     continue;
                 }
                 return self
@@ -1185,6 +1258,7 @@ impl Loop {
             }
             self.has_attempted_reactive_compact = false;
             self.content_policy_retries = 0;
+            self.stream_retries = 0;
             self.ttsr_retries_this_turn = 0;
             let asst = turn.asst;
             let turn_usage = usage_delta(usage_before, self.usage);
@@ -1221,6 +1295,22 @@ impl Loop {
                     .finish(TerminalReason::AbortedStreaming, Some(err), final_text)
                     .await;
             }
+            if tool_uses == 0 && turn.stop_reason == WINDOW_EXCEEDED {
+                // The answer filled the context window; only a smaller history lets it go on.
+                if self.max_output_tokens_recovery_count < MAX_OUTPUT_TOKENS_RECOVERY_LIMIT
+                    && let Some(c) = &i.compactor
+                    && self.compact_now(c.as_ref(), &compact_ctx, &schemas).await
+                {
+                    self.max_output_tokens_recovery_count += 1;
+                    self.push(Message::user_text(RESUME_CUT_ANSWER), Usage::default());
+                    self.last_continue = ContinueReason::ReactiveCompactRetry;
+                    continuation = final_text;
+                    continue;
+                }
+                return self
+                    .finish(TerminalReason::PromptTooLong, None, final_text)
+                    .await;
+            }
             if turn.stop_reason == "max_tokens" && tool_uses == 0 {
                 if self.handle_max_output_tokens() {
                     continuation = final_text;
@@ -1228,6 +1318,10 @@ impl Loop {
                 }
             } else {
                 self.max_output_tokens_override = None;
+                self.max_output_tokens_recovery_count = 0;
+            }
+            if tool_uses > 0 || !final_text.trim().is_empty() {
+                self.empty_answers = 0;
             }
 
             if tool_uses == 0 {
@@ -1263,7 +1357,7 @@ impl Loop {
                     continue;
                 }
                 if let Some(hooks) = &i.hooks
-                    && !self.stop_hook_active
+                    && self.stop_hook_blocks < MAX_STOP_HOOK_BLOCKS
                 {
                     let out = hooks.stop(&self.ctx, &self.messages).await;
                     if out.prevent {
@@ -1276,12 +1370,12 @@ impl Loop {
                         for b in out.blocking_errors {
                             self.push(Message::user_text(b), Usage::default());
                         }
-                        self.stop_hook_active = true;
+                        self.stop_hook_blocks += 1;
                         self.last_continue = ContinueReason::StopHookBlocking;
                         continue;
                     }
                 }
-                self.stop_hook_active = false;
+                self.stop_hook_blocks = 0;
                 if self.inject_inbox() {
                     self.notify_ttsr_turn_end();
                     self.last_continue = ContinueReason::InboxMessage;
@@ -1398,6 +1492,19 @@ impl Loop {
                     continue;
                 }
                 self.notify_ttsr_turn_end();
+                // Nothing said and nothing done is no end of a task. A refusal is one.
+                if final_text.trim().is_empty()
+                    && self.empty_answers == 0
+                    && matches!(
+                        turn.stop_reason.as_str(),
+                        "end_turn" | "stop" | "tool_use" | "tool_calls" | ""
+                    )
+                {
+                    self.empty_answers += 1;
+                    self.push(Message::user_text(EMPTY_ANSWER_NUDGE), Usage::default());
+                    self.last_continue = ContinueReason::EmptyAnswer;
+                    continue;
+                }
                 return self
                     .finish(TerminalReason::Completed, None, final_text)
                     .await;
@@ -1499,7 +1606,7 @@ impl Loop {
             if let Some(goal) = &i.goal {
                 goal.on_tool_turn();
             }
-            self.stop_hook_active = false;
+            self.stop_hook_blocks = 0;
             if self.settling {
                 self.settle_turn = self.settle_turn.saturating_add(1);
                 if self.settle_turn >= self.settle_max_turns() {
@@ -1508,6 +1615,19 @@ impl Loop {
                 }
                 self.last_continue = ContinueReason::NextTurn;
                 continue;
+            }
+            let ended_by = i
+                .hooks
+                .as_ref()
+                .and_then(|h| h.settle_after_tools(&self.ctx));
+            if let Some(why) = ended_by {
+                let reason = TerminalReason::HookStopped;
+                if self.begin_settlement_because(reason, &why) {
+                    sh.set_tool_ctx(self.ctx.clone());
+                    self.last_continue = ContinueReason::NextTurn;
+                    continue;
+                }
+                return self.finish(reason, None, String::new()).await;
             }
             let next_turn = self.turn_count.saturating_add(1);
             let hit_turns = i.max_turns.is_some_and(|max| max > 0 && next_turn > max);
@@ -1541,6 +1661,11 @@ impl Loop {
     }
 
     fn begin_settlement(&mut self, reason: TerminalReason) -> bool {
+        self.begin_settlement_because(reason, "")
+    }
+
+    /// Starts the wrap-up, telling the model `why` first. False when the run has none.
+    fn begin_settlement_because(&mut self, reason: TerminalReason, why: &str) -> bool {
         let sh = Arc::clone(&self.sh);
         let Some(s) = &sh.input.settlement else {
             return false;
@@ -1549,7 +1674,12 @@ impl Loop {
         if prompt.is_empty() {
             return false;
         }
-        self.push(Message::user_text(prompt), Usage::default());
+        let told = if why.is_empty() {
+            Message::user_text(prompt)
+        } else {
+            Message::user_text(format!("{why}\n\n{prompt}"))
+        };
+        self.push(told, Usage::default());
         self.settling = true;
         self.settle_reason = reason;
         self.settle_turn = 0;
@@ -1560,11 +1690,30 @@ impl Loop {
         true
     }
 
+    /// Forces a compaction; false when it could not make the history smaller.
+    async fn compact_now(
+        &mut self,
+        c: &dyn Compactor,
+        compact_ctx: &Ctx,
+        schemas: &[ToolSchema],
+    ) -> bool {
+        let prefix = RequestPrefix(Arc::new(self.request_prefix(schemas)));
+        let ctx = compact_ctx.with_extension(prefix);
+        let compacted = c.reactive(&ctx, &self.messages).await;
+        self.collect_auxiliary(&ctx);
+        let Some(msgs) = compacted else {
+            return false;
+        };
+        self.messages = msgs;
+        self.record_new_boundary();
+        true
+    }
+
     fn handle_max_output_tokens(&mut self) -> bool {
         let escalate =
             self.sh.input.escalate_max_tokens && self.max_tokens() < ESCALATED_MAX_TOKENS;
         if escalate || self.max_output_tokens_recovery_count < MAX_OUTPUT_TOKENS_RECOVERY_LIMIT {
-            self.push(Message::user_text("Output token limit hit. Resume directly — no apology, no recap of what you already wrote. Continue exactly where you left off."), Usage::default());
+            self.push(Message::user_text(RESUME_CUT_ANSWER), Usage::default());
         }
         if escalate {
             self.max_output_tokens_override = Some(ESCALATED_MAX_TOKENS);
@@ -1650,18 +1799,22 @@ impl Loop {
         messages_for_api(&self.messages)
     }
 
-    /// The next model request without its history: `messages` holds only the system reminder.
-    fn request_shape(&self, schemas: &[ToolSchema], system: Vec<String>) -> CompletionRequest {
+    /// The next request up to its history ([`RequestPrefix`]).
+    fn request_prefix(&self, schemas: &[ToolSchema]) -> CompletionRequest {
         let i = &self.sh.input;
-        let messages = if i.system_reminder.is_empty() {
-            Vec::new()
-        } else {
-            vec![Message::user_text(i.system_reminder.as_str())]
-        };
+        let mut system = i.system.clone();
+        system.extend(
+            i.goal
+                .as_ref()
+                .and_then(|g| g.system_prompt())
+                .filter(|s| !s.is_empty()),
+        );
+        let reminder =
+            (!i.system_reminder.is_empty()).then(|| Message::user_text(i.system_reminder.as_str()));
         CompletionRequest {
             system,
             dynamic_boundary: i.dynamic_boundary,
-            messages,
+            messages: reminder.into_iter().collect(),
             tools: schemas.to_vec(),
             max_tokens: Some(self.max_tokens()),
             temperature: i.temperature,
@@ -1675,8 +1828,7 @@ impl Loop {
         }
     }
 
-    async fn stream_and_execute(&mut self, mut req: CompletionRequest) -> Turn {
-        req.messages.extend(self.request_messages());
+    async fn stream_and_execute(&mut self, req: CompletionRequest) -> Turn {
         if self.sh.input.non_streaming {
             return self.complete_and_execute(req).await;
         }
@@ -1687,7 +1839,12 @@ impl Loop {
         }
         let (attempt_ctx, cancel_attempt) = self.ctx.with_cancel();
         let (attempt_tool_ctx, cancel_attempt_tools) = self.sh.tool_ctx().with_cancel();
-        let exec = StreamExec::new(Arc::clone(&self.sh), attempt_tool_ctx, can_interrupt);
+        let exec = StreamExec::new(
+            Arc::clone(&self.sh),
+            attempt_tool_ctx,
+            cancel_attempt_tools.clone(),
+            can_interrupt,
+        );
         let mut acc = Accumulator::new();
         let mut pending = std::collections::VecDeque::<ToolBlock>::new();
         let mut open_text = String::new();
@@ -1701,6 +1858,7 @@ impl Loop {
         };
         let mut stream = call(&attempt_ctx, req);
         let mut err = None;
+        let mut begun = false;
         let cancelled = self.ctx.done();
         tokio::pin!(cancelled);
         loop {
@@ -1715,6 +1873,7 @@ impl Loop {
                     break;
                 }
             };
+            begun = true;
             if let StreamEvent::ToolUseStart { name, .. } = &mut ev {
                 canonicalize_tool_name(&self.sh, name);
             }
@@ -1763,7 +1922,7 @@ impl Loop {
             {
                 let cur = pending.pop_front().unwrap();
                 if let Some(out) = self
-                    .finalize_tool(cur, &exec, can_interrupt, &mut tool_reminders)
+                    .finalize_tool(cur, false, &exec, can_interrupt, &mut tool_reminders)
                     .await
                 {
                     ttsr_interrupt = Some(out);
@@ -1881,6 +2040,7 @@ impl Loop {
                 exec,
                 stop_reason,
                 err: None,
+                begun: true,
                 aborted: false,
                 ttsr_interrupt,
                 ttsr_prose_rules: Vec::new(),
@@ -1898,15 +2058,19 @@ impl Loop {
                 exec,
                 stop_reason,
                 err,
+                begun,
                 aborted: false,
                 ttsr_interrupt: None,
                 ttsr_prose_rules: Vec::new(),
                 ttsr_tool_reminders: Vec::new(),
             };
         }
-        for cur in pending {
+        let last = pending.len().saturating_sub(1);
+        let hit_limit = cut_short(&acc.stop_reason);
+        for (k, cur) in pending.into_iter().enumerate() {
+            let cut = hit_limit && k == last;
             if let Some(out) = self
-                .finalize_tool(cur, &exec, can_interrupt, &mut tool_reminders)
+                .finalize_tool(cur, cut, &exec, can_interrupt, &mut tool_reminders)
                 .await
             {
                 ttsr_interrupt = Some(out);
@@ -1942,6 +2106,7 @@ impl Loop {
                 exec,
                 stop_reason,
                 err: None,
+                begun: true,
                 aborted: false,
                 ttsr_interrupt: Some(out),
                 ttsr_prose_rules: Vec::new(),
@@ -1957,6 +2122,7 @@ impl Loop {
             exec,
             stop_reason,
             err: None,
+            begun: true,
             aborted,
             ttsr_interrupt: None,
             ttsr_prose_rules: prose_rules,
@@ -1994,18 +2160,21 @@ impl Loop {
         None
     }
 
+    /// Dispatches a complete call. `cut` says that the output limit ended the answer inside it.
     async fn finalize_tool(
         &self,
         cur: ToolBlock,
+        cut: bool,
         exec: &StreamExec,
         can_interrupt: bool,
         tool_reminders: &mut Vec<TtsrRuleInfo>,
     ) -> Option<TtsrMatchOutcome> {
-        let input = cur.input;
-        let raw = if json_valid(&input) {
-            raw_json_or_empty(&input)
-        } else {
-            empty_raw_json()
+        let (raw, refusal) = match parse_arguments(&cur.input) {
+            Some(raw) if !(cut && cur.input.trim().is_empty()) => (raw, None),
+            _ => (
+                empty_raw_json(),
+                Some(broken_arguments(cut, cur.input.len())),
+            ),
         };
         let block = ContentBlock::ToolUse {
             id: cur.id,
@@ -2013,7 +2182,8 @@ impl Loop {
             input: Some(raw),
             thought_signature: String::new(),
         };
-        if let Some(ttsr) = self.active_ttsr()
+        if refusal.is_none()
+            && let Some(ttsr) = self.active_ttsr()
             && let ContentBlock::ToolUse {
                 id, name, input, ..
             } = &block
@@ -2036,7 +2206,7 @@ impl Loop {
             }
         }
         self.emit(Event::ToolUse(block.clone())).await;
-        exec.add(block);
+        exec.add(block, refusal);
         exec.drain(&self.co).await;
         None
     }
@@ -2048,7 +2218,12 @@ impl Loop {
             ttsr.reset_attempt();
         }
         let (attempt_tool_ctx, cancel_attempt_tools) = self.sh.tool_ctx().with_cancel();
-        let exec = StreamExec::new(Arc::clone(&self.sh), attempt_tool_ctx, can_interrupt);
+        let exec = StreamExec::new(
+            Arc::clone(&self.sh),
+            attempt_tool_ctx,
+            cancel_attempt_tools.clone(),
+            can_interrupt,
+        );
         let call = match &self.deps.call_model_sync {
             Some(f) => Arc::clone(f),
             None => panic!("harness: no QueryDeps.call_model_sync and no QueryInput.provider"),
@@ -2061,6 +2236,7 @@ impl Loop {
                     exec,
                     stop_reason: String::new(),
                     err: Some(HarnessError::Llm(e)),
+                    begun: false,
                     aborted: false,
                     ttsr_interrupt: None,
                     ttsr_prose_rules: Vec::new(),
@@ -2077,7 +2253,8 @@ impl Loop {
         let mut prose_rules = Vec::new();
         let mut tool_reminders = Vec::new();
         let mut kept_blocks = Vec::new();
-        for b in &c.message.content {
+        let last = c.message.content.len().saturating_sub(1);
+        for (k, b) in c.message.content.iter().enumerate() {
             match b {
                 ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
                     if let Some(ttsr) = self.active_ttsr()
@@ -2099,6 +2276,7 @@ impl Loop {
                                 exec,
                                 stop_reason: c.stop_reason,
                                 err: None,
+                                begun: true,
                                 aborted: false,
                                 ttsr_interrupt: Some(out),
                                 ttsr_prose_rules: Vec::new(),
@@ -2130,6 +2308,7 @@ impl Loop {
                                 exec,
                                 stop_reason: c.stop_reason,
                                 err: None,
+                                begun: true,
                                 aborted: false,
                                 ttsr_interrupt: Some(out),
                                 ttsr_prose_rules: Vec::new(),
@@ -2163,6 +2342,7 @@ impl Loop {
                                     exec,
                                     stop_reason: c.stop_reason,
                                     err: None,
+                                    begun: true,
                                     aborted: false,
                                     ttsr_interrupt: Some(out),
                                     ttsr_prose_rules: Vec::new(),
@@ -2172,9 +2352,14 @@ impl Loop {
                             tool_reminders.extend(out.rules);
                         }
                     }
+                    // The provider already replaced arguments cut in the middle with none.
+                    let cut = cut_short(&c.stop_reason)
+                        && k == last
+                        && input.as_deref().is_none_or(|raw| raw.get().trim() == "{}");
+                    let refusal = cut.then(|| broken_arguments(true, 0));
                     kept_blocks.push(b.clone());
                     self.emit(Event::ToolUse(b.clone())).await;
-                    exec.add(b.clone());
+                    exec.add(b.clone(), refusal);
                     exec.drain(&self.co).await;
                 }
                 _ => kept_blocks.push(b.clone()),
@@ -2187,11 +2372,59 @@ impl Loop {
             exec,
             stop_reason: c.stop_reason,
             err: None,
+            begun: true,
             aborted,
             ttsr_interrupt: None,
             ttsr_prose_rules: prose_rules,
             ttsr_tool_reminders: tool_reminders,
         }
+    }
+}
+
+/// Whether an error sent inside the stream refuses the request itself, so that the same request
+/// fails again. Overflow is among them: without a compactor nothing makes the request smaller.
+fn is_request_refusal(err: &HarnessError) -> bool {
+    const MARKERS: [&str; 6] = [
+        "invalid_request_error",
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "exceeds the context window",
+        "exceeds context window",
+        "prompt is too long",
+    ];
+    let text = err.to_string().to_ascii_lowercase();
+    MARKERS.iter().any(|m| text.contains(m))
+}
+
+/// Whether a limit ended the answer, not the model.
+fn cut_short(stop_reason: &str) -> bool {
+    matches!(stop_reason, "max_tokens" | WINDOW_EXCEEDED)
+}
+
+/// The arguments object of a call; empty input is a call without arguments. `None` when the text
+/// is anything else.
+fn parse_arguments(input: &str) -> Option<RawJson> {
+    let s = input.trim();
+    if s.is_empty() || s == "null" {
+        return Some(empty_raw_json());
+    }
+    if !s.starts_with('{') {
+        return None;
+    }
+    RawValue::from_string(s.to_owned()).ok()
+}
+
+/// The answer to a call whose arguments arrived broken (`len` bytes of them). Running it with
+/// none instead would act on the tool's defaults, or complain about fields the model did write.
+fn broken_arguments(cut: bool, len: usize) -> String {
+    if cut {
+        format!(
+            "Error: this call did not run: your answer hit the output token limit inside its arguments (after {len} bytes). Send it again with shorter arguments; write a long file in several parts."
+        )
+    } else {
+        format!(
+            "Error: this call did not run: its arguments ({len} bytes) are not a valid JSON object. Send it again with valid JSON; escape quotes, backslashes and newlines inside strings."
+        )
     }
 }
 

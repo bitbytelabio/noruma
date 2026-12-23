@@ -1,7 +1,7 @@
-//! PostgreSQL SQLx backend implementation compatible with Fujin's PostgreSQL 16 deployment.
+//! PostgreSQL SQLx backend implementation compatible with Sato's PostgreSQL 16 deployment.
 //!
 //! Every query qualifies table names explicitly with the validated `schema` (default `"public"`),
-//! so embedding a shared [`PgPool`] from Fujin never mutates `search_path` on pooled connections.
+//! so embedding a shared [`PgPool`] from Sato never mutates `search_path` on pooled connections.
 
 use std::str::FromStr as _;
 use std::time::Duration;
@@ -20,7 +20,7 @@ use super::{
 };
 
 /// Advisory lock key for `noruma-auth` PostgreSQL schema initialization.
-/// Deliberately distinct from Fujin's `7_337_741_001` migration lock key.
+/// Deliberately distinct from Sato's `7_337_741_001` migration lock key.
 const PG_SCHEMA_LOCK_KEY: i64 = 0x4E4F_5255_4D41_0001;
 
 #[derive(Clone)]

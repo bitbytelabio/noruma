@@ -82,7 +82,7 @@ fn build_engine(kc: &Arc<KernelCtx>, rt: &Arc<tokio::runtime::Runtime>) -> Engin
     let r = Arc::clone(rt);
     engine.register_fn("sh", move |cmd: &str| -> RhaiResult<Map> {
         let (cwd, env) = k.cell_env()?;
-        let o = r.block_on(run_sh(cmd, &cwd, &env, &k.launcher, &k.interrupt));
+        let o = r.block_on(run_sh(cmd, None, &cwd, &env, &k.launcher, &k.interrupt));
         let mut m = Map::new();
         m.insert("stdout".into(), o.stdout.into());
         m.insert("stderr".into(), o.stderr.into());
@@ -91,16 +91,12 @@ fn build_engine(kc: &Arc<KernelCtx>, rt: &Arc<tokio::runtime::Runtime>) -> Engin
     });
     let k = Arc::clone(kc);
     engine.register_fn("read_file", move |path: &str| -> RhaiResult<String> {
-        let (cwd, _) = k.cell_env()?;
-        Ok(read_text(&cwd, &k.launcher, path)?)
+        Ok(read_text(&k, path)?)
     });
     let k = Arc::clone(kc);
     engine.register_fn(
         "write_file",
-        move |path: &str, text: &str| -> RhaiResult<()> {
-            let (cwd, _) = k.cell_env()?;
-            Ok(write_text(&cwd, &k.launcher, path, text)?)
-        },
+        move |path: &str, text: &str| -> RhaiResult<()> { Ok(write_text(&k, path, text)?) },
     );
     engine
 }

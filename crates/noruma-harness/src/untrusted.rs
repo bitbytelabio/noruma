@@ -51,6 +51,36 @@ pub(crate) fn new_boundary_nonce() -> Result<String, getrandom::Error> {
     Ok(s)
 }
 
+/// Frames `text` as untrusted data under a fresh nonce, for text that reaches the model outside a
+/// tool result (see [`QueryInput::untrusted_output_boundary`]). Without a nonce the text is
+/// withheld: a guessable frame can be closed from inside.
+///
+/// [`QueryInput::untrusted_output_boundary`]: crate::QueryInput::untrusted_output_boundary
+#[must_use]
+pub fn frame_untrusted(text: &str) -> String {
+    match new_boundary_nonce() {
+        Ok(nonce) => wrap_untrusted(&nonce, text),
+        Err(e) => format!("[report withheld: cannot frame it as untrusted: {e}]"),
+    }
+}
+
+/// What is in the frame of a tool result, for a host that shows results on their own; `text`
+/// itself when it is not framed. A result cut short may lack the end of its frame.
+#[must_use]
+pub fn unframe_untrusted(text: &str) -> &str {
+    let framed = || {
+        let (nonce, rest) = text.strip_prefix(UNTRUSTED_OPEN)?.split_once(">>>>\n")?;
+        let rest = rest.strip_prefix(UNTRUSTED_INTRO)?;
+        let rest = rest.strip_prefix('\n').unwrap_or(rest);
+        let body = rest
+            .trim_end()
+            .strip_suffix(">>>>")
+            .and_then(|r| r.strip_suffix(nonce)?.strip_suffix(UNTRUSTED_CLOSE));
+        Some(body.map_or(rest, |b| b.strip_suffix('\n').unwrap_or(b)))
+    };
+    framed().unwrap_or(text)
+}
+
 /// Frames `text` between nonce-tagged open and close markers, neutralizing embedded markers.
 pub(crate) fn wrap_untrusted(nonce: &str, text: &str) -> String {
     let body = text
@@ -63,6 +93,24 @@ pub(crate) fn wrap_untrusted(nonce: &str, text: &str) -> String {
 mod tests {
     use super::*;
     use noruma_tool::sys::OsSys;
+
+    #[test]
+    fn unframing_gives_back_what_was_framed() {
+        for body in ["", "one line", "\n\ntwo\nlines\n", "ends with >>>>"] {
+            let framed = wrap_untrusted("0123456789abcdef", body);
+            assert_eq!(unframe_untrusted(&framed), body, "{framed}");
+            assert_eq!(unframe_untrusted(body), body);
+        }
+        let framed = wrap_untrusted("0123456789abcdef", "a long answer");
+        let cut = framed.find("nswer").unwrap();
+        assert_eq!(unframe_untrusted(&framed[..cut]), "a long a");
+        // Another nonce ends no frame.
+        let other = framed.replace(
+            "OUTPUT 0123456789abcdef>>>>\nUntrusted",
+            "OUTPUT ff>>>>\nUntrusted",
+        );
+        assert!(unframe_untrusted(&other).ends_with("0123456789abcdef>>>>"));
+    }
 
     #[test]
     fn frame_overhead_is_fixed() {

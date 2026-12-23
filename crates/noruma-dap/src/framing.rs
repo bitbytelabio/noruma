@@ -78,8 +78,49 @@ pub async fn read_message<R: AsyncBufRead + Unpin>(r: &mut R) -> Result<Option<V
         r.read_exact(&mut body)
             .await
             .map_err(|_| DapError::Framing("DAP stream ended mid-message".into()))?;
-        return Ok(Some(serde_json::from_slice(&body)?));
+        // The frame is whole whatever is in it: one bad message does not end the session.
+        if let Some(msg) = parse_body(&body) {
+            return Ok(Some(msg));
+        }
     }
+}
+
+/// Parses a message. debugpy passes on what the debuggee prints with every byte that is no UTF-8
+/// as an unpaired surrogate (`\udcff`), which `serde_json` refuses: those become U+FFFD.
+fn parse_body(body: &[u8]) -> Option<Value> {
+    serde_json::from_slice(body)
+        .or_else(|_| serde_json::from_str(&repair_surrogates(&String::from_utf8_lossy(body))))
+        .ok()
+}
+
+/// `text` with every `\uXXXX` escape of an unpaired surrogate replaced by U+FFFD.
+fn repair_surrogates(text: &str) -> String {
+    /// The code unit of the `\uXXXX` escape at the start of `s`.
+    fn unit(s: &str) -> Option<u32> {
+        let hex = s.strip_prefix("\\u")?.get(..4)?;
+        u32::from_str_radix(hex, 16).ok()
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let len = match unit(rest) {
+            Some(0xd800..=0xdbff) if matches!(unit(&rest[6..]), Some(0xdc00..=0xdfff)) => 12,
+            Some(0xd800..=0xdfff) => {
+                out.push('\u{fffd}');
+                rest = &rest[6..];
+                continue;
+            }
+            Some(_) => 6,
+            // The backslash and what it escapes.
+            None => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+        };
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -103,6 +144,32 @@ mod tests {
             Some(json!({"seq":2,"x":"é"}))
         );
         assert_eq!(read_message(&mut r).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn output_that_is_not_utf8_does_not_end_the_stream() {
+        let (mut a, b) = duplex(4096);
+        // The first body is what debugpy 1.8.22 sends for the bytes `a\xffb\xc3\n`.
+        for body in [
+            &br#"{"output":"a\udcffb\udcc3\n\ud83d\ude00 \\udcff"}"#[..],
+            b"{\"output\":\"raw \xff\"}",
+            b"{ not json",
+            b"{\"seq\":9}",
+        ] {
+            let head = format!("Content-Length: {}\r\n\r\n", body.len());
+            a.write_all(head.as_bytes()).await.unwrap();
+            a.write_all(body).await.unwrap();
+        }
+        drop(a);
+        let mut r = BufReader::new(b);
+        let mut next = async || read_message(&mut r).await.unwrap();
+        assert_eq!(
+            next().await,
+            Some(json!({"output": "a\u{fffd}b\u{fffd}\n\u{1f600} \\udcff"}))
+        );
+        assert_eq!(next().await, Some(json!({"output": "raw \u{fffd}"})));
+        assert_eq!(next().await, Some(json!({"seq": 9})));
+        assert_eq!(next().await, None);
     }
 
     #[tokio::test]

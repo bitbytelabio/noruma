@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use super::types::{FileOp, HashlineError, HlResult};
-use crate::edit::write::snap_key;
+use crate::edit::write::{read_for_edit, snap_key};
 use crate::sys;
 
 /// What a write actually persisted (an adapter may transform the content).
@@ -194,7 +194,7 @@ impl OsFilesystem {
 impl Filesystem for OsFilesystem {
     fn read_text(&self, path: &str) -> HlResult<String> {
         let bytes =
-            sys::read_file(&self.resolve(path)).map_err(|e| self.io_error("read", path, &e))?;
+            read_for_edit(&self.resolve(path)).map_err(|e| self.io_error("read", path, &e))?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 

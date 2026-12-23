@@ -740,7 +740,13 @@ pub(crate) fn latch(slot: &Mutex<Option<Arc<TranscriptError>>>, e: TranscriptErr
 #[derive(Default)]
 struct WriterState {
     last: String,
+    /// Encoded JSONL records; not empty between writes when the last one failed, so that the
+    /// next one writes them too.
     buf: Vec<u8>,
+    /// The latched error is that of the records still in `buf`.
+    pending_err: bool,
+    /// Too many records waited for the file; a transcript with a hole would mislead a resume.
+    gave_up: bool,
     file: Option<File>,
     preview_sent: bool,
 }
@@ -766,7 +772,8 @@ enum Item<'a> {
 
 /// Appends timestamped, parent-chained records for one session or subagent sidechain. Write
 /// errors never interrupt the caller: the first one is kept for [`Writer::err`] and
-/// [`Writer::flush`].
+/// [`Writer::flush`]. JSONL records of a failed write wait for the next one; the error is
+/// forgotten once they are stored.
 pub struct Writer {
     sink: Sink,
     session_id: String,
@@ -803,7 +810,7 @@ impl Writer {
         }
     }
 
-    /// Returns the first append error, if any.
+    /// Returns the first error of a record that is not stored, if any.
     #[must_use]
     pub fn err(&self) -> Option<Arc<TranscriptError>> {
         lock(&self.err).clone()
@@ -813,7 +820,7 @@ impl Writer {
     /// error, if any.
     pub async fn flush(&self) -> std::result::Result<(), Arc<TranscriptError>> {
         match &self.sink {
-            Sink::Jsonl { .. } => {}
+            Sink::Jsonl { .. } => self.write([]),
             #[cfg(any(feature = "sqlite", feature = "postgres"))]
             Sink::Sql(tx) => {
                 let (done, wait) = tokio::sync::oneshot::channel();
@@ -831,14 +838,19 @@ impl Writer {
     /// Records `items` as one unit: one write, sharing one timestamp.
     fn write<'a>(&self, items: impl IntoIterator<Item = Item<'a>>) {
         let mut guard = lock(&self.state);
-        if lock(&self.err).is_some() {
+        let st = &mut *guard;
+        let refused = match &self.sink {
+            Sink::Jsonl { .. } => st.gave_up,
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Sink::Sql(_) => lock(&self.err).is_some(),
+        };
+        if refused {
             return;
         }
-        let st = &mut *guard;
+        let unit = st.buf.len();
         let now = (self.now)();
         let ts = format_ts(now);
         let mut last = st.last.clone();
-        st.buf.clear();
         #[cfg(any(feature = "sqlite", feature = "postgres"))]
         let mut rows = Vec::new();
         let mut encoded = Ok(());
@@ -893,12 +905,13 @@ impl Writer {
                     encoded = serde_json::to_writer(&mut st.buf, &rec);
                     st.buf.push(b'\n');
                     if st.buf.len() - start > crate::jsonl::MAX_LINE_BYTES {
+                        // Only this record is lost.
                         latch(
                             &self.err,
                             TranscriptError::Message("transcript: line too long".into()),
                         );
-                        st.buf.clear();
-                        return;
+                        st.buf.truncate(start);
+                        continue;
                     }
                 }
                 #[cfg(any(feature = "sqlite", feature = "postgres"))]
@@ -937,33 +950,54 @@ impl Writer {
             }
             last = uuid;
         }
-        let res = match encoded {
-            Err(e) => Err(TranscriptError::Json(e)),
-            Ok(()) => match &self.sink {
-                Sink::Jsonl { store, path } => {
-                    let _g = lock(&store.mu);
-                    let file = match st.file.take() {
-                        Some(f) => Ok(f),
-                        None => store.open_for_append(path),
-                    };
-                    file.and_then(|mut f| {
-                        write_unit(path, &mut f, &st.buf)?;
-                        // Kept open only after a whole write; a reopen repairs a torn line.
-                        st.file = Some(f);
-                        Ok(())
-                    })
+        if let Err(e) = encoded {
+            st.buf.truncate(unit);
+            latch(&self.err, TranscriptError::Json(e));
+            return;
+        }
+        match &self.sink {
+            Sink::Jsonl { store, path } => {
+                if st.buf.is_empty() {
+                    return;
                 }
-                #[cfg(any(feature = "sqlite", feature = "postgres"))]
-                Sink::Sql(tx) => tx.send(Op::Rows(rows)).map_err(|_| {
-                    TranscriptError::Message("transcript: writer task stopped".into())
-                }),
+                let _g = lock(&store.mu);
+                let file = match st.file.take() {
+                    Some(f) => Ok(f),
+                    None => store.open_for_append(path),
+                };
+                let written = file.and_then(|mut f| {
+                    write_unit(path, &mut f, &st.buf)?;
+                    // Kept open only after a whole write; a reopen repairs a torn line.
+                    st.file = Some(f);
+                    Ok(())
+                });
+                st.last = last;
+                match written {
+                    Ok(()) => {
+                        if std::mem::take(&mut st.pending_err) {
+                            *lock(&self.err) = None;
+                        }
+                    }
+                    Err(e) => {
+                        st.pending_err |= lock(&self.err).is_none();
+                        latch(&self.err, e);
+                        if st.buf.len() <= crate::jsonl::MAX_LINE_BYTES {
+                            return;
+                        }
+                        st.gave_up = true;
+                    }
+                }
+                st.buf.clear();
+                st.buf.shrink_to(WRITE_BUF_KEEP);
+            }
+            #[cfg(any(feature = "sqlite", feature = "postgres"))]
+            Sink::Sql(tx) => match tx.send(Op::Rows(rows)) {
+                Ok(()) => st.last = last,
+                Err(_) => latch(
+                    &self.err,
+                    TranscriptError::Message("transcript: writer task stopped".into()),
+                ),
             },
-        };
-        st.buf.clear();
-        st.buf.shrink_to(WRITE_BUF_KEEP);
-        match res {
-            Ok(()) => st.last = last,
-            Err(e) => latch(&self.err, e),
         }
     }
 

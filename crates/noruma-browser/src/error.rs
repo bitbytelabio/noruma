@@ -39,6 +39,10 @@ pub enum BrowserError {
     #[error("{op} timed out after {secs}s")]
     Timeout { op: String, secs: u64 },
 
+    /// A `wait_for` that ended without its condition, and what the page is instead.
+    #[error("wait_for timed out after {secs}s. {page}")]
+    WaitTimeout { secs: u64, page: String },
+
     #[error("page blocked by an open JavaScript {dialog_type} dialog (message: {message:?}); call handle_dialog first: accept=true for OK / leave the page, accept=false for Cancel / stay{}", beforeunload_hint(.dialog_type))]
     DialogOpen {
         dialog_type: String,

@@ -10,13 +10,19 @@
 //!   `SessionStart`, or `PostToolUse` is forwarded as `additional_context`.
 //! - **Exit `2`**: blocking error; `stderr` (falling back to `stdout`) becomes the block message
 //!   (and `additional_context` on `Stop` so the model receives the feedback and continues).
-//! - **Any other non-zero exit, spawn failure, or timeout**: handled according to
-//!   [`HookFailurePolicy`] (default [`HookFailurePolicy::FailOpen`], matching Claude Code).
+//! - **Any other non-zero exit, spawn failure, timeout, or `stdout` that starts a JSON object but
+//!   cannot be decoded**: handled according to [`HookFailurePolicy`] (default
+//!   [`HookFailurePolicy::FailOpen`], matching Claude Code).
+//!
+//! A `PreToolUse` verdict of `ask` blocks: no prompt can be shown from a hook.
+//!
+//! A deferred tool run through `ExecuteExtraTool` is matched and reported as the tool it runs,
+//! unless the matcher names `ExecuteExtraTool` itself.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use noruma_llm::context::Ctx;
@@ -24,17 +30,19 @@ use noruma_llm::types::RawJson;
 use noruma_tool::sandbox::{SandboxConfig, kill_process_group, prepare_shell_command};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::Command;
+use tokio::task::JoinSet;
 use tracing::warn;
 
 use crate::error::{HookError, Result};
-use crate::hook::{Event, Func, HookDecision, HookEventKind, HookResult, func};
+use crate::hook::{DeferredCall, Event, Func, HookDecision, HookEventKind, HookResult, func};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// How long a finished hook's pipes may stay open, held by a process it left running.
+const PIPE_GRACE: Duration = Duration::from_secs(1);
 
 /// How a shell command hook reacts to spawn errors, timeouts, or non-0/non-2 exit codes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -260,21 +268,25 @@ struct CommandHookOutput {
     hook_specific_output: Option<HookSpecificOutput>,
 }
 
-async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> Vec<u8> {
-    let mut out = Vec::new();
+/// Output read so far, shared so that a reader cut short loses nothing it has read.
+type Captured = Arc<Mutex<Vec<u8>>>;
+
+async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, cap: usize, out: Captured) {
     let mut buf = [0u8; 4096];
     loop {
         match reader.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if out.len() < cap {
-                    let take = (cap - out.len()).min(n);
-                    out.extend_from_slice(&buf[..take]);
-                }
+                let mut out = out.lock().unwrap_or_else(PoisonError::into_inner);
+                let take = cap.saturating_sub(out.len()).min(n);
+                out.extend_from_slice(&buf[..take]);
             }
         }
     }
-    out
+}
+
+fn take(out: &Captured) -> Vec<u8> {
+    std::mem::take(&mut *out.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 fn on_failure(policy: HookFailurePolicy, kind: HookEventKind, detail: &str) -> HookResult {
@@ -291,14 +303,32 @@ fn on_failure(policy: HookFailurePolicy, kind: HookEventKind, detail: &str) -> H
 }
 
 async fn run_command_hook(compiled: &CompiledCommandHook, ctx: &Ctx, ev: &Event) -> HookResult {
-    if let Some(re) = &compiled.matcher
-        && let Some(target) = matcher_target(ev)
-        && !re.is_match(target)
+    let named = compiled
+        .matcher
+        .as_ref()
+        .zip(matcher_target(ev))
+        .map(|(re, target)| re.is_match(target));
+    if named != Some(true)
+        && let Some(call) = DeferredCall::of(ev)
     {
+        if compiled
+            .matcher
+            .as_ref()
+            .is_some_and(|re| !re.is_match(&call.event.tool_name))
+        {
+            return HookResult::allow();
+        }
+        let mut res = run_command(&compiled.cfg, ctx, &call.event).await;
+        res.updated_input = res.updated_input.and_then(|params| call.rewrap(&params));
+        return res;
+    }
+    if named == Some(false) {
         return HookResult::allow();
     }
+    run_command(&compiled.cfg, ctx, ev).await
+}
 
-    let cfg = &compiled.cfg;
+async fn run_command(cfg: &CommandHookConfig, ctx: &Ctx, ev: &Event) -> HookResult {
     let working_dir = cfg
         .working_dir
         .clone()
@@ -405,20 +435,21 @@ async fn run_command_hook(compiled: &CompiledCommandHook, ctx: &Ctx, ev: &Event)
         .filter(|d| !d.is_zero())
         .unwrap_or(DEFAULT_TIMEOUT);
 
-    let stdin_task = child.stdin.take().map(|mut stdin| {
-        tokio::spawn(async move {
+    // Dropping the set aborts whatever still holds a pipe.
+    let mut pipes = JoinSet::new();
+    if let Some(mut stdin) = child.stdin.take() {
+        pipes.spawn(async move {
             let _ = stdin.write_all(&stdin_bytes).await;
             let _ = stdin.shutdown().await;
-        })
-    });
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|out| tokio::spawn(read_bounded(out, max_bytes)));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|err| tokio::spawn(read_bounded(err, max_bytes)));
+        });
+    }
+    let (stdout, stderr) = (Captured::default(), Captured::default());
+    if let Some(r) = child.stdout.take() {
+        pipes.spawn(read_bounded(r, max_bytes, Arc::clone(&stdout)));
+    }
+    if let Some(r) = child.stderr.take() {
+        pipes.spawn(read_bounded(r, max_bytes, Arc::clone(&stderr)));
+    }
 
     let wait_outcome = tokio::select! {
         status = child.wait() => WaitOutcome::Exited(status),
@@ -431,19 +462,13 @@ async fn run_command_hook(compiled: &CompiledCommandHook, ctx: &Ctx, ev: &Event)
         WaitOutcome::Exited(Err(e)) => {
             return on_failure(cfg.failure_policy, ev.kind, &format!("wait failed: {e}"));
         }
-        WaitOutcome::TimedOut => {
+        WaitOutcome::TimedOut | WaitOutcome::Cancelled => {
             if let Some(p) = pid {
                 kill_process_group(p);
             }
             let _ = child.wait().await;
-            if let Some(h) = stdin_task {
-                h.abort();
-            }
-            if let Some(h) = stdout_task {
-                h.abort();
-            }
-            if let Some(h) = stderr_task {
-                h.abort();
+            if matches!(wait_outcome, WaitOutcome::Cancelled) {
+                return HookResult::allow();
             }
             return on_failure(
                 cfg.failure_policy,
@@ -451,35 +476,13 @@ async fn run_command_hook(compiled: &CompiledCommandHook, ctx: &Ctx, ev: &Event)
                 &format!("timed out after {}ms", timeout.as_millis()),
             );
         }
-        WaitOutcome::Cancelled => {
-            if let Some(p) = pid {
-                kill_process_group(p);
-            }
-            let _ = child.wait().await;
-            if let Some(h) = stdin_task {
-                h.abort();
-            }
-            if let Some(h) = stdout_task {
-                h.abort();
-            }
-            if let Some(h) = stderr_task {
-                h.abort();
-            }
-            return HookResult::allow();
-        }
     };
 
-    if let Some(h) = stdin_task {
-        let _ = h.await;
-    }
-    let stdout_bytes = match stdout_task {
-        Some(h) => h.await.unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let stderr_bytes = match stderr_task {
-        Some(h) => h.await.unwrap_or_default(),
-        None => Vec::new(),
-    };
+    let _ = tokio::time::timeout(PIPE_GRACE, async {
+        while pipes.join_next().await.is_some() {}
+    })
+    .await;
+    let (stdout_bytes, stderr_bytes) = (take(&stdout), take(&stderr));
 
     let stdout_str = String::from_utf8_lossy(&stdout_bytes);
     let stderr_str = String::from_utf8_lossy(&stderr_bytes);
@@ -506,7 +509,7 @@ fn interpret_output(
     policy: HookFailurePolicy,
 ) -> HookResult {
     match code {
-        Some(0) => parse_exit_zero(kind, stdout),
+        Some(0) => parse_exit_zero(kind, stdout, policy),
         Some(2) => {
             let reason = if !stderr.is_empty() {
                 stderr.to_owned()
@@ -541,16 +544,19 @@ fn interpret_output(
     }
 }
 
-fn parse_exit_zero(kind: HookEventKind, stdout: &str) -> HookResult {
+fn parse_exit_zero(kind: HookEventKind, stdout: &str, policy: HookFailurePolicy) -> HookResult {
     if stdout.is_empty() {
         return HookResult::allow();
     }
-    if stdout.starts_with('{')
-        && let Ok(val) = serde_json::from_str::<Value>(stdout)
-        && val.is_object()
-        && let Ok(parsed) = serde_json::from_value::<CommandHookOutput>(val)
-    {
-        return convert_json_output(parsed);
+    if stdout.starts_with('{') {
+        match serde_json::from_str::<CommandHookOutput>(stdout) {
+            Ok(parsed) => return convert_json_output(parsed),
+            // A verdict that cannot be read must not pass for an approval.
+            Err(e) if kind == HookEventKind::PreToolUse => {
+                return on_failure(policy, kind, &format!("invalid JSON output: {e}"));
+            }
+            Err(_) => {}
+        }
     }
     match kind {
         HookEventKind::UserPromptSubmit
@@ -566,16 +572,6 @@ fn parse_exit_zero(kind: HookEventKind, stdout: &str) -> HookResult {
 
 fn convert_json_output(out: CommandHookOutput) -> HookResult {
     let mut res = HookResult::allow();
-    if out.r#continue == Some(false) {
-        res.prevent_continuation = true;
-        res.message = out
-            .stop_reason
-            .or(out.reason)
-            .or(out.message)
-            .unwrap_or_default();
-        return res;
-    }
-
     let mut decision_str = out.decision;
     let mut reason_str = out.reason.or(out.message);
     let mut updated_input = out.updated_input;
@@ -599,7 +595,7 @@ fn convert_json_output(out: CommandHookOutput) -> HookResult {
     if let Some(dec) = decision_str
         && matches!(
             dec.trim().to_ascii_lowercase().as_str(),
-            "block" | "deny" | "reject"
+            "block" | "deny" | "reject" | "ask"
         )
     {
         res.decision = HookDecision::Block;
@@ -610,6 +606,12 @@ fn convert_json_output(out: CommandHookOutput) -> HookResult {
     res.updated_input = updated_input;
     if let Some(ctx) = additional_context {
         res.additional_context = ctx;
+    }
+    if out.r#continue == Some(false) {
+        res.prevent_continuation = true;
+        if let Some(why) = out.stop_reason {
+            res.message = why;
+        }
     }
     res
 }

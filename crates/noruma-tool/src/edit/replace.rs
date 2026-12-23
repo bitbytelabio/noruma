@@ -12,7 +12,7 @@ use super::env::EditEnv;
 use super::fuzzy::{Level, find_line_windows};
 use super::normalize::{Decoded, to_lf};
 use super::settings::EditSettings;
-use super::write::{PlannedWrite, commit};
+use super::write::{PlannedWrite, commit, read_for_edit};
 use crate::error::Result;
 use crate::helpers::resolve_path;
 use crate::input::decode;
@@ -243,7 +243,7 @@ enum Loaded {
 }
 
 fn load(path: &Path, shown: &str) -> std::result::Result<Loaded, ToolResult> {
-    match sys::read_file(path) {
+    match read_for_edit(path) {
         Ok(raw) => Ok(Loaded::File(Decoded::new(&String::from_utf8_lossy(&raw)))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Loaded::Missing),
         Err(e) => Err(ToolResult::error(format!(
@@ -604,5 +604,135 @@ mod tests {
         .await;
         assert_eq!(out.flatten(), "Applied 2 edits to m.txt (2 replacement(s))");
         assert_eq!(d.read("m.txt"), "done\n");
+    }
+
+    async fn edit(d: &TestDir, path: &str, old: &str, new: &str) -> ToolResult {
+        let env = EditEnv::new(settings(), None);
+        call(
+            &crate::edit::tools::replace_tools(&env)[0],
+            d,
+            serde_json::json!({"file_path":path,"old_string":old,"new_string":new}),
+        )
+        .await
+    }
+
+    /// A raw HTTP request: CRLF headers, LF body, a lone CR as payload.
+    #[tokio::test]
+    async fn untouched_lines_keep_their_line_endings() {
+        let d = TestDir::new("replace-mixed-eol");
+        d.write(
+            "req.txt",
+            "POST / HTTP/1.1\r\nHost: a\r\n\r\nx=1\ny=2\rz=3\n",
+        );
+        let out = edit(&d, "req.txt", "Host: a", "Host: b\nX: 1").await;
+        assert!(!out.is_error, "{}", out.flatten());
+        assert_eq!(
+            d.read("req.txt"),
+            "POST / HTTP/1.1\r\nHost: b\r\nX: 1\r\n\r\nx=1\ny=2\rz=3\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn bytes_that_are_not_utf8_survive_an_edit() {
+        let d = TestDir::new("replace-latin1");
+        d.write("a.c", b"// caf\xe9\nint x = 1;\n\xff\xfe tail");
+        let out = edit(&d, "a.c", "int x = 1;", "int x = 2;").await;
+        assert!(!out.is_error, "{}", out.flatten());
+        assert_eq!(
+            std::fs::read(d.path("a.c")).unwrap(),
+            b"// caf\xe9\nint x = 2;\n\xff\xfe tail"
+        );
+        let out = edit(&d, "a.c", "// caf", "// the caf").await;
+        assert!(
+            out.is_error && out.flatten().contains("not valid UTF-8"),
+            "{}",
+            out.flatten()
+        );
+        assert_eq!(
+            std::fs::read(d.path("a.c")).unwrap(),
+            b"// caf\xe9\nint x = 2;\n\xff\xfe tail"
+        );
+    }
+
+    /// Two agents editing one file: an edit that reports success is in the file.
+    #[test]
+    fn concurrent_edits_do_not_undo_each_other() {
+        let d = std::sync::Arc::new(TestDir::new("replace-race"));
+        let filler = "filler line\n".repeat(20_000);
+        let slots: String = (0..8).map(|i| format!("slot{i}=0\n")).collect();
+        d.write("shared.txt", format!("{slots}{filler}"));
+        let workers: Vec<_> = (0..8)
+            .map(|w| {
+                let d = std::sync::Arc::clone(&d);
+                std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap();
+                    let mut at = 0;
+                    for _ in 0..40 {
+                        let (old, new) =
+                            (format!("slot{w}={at}\n"), format!("slot{w}={}\n", at + 1));
+                        let out = rt.block_on(edit(&d, "shared.txt", &old, &new));
+                        if out.is_error {
+                            assert!(out.flatten().contains("changed while"), "{}", out.flatten());
+                        } else {
+                            at += 1;
+                        }
+                    }
+                    at
+                })
+            })
+            .collect();
+        let done: Vec<i32> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        let text = d.read("shared.txt");
+        for (w, at) in done.iter().enumerate() {
+            assert!(
+                text.contains(&format!("slot{w}={at}\n")),
+                "worker {w} lost an edit"
+            );
+        }
+    }
+
+    /// An `old_string` that is not in a large file fails in reasonable time.
+    #[test]
+    fn a_miss_in_a_large_file_is_quick() {
+        let hay: String = (0..20_000)
+            .map(|i| {
+                format!("    let value_{i} = compute_something({i}, \"argument number {i}\");\n")
+            })
+            .collect();
+        let old: String = (0..40)
+            .map(|i| {
+                format!("    let other_{i} = compute_nothing({i}, \"argument number {i}\");\n")
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        assert!(replace_text(&hay, &old, "x", false, &settings()).is_err());
+        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    }
+
+    /// Opening a FIFO waits for a writer; that must not hold up every other edit.
+    #[test]
+    fn editing_what_is_not_a_file_fails_at_once() {
+        let d = std::sync::Arc::new(TestDir::new("replace-fifo"));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(d.path("pipe"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = std::sync::Arc::clone(&d);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let _ = tx.send(rt.block_on(edit(&dir, "pipe", "a", "b")).flatten());
+        });
+        let out = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("answers");
+        assert!(out.contains("not a regular file"), "{out}");
     }
 }

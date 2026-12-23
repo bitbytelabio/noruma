@@ -3,6 +3,8 @@
 pub mod ask;
 pub mod ast;
 pub mod bash;
+#[cfg(any(feature = "eval-js", feature = "doc-readers"))]
+mod big_stack;
 pub mod deferred;
 pub(crate) mod docs;
 pub mod edit;

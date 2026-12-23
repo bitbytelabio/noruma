@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use noruma_llm::context::Ctx;
-use noruma_permission::Decision;
+use noruma_permission::{Decision, ShellInput};
 use regex::bytes::Regex;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -15,7 +15,7 @@ use crate::input::decode_lenient;
 use crate::schema::{Schema, any_strings, map, prop, s};
 use crate::shell_session::{
     SESS_DEF_GRACE_MS, SESS_DEF_QUIET_MS, SESS_DEF_READ_BYTE, SESS_DEF_READ_LINE, SESS_WAIT_CAP_MS,
-    fmt_exit, hex_to_bytes, interactive_shell_disabled_with, key_to_bytes,
+    fmt_exit, interactive_shell_disabled_with,
 };
 use crate::sys::{OsSys, Sys};
 use crate::task::Manager;
@@ -321,12 +321,7 @@ async fn shell_open(
 #[serde(default)]
 struct SendIn {
     session_id: String,
-    text: String,
-    paste: String,
     prompt_regex: String,
-    submit: bool,
-    keys: Vec<String>,
-    hex: Vec<String>,
     wait: Option<bool>,
     quiet_ms: i64,
     timeout_ms: i64,
@@ -391,11 +386,11 @@ pub fn shell_send_tool_with(sys: Arc<dyn Sys>) -> Tool {
         schema,
         false,
         Some(Arc::new(|_, input: &RawValue, _| {
-            let a: SendIn = decode_lenient(input);
-            if let Some(msg) = check_catastrophic(&a.text).or_else(|| check_catastrophic(&a.paste))
-            {
+            let typed = decode_lenient::<ShellInput>(input).to_typed_text();
+            if let Some(msg) = check_catastrophic(&typed) {
                 return Decision::deny(msg);
             }
+            let a: SendIn = decode_lenient(input);
             Decision::ask(format!(
                 "send input to interactive shell session {}",
                 a.session_id
@@ -437,27 +432,15 @@ async fn shell_send(
         }
     };
     let before = sess.total();
-    let mut payload: Vec<u8> = Vec::new();
-    payload.extend_from_slice(a.text.as_bytes());
-    if a.submit {
-        payload.push(b'\r');
-    }
-    for k in &a.keys {
-        match key_to_bytes(k) {
-            Some(b) => payload.extend_from_slice(b),
-            None => return error_result(format!("unknown key: {k}")),
-        }
-    }
-    payload.extend_from_slice(&hex_to_bytes(&a.hex));
-    if !a.paste.is_empty() {
-        payload.extend_from_slice(b"\x1b[200~");
-        payload.extend_from_slice(a.paste.as_bytes());
-        payload.extend_from_slice(b"\x1b[201~");
-    }
+    let payload = match decode_lenient::<ShellInput>(input).to_bytes() {
+        Ok(p) => p,
+        Err(e) => return error_result(e.to_string()),
+    };
     if payload.is_empty() {
         return error_result("nothing to send (give at least one of text/submit/keys/hex/paste)");
     }
-    if let Err(e) = sess.write_input(&payload) {
+    let timeout = ms(a.timeout_ms, SESS_WAIT_CAP_MS);
+    if let Err(e) = sess.write_input(ctx, &payload, timeout).await {
         return error_result(format!("write failed: {e}"));
     }
     let sent = i64::try_from(payload.len()).unwrap_or(i64::MAX);
@@ -475,7 +458,7 @@ async fn shell_send(
             before,
             ms(a.quiet_ms, SESS_DEF_QUIET_MS),
             Duration::ZERO,
-            ms(a.timeout_ms, SESS_WAIT_CAP_MS),
+            timeout,
             pr,
             b"",
         )
@@ -636,7 +619,7 @@ fn shell_close(sys: &dyn Sys, input: &RawValue, tc: Option<&ToolContext>) -> Too
         return error_result(format!("session not found: {}", a.session_id));
     };
     let ec = sess.exit();
-    sess.kill();
+    m.close_session(&sess);
     m.remove_session(&a.session_id);
     json_result(&json!({
         "closed": a.session_id,
@@ -702,6 +685,7 @@ mod tests {
             match key {
                 "TMPDIR" => Some(self.tmp.to_string_lossy().into_owned()),
                 "AGENT_CORE_DISABLE_INTERACTIVE_SHELL" if self.disabled => Some("1".into()),
+                "PATH" => OsSys.getenv(key),
                 _ => None,
             }
         }
@@ -709,7 +693,7 @@ mod tests {
             std::env::current_dir()
         }
         fn environ(&self) -> Vec<(String, String)> {
-            Vec::new()
+            OsSys.environ()
         }
     }
 
@@ -899,5 +883,352 @@ mod tests {
             .behavior,
             Behavior::Deny
         );
+    }
+
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        for _ in 0..100 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out: {what}");
+    }
+
+    async fn json(t: &Tool, input: serde_json::Value, tc: &ToolContext) -> Value {
+        let r = call(t, &input.to_string(), Some(tc)).await;
+        assert!(!r.is_error, "{}", r.flatten());
+        serde_json::from_str(&r.flatten()).unwrap()
+    }
+
+    /// Pasting more than the terminal takes into a program that does not read returns.
+    #[test]
+    fn send_to_a_program_that_does_not_read_ends() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (id_tx, id_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(with_manager("noread", async |tools, tc| {
+                let o = json(&tools[0], json!({"command": "stty raw -echo; sleep 60"}), tc).await;
+                id_tx.send(tc.tasks.clone().unwrap()).unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let r = call(
+                    &tools[1],
+                    &json!({"session_id": o["session_id"], "paste": "x".repeat(1 << 20), "timeout_ms": 1000}).to_string(),
+                    Some(tc),
+                )
+                .await;
+                tx.send((r.is_error, r.flatten())).unwrap();
+            }));
+        });
+        let m = id_rx.recv().unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(8));
+        m.close_all_sessions();
+        let _ = worker.join();
+        let (is_error, msg) = got.expect("shell_send returns after its timeout");
+        assert!(is_error && msg.contains("not reading its input"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn large_paste_reaches_a_reading_program() {
+        with_manager("paste", async |tools, tc| {
+            let o = json(
+                &tools[0],
+                json!({"command": "stty raw -echo; echo ready; head -c 300012 | wc -c; sleep 60"}),
+                tc,
+            )
+            .await;
+            let m = tc.tasks.clone().unwrap();
+            let s = m.session(o["session_id"].as_str().unwrap()).unwrap();
+            until("ready", || s.total() >= 6).await;
+            let r = json(
+                &tools[1],
+                json!({"session_id": s.id, "paste": "x".repeat(300_000), "prompt_regex": "300012"}),
+                tc,
+            )
+            .await;
+            assert_eq!(r["done_by"], "prompt", "{r}");
+        })
+        .await;
+    }
+
+    /// Output printed before the watcher runs counts, however quiet the program is afterwards.
+    #[tokio::test]
+    async fn monitor_reports_a_match_printed_at_once() {
+        with_manager("monitor", async |tools, tc| {
+            let m = tc.tasks.clone().unwrap();
+            for i in 0..10 {
+                json(
+                    &tools[0],
+                    json!({"command": format!("echo LISTENING{i}; sleep 60"), "mode": "monitor", "watch": [format!("LISTENING{i}")]}),
+                    tc,
+                )
+                .await;
+                // The shell prints before the watcher task gets to run.
+                std::thread::sleep(Duration::from_millis(100));
+                let mut seen = false;
+                for _ in 0..40 {
+                    seen |= m
+                        .drain_notifications()
+                        .iter()
+                        .any(|n| n.summary.contains(&format!("matched /LISTENING{i}/")));
+                    if seen {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(seen, "round {i}: no notification");
+            }
+        })
+        .await;
+    }
+
+    /// A match followed by more output than the old 8 KB look-back is still found.
+    #[tokio::test]
+    async fn monitor_finds_a_match_inside_a_burst() {
+        with_manager("burst", async |tools, tc| {
+            let m = tc.tasks.clone().unwrap();
+            json(
+                &tools[0],
+                json!({"command": "sleep 0.3; echo NEEDLE; seq 1 20000; sleep 60", "mode": "monitor", "watch": ["NEEDLE"]}),
+                tc,
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            std::thread::sleep(Duration::from_millis(900));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let n = m.drain_notifications();
+            assert!(n.len() == 1 && n[0].summary.contains("NEEDLE\r\n1\r\n"), "{n:?}");
+        })
+        .await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn background_jobs_of_a_closed_shell_end_when_the_host_says_so() {
+        with_manager("jobs", async |tools, tc| {
+            let o = json(
+                &tools[0],
+                json!({"command": "PS1='$ ' bash --norc --noprofile -i"}),
+                tc,
+            )
+            .await;
+            let r = json(
+                &tools[1],
+                json!({"session_id": o["session_id"], "text": "sleep 120 & echo pid=$!=", "submit": true, "prompt_regex": "pid=\\d+=", "quiet_ms": 3000}),
+                tc,
+            )
+            .await;
+            let out = r["output"].as_str().unwrap();
+            let pid: u32 = regex::Regex::new(r"pid=(\d+)=").unwrap().captures(out).expect(out)[1]
+                .parse()
+                .unwrap();
+            assert!(crate::process::alive(pid));
+            json(&tools[3], json!({"session_id": o["session_id"]}), tc).await;
+            let m = tc.tasks.clone().unwrap();
+            m.cleanup();
+            assert!(crate::process::alive(pid), "a job started with & outlives its shell");
+            assert_eq!(m.kill_left_behind(), 1);
+            until("job killed", || !crate::process::alive(pid)).await;
+        })
+        .await;
+    }
+
+    /// The program is gone although something it started keeps the terminal open.
+    #[tokio::test]
+    async fn exit_is_reported_while_a_child_holds_the_terminal() {
+        with_manager("held", async |tools, tc| {
+            let o = json(
+                &tools[0],
+                json!({"command": "trap '' HUP; sleep 120 & echo pid=$!=; exit 3"}),
+                tc,
+            )
+            .await;
+            let m = tc.tasks.clone().unwrap();
+            let s = m.session(o["session_id"].as_str().unwrap()).unwrap();
+            until("exit seen", || !s.running()).await;
+            let r = json(&tools[2], json!({"session_id": s.id}), tc).await;
+            assert_eq!((&r["exit_code"], &r["running"]), (&json!(3), &json!(false)));
+            let pid: u32 = r["output"]
+                .as_str()
+                .unwrap()
+                .split('=')
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            json(&tools[3], json!({"session_id": s.id}), tc).await;
+            until("child killed", || !crate::process::alive(pid)).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn read_does_not_split_a_character() {
+        with_manager("utf8", async |tools, tc| {
+            let o = json(
+                &tools[0],
+                json!({"command": "stty raw -echo; printf 'a\\346\\227'; sleep 1; printf '\\245b'; sleep 60"}),
+                tc,
+            )
+            .await;
+            let id = o["session_id"].clone();
+            let m = tc.tasks.clone().unwrap();
+            let s = m.session(id.as_str().unwrap()).unwrap();
+            until("first part", || s.total() >= 3).await;
+            let a = json(&tools[2], json!({"session_id": id}), tc).await;
+            until("second part", || s.total() >= 5).await;
+            let b = json(&tools[2], json!({"session_id": id}), tc).await;
+            assert_eq!((&a["output"], &b["output"]), (&json!("a"), &json!("\u{65e5}b")));
+            let sc = json(&tools[2], json!({"session_id": id, "view": "screen"}), tc).await;
+            assert!(sc["screen"].as_str().unwrap().starts_with("a\u{65e5}b\n"), "{sc}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn screen_keeps_a_character_split_between_reads() {
+        with_manager("utf8-screen", async |tools, tc| {
+            let o = json(
+                &tools[0],
+                json!({"command": "stty raw -echo; printf 'a'; sleep 0.5; printf '\\346\\227'; sleep 0.5; printf '\\245b'; sleep 60"}),
+                tc,
+            )
+            .await;
+            let id = o["session_id"].clone();
+            let m = tc.tasks.clone().unwrap();
+            let s = m.session(id.as_str().unwrap()).unwrap();
+            // The emulator exists from here on and is fed read by read.
+            json(&tools[2], json!({"session_id": id, "view": "screen"}), tc).await;
+            until("all output", || s.total() >= 5).await;
+            let sc = json(&tools[2], json!({"session_id": id, "view": "screen"}), tc).await;
+            assert!(sc["screen"].as_str().unwrap().starts_with("a\u{65e5}b\n"), "{sc}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn read_gets_past_bytes_that_are_not_text() {
+        with_manager("binary", async |tools, tc| {
+            let o = json(
+                &tools[0],
+                json!({"command": "stty raw -echo; head -c 20000 /dev/zero | tr '\\0' '\\252'; echo end; sleep 60"}),
+                tc,
+            )
+            .await;
+            let id = o["session_id"].clone();
+            let m = tc.tasks.clone().unwrap();
+            let s = m.session(id.as_str().unwrap()).unwrap();
+            until("all output", || s.total() >= 20_004).await;
+            let mut last = String::new();
+            for _ in 0..6 {
+                last = json(&tools[2], json!({"session_id": id}), tc).await["output"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                if last.contains("end") {
+                    break;
+                }
+            }
+            assert!(last.contains("end"), "never got past the binary part");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn waiting_sessions_are_not_reaped() {
+        with_manager("reap", async |tools, tc| {
+            let m = tc.tasks.clone().unwrap();
+            let watched = json(
+                &tools[0],
+                json!({"command": "sleep 60", "mode": "monitor", "watch": ["connect"]}),
+                tc,
+            )
+            .await;
+            let used = json(&tools[0], json!({"command": "sleep 60"}), tc).await;
+            let idle = json(&tools[0], json!({"command": "sleep 60"}), tc).await;
+            for o in [&watched, &used, &idle] {
+                m.session(o["session_id"].as_str().unwrap())
+                    .unwrap()
+                    .backdate(Duration::from_secs(31 * 60));
+            }
+            json(&tools[2], json!({"session_id": used["session_id"]}), tc).await;
+            let left: Vec<String> = json(&tools[4], json!({}), tc).await["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["session_id"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(
+                left,
+                [
+                    watched["session_id"].as_str().unwrap(),
+                    used["session_id"].as_str().unwrap()
+                ]
+            );
+        })
+        .await;
+    }
+
+    /// The safety floor reads what reaches the shell, whatever fields it is spread over.
+    #[test]
+    fn send_checks_every_field_that_is_typed() {
+        use noruma_permission::Behavior;
+        use noruma_permission::pipeline::Context as PermissionContext;
+
+        let send = &shell_session_tools_with(sys("perm-fields", false))[1];
+        let hex: Vec<String> = "rm -rf /\r".bytes().map(|b| format!("0x{b:02x}")).collect();
+        for (input, want) in [
+            (json!({"hex": hex}), Behavior::Deny),
+            (json!({"text": "rm -r", "paste": "f /\n"}), Behavior::Deny),
+            (
+                json!({"text": "rm -rf", "keys": ["space"], "hex": ["2f"], "submit": false}),
+                Behavior::Deny,
+            ),
+            (
+                json!({"text": "rm -rf /tmp/x", "submit": true}),
+                Behavior::Ask,
+            ),
+        ] {
+            let d = send.check_permissions(
+                &Ctx::background(),
+                &raw(&input.to_string()),
+                &PermissionContext::default(),
+            );
+            assert_eq!(d.behavior, want, "{input}");
+        }
+    }
+
+    /// The bytes of one call with every field, in the documented order.
+    #[tokio::test]
+    async fn send_writes_the_fields_in_order() {
+        with_manager("fields", async |tools, tc| {
+            let o = json(
+                &tools[0],
+                json!({"command": "stty raw -echo; echo ready; head -c 21 | od -An -c; sleep 60"}),
+                tc,
+            )
+            .await;
+            let m = tc.tasks.clone().unwrap();
+            let s = m.session(o["session_id"].as_str().unwrap()).unwrap();
+            until("ready", || s.total() >= 6).await;
+            let r = json(
+                &tools[1],
+                json!({"session_id": s.id, "text": "ab", "submit": true, "keys": ["tab", "up"], "hex": ["0x41"], "paste": "p", "prompt_regex": r"1\s+~"}),
+                tc,
+            )
+            .await;
+            assert_eq!(r["sent"], Value::Null);
+            let out: Vec<&str> = r["output"].as_str().unwrap().split_whitespace().collect();
+            assert_eq!(
+                out.join(" "),
+                r"a b \r \t 033 [ A A 033 [ 2 0 0 ~ p 033 [ 2 0 1 ~",
+                "{r}"
+            );
+        })
+        .await;
     }
 }

@@ -306,3 +306,42 @@ async fn check_runs_concurrently_and_preserves_deterministic_order() {
         assert_eq!(row.provider, AuthProvider::OpenAiCodex);
     }
 }
+
+/// `now + Retry-After` must not overflow into the past, which would hand the account out again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_absurd_retry_after_blocks_for_a_week_at_most() {
+    let mock = Mock::new();
+    let base = spawn_mock(Arc::clone(&mock)).await;
+    for (i, raw) in ["1e300", "99999999999", "Fri, 31 Dec 9999 23:59:59 GMT"]
+        .iter()
+        .enumerate()
+    {
+        let pool = pool_at(&base, &format!("absurd-{i}")).await;
+        let id = seed(&pool, "tok-a", "a@example.com").await;
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", raw.parse().unwrap());
+        let before = noruma_auth::store::now_ms();
+        pool.rotate(
+            AuthProvider::OpenAiCodex,
+            "s1",
+            CHAT_MODEL,
+            "tok-a",
+            Some(429),
+            "rate limited",
+            &headers,
+        )
+        .await;
+        let blocks = pool
+            .store()
+            .blocks_load(provider_key(AuthProvider::OpenAiCodex))
+            .await
+            .unwrap();
+        let until = blocks
+            .iter()
+            .find(|b| b.credential_id == id && b.block_scope == SCOPE_CHAT)
+            .unwrap_or_else(|| panic!("{raw}: not blocked"))
+            .blocked_until_ms;
+        let days = (until - before) / 86_400_000;
+        assert!((1..=7).contains(&days), "{raw}: blocked for {days} days");
+    }
+}

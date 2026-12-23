@@ -19,6 +19,7 @@ eval-rhai = ["dep:rhai"]
 [dependencies]
 base64.workspace = true
 dirs.workspace = true
+encoding_rs.workspace = true
 flate2 = { workspace = true, optional = true }
 globset.workspace = true
 grep-pcre2.workspace = true
@@ -50,7 +51,7 @@ noruma-llm.workspace = true
 noruma-permission.workspace = true
 regex.workspace = true
 reqwest.workspace = true
-rustix = { workspace = true, features = ["fs", "process", "pty", "termios", "stdio", "event"] }
+rustix = { workspace = true, features = ["fs", "process", "pty", "termios", "stdio", "event", "pipe"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

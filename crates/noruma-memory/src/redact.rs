@@ -1,5 +1,6 @@
 //! Secret redaction helpers applied before persisting memories or learned lessons.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -35,6 +36,16 @@ static ENV_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("valid env secret regex")
 });
+
+static MEMORIES_TAG_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<(\s*/?\s*memories)").expect("valid tag regex"));
+
+/// Escapes the tags of the `<memories>` prompt block in remembered text, so that a memory cannot
+/// end the block it is shown in and speak as the prompt.
+#[must_use]
+pub fn escape_memories_tag(text: &str) -> Cow<'_, str> {
+    MEMORIES_TAG_RE.replace_all(text, "&lt;$1")
+}
 
 /// Replaces recognizable credentials, API keys, private key blocks, and DSN passwords with
 /// `[REDACTED]`.

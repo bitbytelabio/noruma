@@ -1,6 +1,7 @@
 //! Normative Model Context Protocol (MCP 2.0 / `2026-07-28`) wire types, constants, error codes,
 //! capability structures, and decoders, with tolerant decoding for legacy MCP 1.x servers.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write as _};
 
@@ -13,6 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
+use crate::base64;
 use crate::error::{McpError, Result};
 
 /// Latest MCP 2.0 stateless protocol version (`2026-07-28`).
@@ -638,12 +640,7 @@ pub fn project_header_params(
             }
             _ => continue,
         };
-        if !is_valid_header_value(&projected) {
-            return Err(McpError::Protocol(format!(
-                "mcp: argument {prop:?} cannot be projected to Mcp-Param-{token}: invalid HTTP header value"
-            )));
-        }
-        out.push((token.clone(), projected));
+        out.push((token.clone(), encode_header_value(&projected).into_owned()));
     }
     Ok(out)
 }
@@ -659,6 +656,20 @@ pub fn is_valid_header_token(s: &str) -> bool {
 /// other than HTAB).
 pub fn is_valid_header_value(s: &str) -> bool {
     s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b))
+}
+
+/// `value` as `Mcp-Name` and `Mcp-Param-*` carry it: as is when it is plain ASCII, else (or when
+/// it would read as an encoded one, or lose surrounding blanks) as `=?base64?...?=`.
+pub(crate) fn encode_header_value(value: &str) -> Cow<'_, str> {
+    let blank = |c| matches!(c, ' ' | '\t');
+    if is_valid_header_value(value)
+        && !value.starts_with(blank)
+        && !value.ends_with(blank)
+        && !(value.starts_with("=?base64?") && value.ends_with("?="))
+    {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(format!("=?base64?{}?=", base64::encode(value.as_bytes())))
 }
 
 fn is_primitive_header_schema(prop: &Map<String, Value>) -> bool {
@@ -901,6 +912,73 @@ pub struct CallToolResult {
     pub meta: Option<MetaObject>,
 }
 
+/// Longest side of an image model providers accept, in pixels.
+const MAX_IMAGE_SIDE: u32 = 8000;
+
+/// Largest image shown to the model, in bytes; what `Read` shows too.
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+/// The media type of a base64 image a model can be shown, or why it cannot. A request with an
+/// image the provider refuses fails as a whole, and so does every later one of the conversation.
+fn shown_image(data: &str) -> std::result::Result<&'static str, String> {
+    let head = base64::decode_head(data, 256 << 10).ok_or("not valid base64")?;
+    let (media_type, size) = match head.as_slice() {
+        [0x89, b'P', b'N', b'G', ..] => ("image/png", png_size(&head)),
+        [0xff, 0xd8, 0xff, ..] => ("image/jpeg", jpeg_size(&head)),
+        [b'G', b'I', b'F', b'8', _, _, w0, w1, h0, h1, ..] => {
+            let side = |a, b| u32::from(u16::from_le_bytes([a, b]));
+            ("image/gif", Some((side(*w0, *w1), side(*h0, *h1))))
+        }
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => ("image/webp", None),
+        _ => return Err("not a PNG, JPEG, GIF or WebP image".into()),
+    };
+    let bytes = data.trim_end_matches('=').len() * 3 / 4;
+    if bytes > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "{bytes} bytes, over the limit of {MAX_IMAGE_BYTES}"
+        ));
+    }
+    match size {
+        Some((w, h)) if w.max(h) > MAX_IMAGE_SIDE => Err(format!(
+            "{w}x{h} pixels, over the limit of {MAX_IMAGE_SIDE} per side"
+        )),
+        _ => Ok(media_type),
+    }
+}
+
+fn png_size(data: &[u8]) -> Option<(u32, u32)> {
+    let side = |at: usize| Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    Some((side(16)?, side(20)?))
+}
+
+fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
+    let be16 = |at: usize| Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?));
+    let mut at = 2;
+    loop {
+        let [0xff, marker] = *data.get(at..at + 2)? else {
+            return None;
+        };
+        if matches!(marker, 0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf) {
+            return Some((be16(at + 7)?.into(), be16(at + 5)?.into()));
+        }
+        at += 2 + usize::from(be16(at + 2)?);
+    }
+}
+
 impl CallToolResult {
     /// Every text block's text, concatenated in order; other blocks are skipped.
     pub fn text(&self) -> String {
@@ -933,14 +1011,30 @@ impl CallToolResult {
                     saw_text_or_data = true;
                     text_buf.push_str(&t.text);
                 }
-                ContentBlock::Image(img) => {
+                ContentBlock::Image(mut img) => {
                     saw_text_or_data = true;
-                    flush_text(&mut text_buf, &mut blocks);
-                    blocks.push(LlmContentBlock::image(json!({
-                        "type": "base64",
-                        "media_type": img.mime_type,
-                        "data": img.data,
-                    })));
+                    img.data.retain(|c| !c.is_ascii_whitespace());
+                    match shown_image(&img.data) {
+                        Ok(media_type) => {
+                            flush_text(&mut text_buf, &mut blocks);
+                            blocks.push(LlmContentBlock::image(json!({
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": img.data,
+                            })));
+                        }
+                        Err(why) => {
+                            if !text_buf.is_empty() {
+                                text_buf.push('\n');
+                            }
+                            let _ = write!(
+                                text_buf,
+                                "[image not shown: {why} ({}, {} base64 chars)]",
+                                img.mime_type,
+                                img.data.len()
+                            );
+                        }
+                    }
                 }
                 ContentBlock::Audio(aud) => {
                     saw_text_or_data = true;
@@ -1714,8 +1808,14 @@ mod tests {
         assert!(projected.contains(&("Limit".into(), "25".into())));
         assert!(projected.contains(&("Dry-Run".into(), "true".into())));
 
-        // Reject control chars in projected header value.
-        assert!(project_header_params(&mappings, &json!({ "region": "bad\r\nval" })).is_err());
+        // A value HTTP cannot carry as it is goes base64-encoded.
+        assert_eq!(
+            project_header_params(&mappings, &json!({ "region": "line1\nline2" })).unwrap(),
+            [(
+                "Region".to_owned(),
+                "=?base64?bGluZTEKbGluZTI=?=".to_owned()
+            )]
+        );
 
         // Reject case-insensitive duplicate header tokens.
         let dup_tool = ToolDef {
@@ -1750,7 +1850,7 @@ mod tests {
         let res: CallToolResult = serde_json::from_value(json!({
             "content": [
                 { "type": "text", "text": "hello" },
-                { "type": "image", "mimeType": "image/png", "data": "AAAA" },
+                { "type": "image", "mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB" },
                 { "type": "resource_link", "uri": "file:///a.txt", "name": "a.txt", "description": "doc" },
                 { "type": "resource", "resource": { "uri": "file:///b.txt", "text": "body" } }
             ],
@@ -1764,7 +1864,7 @@ mod tests {
         assert!(matches!(
             &tr.content[1],
             LlmContentBlock::Image { source }
-                if *source == json!({ "type": "base64", "media_type": "image/png", "data": "AAAA" })
+                if *source == json!({ "type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB" })
         ));
         let tail = tr.content[2].as_text().expect("trailing text block");
         assert!(tail.contains("file:///a.txt"));

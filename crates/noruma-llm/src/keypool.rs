@@ -13,7 +13,7 @@ use crate::credentials::{CredentialResolver, KeyAttempt, ResolvedKey};
 use crate::error::Result;
 use crate::retry::parse_retry_after;
 
-/// Cooldown after a 429/402 without a usable `Retry-After`.
+/// Cooldown after a rate or spend limit without a usable `Retry-After`.
 const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 /// Upper bound on a `Retry-After`-driven cooldown.
 const MAX_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(3600);
@@ -29,6 +29,8 @@ struct Key {
 }
 
 /// Round-robin API-key pool with per-key cooldowns.
+///
+/// A new request gets a key even while all of them cool: the one that recovers first.
 ///
 /// [`ResolvedKey::credential_id`] is the key's position in the list given to
 /// [`StaticKeyPool::new`]; [`StaticKeyPool::key_id`] maps it back to the caller's id.
@@ -116,7 +118,11 @@ impl StaticKeyPool {
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
         let now = (self.now)();
         let cooling = self.lock_cooling();
-        let i = self.first_available(&cooling, now, start, n)?;
+        // With every key cooling, the one that recovers first is still worth a request: a refusal
+        // tells the caller why and how long to wait, no key at all fails every caller at once.
+        let i = self
+            .first_available(&cooling, now, start, n)
+            .or_else(|| (0..n).min_by_key(|&i| cooling[i]))?;
         drop(cooling);
         Some(self.resolved(i))
     }
@@ -153,7 +159,8 @@ impl StaticKeyPool {
 /// How long a key rejected with `status` sits out; `None` leaves it usable.
 fn cooldown_for(status: Option<u16>, headers: &HeaderMap) -> Option<Duration> {
     match status? {
-        429 | 402 => Some(
+        // A 400 gets here only when its text is about the account.
+        429 | 402 | 400 => Some(
             parse_retry_after(headers, MAX_RATE_LIMIT_COOLDOWN)
                 .unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN),
         ),
@@ -271,47 +278,49 @@ mod tests {
         }
     }
 
+    /// Whether `token` is handed out in one round over the keys of `p`.
+    async fn in_rotation(p: &StaticKeyPool, token: &str) -> bool {
+        let mut found = false;
+        for _ in 0..p.keys.len() {
+            found |= first(p).await.as_deref() == Some(token);
+        }
+        found
+    }
+
     #[tokio::test]
-    async fn all_keys_cooling_is_none() {
+    async fn with_every_key_cooling_the_first_to_recover_is_tried() {
         let (p, _) = pool(&[("a", "ta"), ("b", "tb")]);
-        assert!(fail(&p, "ta", 429, &HeaderMap::new()).await.is_some());
-        assert!(fail(&p, "tb", 401, &HeaderMap::new()).await.is_none());
-        assert_eq!(first(&p).await, None);
+        assert!(fail(&p, "tb", 401, &HeaderMap::new()).await.is_some());
+        assert!(fail(&p, "ta", 429, &HeaderMap::new()).await.is_none());
+        for _ in 0..3 {
+            assert_eq!(first(&p).await.as_deref(), Some("ta"), "back before B");
+        }
     }
 
     #[tokio::test]
     async fn cooldown_expires() {
-        let (p, t) = pool(&[("a", "ta"), ("b", "tb")]);
-        fail(&p, "ta", 429, &HeaderMap::new()).await;
-        fail(&p, "tb", 403, &HeaderMap::new()).await;
-        advance(&t, Duration::from_secs(59));
-        assert_eq!(first(&p).await, None, "429 default cools 60s");
-        advance(&t, Duration::from_secs(1));
-        assert_eq!(first(&p).await.as_deref(), Some("ta"));
-        advance(&t, Duration::from_secs(539));
-        assert_eq!(first(&p).await.as_deref(), Some("ta"), "403 cools 600s");
-        advance(&t, Duration::from_secs(1));
-        let both = [first(&p).await.unwrap(), first(&p).await.unwrap()];
-        assert!(both.contains(&"tb".to_owned()), "{both:?}");
+        for (status, secs) in [(429, 60), (402, 60), (400, 60), (401, 600), (403, 600)] {
+            let (p, t) = pool(&[("a", "ta"), ("b", "tb")]);
+            fail(&p, "ta", status, &HeaderMap::new()).await;
+            advance(&t, Duration::from_secs(secs - 1));
+            assert!(!in_rotation(&p, "ta").await, "{status} cools {secs}s");
+            advance(&t, Duration::from_secs(1));
+            assert!(in_rotation(&p, "ta").await, "{status} cools {secs}s");
+        }
     }
 
     #[tokio::test]
     async fn retry_after_sets_cooldown_capped_at_an_hour() {
-        let (p, t) = pool(&[("a", "ta")]);
-        let mut h = HeaderMap::new();
-        h.insert("retry-after", HeaderValue::from_static("120"));
-        assert!(fail(&p, "ta", 402, &h).await.is_none());
-        advance(&t, Duration::from_secs(119));
-        assert_eq!(first(&p).await, None);
-        advance(&t, Duration::from_secs(1));
-        assert_eq!(first(&p).await.as_deref(), Some("ta"));
-
-        h.insert("retry-after", HeaderValue::from_static("86400"));
-        fail(&p, "ta", 429, &h).await;
-        advance(&t, Duration::from_secs(3599));
-        assert_eq!(first(&p).await, None);
-        advance(&t, Duration::from_secs(1));
-        assert_eq!(first(&p).await.as_deref(), Some("ta"));
+        for (retry_after, secs) in [("120", 120), ("86400", 3600), ("1e300", 3600)] {
+            let (p, t) = pool(&[("a", "ta"), ("b", "tb")]);
+            let mut h = HeaderMap::new();
+            h.insert("retry-after", HeaderValue::from_static(retry_after));
+            fail(&p, "ta", 429, &h).await;
+            advance(&t, Duration::from_secs(secs - 1));
+            assert!(!in_rotation(&p, "ta").await, "{retry_after}");
+            advance(&t, Duration::from_secs(1));
+            assert!(in_rotation(&p, "ta").await, "{retry_after}");
+        }
     }
 
     #[tokio::test]

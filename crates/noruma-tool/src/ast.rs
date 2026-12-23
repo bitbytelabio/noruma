@@ -9,12 +9,13 @@ use noruma_syntax::search::{Rewrite, find_all, rewrite};
 use noruma_syntax::{Lang, lang_by_name, lang_for_path};
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use tokio::task;
 
 use crate::edit::EditEnv;
 use crate::edit::autorepair;
 use crate::edit::normalize::Decoded;
 use crate::edit::write::{PlannedWrite, commit, display_path};
-use crate::error::Result;
+use crate::error::{Result, ToolError};
 use crate::helpers::capture;
 use crate::input::decode;
 use crate::schema::{Value, any_strings, map, prop, s};
@@ -72,7 +73,20 @@ pub fn ast_grep_tool() -> Tool {
         read_only: always(),
         concurrent: always(),
         permissions: allow_read_only(),
-        run: run_fn(|_, input, tc| Box::pin(async move { run_ast_grep(input, tc) })),
+        run: run_fn(|ctx, input, tc| {
+            Box::pin(async move {
+                let args: GrepIn = decode(input)?;
+                let (ctx, tc) = (ctx.clone(), tc.cloned());
+                // Parsing a tree of big files takes minutes; it must not hold a worker thread.
+                match task::spawn_blocking(move || run_ast_grep(&ctx, &args, tc.as_ref())).await {
+                    Ok(res) => res,
+                    Err(e) => match e.try_into_panic() {
+                        Ok(panic) => std::panic::resume_unwind(panic),
+                        Err(e) => Err(ToolError::message(e.to_string())),
+                    },
+                }
+            })
+        }),
         raw_input: false,
     })
 }
@@ -107,8 +121,7 @@ fn read_source(path: &Path) -> Option<String> {
     String::from_utf8(data).ok()
 }
 
-fn run_ast_grep(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
-    let r#in: GrepIn = decode(input)?;
+fn run_ast_grep(ctx: &Ctx, r#in: &GrepIn, tc: Option<&ToolContext>) -> Result<ToolResult> {
     if r#in.pat.trim().is_empty() {
         return Ok(error_result("Error: pat is required"));
     }
@@ -127,6 +140,9 @@ fn run_ast_grep(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult
     let mut pattern_error = None;
     let mut parse_issues: Vec<String> = Vec::new();
     for f in files {
+        if let Some(e) = ctx.err() {
+            return Err(e.into());
+        }
         let Some(lang) = forced.or_else(|| lang_for_path(&f.path)) else {
             continue;
         };
@@ -305,6 +321,11 @@ async fn run_ast_edit(
     let mut total = 0;
     let mut pattern_error = None;
     for f in files {
+        // Nothing is written before every file is rewritten.
+        if let Some(e) = ctx.err() {
+            return Err(e.into());
+        }
+        task::yield_now().await;
         let Some(lang) = lang_for_path(&f.path) else {
             continue;
         };
@@ -391,6 +412,36 @@ mod tests {
         .await;
         assert!(out.is_error);
         assert_eq!(out.flatten(), "AstEdit: no matches for any pattern");
+    }
+
+    #[tokio::test]
+    async fn search_leaves_the_worker_free_and_stops_when_canceled() {
+        let d = TestDir::new("ast-cancel");
+        d.write("a.ts", "foo(1);\n");
+        let tc = d.tc();
+        let input = RawValue::from_string(r#"{"pat":"foo($A)"}"#.to_owned()).expect("JSON");
+        let grep = ast_grep_tool();
+        let ctx = Ctx::background();
+        let mut call = grep.call(&ctx, &input, Some(&tc));
+        assert!(
+            futures::poll!(&mut call).is_pending(),
+            "the search ran on the async worker"
+        );
+        assert!(call.await.expect("a result").flatten().contains("foo(1)"));
+
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        cancel.cancel();
+        let err = grep.call(&ctx, &input, Some(&tc)).await;
+        assert!(err.expect_err("canceled").is_canceled());
+
+        let edit = ast_edit_tool(&EditEnv::new(EditSettings::default(), None));
+        let input = RawValue::from_string(
+            r#"{"ops":[{"pat":"foo($A)","out":"bar($A)"}],"paths":["a.ts"]}"#.to_owned(),
+        )
+        .expect("JSON");
+        let res = edit.call(&ctx, &input, Some(&tc)).await;
+        assert!(res.expect_err("canceled").is_canceled());
+        assert_eq!(d.read("a.ts"), "foo(1);\n");
     }
 
     #[tokio::test]

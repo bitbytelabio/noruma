@@ -25,6 +25,7 @@ clap = { version = "4", features = ["derive"] }
 criterion = { version = "0.8", default-features = false, features = ["async_tokio", "cargo_bench_support"] }
 dashmap = "6"
 dirs = "7"
+encoding_rs = "0.8"
 fastembed = "7"
 flate2 = "1"
 futures = "0.3.34"

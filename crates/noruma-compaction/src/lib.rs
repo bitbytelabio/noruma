@@ -6,8 +6,8 @@ pub mod summarizer;
 
 pub use compaction::{
     Compactor, Config, DEFAULT_CONTEXT_WINDOW, DEFAULT_KEEP_RECENT, DEFAULT_MAX_OUTPUT_TOKENS,
-    HandoffWriter, Method, PreCompactionContextFn, Summarizer, estimate_tokens, handoff_writer,
-    is_overflow, summarizer,
+    HandoffWriter, History, Method, PreCompactionContextFn, Summarizer, estimate_tokens,
+    handoff_writer, is_overflow, summarizer,
 };
 pub use error::{CompactionError, Result};
 pub use summarizer::provider_summarizer;

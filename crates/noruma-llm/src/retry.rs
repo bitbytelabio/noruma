@@ -6,16 +6,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use chrono::DateTime;
+use futures::StreamExt as _;
 use http::HeaderMap;
+use tokio::time::timeout;
 
 use crate::anthropic::adopt_required_claude_code_version;
-use crate::context::{Ctx, Request, Response, sleep};
+use crate::context::{Body, Ctx, Request, Response, sleep};
 use crate::credentials::{KeyAttempt, ResolvedKey, is_anthropic_oauth_token};
 use crate::error::{HttpStatusError, LlmError, Result};
 use crate::provider::{Core, ProviderConfig};
 use crate::types::ProviderFormat;
 
 const MAX_CREDENTIAL_ATTEMPTS: usize = 8;
+
+/// How long an endpoint may send nothing unless [`crate::ProviderConfig::idle_timeout`] says
+/// otherwise. Connections that stay open but go silent would hang a call for good. The official
+/// SDKs of OpenAI and Anthropic wait as long; streams send events or keep-alives far more often.
+pub(crate) const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// Built HTTP request material produced per attempt (URL, headers, body, and optional CC version sent).
 pub(crate) struct BuiltRequest {
@@ -43,6 +50,7 @@ where
         l.wait(ctx).await?;
     }
 
+    let idle = cfg.resolved_idle_timeout();
     let provider_name = provider_format.as_str();
     let creds = cfg.credentials.as_ref();
     let mut key = match creds {
@@ -82,7 +90,14 @@ where
         let mut req = Request::new("POST", &built.url, built.body)?;
         req.header = built.headers;
 
-        let res = client.do_request(ctx, req).await;
+        let Ok(res) = timeout(idle, client.do_request(ctx, req)).await else {
+            // Not retried here: another endpoint or a caller that knows the cost may be next.
+            return Err(idle_error(err_prefix, idle));
+        };
+        let res = res.map(|mut resp| {
+            resp.body = end_when_idle(resp.body, err_prefix.to_owned(), idle);
+            resp
+        });
         match res {
             Ok(resp) if (200..300).contains(&resp.status) => {
                 if let Some(resolver) = creds {
@@ -225,6 +240,30 @@ where
     }
 }
 
+fn idle_error(provider: &str, idle: Duration) -> LlmError {
+    let secs = idle.as_secs_f64();
+    LlmError::provider(
+        provider,
+        format!("no data received for {secs} s (idle_timeout)"),
+    )
+}
+
+/// `body`, ending in an error once nothing arrives for `idle`.
+fn end_when_idle(mut body: Body, provider: String, idle: Duration) -> Body {
+    Box::pin(async_stream::stream! {
+        loop {
+            match timeout(idle, body.next()).await {
+                Ok(Some(chunk)) => yield chunk,
+                Ok(None) => return,
+                Err(_) => {
+                    yield Err(idle_error(&provider, idle));
+                    return;
+                }
+            }
+        }
+    })
+}
+
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     let h = haystack.as_bytes();
     let n = needle.as_bytes();
@@ -234,8 +273,25 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
+/// Whether a 400 is about the account, not the request: Anthropic reports a reached spend limit
+/// or an empty balance that way, Gemini and others an invalid key.
+pub(crate) fn is_account_rejection(status: u16, body: &str) -> bool {
+    status == 400
+        && [
+            "api usage limits",
+            "credit balance",
+            "out of credits",
+            "spending limit",
+            "api key not valid",
+            "api_key_invalid",
+            "incorrect api key",
+        ]
+        .iter()
+        .any(|needle| contains_ascii_ci(body, needle))
+}
+
 fn is_credential_failure(status: u16, body: &str) -> bool {
-    if matches!(status, 401 | 402 | 403 | 429) {
+    if matches!(status, 401 | 402 | 403 | 429) || is_account_rejection(status, body) {
         return true;
     }
     if status == 400 {
@@ -246,8 +302,6 @@ fn is_credential_failure(status: u16, body: &str) -> bool {
             "rate limit",
             "quota",
             "limit_reached",
-            "out of credits",
-            "spending limit",
             "resource_exhausted",
         ]
         .iter()
@@ -371,13 +425,13 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use futures::StreamExt as _;
     use futures::future::BoxFuture;
 
     use super::*;
     use crate::context::{HttpClient, Response, RoundTripper};
     use crate::credentials::CredentialResolver;
     use crate::provider::{ProviderConfig, RetryPolicy};
+    use crate::rejected::RejectedSignatures;
 
     #[test]
     fn backoff_ladder() {
@@ -575,6 +629,7 @@ mod tests {
             },
             client: HttpClient::new(transport.clone()),
             limiter: None,
+            rejected: RejectedSignatures::default(),
         };
         let err = do_stream(
             &Ctx::background(),
@@ -616,6 +671,7 @@ mod tests {
             },
             client: HttpClient::new(transport.clone()),
             limiter: None,
+            rejected: RejectedSignatures::default(),
         };
         let (_resp, used) = do_stream(
             &Ctx::background(),
@@ -655,6 +711,7 @@ mod tests {
             },
             client: HttpClient::new(transport.clone()),
             limiter: None,
+            rejected: RejectedSignatures::default(),
         };
         let (_resp, used) = do_stream(
             &Ctx::background(),

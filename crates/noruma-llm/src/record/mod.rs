@@ -11,6 +11,6 @@ pub use capture::{
 };
 pub use metrics::{ContextMetrics, measure_context};
 pub use recorder::{
-    CallBodies, CallRecord, ERR_STREAM_ABANDONED, EnabledFn, RecordSink, Recorder, RecorderConfig,
-    StopSink, UsageSink, with_stop_sink, with_usage_sink,
+    CallBodies, CallRecord, ERR_STREAM_ABANDONED, EnabledFn, PendingRecords, RecordSink, Recorder,
+    RecorderConfig, StopSink, UsageSink, with_stop_sink, with_usage_sink,
 };

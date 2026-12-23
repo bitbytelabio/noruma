@@ -6,8 +6,11 @@ use futures::StreamExt as _;
 use noruma_llm::accumulate::Accumulator;
 use noruma_llm::context::{Body, Ctx};
 use noruma_llm::error::LlmError;
+use noruma_llm::record::measure_context;
 use noruma_llm::sse::SseScanner;
-use noruma_llm::types::StreamEvent;
+use noruma_llm::types::{
+    CompletionRequest, ContentBlock, Message, Role, StreamEvent, ToolSchema, raw_json_or_empty,
+};
 
 fn make_sse_chunks() -> Vec<Bytes> {
     let mut payload = String::with_capacity(128 * 1024);
@@ -100,10 +103,76 @@ fn bench_accumulator(c: &mut Criterion) {
     });
 }
 
+/// A late agent turn: 200 messages (100 tool calls and their ~8 KB results, ~800 KB) and 40 tools.
+fn agent_request() -> CompletionRequest {
+    let line = "src/lib.rs:42: let value = \"quoted\";\tcall(value)?;\n";
+    let body = line.repeat(8 * 1024 / line.len());
+    let messages = (0..100)
+        .flat_map(|i| {
+            let id = format!("toolu_{i:04}");
+            let input = raw_json_or_empty(&format!(r#"{{"command":"rg -n value src/{i}"}}"#));
+            [
+                Message::new(
+                    Role::Assistant,
+                    vec![
+                        ContentBlock::text("Looking at the next file."),
+                        ContentBlock::tool_use(id.as_str(), "Bash", Some(input)),
+                    ],
+                ),
+                Message::new(
+                    Role::User,
+                    vec![ContentBlock::tool_result_text(id, body.as_str(), false)],
+                ),
+            ]
+        })
+        .collect();
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "File to read"},
+            "limit": {"type": "integer", "minimum": 1},
+        },
+        "required": ["path"],
+    });
+    let tools = (0..40)
+        .map(|i| ToolSchema {
+            name: format!("Tool{i}"),
+            description: "Reads a file from the workspace. ".repeat(20),
+            input_schema: schema.as_object().cloned().unwrap_or_default(),
+        })
+        .collect();
+    CompletionRequest {
+        system: vec!["You are a careful agent. ".repeat(400)],
+        messages,
+        tools,
+        ..CompletionRequest::default()
+    }
+}
+
+fn bench_request(c: &mut Criterion) {
+    let req = agent_request();
+
+    c.bench_function("measure_context_800kb_200_messages", |b| {
+        b.iter(|| black_box(measure_context(black_box(&req))));
+    });
+
+    c.bench_function("request_clone_800kb_200_messages", |b| {
+        b.iter(|| black_box(black_box(&req).clone()));
+    });
+
+    c.bench_function("request_messages_json_round_trip_800kb", |b| {
+        b.iter(|| {
+            let json = serde_json::to_vec(black_box(&req.messages)).expect("encode");
+            black_box(serde_json::from_slice::<Vec<Message>>(&json).expect("decode"))
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_sse_scanner,
     bench_ctx_chain,
-    bench_accumulator
+    bench_accumulator,
+    bench_request
 );
 criterion_main!(benches);

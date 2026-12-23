@@ -22,6 +22,9 @@ use crate::template::{bounded_excerpt, render_rules};
 /// to inject; an empty vec means the skill is unknown. Called without the manager lock held.
 pub type SkillResolver = Arc<dyn Fn(&str) -> Vec<Message> + Send + Sync>;
 
+/// Streamed tool arguments up to this many bytes are checked on every delta.
+const EAGER_TOOL_BYTES: usize = 4 * 1024;
+
 #[derive(Clone, Debug)]
 struct ToolScopeFilter {
     tool_lower: String,
@@ -300,10 +303,35 @@ impl CoreState {
     }
 }
 
+/// What one stream produced so far.
+#[derive(Default)]
+struct StreamBuffer {
+    text: String,
+    /// Length at which streamed tool arguments are checked again.
+    next_check: usize,
+}
+
+impl StreamBuffer {
+    /// Whether the arguments grew enough for another check, which decodes and matches all of
+    /// them. Spacing the checks of long arguments by an eighth of their length keeps the total
+    /// work linear; [`TtsrRunner::check_final`] still sees the complete arguments before the
+    /// tool is dispatched.
+    fn tool_check_due(&mut self) -> bool {
+        let len = self.text.len();
+        if len < self.next_check {
+            return false;
+        }
+        if len > EAGER_TOOL_BYTES {
+            self.next_check = len + len / 8;
+        }
+        true
+    }
+}
+
 struct State {
     core: CoreState,
     /// Per-attempt incremental buffers keyed by `stream_key`.
-    buffers: FxHashMap<String, String>,
+    buffers: FxHashMap<String, StreamBuffer>,
 }
 
 struct Inner {
@@ -509,19 +537,22 @@ impl TtsrRunner for TtsrManager {
         }
 
         let buf = if let Some(entry) = buffers.get_mut(ctx.stream_key) {
-            entry.push_str(delta);
-            entry.as_str()
+            entry
         } else {
-            let entry = buffers.entry(ctx.stream_key.to_owned()).or_default();
-            entry.push_str(delta);
-            entry.as_str()
+            buffers.entry(ctx.stream_key.to_owned()).or_default()
         };
+        buf.text.push_str(delta);
 
         match ctx.source {
-            TtsrSource::Text | TtsrSource::Thinking => evaluate_slice(core, buf, ctx, &[], false),
+            TtsrSource::Text | TtsrSource::Thinking => {
+                evaluate_slice(core, &buf.text, ctx, &[], false)
+            }
             TtsrSource::Tool => {
-                let insp = inspect_tool_partial(ctx.tool_name, buf);
-                evaluate_tool_inspection(core, &insp, buf, ctx, false)
+                if !buf.tool_check_due() {
+                    return None;
+                }
+                let insp = inspect_tool_partial(ctx.tool_name, &buf.text);
+                evaluate_tool_inspection(core, &insp, &buf.text, ctx, false)
             }
         }
     }
@@ -968,6 +999,67 @@ mod tests {
             .expect("matches MultiEdit .ts");
         assert!(hit.interrupt);
         assert_eq!(hit.rule_names, vec!["no-any"]);
+    }
+
+    /// Streams `args` in 16-byte deltas; returns the bytes sent when a rule interrupted.
+    fn interrupted_at(mgr: &TtsrManager, args: &str) -> Option<usize> {
+        mgr.reset_attempt();
+        let mut sent = 0;
+        args.as_bytes().chunks(16).find_map(|c| {
+            sent += c.len();
+            let delta = std::str::from_utf8(c).expect("ascii");
+            mgr.check_delta(delta, &ctx_tool("Bash", false))
+                .filter(|out| out.interrupt)
+                .map(|_| sent)
+        })
+    }
+
+    #[test]
+    fn long_tool_arguments_interrupt_mid_stream_and_the_final_check_covers_the_rest() {
+        let mgr = TtsrManager::new(Settings::default());
+        assert!(mgr.add_rule(Rule::ttsr("no-rm", r"\brm -rf\b", "Do not delete.")));
+        let args = |before: usize, after: usize| {
+            let line = "echo step\n";
+            let command = [&line.repeat(before), "rm -rf x\n", &line.repeat(after)].concat();
+            serde_json::json!({ "command": command }).to_string()
+        };
+
+        // Short arguments: the delta completing the match interrupts.
+        let short = args(20, 200);
+        let end = short.find("rm -rf").unwrap() + "rm -rf ".len();
+        let at = interrupted_at(&mgr, &short).expect("interrupts");
+        assert!(at < end + 16, "interrupted at {at}, match ends at {end}");
+
+        // Long arguments: within an eighth of what was streamed.
+        let long = args(5_000, 5_000);
+        let end = long.find("rm -rf").unwrap() + "rm -rf ".len();
+        let at = interrupted_at(&mgr, &long).expect("interrupts");
+        assert!(
+            at <= end + end / 8 + 16,
+            "interrupted at {at}, match ends at {end}"
+        );
+
+        // A match streamed after the last mid-stream check is caught before dispatch.
+        let tail = args(5_000, 0);
+        assert_eq!(interrupted_at(&mgr, &tail), None);
+        let hit = mgr
+            .check_final(&tail, &ctx_tool("Bash", true))
+            .expect("the final check sees the whole command");
+        assert!(hit.interrupt);
+    }
+
+    #[test]
+    fn checks_of_long_tool_arguments_are_linear_in_total() {
+        let mut buf = StreamBuffer::default();
+        let mut checked = 0;
+        for _ in 0..64 * 1024 {
+            buf.text.push_str("0123456789abcdef");
+            if buf.tool_check_due() {
+                checked += buf.text.len();
+            }
+        }
+        let len = buf.text.len();
+        assert!(checked <= 10 * len, "checked {checked} bytes of {len}");
     }
 
     #[test]

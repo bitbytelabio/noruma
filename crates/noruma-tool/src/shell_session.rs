@@ -3,9 +3,10 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{PipeReader, PipeWriter, Read as _, Write as _};
+use std::io::{ErrorKind, PipeReader, PipeWriter, Read as _, Write as _};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::process::ExitStatus;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,13 +17,14 @@ use rustix::io::Errno;
 use tokio::sync::{Notify, watch};
 
 use crate::error::{Result, ToolError};
-use crate::process;
+use crate::helpers::{incomplete_suffix, utf8_cont_len};
+use crate::process::Leader;
 use crate::pty::{pty_supported, start_pty};
 use crate::sandbox::{self, SandboxConfig};
 use crate::sys::{OsSys, Sys};
 use crate::task::{
     KIND_BASH, KIND_MONITOR, Manager, Notification, TASK_COMPLETED, TASK_RUNNING, lock,
-    shell_command, short, switch_on,
+    note_left_behind, shell_command, short, switch_on,
 };
 use crate::vt10x::Terminal;
 
@@ -38,6 +40,11 @@ pub(crate) const SESS_DEF_READ_LINE: i64 = 200;
 pub(crate) const SESS_DEF_READ_BYTE: i64 = 8192;
 pub(crate) const SESS_WAIT_CAP_MS: i64 = 120_000;
 const SESS_WAIT_CAP: Duration = Duration::from_millis(SESS_WAIT_CAP_MS as u64);
+/// How often input the terminal had no room for is offered again.
+const SESS_WRITE_RETRY: Duration = Duration::from_millis(10);
+/// Output scanned again with what is new, so that a match across two reads is found.
+const SESS_WATCH_OVERLAP: i64 = 8192;
+const MODE_MONITOR: &str = "monitor";
 
 /// Returns true if `AGENT_CORE_DISABLE_INTERACTIVE_SHELL` is enabled.
 pub fn interactive_shell_disabled() -> bool {
@@ -70,8 +77,10 @@ pub(crate) struct PtySession {
     cols: i64,
     pub(crate) mode: String,
     pub(crate) prompt: Option<Regex>,
-    pid: u32,
-    ptmx: Arc<File>,
+    leader: Arc<Leader>,
+    /// Non-blocking: neither a program that does not read its input nor one that prints
+    /// nothing may hold a thread.
+    ptmx: File,
     wake_tx: Mutex<Option<PipeWriter>>,
     mu: Mutex<SessState>,
     notify: Notify,
@@ -82,9 +91,13 @@ struct SessState {
     buf: Vec<u8>,
     total: i64,
     emu: Option<Terminal>,
+    /// The start of a character whose rest has not been read yet; the emulator would lose it.
+    emu_part: Vec<u8>,
     state: String,
     exit_code: Option<i64>,
     last_out: Instant,
+    /// Last time a tool call named the session.
+    last_used: Instant,
     exited_at: Option<Instant>,
     read_cur: i64,
 }
@@ -97,25 +110,17 @@ pub(crate) struct Screen {
     pub cur_y: i64,
 }
 
-fn utf8_cont_len(b: &[u8]) -> usize {
-    b.iter()
-        .take_while(|&&c| (c & 0b1100_0000) == 0b1000_0000)
-        .count()
-}
-
+/// Bytes of `b` to return for a limit of `max`: whole characters, and at least one so that the
+/// reader always gets on.
 fn utf8_safe_len(b: &[u8], max: i64) -> usize {
-    if max <= 0 {
-        return 0;
-    }
-    let m = usize::try_from(max).unwrap_or(b.len());
+    let m = usize::try_from(max).unwrap_or(0);
     if b.len() <= m {
         return b.len();
     }
-    let mut k = m;
-    while k > 0 && (b[k] & 0b1100_0000) == 0b1000_0000 {
-        k -= 1;
+    match m - incomplete_suffix(&b[..m]) {
+        0 => b.len().min(1 + utf8_cont_len(&b[1..])),
+        k => k,
     }
-    k
 }
 
 fn bytes_contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -146,20 +151,12 @@ impl PtySession {
                 let cut = st.buf.len() - SESS_RING_CAP;
                 st.buf.drain(..cut);
             }
-            if let Some(emu) = st.emu.as_mut() {
-                emu.write(p);
+            if st.emu.is_some() {
+                st.feed(p);
             }
             st.last_out = Instant::now();
         }
         self.notify.notify_waiters();
-    }
-
-    pub(crate) fn tail(&self, n: usize) -> Vec<u8> {
-        let st = lock(&self.mu);
-        if n == 0 || n > st.buf.len() {
-            return st.buf.clone();
-        }
-        st.buf[st.buf.len() - n..].to_vec()
     }
 
     fn tail_since(&self, since: i64, max: usize) -> Vec<u8> {
@@ -203,8 +200,12 @@ impl PtySession {
                 seg = &seg[n..];
             }
         }
+        if st.is_running() {
+            // The rest of the character is still on its way.
+            seg = &seg[..seg.len() - incomplete_suffix(seg)];
+        }
         if !drain {
-            if max_bytes > 0 && i64::try_from(seg.len()).unwrap_or(i64::MAX) > max_bytes {
+            if max_bytes > 0 {
                 seg = &seg[..utf8_safe_len(seg, max_bytes)];
             }
             if max_lines > 0
@@ -223,9 +224,10 @@ impl PtySession {
     pub(crate) fn screen(&self) -> Screen {
         let mut st = lock(&self.mu);
         if st.emu.is_none() {
-            let mut emu = Terminal::new(self.cols, self.rows);
-            emu.write(&st.buf);
-            st.emu = Some(emu);
+            st.emu = Some(Terminal::new(self.cols, self.rows));
+            let all = std::mem::take(&mut st.buf);
+            st.feed(&all);
+            st.buf = all;
         }
         let Some(emu) = st.emu.as_ref() else {
             return Screen {
@@ -269,8 +271,7 @@ impl PtySession {
     }
 
     pub(crate) fn running(&self) -> bool {
-        let st = lock(&self.mu);
-        st.state == "starting" || st.state == "running"
+        lock(&self.mu).is_running()
     }
 
     pub(crate) fn exit(&self) -> Option<i64> {
@@ -285,10 +286,42 @@ impl PtySession {
         i64::try_from(lock(&self.mu).last_out.elapsed().as_millis()).unwrap_or(i64::MAX)
     }
 
-    pub(crate) fn write_input(&self, payload: &[u8]) -> Result<()> {
-        (&*self.ptmx)
-            .write_all(payload)
-            .map_err(|e| ToolError::Shell(format!("write /dev/ptmx: {e}")))
+    /// Types `payload`, waiting up to `timeout` for the program to make room by reading.
+    pub(crate) async fn write_input(
+        &self,
+        ctx: &Ctx,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut rest = payload;
+        while !rest.is_empty() {
+            match (&self.ptmx).write(rest) {
+                Ok(n) => {
+                    rest = &rest[n..];
+                    continue;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(ToolError::Shell(format!("write /dev/ptmx: {e}"))),
+            }
+            let full = |why: &str| {
+                ToolError::Shell(format!(
+                    "{why}: the program is not reading its input ({} of {} bytes sent)",
+                    payload.len() - rest.len(),
+                    payload.len()
+                ))
+            };
+            tokio::select! {
+                () = tokio::time::sleep(SESS_WRITE_RETRY) => {}
+                () = ctx.done() => return Err(full("canceled")),
+                () = self.exited() => return Err(full("session ended")),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(full("timed out"));
+            }
+        }
+        Ok(())
     }
 
     #[expect(clippy::too_many_arguments, reason = "session completion wait options")]
@@ -347,15 +380,51 @@ impl PtySession {
 
     pub(crate) fn kill(&self) {
         lock(&self.mu).state = "closed".to_owned();
-        process::tree_kill(self.pid);
+        self.leader.kill_group();
         // Closing the wake pipe interrupts `read_loop`'s poll immediately even if a grandchild
         // kept the PTY slave open, allowing `read_loop` to close ptmx and reap the child.
         drop(lock(&self.wake_tx).take());
     }
 
+    /// Records the exit of the session's program.
+    fn finish(&self, status: &std::io::Result<ExitStatus>) {
+        let mut st = lock(&self.mu);
+        if st.state != "closed" {
+            st.state = "exited".to_owned();
+        }
+        if let Ok(status) = status {
+            st.exit_code = Some(status.code().map_or(-1, i64::from));
+        }
+        st.exited_at = Some(Instant::now());
+    }
+
     pub(crate) async fn exited(&self) {
         let mut done = self.done.clone();
         let _ = done.wait_for(|d| *d).await;
+    }
+
+    /// Makes the session look unused for `by`.
+    #[cfg(test)]
+    pub(crate) fn backdate(&self, by: Duration) {
+        let mut st = lock(&self.mu);
+        let then = Instant::now().checked_sub(by).expect("uptime");
+        (st.last_out, st.last_used) = (then, then);
+    }
+}
+
+impl SessState {
+    fn is_running(&self) -> bool {
+        self.state == "starting" || self.state == "running"
+    }
+
+    fn feed(&mut self, p: &[u8]) {
+        let Some(emu) = self.emu.as_mut() else {
+            return;
+        };
+        self.emu_part.extend_from_slice(p);
+        let whole = self.emu_part.len() - incomplete_suffix(&self.emu_part);
+        emu.write(&self.emu_part[..whole]);
+        self.emu_part.drain(..whole);
     }
 }
 
@@ -394,13 +463,16 @@ impl Manager {
             let mut kill = Vec::new();
             t.sessions.retain(|_, s| {
                 let st = lock(&s.mu);
-                let idle = now.saturating_duration_since(st.last_out).as_millis();
+                let idle = now
+                    .saturating_duration_since(st.last_out.max(st.last_used))
+                    .as_millis();
                 let exited = st.state == "exited";
                 let gone = exited
                     && st.exited_at.is_some_and(|e| {
                         now.saturating_duration_since(e).as_millis() > SESS_REREAD_MS
                     });
-                let stale = !exited && idle > SESS_DEF_IDLE_MS;
+                // A monitored session is there to wait, however long that takes.
+                let stale = !exited && idle > SESS_DEF_IDLE_MS && s.mode != MODE_MONITOR;
                 drop(st);
                 if gone || stale {
                     kill.push(Arc::clone(s));
@@ -411,7 +483,7 @@ impl Manager {
             kill
         };
         for s in kill {
-            s.kill();
+            self.close_session(&s);
         }
     }
 
@@ -421,12 +493,20 @@ impl Manager {
             std::mem::take(&mut t.sessions).into_values().collect()
         };
         for s in ss {
-            s.kill();
+            self.close_session(&s);
         }
     }
 
+    /// Kills the session's program; jobs its shell started with `&` stay.
+    pub(crate) fn close_session(&self, s: &PtySession) {
+        s.kill();
+        note_left_behind(&self.inner, &s.leader);
+    }
+
     pub(crate) fn session(&self, id: &str) -> Option<Arc<PtySession>> {
-        lock(&self.inner.sessions.mu).sessions.get(id).cloned()
+        let s = lock(&self.inner.sessions.mu).sessions.get(id).cloned()?;
+        lock(&s.mu).last_used = Instant::now();
+        Some(s)
     }
 
     pub(crate) fn remove_session(&self, id: &str) {
@@ -483,13 +563,32 @@ impl Manager {
             sandbox::wrap_command(sys, cmd, sandbox, work_dir, true).map_err(ToolError::Shell)?;
         let (wake_rx, wake_tx) =
             std::io::pipe().map_err(|e| ToolError::Shell(format!("create wake pipe: {e}")))?;
-        let (ptmx, child) = start_pty(sys, &prepared, rows, cols).map_err(ToolError::Shell)?;
+        let (exited_rx, exited_tx) =
+            std::io::pipe().map_err(|e| ToolError::Shell(format!("create exit pipe: {e}")))?;
+        let (done_tx, done_rx) = watch::channel(false);
+        // The reader comes first: once the program runs nothing may fail any more.
+        let (session_tx, session_rx) = mpsc::channel::<Arc<PtySession>>();
+        let inner = Arc::clone(&self.inner);
+        thread::Builder::new()
+            .spawn(move || {
+                let Ok(s) = session_rx.recv() else {
+                    return;
+                };
+                read_loop(&s, &wake_rx, &exited_rx, || {
+                    let status = s.leader.reap();
+                    note_left_behind(&inner, &s.leader);
+                    s.finish(&status);
+                    done_tx.send_replace(true);
+                });
+            })
+            .map_err(|e| ToolError::Shell(format!("start reader: {e}")))?;
+        let (ptmx, leader) = start_pty(sys, &prepared, rows, cols, move || drop(exited_tx))
+            .map_err(ToolError::Shell)?;
         let id = {
             let mut t = lock(&self.inner.sessions.mu);
             t.seq += 1;
             format!("sh_{}", t.seq)
         };
-        let (done_tx, done_rx) = watch::channel(false);
         let s = Arc::new(PtySession {
             id: id.clone(),
             command: command.to_owned(),
@@ -497,16 +596,18 @@ impl Manager {
             cols,
             mode: mode.to_owned(),
             prompt,
-            pid: child.id(),
-            ptmx: Arc::new(ptmx),
+            leader,
+            ptmx,
             wake_tx: Mutex::new(Some(wake_tx)),
             mu: Mutex::new(SessState {
                 buf: Vec::new(),
                 total: 0,
                 emu: None,
+                emu_part: Vec::new(),
                 state: "running".to_owned(),
                 exit_code: None,
                 last_out: Instant::now(),
+                last_used: Instant::now(),
                 exited_at: None,
                 read_cur: 0,
             }),
@@ -516,8 +617,17 @@ impl Manager {
         lock(&self.inner.sessions.mu)
             .sessions
             .insert(id, Arc::clone(&s));
-        let reader = Arc::clone(&s);
-        thread::spawn(move || read_loop(&reader, &wake_rx, child, &done_tx));
+        if let Some(warning) = self.unsandboxed_warning(&prepared) {
+            s.append(warning.replace('\n', "\r\n").as_bytes());
+        }
+        let _ = session_tx.send(Arc::clone(&s));
+        // `cleanup` cancels the root before it closes what is in the table: a session that came
+        // too late for that ends here.
+        if let Some(e) = self.inner.root.err() {
+            s.kill();
+            self.remove_session(&s.id);
+            return Err(ToolError::Ctx(e));
+        }
         Ok(s)
     }
 
@@ -564,173 +674,105 @@ impl Manager {
 
     pub(crate) async fn monitor_waiter(&self, s: Arc<PtySession>, pats: Vec<Regex>) {
         let mut fired = vec![false; pats.len()];
+        let mut scanned = 0;
         loop {
+            // Registered before the output is looked at, so nothing printed in between is missed.
+            let changed = s.notify.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let ended = *s.done.borrow();
+            let (out, cur, _) = s.read_since((scanned - SESS_WATCH_OVERLAP).max(0), 0, 0, true);
+            scanned = cur;
+            for (i, p) in pats.iter().enumerate() {
+                if fired[i] {
+                    continue;
+                }
+                let Some(hit) = p.find(&out) else {
+                    continue;
+                };
+                fired[i] = true;
+                let end = out.len().min(hit.end() + 4096);
+                let start = hit.start().min(end.saturating_sub(8192));
+                let summary = format!(
+                    "Monitored session {} matched /{}/:\n{}",
+                    s.id,
+                    p.as_str(),
+                    String::from_utf8_lossy(&out[start..end])
+                );
+                self.enqueue_sess_note(&s, KIND_MONITOR, TASK_RUNNING, summary);
+            }
+            if ended {
+                let from = (s.total() - 4096).max(0);
+                let (tail, _, _) = s.read_since(from, 0, 4096, true);
+                let summary = format!(
+                    "Monitored session {} ({}) has ended (exit {}).\n{}",
+                    s.id,
+                    short(&s.command),
+                    fmt_exit(s.exit()),
+                    String::from_utf8_lossy(&tail)
+                );
+                self.enqueue_sess_note(&s, KIND_MONITOR, TASK_COMPLETED, summary);
+                return;
+            }
             tokio::select! {
                 () = self.inner.root.done() => return,
-                () = s.exited() => {
-                    let from = (s.total() - 4096).max(0);
-                    let (tail, _, _) = s.read_since(from, 0, 4096, true);
-                    let summary = format!(
-                        "Monitored session {} ({}) has ended (exit {}).\n{}",
-                        s.id,
-                        short(&s.command),
-                        fmt_exit(s.exit()),
-                        String::from_utf8_lossy(&tail)
-                    );
-                    self.enqueue_sess_note(&s, KIND_MONITOR, TASK_COMPLETED, summary);
-                    return;
-                }
-                () = s.notify.notified() => {
-                    let tail = s.tail(8192);
-                    for (i, p) in pats.iter().enumerate() {
-                        if !fired[i] && p.is_match(&tail) {
-                            fired[i] = true;
-                            let summary = format!(
-                                "Monitored session {} matched /{}/:\n{}",
-                                s.id,
-                                p.as_str(),
-                                String::from_utf8_lossy(&tail)
-                            );
-                            self.enqueue_sess_note(&s, KIND_MONITOR, TASK_RUNNING, summary);
-                        }
-                    }
-                }
+                () = s.exited() => {}
+                () = changed => {}
             }
         }
     }
 }
 
-fn read_loop(
-    s: &Arc<PtySession>,
-    wake_rx: &PipeReader,
-    mut child: std::process::Child,
-    done: &watch::Sender<bool>,
-) {
+/// Copies the terminal's output into the session until it is closed or nobody has the terminal
+/// open any more. The session ends with its program: something that went on in the background may
+/// keep the terminal open for as long as it likes.
+fn read_loop(s: &Arc<PtySession>, wake_rx: &PipeReader, exited_rx: &PipeReader, finish: impl Fn()) {
     let mut b = vec![0u8; 32 * 1024];
+    let mut ended = false;
     loop {
         let mut fds = [
-            PollFd::new(&*s.ptmx, PollFlags::IN),
+            PollFd::new(&s.ptmx, PollFlags::IN),
             PollFd::new(wake_rx, PollFlags::IN),
+            PollFd::new(exited_rx, PollFlags::IN),
         ];
-        match poll(&mut fds, None) {
+        let watched = if ended { 2 } else { 3 };
+        match poll(&mut fds[..watched], None) {
             Err(Errno::INTR) => continue,
             Err(_) => break,
             Ok(_) => {}
         }
-        let wake_revents = fds[1].revents();
-        if wake_revents
-            .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL)
-        {
+        if !fds[1].revents().is_empty() {
             break;
         }
-        let ptmx_revents = fds[0].revents();
-        if ptmx_revents.intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR) {
-            match (&*s.ptmx).read(&mut b) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => s.append(&b[..n]),
+        let has_output = !fds[0].revents().is_empty();
+        let has_exited = !ended && !fds[2].revents().is_empty();
+        if has_output {
+            match (&s.ptmx).read(&mut b) {
+                Ok(n) if n > 0 => s.append(&b[..n]),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Ok(_) | Err(_) => break,
             }
         }
-    }
-    let status = child.wait();
-    {
-        let mut st = lock(&s.mu);
-        if st.state != "closed" {
-            st.state = "exited".to_owned();
-        }
-        if let Ok(status) = status {
-            st.exit_code = Some(status.code().map_or(-1, i64::from));
-        }
-        st.exited_at = Some(Instant::now());
-    }
-    done.send_replace(true);
-}
-
-pub(crate) fn key_to_bytes(k: &str) -> Option<&'static [u8]> {
-    let k = k.trim().to_lowercase();
-    let named: Option<&'static [u8]> = match k.as_str() {
-        "enter" | "return" => Some(b"\r"),
-        "tab" => Some(b"\t"),
-        "esc" | "escape" => Some(b"\x1b"),
-        "backspace" => Some(b"\x7f"),
-        "space" => Some(b" "),
-        "up" => Some(b"\x1b[A"),
-        "down" => Some(b"\x1b[B"),
-        "right" => Some(b"\x1b[C"),
-        "left" => Some(b"\x1b[D"),
-        "home" => Some(b"\x1b[H"),
-        "end" => Some(b"\x1b[F"),
-        "pageup" => Some(b"\x1b[5~"),
-        "pagedown" => Some(b"\x1b[6~"),
-        "delete" => Some(b"\x1b[3~"),
-        "insert" => Some(b"\x1b[2~"),
-        _ => None,
-    };
-    if named.is_some() {
-        return named;
-    }
-    let b = k.as_bytes();
-    if k.starts_with("ctrl+") && b.len() == 6 {
-        let c = b[5];
-        return match c {
-            b'a'..=b'z' => {
-                let i = usize::from(c - b'a');
-                Some(&CTRL_BYTES[i..=i])
+        if has_exited {
+            // What was printed before the exit, at most a terminal buffer full of it.
+            for _ in 0..64 {
+                match (&s.ptmx).read(&mut b) {
+                    Ok(n) if n > 0 => s.append(&b[..n]),
+                    _ => break,
+                }
             }
-            b'[' => Some(b"\x1b"),
-            b'\\' => Some(b"\x1c"),
-            _ => None,
-        };
-    }
-    None
-}
-
-const CTRL_BYTES: [u8; 26] = [
-    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
-    0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a,
-];
-
-pub(crate) fn hex_to_bytes(items: &[String]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for h in items {
-        let lower = h.trim().to_lowercase();
-        let h = lower.strip_prefix("0x").unwrap_or(&lower);
-        if let Ok(v) = u8::from_str_radix(h, 16) {
-            out.push(v);
+            finish();
+            ended = true;
         }
     }
-    out
+    if !ended {
+        finish();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn keys_and_hex() {
-        for (k, want) in [
-            ("ctrl+c", &b"\x03"[..]),
-            ("ctrl+d", b"\x04"),
-            ("enter", b"\r"),
-            ("tab", b"\t"),
-            ("esc", b"\x1b"),
-            ("up", b"\x1b[A"),
-            ("backspace", b"\x7f"),
-            (" CTRL+[ ", b"\x1b"),
-        ] {
-            assert_eq!(key_to_bytes(k), Some(want), "{k}");
-        }
-        assert_eq!(key_to_bytes("bogus"), None);
-        assert_eq!(
-            hex_to_bytes(&[
-                "0x1b".into(),
-                "5b".into(),
-                "0x41".into(),
-                "zz".into(),
-                "100".into()
-            ]),
-            b"\x1b[A"
-        );
-    }
 
     #[test]
     fn nth() {

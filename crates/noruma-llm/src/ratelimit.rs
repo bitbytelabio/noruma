@@ -96,9 +96,11 @@ impl RateLimiter {
             self.report(Duration::ZERO);
             return Ok(());
         }
+        let mut unused = Reserved(Some(self));
         tokio::select! {
             () = ctx.done() => Err(ctx.into_error()),
             () = crate::context::sleep(d) => {
+                unused.0 = None;
                 self.report(d);
                 Ok(())
             }
@@ -108,6 +110,18 @@ impl RateLimiter {
     fn report(&self, d: Duration) {
         if let Some(f) = &self.on_wait {
             f(d);
+        }
+    }
+}
+
+/// A request waiting for its turn. Dropped while it still holds the limiter (canceled, or its
+/// future dropped) it gives its tokens back: requests that are never sent must not delay others.
+struct Reserved<'a>(Option<&'a RateLimiter>);
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        if let Some(l) = self.0 {
+            l.sec.iter().chain(&l.min).for_each(Bucket::give_back);
         }
     }
 }
@@ -125,6 +139,14 @@ impl Bucket {
             burst,
             state: Mutex::new((burst, Instant::now())),
         }
+    }
+
+    fn give_back(&self) {
+        let mut g = self
+            .state
+            .lock()
+            .expect("bucket lock: no code panics while holding it");
+        g.0 = (g.0 + 1.0).min(self.burst);
     }
 
     fn reserve(&self) -> Duration {
@@ -197,6 +219,27 @@ mod tests {
             "second request waits ~0.5s, got {d:?}"
         );
         assert!(RateLimiter::new(&RateLimit::default()).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_that_give_up_waiting_do_not_delay_the_next() {
+        let l = RateLimiter::new(&RateLimit {
+            per_minute: 1.0,
+            ..Default::default()
+        })
+        .expect("limited");
+        let ctx = Ctx::background();
+        l.wait(&ctx).await.expect("the first token is free");
+        for _ in 0..5 {
+            let gone = tokio::time::timeout(Duration::from_millis(1), l.wait(&ctx)).await;
+            assert!(gone.is_err(), "dropped while waiting");
+            let (c, cancel) = ctx.with_cancel();
+            cancel.cancel();
+            assert!(l.wait(&c).await.is_err(), "canceled while waiting");
+        }
+        let start = Instant::now();
+        l.wait(&ctx).await.expect("its turn comes");
+        assert!(start.elapsed() <= Duration::from_secs(60));
     }
 
     #[tokio::test]

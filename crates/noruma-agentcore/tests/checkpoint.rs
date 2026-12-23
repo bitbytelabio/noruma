@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
@@ -111,7 +112,7 @@ async fn overflow_retries_preserve_usage_and_terminal_reason() {
         let ws = temp_ws("overflow");
         let mut opts = Options {
             provider: Some(ScriptedProvider::new(vec![vec![ContentBlock::text(
-                "digest",
+                "## Goal\ndigest",
             )]])),
             session_id: Some("usage".into()),
             transcript: Some(Arc::new(TranscriptStore::open(&ws))),
@@ -308,6 +309,49 @@ async fn rewind_chat_preserves_files() {
         std::fs::remove_dir_all(ws).unwrap();
     }
 }
+/// Counts its resets.
+#[derive(Default)]
+struct ResetSpy(AtomicUsize);
+
+impl noruma_harness::Compactor for ResetSpy {
+    fn reset(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn pre<'a>(&'a self, _: &'a Ctx, msgs: Vec<Message>, _: u64) -> BoxFuture<'a, Vec<Message>> {
+        Box::pin(async move { msgs })
+    }
+    fn reactive<'a>(&'a self, _: &'a Ctx, _: &[Message]) -> BoxFuture<'a, Option<Vec<Message>>> {
+        Box::pin(async move { None })
+    }
+    fn is_overflow(&self, _: &(dyn std::error::Error + 'static)) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn a_conversation_rewind_resets_the_compactor() {
+    for (mode, resets) in [
+        (RewindMode::FilesOnly, 0),
+        (RewindMode::ConversationOnly, 1),
+        (RewindMode::Both, 1),
+    ] {
+        let spy = Arc::new(ResetSpy::default());
+        let mut s = Session::new(Options {
+            provider: Some(ScriptedProvider::new(Vec::new())),
+            tools: Some(Vec::new()),
+            compactor: Some(Arc::clone(&spy) as _),
+            checkpoints: Some(Default::default()),
+            disable_background_tasks: true,
+            ..Default::default()
+        });
+        drain_prompt(&mut s, "a").await;
+        let id = s.checkpoints()[0].id.clone();
+        s.rewind(&id, mode).await.unwrap();
+        assert_eq!(spy.0.load(Ordering::SeqCst), resets, "{mode:?}");
+        s.close_async().await;
+    }
+}
+
 #[tokio::test]
 async fn large_delta_roundtrip() {
     let ws = temp_ws("large");

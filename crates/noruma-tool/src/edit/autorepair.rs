@@ -15,8 +15,7 @@ use similar::TextDiff;
 
 use super::env::EditEnv;
 use super::fuzzy::diff_line_runs;
-use super::write::{PlannedWrite, display_path, record_snapshot};
-use crate::sys;
+use super::write::{PlannedWrite, commit, display_path};
 use crate::tool::ToolContext;
 
 /// Context lines around the reverted hunks.
@@ -346,22 +345,17 @@ pub async fn check(
             notes.push(warning(&rel));
             continue;
         };
-        if let Err(e) = sys::write_file(&w.path, w.encode(&fixed).as_bytes(), 0o644) {
-            notes.push(format!(
-                "{} ({})",
-                warning(&rel),
-                sys::path_error("write", &w.path, &e)
-            ));
+        // Fails when the file changed while the model was at work.
+        let repaired = PlannedWrite {
+            before: Some(after.clone()),
+            after: Some(fixed.clone()),
+            move_from: None,
+            ..w.clone()
+        };
+        if let Err(e) = commit(env, vec![repaired]) {
+            notes.push(format!("{} (no automatic repair: {e})", warning(&rel)));
             continue;
         }
-        record_snapshot(
-            env,
-            &PlannedWrite {
-                after: Some(fixed.clone()),
-                move_from: None,
-                ..w.clone()
-            },
-        );
         let tag_header = if env.hashline() {
             let tag = super::hashline::format::compute_file_hash(&fixed);
             format!(
@@ -601,6 +595,32 @@ mod tests {
         assert!(
             out.flatten()
                 .contains("Warning: lib.rs no longer parses after this edit.")
+        );
+    }
+
+    /// The repair model takes seconds; what someone else wrote meanwhile is not overwritten.
+    #[tokio::test]
+    async fn repair_does_not_overwrite_a_newer_change() {
+        let d = TestDir::new("autorepair-race");
+        d.write("lib.rs", "fn a() {\n    let x = 1;\n}\n\nfn b() {}\n");
+        let path = d.path("lib.rs");
+        let provider = Arc::new(FakeProvider::new(move |_| {
+            std::fs::write(&path, "// rewritten by someone else\n").unwrap();
+            Ok("fn a() {\n    let x = 2;\n}\n\nfn b() {}\n".to_owned())
+        }));
+        let env = EditEnv::new(EditSettings::default(), Some(provider));
+        let tools = crate::edit::tools::replace_tools(&env);
+        let out = call(
+            &tools[0],
+            &d,
+            serde_json::json!({"file_path":"lib.rs","old_string":"    let x = 1;\n}","new_string":"    let x = 2;"}),
+        )
+        .await;
+        assert_eq!(d.read("lib.rs"), "// rewritten by someone else\n");
+        assert!(
+            out.flatten().contains("no longer parses"),
+            "{}",
+            out.flatten()
         );
     }
 }

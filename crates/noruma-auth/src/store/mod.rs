@@ -1,7 +1,7 @@
 //! Async SQLx-backed multi-account credential, block, refresh-lease, and cache store.
 //!
 //! Supports both SQLite (default standalone backend, auto-migrating legacy `cache` tables to
-//! `auth_cache`) and PostgreSQL (compatible with Fujin's PostgreSQL 16 deployment, with optional
+//! `auth_cache`) and PostgreSQL (compatible with Sato's PostgreSQL 16 deployment, with optional
 //! schema isolation and shared `PgPool` embedding).
 
 #[cfg(not(any(feature = "sqlite", feature = "postgres")))]
@@ -365,7 +365,7 @@ impl Store {
         })
     }
 
-    /// Wraps an existing [`sqlx::PgPool`] (e.g. shared from Fujin) into a [`Store`].
+    /// Wraps an existing [`sqlx::PgPool`] (e.g. shared from Sato) into a [`Store`].
     ///
     /// Never modifies `search_path` on the shared pool; all queries qualify tables with `schema`
     /// (default `"public"`).

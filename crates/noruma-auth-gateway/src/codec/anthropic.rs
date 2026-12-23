@@ -198,7 +198,7 @@ pub fn parse(body: &Value, headers: &HeaderMap) -> Result<ParsedRequest> {
         && let Some(kind) = thinking.get("type").and_then(Value::as_str)
     {
         match kind {
-            "enabled" | "adaptive" | "disabled" => {
+            "enabled" | "adaptive" | "disabled" | "between_tools" => {
                 req.thinking = Some(kind.to_owned());
                 if kind == "enabled" {
                     req.thinking_budget_tokens = thinking
@@ -490,6 +490,8 @@ pub fn encode_stream(
         let mut next_index: usize = 0;
         let mut active_text: Option<usize> = None;
         let mut active_thinking: Option<usize> = None;
+        // The open thinking block has its signature: more thinking is another block.
+        let mut thinking_signed = false;
         let mut open_tools: HashMap<usize, usize> = HashMap::new();
         let mut open_indices: BTreeSet<usize> = BTreeSet::new();
         let mut has_tool_use = false;
@@ -573,6 +575,12 @@ pub fn encode_stream(
                             open_indices.remove(&idx);
                             yield Ok(sse_frame("content_block_stop", &json!({ "type": "content_block_stop", "index": idx })));
                         }
+                        if std::mem::take(&mut thinking_signed)
+                            && let Some(idx) = active_thinking.take()
+                        {
+                            open_indices.remove(&idx);
+                            yield Ok(sse_frame("content_block_stop", &json!({ "type": "content_block_stop", "index": idx })));
+                        }
                         let idx = match active_thinking {
                             Some(i) => i,
                             None => {
@@ -634,6 +642,7 @@ pub fn encode_stream(
                             "index": idx,
                             "delta": { "type": "signature_delta", "signature": signature }
                         })));
+                        thinking_signed = true;
                     }
                     StreamEvent::RedactedThinking(data) => {
                         if !started {
@@ -1272,6 +1281,36 @@ mod tests {
         assert_eq!(f[5].json()["content_block"]["type"], "text");
         assert_eq!(f[7].json()["index"], 1);
         assert_eq!(f[8].json()["delta"]["stop_reason"], "end_turn");
+    }
+
+    #[tokio::test]
+    async fn stream_keeps_consecutive_thinking_blocks_apart() {
+        let f = run(
+            None,
+            vec![
+                Ok(StreamEvent::ThinkingDelta("a".into())),
+                Ok(StreamEvent::ThinkingSignature("S1".into())),
+                Ok(StreamEvent::ThinkingDelta(String::new())),
+                Ok(StreamEvent::ThinkingSignature("S2".into())),
+            ],
+        )
+        .await;
+        let signed: Vec<_> = f
+            .iter()
+            .map(Frame::json)
+            .filter(|v| v["delta"]["type"] == "signature_delta")
+            .map(|v| (v["index"].clone(), v["delta"]["signature"].clone()))
+            .collect();
+        assert_eq!(signed, [(json!(0), json!("S1")), (json!(1), json!("S2"))]);
+    }
+
+    #[test]
+    fn parse_keeps_every_thinking_type_the_api_has() {
+        for kind in ["enabled", "adaptive", "disabled", "between_tools"] {
+            let body = json!({"model": "m", "messages": [], "thinking": {"type": kind}});
+            let parsed = parse(&body, &HeaderMap::new()).unwrap();
+            assert_eq!(parsed.req.thinking.as_deref(), Some(kind));
+        }
     }
 
     #[tokio::test]

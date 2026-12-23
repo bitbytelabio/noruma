@@ -5,7 +5,10 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
+use grep_searcher::{
+    BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch, sinks,
+};
+use noruma_llm::context::Ctx;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -14,15 +17,20 @@ use crate::edit::hashline::format::{compute_file_hash, format_hashline_header};
 use crate::edit::normalize::Decoded;
 use crate::edit::write::{display_path, snap_key};
 use crate::error::Result;
-use crate::helpers::capture;
+use crate::helpers::{capture, incomplete_suffix, utf8_cont_len};
 use crate::input::decode;
 use crate::schema::{Value, any_strings, map, prop, s};
 use crate::tool::{
     Spec, Tool, ToolContext, ToolResult, allow_read_only, always, build, error_result, run_fn, text,
 };
-use crate::walk::{WalkOpts, glob_set, parse_paths, walk_files};
+use crate::walk::{WalkOpts, glob_set, parse_paths, walk_files_until};
 
 const DEFAULT_GLOB_LIMIT: usize = 1000;
+/// Text of matching lines one Grep collects before it stops.
+const MAX_GREP_TEXT: usize = 32 << 20;
+/// Bytes kept of one line, around its match: a bundle on a single line would use up
+/// [`MAX_GREP_TEXT`].
+const MAX_LINE_TEXT: usize = 16 << 10;
 
 fn walk_props() -> [(&'static str, Value); 2] {
     [
@@ -76,7 +84,7 @@ pub fn glob_tool() -> Tool {
         read_only: always(),
         concurrent: always(),
         permissions: allow_read_only(),
-        run: run_fn(|_, input, tc| Box::pin(async move { run_glob(input, tc) })),
+        run: run_fn(|ctx, input, tc| Box::pin(async move { run_glob(ctx, input, tc) })),
         raw_input: false,
     })
 }
@@ -103,7 +111,7 @@ impl Default for GlobIn {
     }
 }
 
-fn run_glob(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
+fn run_glob(ctx: &Ctx, input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
     let r#in: GlobIn = decode(input)?;
     let mut includes = Vec::new();
     let mut spec = parse_paths(tc, &r#in.path);
@@ -137,10 +145,14 @@ fn run_glob(input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
         hidden: r#in.hidden,
         filter_named_files: true,
     };
-    let files = match walk_files(tc, &spec, opts, std::slice::from_ref(&set)) {
+    let stop = || ctx.err().is_some();
+    let files = match walk_files_until(tc, &spec, opts, std::slice::from_ref(&set), &stop) {
         Ok(f) => f,
         Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
+    if let Some(e) = ctx.err() {
+        return Ok(error_result(format!("Error: {e}")));
+    }
     let mut matches: Vec<(std::path::PathBuf, std::time::SystemTime)> = files
         .into_iter()
         .map(|f| {
@@ -258,9 +270,9 @@ pub fn grep_tool(env: &Arc<EditEnv>) -> Tool {
         read_only: always(),
         concurrent: always(),
         permissions: allow_read_only(),
-        run: run_fn(move |_, input, tc| {
+        run: run_fn(move |ctx, input, tc| {
             let env = Arc::clone(&env);
-            Box::pin(async move { run_grep(&env, input, tc) })
+            Box::pin(async move { run_grep(&env, ctx, input, tc) })
         }),
         raw_input: false,
     })
@@ -343,22 +355,81 @@ fn build_matcher(
     p.build(pattern).map(AnyMatcher::Pcre).map_err(|_| rust_err)
 }
 
+struct HitLine {
+    is_match: bool,
+    text: String,
+    /// Longer than [`MAX_LINE_TEXT`]: `text` is a part of the line.
+    cut: bool,
+}
+
 /// Matched and context lines of one file, keyed by 1-based line number.
 #[derive(Default)]
 struct FileHits {
-    lines: BTreeMap<u64, (bool, String)>,
+    lines: BTreeMap<u64, HitLine>,
     count: usize,
 }
 
 struct Collect<'a> {
     hits: &'a mut FileHits,
-    keep_text: bool,
+    /// Bytes of line text that may still be kept; `None` only counts.
+    room: Option<&'a mut usize>,
+    /// Whether a part of a line matches.
+    matches: &'a dyn Fn(&[u8]) -> bool,
 }
 
-fn line_text(b: &[u8]) -> String {
+impl Collect<'_> {
+    /// Takes `line` out of the room left; false once there is none.
+    fn fits(&mut self, line: &str) -> bool {
+        match &mut self.room {
+            Some(room) => {
+                let fits = line.len() < **room;
+                **room = room.saturating_sub(line.len() + 1);
+                fits
+            }
+            None => true,
+        }
+    }
+}
+
+/// The line `b`, or the part of a long one that holds its first match, by `matches`.
+fn hit_line(b: &[u8], is_match: bool, matches: &dyn Fn(&[u8]) -> bool) -> HitLine {
     let b = b.strip_suffix(b"\n").unwrap_or(b);
     let b = b.strip_suffix(b"\r").unwrap_or(b);
-    String::from_utf8_lossy(b).into_owned()
+    if b.len() <= MAX_LINE_TEXT {
+        return HitLine {
+            is_match,
+            text: String::from_utf8_lossy(b).into_owned(),
+            cut: false,
+        };
+    }
+    let part_at = |start: usize| {
+        let part = &b[start..b.len().min(start + MAX_LINE_TEXT)];
+        let part = &part[utf8_cont_len(part)..];
+        &part[..part.len() - incomplete_suffix(part)]
+    };
+    // Parts overlap by half, so the text before the match is shown with it.
+    let start = (0..b.len())
+        .step_by(MAX_LINE_TEXT / 2)
+        .take_while(|_| is_match)
+        .find(|&start| matches(part_at(start)))
+        .unwrap_or(0);
+    let part = part_at(start);
+    HitLine {
+        is_match,
+        text: format!(
+            "{}{}{} [{} of {} bytes of this line cut]",
+            if start > 0 { "…" } else { "" },
+            String::from_utf8_lossy(part),
+            if start + MAX_LINE_TEXT < b.len() {
+                "…"
+            } else {
+                ""
+            },
+            b.len() - part.len(),
+            b.len()
+        ),
+        cut: true,
+    }
 }
 
 impl Sink for Collect<'_> {
@@ -372,10 +443,12 @@ impl Sink for Collect<'_> {
         let first = mat.line_number().unwrap_or(0);
         for (i, l) in mat.lines().enumerate() {
             self.hits.count += 1;
-            if self.keep_text {
-                self.hits
-                    .lines
-                    .insert(first + i as u64, (true, line_text(l)));
+            if self.room.is_some() {
+                let line = hit_line(l, true, self.matches);
+                if !self.fits(&line.text) {
+                    return Ok(false);
+                }
+                self.hits.lines.insert(first + i as u64, line);
             }
         }
         Ok(true)
@@ -387,30 +460,61 @@ impl Sink for Collect<'_> {
         ctx: &SinkContext<'_>,
     ) -> std::result::Result<bool, Self::Error> {
         if let Some(n) = ctx.line_number() {
-            self.hits
-                .lines
-                .entry(n)
-                .or_insert_with(|| (false, line_text(ctx.bytes())));
+            let line = hit_line(ctx.bytes(), false, self.matches);
+            if !self.fits(&line.text) {
+                return Ok(false);
+            }
+            self.hits.lines.entry(n).or_insert(line);
         }
         Ok(true)
     }
 }
 
-fn search_file(m: &AnyMatcher, searcher: &mut Searcher, path: &Path, keep_text: bool) -> FileHits {
+/// The hits of one file and, when the regex engine gave up on it, why.
+fn search_file(
+    m: &AnyMatcher,
+    searcher: &mut Searcher,
+    path: &Path,
+    room: Option<&mut usize>,
+) -> (FileHits, Option<String>) {
     let mut hits = FileHits::default();
+    let matches = |part: &[u8]| {
+        let mut found = false;
+        let sink = sinks::Bytes(|_, _| {
+            found = true;
+            Ok(false)
+        });
+        let mut searcher = Searcher::new();
+        let searched = match m {
+            AnyMatcher::Rust(m) => searcher.search_slice(m, part, sink),
+            AnyMatcher::Pcre(m) => searcher.search_slice(m, part, sink),
+        };
+        searched.is_ok() && found
+    };
     let sink = Collect {
         hits: &mut hits,
-        keep_text,
+        room,
+        matches: &matches,
     };
-    // Unreadable files are skipped, as ripgrep does.
-    let _ = match m {
+    let res = match m {
         AnyMatcher::Rust(m) => searcher.search_path(m, path, sink),
         AnyMatcher::Pcre(m) => searcher.search_path(m, path, sink),
     };
-    hits
+    // Unreadable files are skipped, as ripgrep does; an error without an OS code comes from the
+    // matcher (PCRE2's backtracking limit).
+    let gave_up = res
+        .err()
+        .filter(|e| e.raw_os_error().is_none() && matches!(m, AnyMatcher::Pcre(_)))
+        .map(|e| e.to_string());
+    (hits, gave_up)
 }
 
-fn run_grep(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Result<ToolResult> {
+fn run_grep(
+    env: &EditEnv,
+    ctx: &Ctx,
+    input: &RawValue,
+    tc: Option<&ToolContext>,
+) -> Result<ToolResult> {
     let r#in: GrepIn = decode(input)?;
     let (mut before, mut after) = (r#in.before, r#in.after);
     if r#in.context > 0 {
@@ -452,10 +556,14 @@ fn run_grep(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Result
         hidden: r#in.hidden,
         filter_named_files: false,
     };
-    let files = match walk_files(tc, &spec, opts, &filters) {
+    let stop = || ctx.err().is_some();
+    let files = match walk_files_until(tc, &spec, opts, &filters, &stop) {
         Ok(f) => f,
         Err(e) => return Ok(error_result(format!("Error: {e}"))),
     };
+    if let Some(e) = ctx.err() {
+        return Ok(error_result(format!("Error: {e}")));
+    }
     let mut searcher = SearcherBuilder::new()
         .line_number(true)
         .multi_line(r#in.multiline)
@@ -464,19 +572,43 @@ fn run_grep(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Result
         .after_context(if content { after } else { 0 })
         .build();
     let mut results: Vec<(String, std::path::PathBuf, FileHits)> = Vec::new();
+    let mut notes: Vec<String> = spec.missing_note().into_iter().collect();
+    let mut room = MAX_GREP_TEXT;
+    let (mut gave_up, mut first) = (0, None);
     for f in files {
-        let hits = search_file(&matcher, &mut searcher, &f.path, content);
+        if let Some(e) = ctx.err() {
+            return Ok(error_result(format!("Error: {e}")));
+        }
+        let (hits, err) = search_file(
+            &matcher,
+            &mut searcher,
+            &f.path,
+            content.then_some(&mut room),
+        );
+        let rel = display_path(tc, &f.path);
+        if let Some(e) = err {
+            gave_up += 1;
+            first.get_or_insert_with(|| format!("{rel}: {e}"));
+        }
         if hits.count > 0 {
-            results.push((display_path(tc, &f.path), f.path, hits));
+            results.push((rel, f.path, hits));
+        }
+        if room == 0 {
+            notes.push(format!(
+                "Stopped after {} MB of matching lines; later files were not searched. Narrow the pattern or the path.",
+                MAX_GREP_TEXT >> 20
+            ));
+            break;
         }
     }
+    if let Some(first) = first {
+        notes.push(format!(
+            "Not searched to the end: {gave_up} file(s), the pattern backtracks too much ({first}). Simplify it."
+        ));
+    }
     if results.is_empty() {
-        let mut msg = "No matches found".to_owned();
-        if let Some(note) = spec.missing_note() {
-            msg.push('\n');
-            msg.push_str(&note);
-        }
-        return Ok(text(msg));
+        notes.insert(0, "No matches found".to_owned());
+        return Ok(text(notes.join("\n")));
     }
     results.sort_by(|a, b| a.0.cmp(&b.0));
     let has_context = before > 0 || after > 0;
@@ -493,21 +625,24 @@ fn run_grep(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Result
                 rows.push((format_hashline_header(rel, &compute_file_hash(&lf)), None));
                 texts.push(Some(lf));
                 let mut prev = None;
-                for (&n, (_, line)) in &hits.lines {
+                for (&n, line) in &hits.lines {
                     if prev.is_some_and(|p| n != p + 1) {
                         rows.push(("--".into(), None));
                     }
-                    rows.push((format!("{n}:{line}"), Some((fi, n))));
+                    // A line shown in part was not seen.
+                    let seen = (!line.cut).then_some((fi, n));
+                    rows.push((format!("{n}:{}", line.text), seen));
                     prev = Some(n);
                 }
             }
             "content" => {
                 let mut prev = None;
-                for (&n, (is_match, line)) in &hits.lines {
+                for (&n, hit) in &hits.lines {
                     if has_context && prev.is_some_and(|p| n != p + 1) {
                         rows.push(("--".into(), None));
                     }
-                    let sep = if *is_match { ":" } else { "-" };
+                    let sep = if hit.is_match { ":" } else { "-" };
+                    let line = &hit.text;
                     let row = if show_lines {
                         format!("{rel}{sep}{n}{sep}{line}")
                     } else {
@@ -524,8 +659,8 @@ fn run_grep(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Result
     let head_limit = r#in.head_limit.unwrap_or(250);
     let lines: Vec<String> = rows.iter().map(|(r, _)| r.clone()).collect();
     let mut out = page(&lines, head_limit, r#in.offset);
-    if let Some(note) = spec.missing_note() {
-        out.push_str(&note);
+    for note in &notes {
+        out.push_str(note);
         out.push('\n');
     }
     let captured = capture(tc, &out);
@@ -752,5 +887,112 @@ mod tests {
             .head(&snap_key(&d.path("src/a.rs")))
             .expect("recorded");
         assert_eq!(snap.seen_lines, Some([3].into()));
+    }
+
+    /// A pattern that exceeds the regex engine's match limit is an error, not "no matches".
+    #[tokio::test]
+    async fn grep_reports_a_pattern_that_gives_up() {
+        let d = TestDir::new("grep-limit");
+        d.write("a.txt", format!("{}!\n", "a".repeat(40)));
+        d.write("b.txt", "plain aa\n");
+        let g = grep_tool(&replace_env());
+        let out = call(
+            &g,
+            &d,
+            serde_json::json!({"pattern":"(a+)+(?=\\1b)$","output_mode":"content"}),
+        )
+        .await;
+        let body = out.flatten();
+        assert!(body.contains("a.txt") && body.contains("limit"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn grep_bounds_the_text_it_collects() {
+        let d = TestDir::new("grep-text");
+        d.write("a.log", format!("{}\n", "x".repeat(99)).repeat(400_000));
+        d.write("b.log", "xb\n");
+        let g = grep_tool(&replace_env());
+        let out = call(
+            &g,
+            &d,
+            serde_json::json!({"pattern":"x","output_mode":"content","head_limit":2}),
+        )
+        .await
+        .flatten();
+        assert!(out.starts_with("a.log:1:xxx"), "{}", &out[..200]);
+        assert!(
+            out.contains("Stopped after 32 MB of matching lines"),
+            "{out}"
+        );
+        let out = call(
+            &g,
+            &d,
+            serde_json::json!({"pattern":"x","output_mode":"count"}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "a.log: 400000\nb.log: 1\n");
+    }
+
+    #[tokio::test]
+    async fn long_lines_do_not_use_up_the_text_limit() {
+        let d = TestDir::new("grep-minified");
+        let blob = "é".repeat(2 << 20);
+        for i in 0..9 {
+            d.write(&format!("a{i}.js"), format!("{blob}needle{blob}\n"));
+        }
+        d.write("z.rs", "needle here\n");
+        for env in [replace_env(), EditEnv::new(EditSettings::default(), None)] {
+            let out = call(
+                &grep_tool(&env),
+                &d,
+                serde_json::json!({"pattern":"needle","output_mode":"content"}),
+            )
+            .await
+            .flatten();
+            assert!(out.contains("needle here"), "the last file was missed");
+            assert!(!out.contains("Stopped after"), "stopped early");
+            assert!(!out.contains('\u{fffd}'), "a character was cut");
+        }
+        let one = call(
+            &grep_tool(&replace_env()),
+            &d,
+            serde_json::json!({"pattern":"needle","output_mode":"content","path":"a0.js"}),
+        )
+        .await
+        .flatten();
+        assert!(one.contains("éneedleé"), "the match itself is shown");
+        assert!(
+            one.contains("bytes of this line cut"),
+            "the cut is reported"
+        );
+        assert!(one.len() < 2 * MAX_LINE_TEXT, "{} bytes", one.len());
+    }
+
+    #[tokio::test]
+    async fn grep_takes_any_context_size() {
+        let d = tree();
+        let g = grep_tool(&replace_env());
+        for n in [i64::MAX, i64::MIN, 1 << 40] {
+            let out = call(
+                &g,
+                &d,
+                serde_json::json!({"pattern":"foobar","path":"src/a.rs","output_mode":"content","-C":n,"-A":n,"-B":n,"offset":n,"head_limit":n}),
+            )
+            .await;
+            assert!(!out.is_error, "{}", out.flatten());
+        }
+    }
+
+    /// The walk of a large tree ends when the run is stopped.
+    #[tokio::test]
+    async fn a_cancelled_search_stops() {
+        let d = tree();
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        cancel.cancel();
+        let raw = RawValue::from_string(serde_json::json!({"pattern":"foo"}).to_string()).unwrap();
+        for tool in [glob_tool(), grep_tool(&replace_env())] {
+            let out = tool.call(&ctx, &raw, Some(&d.tc())).await.unwrap();
+            assert_eq!(out.flatten(), "Error: context canceled", "{}", tool.name());
+        }
     }
 }

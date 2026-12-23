@@ -71,14 +71,19 @@ impl Registry {
         self.read().by_name.get(name).cloned()
     }
 
-    /// The registered name equal to `name` ignoring ASCII case, when `name` itself is not
-    /// registered and exactly one registered name matches; `None` otherwise.
-    pub fn case_insensitive_match(&self, name: &str) -> Option<String> {
+    /// The registered name that `name` spells another way, when `name` itself is not registered
+    /// and exactly one registered name matches; `None` otherwise. Case and word separators do
+    /// not count: `NodeDetail` is `node_detail`.
+    pub fn respelled(&self, name: &str) -> Option<String> {
+        fn letters(name: &str) -> impl Iterator<Item = u8> {
+            let bytes = name.bytes().filter(|b| !matches!(b, b'_' | b'-'));
+            bytes.map(|b| b.to_ascii_lowercase())
+        }
         let g = self.read();
         if g.by_name.contains_key(name) {
             return None;
         }
-        let mut hits = g.order.iter().filter(|n| n.eq_ignore_ascii_case(name));
+        let mut hits = g.order.iter().filter(|n| letters(n).eq(letters(name)));
         let first = hits.next()?;
         hits.next().is_none().then(|| first.clone())
     }
@@ -150,16 +155,23 @@ mod tests {
     }
 
     #[test]
-    fn case_insensitive_match_resolves_unique() {
+    fn a_respelled_name_resolves_to_the_one_tool_it_means() {
         let r = Registry::new(default_tools());
-        assert_eq!(r.case_insensitive_match("bash").as_deref(), Some("Bash"));
-        assert_eq!(r.case_insensitive_match("GREP").as_deref(), Some("Grep"));
-        assert_eq!(r.case_insensitive_match("Bash"), None);
-        assert_eq!(r.case_insensitive_match("nope"), None);
+        for (name, tool) in [
+            ("bash", "Bash"),
+            ("GREP", "Grep"),
+            ("ast_grep", "AstGrep"),
+            ("ast-edit", "AstEdit"),
+        ] {
+            assert_eq!(r.respelled(name).as_deref(), Some(tool), "{name}");
+        }
+        for name in ["Bash", "nope", "", "_"] {
+            assert_eq!(r.respelled(name), None, "{name}");
+        }
     }
 
     #[test]
-    fn case_insensitive_match_ambiguous_is_none() {
+    fn a_name_that_two_tools_share_but_for_its_spelling_is_none() {
         use crate::tool::{Spec, build, run_fn, text};
         let tool = |name: &str| {
             build(Spec {
@@ -174,8 +186,8 @@ mod tests {
                 raw_input: false,
             })
         };
-        let r = Registry::new([tool("foo"), tool("FOO")]);
-        assert_eq!(r.case_insensitive_match("Foo"), None);
+        let r = Registry::new([tool("node_detail"), tool("nodeDetail")]);
+        assert_eq!(r.respelled("NodeDetail"), None);
     }
 
     #[test]

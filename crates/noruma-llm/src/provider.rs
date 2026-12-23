@@ -12,13 +12,14 @@ use url::Url;
 use crate::anthropic::AnthropicProvider;
 use crate::context::{BoxStream, Ctx, HttpClient, Request, Response, RoundTripper};
 use crate::credentials::CredentialResolver;
-use crate::error::{LlmError, Result};
+use crate::error::{LlmError, Result, redact_userinfo};
 use crate::gemini::{GEMINI_BASE_URL, GeminiProvider};
 use crate::openai::OpenAiProvider;
 use crate::openai_codex::{CODEX_BASE_URL, OpenAiCodexProvider};
 use crate::openai_responses::OpenAiResponsesProvider;
 use crate::ratelimit::{RateLimit, RateLimiter};
-use crate::retry::exp_backoff;
+use crate::rejected::RejectedSignatures;
+use crate::retry::{DEFAULT_IDLE_TIMEOUT, exp_backoff};
 use crate::thinking::{ThinkingBudgets, ThinkingLevel, ThinkingProfile};
 use crate::types::{
     CacheRetention, CompletionRequest, MaxTokensField, Message, ProviderFormat, StreamEvent, Usage,
@@ -77,6 +78,9 @@ pub struct ProviderConfig {
     pub empty_response_retries: RetryPolicy,
     /// Fixed wait before an empty-response retry; `None` or zero uses the exponential ladder.
     pub empty_response_interval: Option<Duration>,
+    /// How long the endpoint may send nothing, before its response starts or in the middle of
+    /// it; `None` or zero waits 10 minutes. A slow self-hosted model may need more.
+    pub idle_timeout: Option<Duration>,
     /// Request-rate limit shared by every caller of the provider.
     pub rate_limit: Option<RateLimit>,
     /// `"thinking":{"type":...}`; `None` omits it.
@@ -150,6 +154,12 @@ impl ProviderConfig {
         }
     }
 
+    pub(crate) fn resolved_idle_timeout(&self) -> Duration {
+        self.idle_timeout
+            .filter(|d| !d.is_zero())
+            .unwrap_or(DEFAULT_IDLE_TIMEOUT)
+    }
+
     pub(crate) fn base_url_str(&self) -> &str {
         self.base_url.as_deref().unwrap_or("")
     }
@@ -166,13 +176,29 @@ impl ProviderConfig {
         self.thinking_type.as_deref().unwrap_or("")
     }
 
+    /// The model `req` asks: its own, else the configured one.
+    pub(crate) fn model_for<'a>(&'a self, req: &'a CompletionRequest) -> &'a str {
+        req.model
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .unwrap_or(&self.model)
+    }
+
     /// Check explicit modes before a provider can clamp them or pass raw strings upstream.
     pub(crate) fn request_thinking<'a>(
         &'a self,
         req: &'a CompletionRequest,
     ) -> Result<RequestThinking<'a>> {
-        let profile = self.resolved_thinking_profile();
-        let unified_level = req.thinking_level.or(self.thinking_level);
+        let model = self.model_for(req);
+        let profile = self
+            .thinking_profile
+            .clone()
+            .unwrap_or_else(|| ThinkingProfile::infer_for(self.format, model, self.base_url_str()));
+        // A request that turns thinking off means it, whatever the provider's default level.
+        let unified_level = req.thinking_level.or(match self.thinking_level {
+            Some(_) if req.thinking.as_deref() == Some("disabled") => Some(ThinkingLevel::Off),
+            level => level,
+        });
         let legacy_effort = req
             .reasoning_effort
             .as_deref()
@@ -190,14 +216,14 @@ impl ProviderConfig {
                 || profile.clamp_effort(ThinkingLevel::Persistent).is_none()
             {
                 return Err(LlmError::message(format!(
-                    "Unsupported thinking effort persistent for {}/{}",
-                    self.format, self.model
+                    "Unsupported thinking effort persistent for {}/{model}",
+                    self.format
                 )));
             }
             if profile.wire_effort(ThinkingLevel::Persistent) != "disabled" {
                 return Err(LlmError::message(format!(
-                    "Missing persistent reasoning mapping for {}/{}",
-                    self.format, self.model
+                    "Missing persistent reasoning mapping for {}/{model}",
+                    self.format
                 )));
             }
         }
@@ -239,6 +265,7 @@ impl ProviderConfig {
                     cfg: self,
                     client,
                     limiter,
+                    rejected: RejectedSignatures::default(),
                 })))
             }
             ProviderFormat::OpenAi | ProviderFormat::OpenAiResponses => {
@@ -253,6 +280,7 @@ impl ProviderConfig {
                     cfg: self,
                     client,
                     limiter,
+                    rejected: RejectedSignatures::default(),
                 };
                 if fmt == ProviderFormat::OpenAi {
                     Ok(Arc::new(OpenAiProvider::new(core)))
@@ -268,6 +296,7 @@ impl ProviderConfig {
                     cfg: self,
                     client,
                     limiter,
+                    rejected: RejectedSignatures::default(),
                 })))
             }
             ProviderFormat::Gemini => {
@@ -281,6 +310,7 @@ impl ProviderConfig {
                     cfg: self,
                     client,
                     limiter,
+                    rejected: RejectedSignatures::default(),
                 })))
             }
         }
@@ -338,6 +368,8 @@ pub(crate) struct Core {
     pub(crate) cfg: ProviderConfig,
     pub(crate) client: HttpClient,
     pub(crate) limiter: Option<RateLimiter>,
+    /// Signed thinking this endpoint does not read.
+    pub(crate) rejected: RejectedSignatures,
 }
 
 fn getenv(key: &str) -> Option<String> {
@@ -358,7 +390,7 @@ pub fn default_http_client(proxy: Option<&str>) -> Result<HttpClient> {
         None => builder,
         Some(proxy_str) => {
             let u = Url::parse(proxy_str).map_err(|e| LlmError::InvalidProxy {
-                proxy: proxy_str.to_owned(),
+                proxy: redact_userinfo(proxy_str),
                 source: Box::new(e),
             })?;
             match u.scheme() {
@@ -366,7 +398,7 @@ pub fn default_http_client(proxy: Option<&str>) -> Result<HttpClient> {
                 s => return Err(LlmError::UnsupportedProxyScheme(s.to_owned())),
             }
             let p = reqwest::Proxy::all(u.as_str()).map_err(|e| LlmError::InvalidProxy {
-                proxy: proxy_str.to_owned(),
+                proxy: redact_userinfo(proxy_str),
                 source: Box::new(e),
             })?;
             builder.proxy(p)

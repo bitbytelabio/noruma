@@ -4,13 +4,12 @@
 //! [`CallRecord`] per finished call to a [`RecordSink`]: metered usage, optional size-only
 //! context metrics, and (when body recording is on) the normalized and raw wire bodies.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use futures::StreamExt as _;
 use serde::Serialize;
-use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use tracing::error;
 
 use super::capture::{Capture, new_capture};
@@ -103,6 +102,97 @@ pub trait RecordSink: Send + Sync {
     fn record(&self, ctx: Ctx, rec: CallRecord) -> BoxFuture<'_, ()>;
 }
 
+/// Records handed to a sink off the call path. The records of one session are stored one after
+/// the other, in the order their calls ended. Recorders given the same handle share it, so that
+/// holds across them, and a host can await the records of recorders it no longer holds.
+#[derive(Clone, Default)]
+pub struct PendingRecords(Arc<Mutex<Queue>>);
+
+impl PendingRecords {
+    /// Records the sink has not finished yet.
+    pub fn count(&self) -> usize {
+        self.queue().records.len()
+    }
+
+    /// Awaits every record pending now, but none that is added meanwhile.
+    pub async fn flush(&self) {
+        let pending: Vec<CancellationToken> = self
+            .queue()
+            .records
+            .iter()
+            .map(|r| r.stored.clone())
+            .collect();
+        for stored in pending {
+            stored.cancelled().await;
+        }
+    }
+
+    /// Awaits every pending record until there is none.
+    pub async fn drain(&self) {
+        while self.count() > 0 {
+            self.flush().await;
+        }
+    }
+
+    /// Adds a record of `session`. Returns the end of the one to store before it, if any.
+    fn enqueue(&self, session: &str) -> (Option<CancellationToken>, PendingRecord) {
+        let stored = CancellationToken::new();
+        let mut queue = self.queue();
+        let id = queue.next;
+        queue.next += 1;
+        let before = queue
+            .records
+            .iter()
+            .rfind(|r| !session.is_empty() && r.session == session)
+            .map(|r| r.stored.clone());
+        queue.records.push(QueuedRecord {
+            id,
+            session: session.to_owned(),
+            stored: stored.clone(),
+        });
+        let record = PendingRecord {
+            pending: self.clone(),
+            id,
+            stored,
+        };
+        (before, record)
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.0
+            .lock()
+            .expect("no code panics while holding the record queue")
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    next: u64,
+    /// Oldest first.
+    records: Vec<QueuedRecord>,
+}
+
+struct QueuedRecord {
+    id: u64,
+    session: String,
+    /// Canceled once the record is stored or given up.
+    stored: CancellationToken,
+}
+
+/// Keeps one record in the queue until dropped.
+struct PendingRecord {
+    pending: PendingRecords,
+    id: u64,
+    stored: CancellationToken,
+}
+
+impl Drop for PendingRecord {
+    fn drop(&mut self) {
+        self.pending.queue().records.retain(|r| r.id != self.id);
+        self.stored.cancel();
+    }
+}
+
 /// Static settings of a [`Recorder`].
 #[derive(Clone, Default)]
 pub struct RecorderConfig {
@@ -114,22 +204,8 @@ pub struct RecorderConfig {
     pub record_bodies: Option<EnabledFn>,
     /// Context-metrics switch; `None` = always on.
     pub collect_context: Option<EnabledFn>,
-}
-
-#[derive(Default)]
-struct InFlight {
-    count: AtomicUsize,
-    done: Notify,
-}
-
-struct CountGuard(Arc<InFlight>);
-
-impl Drop for CountGuard {
-    fn drop(&mut self) {
-        if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.done.notify_waiters();
-        }
-    }
+    /// Where the recorder counts the records it is still persisting.
+    pub pending: PendingRecords,
 }
 
 /// Recording decorator wrapping a [`Provider`].
@@ -137,7 +213,6 @@ pub struct Recorder {
     inner: Arc<dyn Provider>,
     sink: Arc<dyn RecordSink>,
     cfg: RecorderConfig,
-    in_flight: Arc<InFlight>,
 }
 
 impl Recorder {
@@ -147,32 +222,19 @@ impl Recorder {
         sink: Arc<dyn RecordSink>,
         cfg: RecorderConfig,
     ) -> Arc<Recorder> {
-        Arc::new(Recorder {
-            inner,
-            sink,
-            cfg,
-            in_flight: Arc::new(InFlight::default()),
-        })
+        Arc::new(Recorder { inner, sink, cfg })
     }
 
-    /// Awaits every record spawned by streams dropped before they finished.
+    /// Awaits every record still being persisted ([`RecorderConfig::pending`]).
     pub async fn drain(&self) {
-        loop {
-            let notified = self.in_flight.done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.in_flight.count.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            notified.await;
-        }
+        self.cfg.pending.drain().await;
     }
 
     fn shared(&self) -> Shared {
         Shared {
             sink: Arc::clone(&self.sink),
             model: self.cfg.model.clone(),
-            in_flight: Arc::clone(&self.in_flight),
+            pending: self.cfg.pending.clone(),
         }
     }
 
@@ -323,7 +385,30 @@ fn is_unmetered(model: &str, usage: Usage) -> bool {
 struct Shared {
     sink: Arc<dyn RecordSink>,
     model: String,
-    in_flight: Arc<InFlight>,
+    pending: PendingRecords,
+}
+
+impl Shared {
+    /// Hands `rec` to the sink on a task of its own, so the caller never waits for storage;
+    /// [`PendingRecords::drain`] does. Outside a tokio runtime the task is returned instead.
+    fn persist(self, ctx: Ctx, rec: CallRecord) -> Option<impl Future<Output = ()> + Send> {
+        let (before, pending) = self.pending.enqueue(&rec.session_id);
+        let sink = self.sink;
+        let task = async move {
+            let _pending = pending;
+            if let Some(stored) = before {
+                stored.cancelled().await;
+            }
+            sink.record(ctx, rec).await;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(task);
+                None
+            }
+            Err(_) => Some(task),
+        }
+    }
 }
 
 /// What a call knows before the provider answers.
@@ -423,9 +508,12 @@ impl StreamState {
         (self.shared, self.ctx, rec)
     }
 
-    async fn finish_async(self, error: Option<String>) {
+    /// Reports the call's usage, then persists its record off the stream.
+    async fn finish(self, error: Option<String>) {
         let (shared, ctx, rec) = self.into_parts(error);
-        shared.sink.record(ctx, rec).await;
+        if let Some(task) = shared.persist(ctx, rec) {
+            task.await;
+        }
     }
 }
 
@@ -456,20 +544,8 @@ impl Drop for StreamFinishGuard {
             None
         };
         let (shared, ctx, rec) = st.into_parts(error);
-        match tokio::runtime::Handle::try_current() {
-            Ok(rt) => {
-                let Shared {
-                    sink, in_flight, ..
-                } = shared;
-                in_flight.count.fetch_add(1, Ordering::SeqCst);
-                rt.spawn(async move {
-                    let _guard = CountGuard(in_flight);
-                    sink.record(ctx, rec).await;
-                });
-            }
-            Err(_) => {
-                error!("[llmrec] stream dropped outside tokio runtime; skipping record");
-            }
+        if shared.persist(ctx, rec).is_some() {
+            error!("[llmrec] stream dropped outside tokio runtime; skipping record");
         }
     }
 }
@@ -501,7 +577,7 @@ impl Provider for Recorder {
                     Err(err) => {
                         let err_msg = err.to_string();
                         if let Some(st) = guard.take() {
-                            st.finish_async(Some(err_msg)).await;
+                            st.finish(Some(err_msg)).await;
                         }
                         yield Err(err);
                         return;
@@ -518,7 +594,7 @@ impl Provider for Recorder {
                 if !st.complete {
                     report_stop(&st.ctx, &st.stop_reason);
                 }
-                st.finish_async(None).await;
+                st.finish(None).await;
             }
         })
     }
@@ -551,7 +627,9 @@ impl Provider for Recorder {
             if rec.metered {
                 report_usage(&prep.ctx, rec.usage);
             }
-            self.sink.record(prep.ctx, rec).await;
+            if let Some(task) = self.shared().persist(prep.ctx, rec) {
+                task.await;
+            }
             res
         })
     }
@@ -559,7 +637,9 @@ impl Provider for Recorder {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::types::ToolSchema;
@@ -704,6 +784,7 @@ mod tests {
             .collect()
             .await;
         assert_eq!(events.len(), 4);
+        rec.drain().await;
         let got = sink.0.lock().expect("sink lock");
         assert_eq!(got.len(), 1);
         let r = &got[0];
@@ -729,5 +810,164 @@ mod tests {
         let got = sink.0.lock().expect("sink lock");
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].error.as_deref(), Some(ERR_STREAM_ABANDONED));
+    }
+
+    /// A sink whose storage answers only once it is let go.
+    #[derive(Default)]
+    struct StalledSink {
+        release: Notify,
+        stored: AtomicUsize,
+    }
+    impl RecordSink for StalledSink {
+        fn record(&self, _ctx: Ctx, _rec: CallRecord) -> BoxFuture<'_, ()> {
+            Box::pin(async {
+                self.release.notified().await;
+                self.stored.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_ends_before_its_record_is_stored_and_drain_awaits_it() {
+        let sink = Arc::new(StalledSink::default());
+        let pending = PendingRecords::default();
+        let recorder = Recorder::new(
+            Arc::new(FixedStream),
+            Arc::clone(&sink) as Arc<dyn RecordSink>,
+            RecorderConfig {
+                model: "m".into(),
+                pending: pending.clone(),
+                ..Default::default()
+            },
+        );
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let o = Arc::clone(&output);
+        let ctx = with_usage_sink(
+            &Ctx::background(),
+            Arc::new(move |u: Usage| o.lock().unwrap().push(u.output_tokens)),
+        );
+
+        // Both would hang here if they waited for the sink.
+        let events: Vec<_> = recorder
+            .stream(&ctx, CompletionRequest::default())
+            .collect()
+            .await;
+        assert_eq!(events.len(), 4);
+        assert_eq!(*output.lock().unwrap(), [3], "usage is reported at once");
+        recorder
+            .complete(&ctx, CompletionRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            (pending.count(), sink.stored.load(Ordering::SeqCst)),
+            (2, 0)
+        );
+
+        // The records outlive their recorder.
+        drop(recorder);
+        let mut drain = Box::pin(pending.drain());
+        assert!(futures::poll!(&mut drain).is_pending());
+        tokio::task::yield_now().await;
+        sink.release.notify_waiters();
+        drain.await;
+        assert_eq!(
+            (pending.count(), sink.stored.load(Ordering::SeqCst)),
+            (0, 2)
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_awaits_the_records_pending_when_called_only() {
+        let pending = PendingRecords::default();
+        let (_, first) = pending.enqueue("a");
+        let mut flush = Box::pin(pending.flush());
+        assert!(futures::poll!(&mut flush).is_pending());
+        let (before, second) = pending.enqueue("a");
+        assert!(before.is_some_and(|b| !b.is_cancelled()));
+        drop(first);
+        flush.await;
+        assert_eq!(pending.count(), 1);
+        drop(second);
+        pending.drain().await;
+    }
+
+    #[test]
+    fn a_call_outside_a_tokio_runtime_stores_its_record_before_it_ends() {
+        let sink = Arc::new(VecSink::default());
+        let rec = recorder(Arc::new(FixedStream), &sink);
+        let events: Vec<_> = futures::executor::block_on(
+            rec.stream(&Ctx::background(), CompletionRequest::default())
+                .collect(),
+        );
+        assert_eq!(events.len(), 4);
+        assert_eq!(sink.0.lock().unwrap().len(), 1);
+    }
+
+    /// Stores the first record it gets more slowly than the later ones.
+    #[derive(Default)]
+    struct SlowStart {
+        started: AtomicUsize,
+        stored: Mutex<Vec<(String, u64)>>,
+    }
+    impl RecordSink for SlowStart {
+        fn record(&self, _ctx: Ctx, rec: CallRecord) -> BoxFuture<'_, ()> {
+            let slow = self.started.fetch_add(1, Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                if slow {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                let mut stored = self.stored.lock().unwrap();
+                stored.push((rec.session_id, rec.usage.output_tokens));
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn records_of_one_session_are_stored_in_the_order_of_their_calls() {
+        /// Reports the request's `max_tokens` as its output, to tell the calls apart.
+        struct Echo;
+        impl Provider for Echo {
+            fn stream(&self, _ctx: &Ctx, _req: CompletionRequest) -> BoxStream<StreamEvent> {
+                Box::pin(futures::stream::empty())
+            }
+            fn complete<'a>(
+                &'a self,
+                _ctx: &'a Ctx,
+                req: CompletionRequest,
+            ) -> BoxFuture<'a, Result<Completion, LlmError>> {
+                let mut done = Completion::default();
+                done.usage.output_tokens = req.max_tokens.unwrap_or_default().into();
+                Box::pin(async { Ok(done) })
+            }
+        }
+        let sink = Arc::new(SlowStart::default());
+        let pending = PendingRecords::default();
+        // Two recorders, as when a session fails over to another model.
+        let recorders = [(); 2].map(|()| {
+            Recorder::new(
+                Arc::new(Echo),
+                Arc::clone(&sink) as Arc<dyn RecordSink>,
+                RecorderConfig {
+                    pending: pending.clone(),
+                    ..Default::default()
+                },
+            )
+        });
+        for (i, session) in ["a", "a", "b", "a"].into_iter().enumerate() {
+            let ctx = Ctx::background().with_session_id(session);
+            let req = CompletionRequest {
+                max_tokens: Some(1 + i as u32),
+                ..Default::default()
+            };
+            recorders[i % 2].complete(&ctx, req).await.unwrap();
+        }
+        pending.drain().await;
+        let stored = sink.stored.lock().unwrap();
+        let of = |session: &str| -> Vec<u64> {
+            let mine = stored.iter().filter(|(s, _)| s == session);
+            mine.map(|(_, n)| *n).collect()
+        };
+        assert_eq!(of("a"), [1, 2, 4]);
+        assert_eq!(stored[0], ("b".into(), 3), "another session does not wait");
     }
 }

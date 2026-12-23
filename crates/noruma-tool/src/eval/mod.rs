@@ -69,7 +69,8 @@ impl EvalLanguage {
             "js" | "javascript" | "ts" | "typescript" => Ok(Self::Js),
             "rhai" => Ok(Self::Rhai),
             other => Err(format!(
-                "Eval: unsupported language {other:?} (expected \"python\", \"js\" or \"rhai\")"
+                "Eval: unsupported language {other:?} (expected {})",
+                one_of(&languages())
             )),
         }
     }
@@ -83,6 +84,39 @@ impl EvalLanguage {
     }
 }
 
+/// The languages this build runs, by the name the `language` parameter takes.
+fn languages() -> Vec<&'static str> {
+    let mut all = vec![EvalLanguage::Python.name()];
+    if cfg!(feature = "eval-js") {
+        all.push(EvalLanguage::Js.name());
+    }
+    if cfg!(feature = "eval-rhai") {
+        all.push(EvalLanguage::Rhai.name());
+    }
+    all
+}
+
+/// What a person calls [`languages`].
+fn language_titles() -> Vec<&'static str> {
+    let mut all = vec!["Python"];
+    if cfg!(feature = "eval-js") {
+        all.push("JavaScript/TypeScript");
+    }
+    if cfg!(feature = "eval-rhai") {
+        all.push("Rhai");
+    }
+    all
+}
+
+/// `words` as a list in a sentence: `a, b or c`.
+fn one_of(words: &[&str]) -> String {
+    match words {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first @ .., last] => format!("{} or {last}", first.join(", ")),
+    }
+}
+
 /// Eval configuration for the Python, JavaScript/TypeScript and Rhai kernels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EvalOptions {
@@ -92,14 +126,18 @@ pub struct EvalOptions {
     pub venv_dir: PathBuf,
     /// Python packages preinstalled into the managed venv.
     pub packages: Vec<String>,
+    /// Makes the managed venv with the `python3` on PATH and lets it import that Python's packages
+    /// too, so that code runs in Eval as it does in a shell. Without it, uv picks the Python and
+    /// the venv has only what is installed into it.
+    pub system_packages: bool,
     /// Per-call timeout (every language) when the call sets none.
     pub default_timeout: Duration,
     /// Default language when `Eval` is called without an explicit `language` parameter.
     pub default_language: EvalLanguage,
     /// Heap limit for the embedded JS engine (bytes; 0 = unlimited).
     pub js_memory_limit: usize,
-    /// Command prefix for every Python/uv process and every `sh`/`!cmd` subprocess started by the
-    /// embedded JS/Rhai kernels; when set, the embedded file natives are disabled.
+    /// Command prefix for every Python/uv process and every subprocess started by the embedded
+    /// JS/Rhai kernels, which then read and write files through such a subprocess too.
     pub launcher: Vec<String>,
 }
 
@@ -109,6 +147,7 @@ impl Default for EvalOptions {
             python: String::new(),
             venv_dir: PathBuf::new(),
             packages: Vec::new(),
+            system_packages: false,
             default_timeout: Duration::from_secs(30),
             default_language: EvalLanguage::Python,
             js_memory_limit: 512 << 20,
@@ -203,6 +242,45 @@ fn stop_engine(slot: &EngineSlot) {
     }
 }
 
+/// What the model is told about the tool: only what this build and `opts` can do.
+fn description(opts: &EvalOptions) -> String {
+    let (js, rhai) = (cfg!(feature = "eval-js"), cfg!(feature = "eval-rhai"));
+    let mut text = format!(
+        "Run {} in persistent per-language kernels (state survives across calls; default language: {}). Call other tools from code and print only what matters: ",
+        one_of(&language_titles()),
+        opts.default_language.name()
+    );
+    text.push_str(if js { "Python/JS" } else { "Python" });
+    text.push_str(
+        " `await tool.<Name>({...})` or `await tool(\"<Name>\", {...})` (Python also `tool.<Name>(key=value)`)",
+    );
+    if rhai {
+        text.push_str(", Rhai `tool(\"<Name>\", #{...})` / `tool_all([[name, #{...}], ...])`");
+    }
+    text.push_str("; a call returns the tool's text and raises `ToolError` on failure, passes the normal permission checks, runs concurrently under `asyncio.gather`");
+    if js {
+        text.push_str(" / `Promise.all`");
+    }
+    text.push_str(", and its time does not count toward `timeout`; Eval cannot call itself.");
+    text.push_str(if opts.system_packages {
+        " Python (the shell's `python3` with its packages, in a venv of its own)"
+    } else {
+        " Python (uv subprocess)"
+    });
+    text.push_str(": top-level await, last expression returned, `%pip install <pkgs>`, `!cmd` lines, `display_image(bytes | base64 | matplotlib figure, mime)`.");
+    if js {
+        text.push_str(" JS/TS (embedded QuickJS, no npm/node: modules): top-level await, last expression returned, ");
+        if opts.launcher.is_empty() {
+            text.push_str("`%load <path>`, ");
+        }
+        text.push_str("`!cmd` lines, `sh(cmd)`, `readFile`/`writeFile`, `sleep`/`setTimeout`, `displayImage(bytes, mime)`.");
+    }
+    if rhai {
+        text.push_str(" Rhai (embedded): variables and `fn` definitions persist, `print`/`debug`, `sh(cmd)`, `read_file`/`write_file`.");
+    }
+    text
+}
+
 /// Runs Python, JavaScript/TypeScript, or Rhai in persistent per-language kernels.
 #[must_use]
 pub fn eval_tool(opts: EvalOptions) -> Tool {
@@ -221,12 +299,9 @@ pub fn eval_tool_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
         rhai: Arc::new(Mutex::new(None)),
     };
     let kernels = handle.clone();
-    let default_lang_name = opts.default_language.name();
     let tool = build(Spec {
         name: "Eval".into(),
-        description: format!(
-            "Run Python, JavaScript/TypeScript, or Rhai in persistent per-language kernels (state survives across calls; default language: {default_lang_name}). Call other tools from code and print only what matters: Python/JS `await tool.<Name>({{...}})` (Python also `tool.<Name>(key=value)` / `tool(\"<name>\", {{...}})`, JS also `tool[\"<name>\"]({{...}})`), Rhai `tool(\"<Name>\", #{{...}})` / `tool_all([[name, #{{...}}], ...])`; a call returns the tool's text and raises/rejects `ToolError` on failure, passes the normal permission checks, runs concurrently under `asyncio.gather` / `Promise.all`, and its time does not count toward `timeout`; Eval cannot call itself. Python (uv subprocess): top-level await, last expression returned, `%pip install <pkgs>`, `!cmd` lines, `display_image(bytes | base64 | matplotlib figure, mime)`. JS/TS (embedded QuickJS, no npm/node: modules): top-level await, last expression returned, `%load <path>`, `!cmd` lines, `sh(cmd)`, `readFile`/`writeFile`, `sleep`/`setTimeout`, `displayImage(bytes, mime)`. Rhai (embedded): variables and `fn` definitions persist, `print`/`debug`, `sh(cmd)`, `read_file`/`write_file`."
-        ),
+        description: description(&opts),
         prompt: String::new(),
         schema: Some(map([
             ("type", s("object")),
@@ -237,18 +312,19 @@ pub fn eval_tool_with_handle(opts: EvalOptions) -> (Tool, EvalHandle) {
                         "code",
                         prop(
                             "string",
-                            "Python, JavaScript/TypeScript, or Rhai code to run.",
+                            &format!("The {} code to run.", one_of(&language_titles())),
                         ),
                     ),
                     (
                         "language",
                         Value::Object(map([
                             ("type", s("string")),
-                            ("enum", any_strings(&["python", "js", "rhai"])),
+                            ("enum", any_strings(&languages())),
                             (
                                 "description",
                                 s(&format!(
-                                    "Target kernel: \"python\" (aliases: py), \"js\" (aliases: javascript, ts, typescript) or \"rhai\". Defaults to \"{default_lang_name}\"."
+                                    "Which kernel runs it; {} when left out.",
+                                    opts.default_language.name()
                                 )),
                             ),
                         ])),
@@ -338,6 +414,17 @@ pub(crate) fn working_dir(tc: Option<&ToolContext>) -> PathBuf {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
+
+/// Makes a venv that can import what the Python running this can import; what is installed into
+/// the venv comes first.
+const MAKE_VENV: &str = r#"
+import pathlib, sys, venv
+root = sys.argv[1]
+venv.create(root, clear=True, symlinks=True)
+[packages] = pathlib.Path(root).glob("[Ll]ib/**/site-packages")
+shared = [p for p in sys.path if p.endswith(("site-packages", "dist-packages"))]
+(packages / "shared.pth").write_text("\n".join(shared) + "\n")
+"#;
 
 fn venv_python(dir: &Path) -> PathBuf {
     dir.join("bin").join("python")
@@ -481,12 +568,13 @@ async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> std::result::Result<Path
     static LAUNCHED_VENV_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
         std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-    let Some(uv) = uv_path() else {
+    let uv = uv_path();
+    if uv.is_none() && !opts.system_packages {
         return Err(
             "Eval needs uv on PATH (https://docs.astral.sh/uv/) or a project virtualenv (.venv)"
                 .into(),
         );
-    };
+    }
     let dir = if opts.venv_dir.as_os_str().is_empty() {
         dirs::cache_dir()
             .ok_or("no user cache directory for the Eval venv")?
@@ -497,7 +585,10 @@ async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> std::result::Result<Path
         sys::clean(&opts.venv_dir)
     };
     let python = venv_python(&dir);
-    let want = opts.packages.join("\n");
+    let mut want = opts.packages.join("\n");
+    if opts.system_packages {
+        want.push_str("\n+ the packages of python3");
+    }
     let has_launcher = !opts.launcher.is_empty();
     let ready = |d: &Path| {
         venv_python(d).exists() && read_marker_nofollow(&d.join(MARKER)).is_some_and(|m| m == want)
@@ -533,22 +624,26 @@ async fn managed_venv(ctx: &Ctx, opts: &EvalOptions) -> std::result::Result<Path
     if ready(&dir) {
         return Ok(python);
     }
-    run_cmd(
-        ctx,
-        eval_command(&opts.launcher, &uv)
-            .args(["venv", "--quiet", "--clear", "--python", ">=3.10"])
-            .arg(&dir),
-    )
-    .await?;
-    if !opts.packages.is_empty() {
+    if opts.system_packages {
+        // `-I`: what lies in the working directory must not stand in for a module.
         run_cmd(
             ctx,
-            eval_command(&opts.launcher, &uv)
-                .args(["pip", "install", "--quiet", "--python"])
-                .arg(&python)
-                .args(&opts.packages),
+            eval_command(&opts.launcher, "python3")
+                .args(["-I", "-c", MAKE_VENV])
+                .arg(&dir),
         )
         .await?;
+    } else if let Some(uv) = &uv {
+        run_cmd(
+            ctx,
+            eval_command(&opts.launcher, uv)
+                .args(["venv", "--quiet", "--clear", "--python", ">=3.10"])
+                .arg(&dir),
+        )
+        .await?;
+    }
+    if !opts.packages.is_empty() {
+        install(ctx, &opts.launcher, &python, &opts.packages).await?;
     }
     if has_launcher {
         run_cmd(
@@ -737,6 +832,15 @@ async fn pip_install(
     args: &str,
 ) -> std::result::Result<String, String> {
     let args: Vec<&str> = args.split_whitespace().collect();
+    install(ctx, launcher, python, &args).await
+}
+
+async fn install(
+    ctx: &Ctx,
+    launcher: &[String],
+    python: &Path,
+    args: &[impl AsRef<OsStr>],
+) -> std::result::Result<String, String> {
     match uv_path() {
         Some(uv) => {
             run_cmd(
@@ -744,7 +848,7 @@ async fn pip_install(
                 eval_command(launcher, uv)
                     .args(["pip", "install", "--quiet", "--python"])
                     .arg(python)
-                    .args(&args),
+                    .args(args),
             )
             .await
         }
@@ -753,7 +857,7 @@ async fn pip_install(
                 ctx,
                 eval_command(launcher, python)
                     .args(["-m", "pip", "install", "--quiet"])
-                    .args(&args),
+                    .args(args),
             )
             .await
         }
@@ -805,8 +909,9 @@ async fn run_eval(
         .await),
         #[allow(unreachable_patterns)]
         other => Ok(error_result(format!(
-            "Eval: {lang} support is not compiled in (enable the eval-{lang} feature)",
-            lang = other.name()
+            "Eval: {} is not available here; use {}",
+            other.name(),
+            one_of(&languages())
         ))),
     }
 }
@@ -950,6 +1055,28 @@ mod tests {
     }
 
     #[test]
+    fn the_model_hears_only_of_what_runs() {
+        let tool = eval_tool(EvalOptions {
+            launcher: vec!["sandbox".into()],
+            ..EvalOptions::default()
+        });
+        let schema = serde_json::to_value(tool.input_schema()).expect("the schema is JSON");
+        let offered = &schema["properties"]["language"]["enum"];
+        assert_eq!(*offered, serde_json::json!(languages()));
+        assert_eq!(
+            tool.description().contains("Rhai"),
+            cfg!(feature = "eval-rhai")
+        );
+        assert_eq!(
+            tool.description().contains("QuickJS"),
+            cfg!(feature = "eval-js")
+        );
+        assert!(!tool.description().contains("%load"));
+        assert_eq!(one_of(&["a"]), "a");
+        assert_eq!(one_of(&["a", "b", "c"]), "a, b or c");
+    }
+
+    #[test]
     fn eval_command_prefixes_launcher() {
         let cmd = eval_command(&["/usr/bin/env".into()], "python3");
         assert_eq!(cmd.as_std().get_program(), "/usr/bin/env");
@@ -1005,6 +1132,52 @@ mod tests {
         );
         let out = call(&tool, &d, serde_json::json!({"code":"!echo shell"})).await;
         assert_eq!(out.flatten(), "shell\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_venv_can_import_the_packages_of_python3() {
+        let d = TestDir::new("eval-system-packages");
+        let system = d.path("system");
+        let made = std::process::Command::new("python3")
+            .args(["-m", "venv", "--without-pip"])
+            .arg(&system)
+            .status();
+        if !made.is_ok_and(|status| status.success()) {
+            eprintln!("skip: python3 with the venv module not found");
+            return;
+        }
+        let lib = std::fs::read_dir(system.join("lib"))
+            .expect("the venv has a lib directory")
+            .next()
+            .expect("with a Python in it")
+            .expect("which is readable");
+        std::fs::write(lib.path().join("site-packages/in_the_image.py"), "x = 41\n")
+            .expect("write the module");
+        // The directory exists, and only its content is ours to replace.
+        let venv = d.path("venv");
+        std::fs::create_dir(&venv).expect("make the directory");
+        std::fs::write(venv.join("left-over"), "").expect("write into it");
+        // Code of the working directory does not stand in for the modules that make the venv.
+        std::fs::write(d.path("venv.py"), "raise SystemExit(9)\n").expect("write it");
+        let path = format!("PATH={}:/usr/bin:/bin", system.join("bin").display());
+        let tool = eval_tool(EvalOptions {
+            venv_dir: venv.clone(),
+            system_packages: true,
+            launcher: vec!["/usr/bin/env".into(), path],
+            ..EvalOptions::default()
+        });
+        let code = "import sys, in_the_image\n(in_the_image.x + 1, sys.prefix)";
+        let out = call(&tool, &d, serde_json::json!({ "code": code })).await;
+        assert_eq!(
+            out.flatten(),
+            format!(
+                "→ (42, '{}')",
+                venv.canonicalize().expect("the venv exists").display()
+            ),
+            "{out:?}"
+        );
+        assert!(!venv.join("left-over").exists());
     }
 
     #[tokio::test]

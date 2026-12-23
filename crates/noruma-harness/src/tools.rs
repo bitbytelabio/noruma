@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use noruma_llm::context::Ctx;
 use noruma_llm::types::{ContentBlock, Message, empty_raw_json};
-use noruma_permission::Behavior;
-use noruma_permission::pipeline as permission;
+use noruma_permission::pipeline::{self as permission, CanUseTool};
+use noruma_permission::{Behavior, Decision};
+use noruma_tool::deferred::fit_call;
 use noruma_tool::helpers::{capture_once_with, max_output};
 use noruma_tool::schema::validate_input;
 use noruma_tool::sys::Sys;
@@ -97,15 +98,17 @@ async fn run_call(
             "Error: unknown tool {tool_name:?} is not available"
         ));
     };
-    if sh.settlement_refuses(&tool_name) {
+    if sh.settlement_refuses(&tool_name, &input) {
         return ToolResult::error(format!(
             "Error: {tool_name} is off during wrap-up. Finish with the write-up tools named in the wrap-up instruction."
         ));
     }
-    if !t.accepts_raw_input()
-        && let Err(e) = validate_input(t.input_schema(), input.get())
-    {
-        return ToolResult::error(format!("Error: invalid tool input: {e}"));
+    if !t.accepts_raw_input() {
+        match fit_call(registry(&sh), &t, input.get()) {
+            Ok(None) => {}
+            Ok(Some(fitted)) => input = RawValue::from_string(fitted).expect("JSON text"),
+            Err(e) => return ToolResult::error(format!("Error: invalid tool input: {e}")),
+        }
     }
 
     let i = &sh.input;
@@ -124,16 +127,15 @@ async fn run_call(
         allowed: i.allowed.clone(),
         disallowed: i.disallowed.clone(),
     };
-    let is_read_only = t.is_read_only(&input);
-    let tool_decision = t.check_permissions(&sh.ctx, &input, &pc);
-    let req = permission::Request {
+    let request = |input: &RawValue, ask| permission::Request {
         tool_name: tool_name.clone(),
-        input: Some(input.clone()),
-        is_read_only,
-        tool_decision: Some(tool_decision),
-        ctx: pc,
-        ask: i.can_use_tool.clone(),
+        input: Some(input.to_owned()),
+        is_read_only: t.is_read_only(input),
+        tool_decision: Some(t.check_permissions(&sh.ctx, input, &pc)),
+        ctx: pc.clone(),
+        ask,
     };
+    let req = request(&input, i.can_use_tool.clone());
     let dec = if req.ask.is_some() {
         match tokio::task::spawn_blocking(move || permission::evaluate(&req)).await {
             Ok(dec) => dec,
@@ -150,10 +152,12 @@ async fn run_call(
         };
         return ToolResult::error(format!("Tool call was not permitted: {msg}"));
     }
+    let mut rewritten = false;
     if let Some(updated) = dec.updated_input
         && !updated.get().is_empty()
     {
         input = updated;
+        rewritten = true;
     }
 
     if let Some(hooks) = &i.hooks {
@@ -167,6 +171,26 @@ async fn run_call(
             && !updated.get().is_empty()
         {
             input = updated;
+            rewritten = true;
+        }
+    }
+    if rewritten {
+        if !t.accepts_raw_input()
+            && let Err(e) = validate_input(t.input_schema(), input.get())
+        {
+            return ToolResult::error(format!("Error: invalid tool input after a rewrite: {e}"));
+        }
+        // The host rewrote it and is not asked again, but its deny rules hold for any input.
+        let approved = i
+            .can_use_tool
+            .as_ref()
+            .map(|_| Arc::new(|_: &str, _: &RawValue, _: &_| Decision::allow()) as CanUseTool);
+        let dec = permission::evaluate(&request(&input, approved));
+        if dec.behavior != Behavior::Allow {
+            return ToolResult::error(format!(
+                "Tool call was not permitted after a rewrite: {}",
+                dec.message
+            ));
         }
     }
 
@@ -209,12 +233,38 @@ async fn run_call(
     res
 }
 
+/// Moves the text of every block into the first text block, so that one cap holds for all of it:
+/// capped one by one, many blocks reach the model as many times the cap.
+fn join_text_blocks(content: &mut Vec<ContentBlock>) {
+    let joined = content
+        .iter()
+        .filter_map(ContentBlock::as_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut joined = Some(joined);
+    content.retain_mut(|b| match b {
+        ContentBlock::Text { text } => match joined.take() {
+            Some(all) => {
+                *text = all;
+                true
+            }
+            None => false,
+        },
+        _ => true,
+    });
+}
+
 pub(crate) fn cap_output(
     sys: &dyn Sys,
     tc: &ToolContext,
     mut res: ToolResult,
     boundary: bool,
 ) -> ToolResult {
+    let max = max_output(Some(tc));
+    let texts = res.content.iter().filter_map(ContentBlock::as_text);
+    if texts.map(|t| t.len().min(max)).sum::<usize>() > max.saturating_mul(2) {
+        join_text_blocks(&mut res.content);
+    }
     for b in &mut res.content {
         if let ContentBlock::Text { text } = b {
             *text = capture_once_with(sys, Some(tc), text);

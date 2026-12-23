@@ -7,9 +7,11 @@ use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use encoding_rs::Encoding;
 use http::StatusCode;
 use noruma_llm::context::Ctx;
 use noruma_permission::Decision;
+use noruma_permission::rules;
 use regex::Regex;
 use reqwest::Method;
 use serde::Deserialize;
@@ -100,6 +102,28 @@ pub fn web_fetch_tool_with(cfg: &WebFetchConfig, transport: Option<&Transport>) 
 #[serde(default)]
 struct UrlIn {
     url: String,
+}
+
+/// A redirect policy holding every hop to the session's WebFetch permission rules, which are
+/// otherwise judged for the first URL only (see [`rules::covers_redirect`]), and then to `then`.
+#[must_use]
+pub fn redirect_within_rules(
+    allowed: Vec<String>,
+    disallowed: Vec<String>,
+    then: Option<CheckRedirect>,
+) -> CheckRedirect {
+    Arc::new(move |next: &Url, previous: &[Url]| {
+        let first = previous.first().unwrap_or(next);
+        if !rules::covers_redirect(&allowed, &disallowed, first.as_str(), next.as_str()) {
+            return Err(ToolError::Http(format!(
+                "the permission rules do not cover the redirect to {next}"
+            )));
+        }
+        match &then {
+            Some(check) => check(next, previous),
+            None => Ok(()),
+        }
+    })
 }
 
 fn failing_client(reason: String) -> FetchClient {
@@ -313,6 +337,11 @@ async fn web_fetch(
             .unwrap_or_else(|| "context canceled".to_owned());
         return Ok(error_result(format!("Error fetching URL: {msg}")));
     }
+    if body.is_empty()
+        && let Some(e) = &read_err
+    {
+        return Ok(error_result(format!("Error fetching URL: {e}")));
+    }
     let code = resp.status_code;
     let reason = StatusCode::from_u16(code)
         .ok()
@@ -337,9 +366,29 @@ async fn web_fetch(
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let out = if ct.to_lowercase().contains("html") {
-        match html::parse(&body) {
-            Err(_) => String::from_utf8_lossy(&body).into_owned(),
+    let cut = read_err.is_some() || body.len() >= MAX_FETCH_BYTES;
+    if let Some(e) = &read_err {
+        let _ = writeln!(
+            header,
+            "Incomplete body: only {} bytes arrived ({e})",
+            body.len()
+        );
+    } else if cut {
+        let _ = writeln!(
+            header,
+            "Incomplete body: only its first {} MiB were read",
+            MAX_FETCH_BYTES >> 20
+        );
+    }
+    let page = decode_body(&body, ct, cut);
+    let out = if is_binary_dump(&page, ct) {
+        format!(
+            "[binary content not shown: {ct}, {} bytes; download it with a shell command to inspect it]",
+            body.len()
+        )
+    } else if is_html(ct) {
+        match html::parse(page.as_bytes()) {
+            Err(_) => page,
             Ok(doc) => {
                 let mut out = html_to_markdown(&doc);
                 if r#in.extract {
@@ -353,10 +402,79 @@ async fn web_fetch(
             }
         }
     } else {
-        String::from_utf8_lossy(&body).into_owned()
+        page
     };
     header.push_str(out.trim());
     Ok(text(truncate(&header, 50000)))
+}
+
+fn is_html(content_type: &str) -> bool {
+    content_type.to_ascii_lowercase().contains("html")
+}
+
+/// The encoding a response declares: a byte order mark, then the `Content-Type` header, then a
+/// `<meta>` in the first 1,024 bytes of an HTML page. A label nobody knows declares nothing.
+fn declared_encoding(body: &[u8], content_type: &str) -> Option<&'static Encoding> {
+    static CHARSET: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(r#"(?i-u)charset\s*=\s*["']?\s*([a-z0-9_:.+-]+)"#)
+            .expect("fixed pattern compiles")
+    });
+    static META: LazyLock<regex::bytes::Regex> = LazyLock::new(|| {
+        regex::bytes::Regex::new(r#"(?i-u)<meta\s[^>]*?charset\s*=\s*["']?\s*([a-z0-9_:.+-]+)"#)
+            .expect("fixed pattern compiles")
+    });
+    let labeled = |re: &regex::bytes::Regex, text: &[u8]| {
+        re.captures_iter(text)
+            .find_map(|c| Encoding::for_label(&c[1]))
+            // Decodes any input to a single U+FFFD.
+            .filter(|&e| e != encoding_rs::REPLACEMENT)
+    };
+    if let Some((enc, _)) = Encoding::for_bom(body) {
+        return Some(enc);
+    }
+    if let Some(enc) = labeled(&CHARSET, content_type.as_bytes()) {
+        return Some(enc);
+    }
+    if !is_html(content_type) {
+        return None;
+    }
+    // A `<meta>` readable as ASCII disproves UTF-16.
+    labeled(&META, &body[..body.len().min(1024)])
+        .filter(|&e| e != encoding_rs::UTF_16LE && e != encoding_rs::UTF_16BE)
+}
+
+/// Decodes `body` to UTF-8, which it is taken for when it declares nothing else. The last
+/// character of a `cut` body may be incomplete; it is dropped.
+fn decode_body(body: &[u8], content_type: &str, cut: bool) -> String {
+    let encoding = declared_encoding(body, content_type).unwrap_or(encoding_rs::UTF_8);
+    let mut decoder = encoding.new_decoder_with_bom_removal();
+    let capacity = decoder.max_utf8_buffer_length(body.len()).unwrap_or(0);
+    let mut out = String::with_capacity(capacity);
+    let _ = decoder.decode_to_string(body, &mut out, !cut);
+    out
+}
+
+/// Whether `text`, decoded from a body of a type that is no text by itself, is only noise: tens of
+/// kilobytes of U+FFFD. Text served under such a type (a backup, an environment dump with its
+/// NULs) is not.
+fn is_binary_dump(text: &str, content_type: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    let essence = ct.split(';').next().unwrap_or("").trim();
+    let media = ["image/", "audio/", "video/", "font/"]
+        .iter()
+        .any(|t| essence.starts_with(t));
+    let archive = matches!(
+        essence,
+        "application/pdf" | "application/octet-stream" | "application/zip" | "application/gzip"
+    );
+    if !media && !archive {
+        return false;
+    }
+    let is_noise = |c: &char| {
+        *c == '\u{fffd}' || (c.is_control() && !c.is_whitespace() && !matches!(c, '\0' | '\x1b'))
+    };
+    let sample = || text.chars().take(8000);
+    sample().filter(is_noise).count() * 5 > sample().count()
 }
 
 static RE_WS: LazyLock<Regex> =
@@ -733,6 +851,122 @@ mod tests {
         ] {
             assert!(recon.contains(want), "{want} in {recon}");
         }
+    }
+
+    /// Fetches a page the transport answers with `ct`, `body` and an optional read error.
+    async fn fetch_body(ct: &'static str, body: &[u8], err: Option<&str>) -> ToolResult {
+        let (body, err) = (body.to_vec(), err.map(str::to_owned));
+        let transport: Transport = Arc::new(move |_| {
+            let mut header = http::HeaderMap::new();
+            header.insert("content-type", http::HeaderValue::from_static(ct));
+            let resp =
+                crate::http::FetchResponse::from_bytes(200, header, body.clone(), err.clone());
+            Box::pin(async move { Ok(resp) })
+        });
+        let tool = web_fetch_tool_with(&WebFetchConfig::default(), Some(&transport));
+        let input = RawValue::from_string(r#"{"url":"http://x/"}"#.to_owned()).expect("JSON");
+        tool.call(&Ctx::background(), &input, None)
+            .await
+            .expect("WebFetch returns a result")
+    }
+
+    #[tokio::test]
+    async fn pages_are_decoded_from_their_charset() {
+        let page = |enc: &'static Encoding, meta: &str, text: &str| {
+            let html = format!("<html><head>{meta}</head><body><p>{text}</p></body></html>");
+            enc.encode(&html).0.into_owned()
+        };
+        let sjis = encoding_rs::SHIFT_JIS;
+        let gbk = encoding_rs::GBK;
+        let latin = encoding_rs::WINDOWS_1252;
+        let utf8 = encoding_rs::UTF_8;
+        let utf16: Vec<u8> = "\u{feff}<p>żółw</p>"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for (ct, body, want) in [
+            (
+                "text/html; charset=Shift_JIS",
+                page(sjis, "", "日本語"),
+                "日本語",
+            ),
+            (
+                "text/html",
+                page(gbk, "<meta charset=\"gbk\">", "中文"),
+                "中文",
+            ),
+            (
+                "text/html",
+                page(
+                    latin,
+                    "<meta http-equiv=Content-Type content='text/html; charset=iso-8859-1'>",
+                    "café",
+                ),
+                "café",
+            ),
+            // The header outranks the page, a byte order mark outranks both.
+            (
+                "text/html; charset=\"utf-8\"",
+                page(utf8, "<meta charset=gbk>", "naïve"),
+                "naïve",
+            ),
+            ("text/html; charset=iso-8859-1", utf16, "żółw"),
+            // An unknown label counts as none.
+            ("text/html; charset=nope", page(utf8, "", "naïve"), "naïve"),
+            (
+                "text/plain; charset=windows-1252",
+                latin.encode("café").0.into_owned(),
+                "café",
+            ),
+        ] {
+            let out = fetch_body(ct, &body, None).await.flatten();
+            assert!(
+                out.contains(want) && !out.contains('\u{fffd}'),
+                "{ct}: {out}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_body_is_reported() {
+        let r = fetch_body("text/plain", "part é".as_bytes(), Some("connection reset")).await;
+        let out = r.flatten();
+        assert!(!r.is_error && out.contains("part é"), "{out}");
+        assert!(
+            out.contains("only 7 bytes arrived (connection reset)"),
+            "{out}"
+        );
+        let r = fetch_body("text/plain", b"", Some("connection reset")).await;
+        assert!(r.is_error, "{}", r.flatten());
+
+        // The limit falls inside a character.
+        let big = "é".repeat(MAX_FETCH_BYTES);
+        let out = fetch_body("text/plain", &[b"x", big.as_bytes()].concat(), None)
+            .await
+            .flatten();
+        assert!(out.contains("only its first 2 MiB were read"), "{out}");
+        assert!(!out.contains('\u{fffd}'), "the split character is dropped");
+    }
+
+    #[tokio::test]
+    async fn binary_content_is_named_not_dumped() {
+        let pdf = [b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".as_slice(), &[0xff; 4000]].concat();
+        for ct in ["application/pdf", "application/octet-stream"] {
+            let out = fetch_body(ct, &pdf, None).await.flatten();
+            assert!(out.contains("binary content not shown"), "{ct}: {out}");
+            assert!(out.len() < 300, "{ct}: {} bytes", out.len());
+        }
+        // Text a server mislabels stays readable.
+        let env = b"PATH=/bin\0SECRET=k\0LANG=C\0";
+        let out = fetch_body("application/octet-stream", env, None).await;
+        assert!(out.flatten().contains("SECRET=k"), "{}", out.flatten());
+        let latin1 = b"-- d\xe9p\xf4t\nINSERT INTO users VALUES (1, 'admin')\n";
+        let out = fetch_body("application/octet-stream", latin1, None).await;
+        assert!(out.flatten().contains("'admin'"), "{}", out.flatten());
+        let out = fetch_body("application/octet-stream", b"plain text", None)
+            .await
+            .flatten();
+        assert!(out.contains("plain text"), "{out}");
     }
 
     #[tokio::test]

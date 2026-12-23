@@ -6,6 +6,7 @@ use std::time::Duration;
 use dashmap::DashMap;
 use regex::Regex;
 use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use crate::blocks::{BlockStore, SCOPE_AUTH};
 use crate::error::{AuthError, Result};
@@ -18,6 +19,8 @@ const LEASE_TTL_MS: i64 = 15_000;
 const LEASE_POLL_INTERVAL_MS: u64 = 50;
 const LEASE_POLL_MAX_MS: u64 = 10_000;
 const TRANSIENT_AUTH_BLOCK_MS: i64 = 5 * 60_000;
+/// How long a rotated credential the database does not take is tried again.
+const STORE_ROTATED_FOR: Duration = Duration::from_mins(1);
 
 static DEFINITIVE_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -179,7 +182,7 @@ impl Refresher {
             .entry(row.id)
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
-        let _guard = lock.lock().await;
+        let guard = lock.lock_owned().await;
 
         // Re-read after acquiring single-flight lock: another task may have refreshed it already.
         let latest = store.get(row.id).await?.ok_or_else(|| {
@@ -200,6 +203,62 @@ impl Refresher {
             return Ok(latest);
         }
 
+        // The exchange spends a single-use refresh token. It runs on a task of its own, so a
+        // caller that goes away meanwhile (a canceled call, a timeout) cannot lose the new one.
+        let exchange = Exchange {
+            store: store.clone(),
+            blocks: *blocks,
+            http: http.clone(),
+            anthropic_api_base: anthropic_api_base.to_owned(),
+            anthropic_oauth_base: anthropic_oauth_base.to_owned(),
+            codex_auth_base: codex_auth_base.to_owned(),
+            owner: self.owner.clone(),
+            force,
+            advisory,
+        };
+        let row = row.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            exchange.run(&row, latest).await
+        })
+        .await
+        .map_err(|e| AuthError::message(format!("credential refresh died: {e}")))?
+    }
+}
+
+/// One token exchange: everything it needs, so it can outlive the call that started it.
+struct Exchange {
+    store: Store,
+    blocks: BlockStore,
+    http: reqwest::Client,
+    anthropic_api_base: String,
+    anthropic_oauth_base: String,
+    codex_auth_base: String,
+    owner: String,
+    force: bool,
+    advisory: bool,
+}
+
+impl Exchange {
+    /// Refreshes `latest`, the stored state of `row`, unless another process does so first.
+    async fn run(
+        &self,
+        row: &StoredCredential,
+        latest: StoredCredential,
+    ) -> Result<StoredCredential> {
+        let Self {
+            store,
+            blocks,
+            http,
+            anthropic_api_base,
+            anthropic_oauth_base,
+            codex_auth_base,
+            force,
+            advisory,
+            ..
+        } = self;
+        let (force, advisory) = (*force, *advisory);
+        let now = now_ms();
         // Cross-process lease acquisition: never execute a token exchange without holding the lease.
         let (mut acquired, mut taken_over) = store
             .lease_acquire_with_takeover(row.id, &self.owner, LEASE_TTL_MS, now)
@@ -217,7 +276,7 @@ impl Refresher {
                         )));
                     }
                     if updated.cred.access != latest.cred.access
-                        && !Self::needs_refresh(&updated.cred, now_ms())
+                        && !Refresher::needs_refresh(&updated.cred, now_ms())
                     {
                         return Ok(updated);
                     }
@@ -240,7 +299,7 @@ impl Refresher {
                         )));
                     }
                     if (!force || updated.cred.access != latest.cred.access)
-                        && !Self::needs_refresh(&updated.cred, now_ms())
+                        && !Refresher::needs_refresh(&updated.cred, now_ms())
                     {
                         return Ok(updated);
                     }
@@ -272,10 +331,10 @@ impl Refresher {
                 )));
             }
             let now = now_ms();
-            if (!force && !Self::needs_refresh(&latest.cred, now))
+            if (!force && !Refresher::needs_refresh(&latest.cred, now))
                 || (force
                     && latest.cred.access != row.cred.access
-                    && !Self::needs_refresh(&latest.cred, now))
+                    && !Refresher::needs_refresh(&latest.cred, now))
             {
                 return Ok(latest);
             }
@@ -316,14 +375,7 @@ impl Refresher {
 
             match refresh_res {
                 Ok(new_cred) => {
-                    let swapped = store
-                        .update_if_matches_fenced(
-                            latest.id,
-                            &latest.cred.access,
-                            &new_cred,
-                            Some(&self.owner),
-                        )
-                        .await?;
+                    let swapped = self.store_rotated(&latest, &new_cred).await?;
                     if swapped {
                         blocks.clear_auth(store, latest.id, latest.provider).await;
                     } else if let Some(fresh) = store.get(latest.id).await? {
@@ -372,6 +424,28 @@ impl Refresher {
 
         lease_guard.release().await;
         result
+    }
+
+    /// Replaces `old` with the credential it was exchanged for, unless another one replaced it
+    /// already. The old refresh token is spent and the new one is nowhere else, so neither a
+    /// lease lost meanwhile nor a database that fails for a moment may drop it.
+    async fn store_rotated(&self, old: &StoredCredential, new: &OAuthCredential) -> Result<bool> {
+        let give_up = Instant::now() + STORE_ROTATED_FOR;
+        let mut delay = Duration::from_millis(100);
+        loop {
+            match self
+                .store
+                .update_if_matches(old.id, &old.cred.access, new)
+                .await
+            {
+                Err(err) if Instant::now() < give_up => {
+                    tracing::warn!(id = old.id, %err, "storing a refreshed credential failed, trying again");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(Duration::from_secs(5));
+                }
+                res => return res,
+            }
+        }
     }
 }
 

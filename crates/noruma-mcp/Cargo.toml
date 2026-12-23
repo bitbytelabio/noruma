@@ -15,7 +15,7 @@ noruma-llm.workspace = true
 noruma-permission.workspace = true
 noruma-tool.workspace = true
 reqwest.workspace = true
-rustix = { workspace = true, features = ["event"] }
+rustix = { workspace = true, features = ["event", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -25,7 +25,7 @@ url.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-rustix = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

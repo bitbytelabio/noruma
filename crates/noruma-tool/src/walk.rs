@@ -353,6 +353,17 @@ pub(crate) fn walk_files(
     opts: WalkOpts,
     extra_includes: &[GlobSet],
 ) -> Result<Vec<Found>> {
+    walk_files_until(tc, spec, opts, extra_includes, &|| false)
+}
+
+/// [`walk_files`] that returns what it has found once `stop` says so.
+pub(crate) fn walk_files_until(
+    tc: Option<&ToolContext>,
+    spec: &PathSpec,
+    opts: WalkOpts,
+    extra_includes: &[GlobSet],
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<Found>> {
     if spec.targets.is_empty() {
         return Err(ToolError::Message(format!(
             "no such file or directory: {}",
@@ -422,6 +433,9 @@ pub(crate) fn walk_files(
             })
             .build();
         for entry in walker.flatten() {
+            if stop() {
+                return Ok(out);
+            }
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }

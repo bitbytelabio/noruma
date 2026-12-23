@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
 use noruma_tool::sys;
@@ -134,6 +134,27 @@ fn sanitize_frontmatter_field(raw: &str) -> String {
     cleaned.trim().to_owned()
 }
 
+/// Serializes the read-change-write of index and lessons: parallel agents of one task each hold
+/// their own [`Store`] on the same directory.
+pub(crate) fn lock_writes() -> MutexGuard<'static, ()> {
+    static WRITES: Mutex<()> = Mutex::new(());
+    WRITES
+        .lock()
+        .expect("no code panics while writing a memory file")
+}
+
+/// Writes `path` through a temporary file, so that a reader sees the old text or the new one and
+/// a crash or a full disk leaves the old one. The caller holds [`lock_writes`].
+pub(crate) fn replace_file(path: &Path, text: &str) -> Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    sys::write_file(&tmp, text.as_bytes(), 0o644)
+        .and_then(|()| fs::rename(&tmp, path))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            MemoryError::path_io("write", path, e)
+        })
+}
+
 impl Store {
     /// Roots a store at `dir` (created lazily on first write).
     #[must_use]
@@ -219,8 +240,8 @@ impl Store {
             ..Memory::default()
         };
         let path = self.dir.join(format!("{}.md", file_slug(&sanitized.name)));
-        sys::write_file(&path, render_frontmatter(&sanitized).as_bytes(), 0o644)
-            .map_err(|e| MemoryError::path_io("write", &path, e))?;
+        let _writing = lock_writes();
+        replace_file(&path, &render_frontmatter(&sanitized))?;
         self.rebuild_index()
     }
 
@@ -234,9 +255,7 @@ impl Store {
     }
 
     fn rebuild_index(&self) -> Result<()> {
-        let p = self.dir.join(INDEX_FILE);
-        sys::write_file(&p, self.build_index().as_bytes(), 0o644)
-            .map_err(|e| MemoryError::path_io("write", &p, e))
+        replace_file(&self.dir.join(INDEX_FILE), &self.build_index())
     }
 
     fn build_index(&self) -> String {

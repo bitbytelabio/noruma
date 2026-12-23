@@ -14,6 +14,8 @@ use crate::store::{AuthProvider, now_ms};
 
 /// Default request-scope block after a 429 or body usage-limit error.
 const DEFAULT_RATE_LIMIT_MS: i64 = 60_000;
+/// Longest block a response header can ask for: no plan window is longer than a week.
+const MAX_RATE_LIMIT_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Block duration on 401 auth failure.
 const AUTH_BLOCK_MS: i64 = 60_000;
 /// Block duration on 403 model-policy denial.
@@ -76,7 +78,8 @@ impl Pool {
             exclude.insert(row.cred.access.clone());
             if is_usage_limit {
                 let write_scope = blocks::rate_limit_write_scope(provider, model);
-                let wait = retry_after_ms(headers, now).unwrap_or(DEFAULT_RATE_LIMIT_MS);
+                let wait = retry_after_ms(headers, now)
+                    .map_or(DEFAULT_RATE_LIMIT_MS, |ms| ms.min(MAX_RATE_LIMIT_MS));
                 inner
                     .blocks
                     .mark(store, row.id, provider, write_scope, now + wait)

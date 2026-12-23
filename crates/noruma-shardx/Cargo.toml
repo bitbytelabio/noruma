@@ -36,6 +36,9 @@ url.workspace = true
 webpki-roots.workspace = true
 zip.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 # The engine install's lock and swap ask the OS: host name, live pids, free space.
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

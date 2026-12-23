@@ -15,6 +15,7 @@ pub mod openai_responses;
 pub mod provider;
 pub mod ratelimit;
 pub mod record;
+mod rejected;
 pub mod responses_common;
 pub mod retry;
 pub mod skillmsg;

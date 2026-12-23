@@ -20,3 +20,4 @@ pub use query::{
     QueryDeps, QueryInput, Recorder, Settlement, StopOutcome, SubagentStarter, TtsrCheckContext,
     TtsrMatchOutcome, TtsrRunner, TtsrSource,
 };
+pub use untrusted::{frame_untrusted, unframe_untrusted};

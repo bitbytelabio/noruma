@@ -187,13 +187,9 @@ impl BrowserSession {
         }
         if !gone {
             let _ = child.kill();
+            // Reap so we don't leave a zombie.
+            exits_within(&mut child, Duration::from_secs(5)).await;
         }
-        // Reap so we don't leave a zombie.
-        tokio::task::spawn_blocking(move || {
-            let _ = child.wait();
-        })
-        .await
-        .ok();
         // Chromium started elevated on Windows restarts itself without admin rights, so the
         // browser holding the profile is not always our process (as the launcher's watch_lock).
         crate::runtime::wait_profile_released_async(&self.user_data_dir, Duration::from_secs(5))
@@ -256,6 +252,21 @@ impl Drop for BrowserSession {
             && let Some(mut child) = self.child.take()
         {
             let _ = child.kill();
+            // Reaped aside: a dead child nobody waits for stays in the process table. Here when
+            // the system has no thread left; after the kill that is a short wait.
+            let child = Arc::new(std::sync::Mutex::new(child));
+            let reap = |child: &std::sync::Mutex<Child>| {
+                if let Ok(mut child) = child.lock() {
+                    let _ = child.wait();
+                }
+            };
+            let aside = Arc::clone(&child);
+            if std::thread::Builder::new()
+                .spawn(move || reap(&aside))
+                .is_err()
+            {
+                reap(&child);
+            }
         }
     }
 }
@@ -520,18 +531,11 @@ impl Browser {
         // Ours closed, the engine holds the only write end: its exit reads as EOF here.
         #[cfg(unix)]
         drop(child_ends);
-        let pid = child.id();
-
-        let cdp_url = if opts.cdp && !opts.cdp_pipe {
-            read_cdp_endpoint(&udd, 15_000).await
-        } else {
-            None
-        };
-
-        Ok(BrowserSession {
-            pid,
+        // A session from here on: a launch given up while it waits below ends the engine.
+        let mut session = BrowserSession {
+            pid: child.id(),
             user_data_dir: udd,
-            cdp_url,
+            cdp_url: None,
             proxy_udp_ms,
             proxy_tls: use_tls,
             quic_enabled,
@@ -541,7 +545,11 @@ impl Browser {
             stopped: false,
             #[cfg(unix)]
             cdp_pipe,
-        })
+        };
+        if opts.cdp && !opts.cdp_pipe {
+            session.cdp_url = read_cdp_endpoint(&session.user_data_dir, 15_000).await;
+        }
+        Ok(session)
     }
 }
 
@@ -697,10 +705,17 @@ fn chown_to(p: &std::path::Path, meta: &std::fs::Metadata, who: RunAs) -> Result
 }
 
 async fn read_cdp_endpoint(udd: &std::path::Path, timeout_ms: u64) -> Option<String> {
+    let limit = Duration::from_millis(timeout_ms);
+    // Over the requests too: an engine that hangs takes connections and answers none.
+    tokio::time::timeout(limit, poll_cdp_endpoint(udd))
+        .await
+        .ok()
+}
+
+async fn poll_cdp_endpoint(udd: &std::path::Path) -> String {
     let marker = udd.join("DevToolsActivePort");
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let client = reqwest::Client::new();
-    while tokio::time::Instant::now() < deadline {
+    loop {
         if let Ok(text) = std::fs::read_to_string(&marker)
             && let Some(first) = text.lines().next()
             && let Ok(port) = first.trim().parse::<u16>()
@@ -712,11 +727,10 @@ async fn read_cdp_endpoint(udd: &std::path::Path, timeout_ms: u64) -> Option<Str
             && let Ok(v) = resp.json::<serde_json::Value>().await
             && let Some(ws) = v.get("webSocketDebuggerUrl").and_then(|x| x.as_str())
         {
-            return Some(ws.to_string());
+            return ws.to_string();
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    None
 }
 
 /// Folds every `--disable-features=` switch of `argv` into one at the end: Chromium reads only
@@ -804,6 +818,60 @@ mod stop_tests {
     use crate::runtime::profile_dir_tests::{lock, profile, sleeper, this_host, tmp};
     use crate::runtime::profile_in_use;
 
+    fn session(child: Child, user_data_dir: PathBuf) -> BrowserSession {
+        BrowserSession {
+            pid: child.id(),
+            user_data_dir,
+            cdp_url: None,
+            proxy_udp_ms: None,
+            proxy_tls: false,
+            quic_enabled: false,
+            webrtc_mode: WebRtcMode::Auto,
+            geo: None,
+            child: Some(child),
+            stopped: false,
+            cdp_pipe: None,
+        }
+    }
+
+    /// The limit holds for the whole process, so the scenario runs in one of its own. (Root is
+    /// not bound by it.)
+    #[test]
+    fn the_engine_is_ended_and_reaped_when_no_thread_can_be_started() {
+        const NAME: &str =
+            "browser::stop_tests::the_engine_is_ended_and_reaped_when_no_thread_can_be_started";
+        if std::env::var_os("NO_THREADS").is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME])
+                .env("NO_THREADS", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let t = tmp();
+        let sleep = || Command::new("sleep").arg("30").spawn().unwrap();
+        let (dropped, mut stopped) = (session(sleep(), t.0.clone()), session(sleep(), t.0.clone()));
+        let pids = [dropped.pid, stopped.pid];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // SAFETY: plain data, for this process's own limit.
+        unsafe {
+            let mut now: libc::rlimit = std::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_NPROC, &mut now);
+            now.rlim_cur = 0;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NPROC, &now), 0);
+        }
+        drop(dropped);
+        runtime.block_on(stopped.stop()).unwrap();
+        for pid in pids {
+            // SAFETY: signal 0 only asks whether the process is there, dead or alive.
+            assert_ne!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0, "{pid}");
+        }
+    }
+
     /// #176: our process exits at once; the browser it handed over to (Windows run elevated)
     /// holds the profile longer, and stop returns only once it is gone.
     #[tokio::test]
@@ -812,23 +880,94 @@ mod stop_tests {
         let d = profile(&t.0);
         let ours = Command::new("sleep").arg("30").spawn().unwrap();
         lock(&d, &this_host(), sleeper(0.8));
-        let mut sess = BrowserSession {
-            pid: ours.id(),
-            user_data_dir: d.clone(),
-            cdp_url: None,
-            proxy_udp_ms: None,
-            proxy_tls: false,
-            quic_enabled: false,
-            webrtc_mode: WebRtcMode::Auto,
-            geo: None,
-            child: Some(ours),
-            stopped: false,
-            cdp_pipe: None,
-        };
+        let mut sess = session(ours, d.clone());
         let at = std::time::Instant::now();
         sess.stop().await.unwrap();
         assert!(!profile_in_use(&d));
         assert!(at.elapsed() > Duration::from_millis(400));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod abandoned_launch_tests {
+    use super::*;
+    use crate::runtime::profile_dir_tests::tmp;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn a_launch_given_up_leaves_no_engine_behind() {
+        let t = tmp();
+        let cache = t.0.join("cache");
+        let Ok(rt) = Runtime::new(Some(cache.clone()), None, None) else {
+            return;
+        };
+        let rt = Arc::new(rt.into_checked());
+        // An engine that starts and never opens its CDP port, and a CDM so none is fetched.
+        let engine = rt.binary_path();
+        std::fs::create_dir_all(engine.parent().unwrap()).unwrap();
+        std::fs::write(
+            &engine,
+            "#!/bin/sh\necho $$ > \"$PID_FILE\"\nexec sleep 60\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(rt.widevine_cache_dir()).unwrap();
+        let cdm = rt.widevine_cache_dir().join("manifest.json");
+        std::fs::write(cdm, r#"{"version":"1.0"}"#).unwrap();
+        std::fs::write(cache.join("widevine-cdm.checked"), "").unwrap();
+
+        let pid_file = t.0.join("pid");
+        let opts = LaunchOptions {
+            cdp: true,
+            headless: true,
+            env: vec![("PID_FILE".into(), pid_file.display().to_string())],
+            ..LaunchOptions::default()
+        };
+        let profile = Profile::new(
+            serde_json::json!({ "navigator": { "platform": "Linux x86_64" } }),
+            Some("given-up".into()),
+        );
+        let browser = Browser::new(rt);
+        let started = async {
+            loop {
+                let text = std::fs::read_to_string(&pid_file).unwrap_or_default();
+                if let Some(pid) = text.strip_suffix('\n') {
+                    break pid.to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let pid = tokio::select! {
+            pid = started => pid,
+            res = browser.launch(profile, opts) => panic!("ended early: {:?}", res.err()),
+        };
+        let entry = std::path::Path::new("/proc").join(&pid);
+        for _ in 0..100 {
+            if !entry.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let state = std::fs::read_to_string(entry.join("stat")).unwrap_or_default();
+        let _ = Command::new("kill").arg(&pid).status();
+        panic!("the engine is still there: {state}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod cdp_endpoint_tests {
+    use super::*;
+    use crate::runtime::profile_dir_tests::tmp;
+
+    #[tokio::test]
+    async fn an_engine_that_answers_nothing_is_given_up() {
+        let t = tmp();
+        let hung = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = hung.local_addr().unwrap().port();
+        std::fs::write(t.0.join("DevToolsActivePort"), format!("{port}\n/x")).unwrap();
+        let wait = Duration::from_secs(5);
+        let got = tokio::time::timeout(wait, read_cdp_endpoint(&t.0, 300)).await;
+        assert_eq!(got, Ok(None));
     }
 }
 

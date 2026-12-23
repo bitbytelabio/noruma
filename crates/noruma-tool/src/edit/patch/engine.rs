@@ -17,6 +17,7 @@ use super::normalize::{
     leading_whitespace, normalize_for_fuzzy, normalize_to_lf, shift_line, split_js_space, trim,
 };
 use crate::edit::normalize::{detect_eol, restore_eol, strip_bom};
+use crate::edit::write::read_for_edit;
 use crate::sys;
 
 /// The kind of file operation.
@@ -59,7 +60,7 @@ impl FileSystem for OsFileSystem {
     }
 
     fn read(&self, path: &Path) -> io::Result<String> {
-        sys::read_file(path).map(|raw| String::from_utf8_lossy(&raw).into_owned())
+        read_for_edit(path).map(|raw| String::from_utf8_lossy(&raw).into_owned())
     }
 
     fn write(&mut self, path: &Path, content: &str) -> io::Result<()> {

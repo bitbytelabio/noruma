@@ -1,8 +1,25 @@
 //! Line-window matching with a tolerance ladder, shared by replace and apply_patch.
 
+use std::time::{Duration, Instant};
+
 use similar::{Algorithm, DiffOp, TextDiff};
 
 use super::normalize::fuzzy_norm;
+
+/// Time one similarity pass over a file may take. A file of tens of thousands of lines has as many
+/// windows to compare; unless all of them were, no match is known to be the only one, so a pass
+/// that ran out of time accepts none.
+pub(crate) struct Budget(Instant);
+
+impl Budget {
+    pub(crate) fn start() -> Budget {
+        Budget(Instant::now() + Duration::from_secs(2))
+    }
+
+    pub(crate) fn is_spent(&self) -> bool {
+        Instant::now() > self.0
+    }
+}
 
 /// How loosely a window had to be compared to match.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,7 +109,11 @@ pub fn find_line_windows(
     }
     let target = needle.join("\n");
     let mut second = 0.0_f64;
+    let budget = Budget::start();
     for i in start..=hay.len() - k {
+        if budget.is_spent() {
+            return Err(miss);
+        }
         let window = hay[i..i + k].join("\n");
         // Ratio can't exceed 2·min/(a+b). Only prune windows that can neither improve `second`
         // nor challenge the dominance gap against `miss.best_ratio`.

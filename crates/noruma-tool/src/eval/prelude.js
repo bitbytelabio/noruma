@@ -64,12 +64,10 @@
     if (!r.ok) throw new ToolError(r.text);
     return r.text;
   };
-  g.tool = new Proxy(
-    {},
-    {
-      get: (_, k) => (typeof k !== "string" || k === "then" ? undefined : (args) => callTool(k, args)),
-    },
-  );
+  // Both `tool.Name(args)` and `tool("Name", args)`, as in Python.
+  g.tool = new Proxy((name, args) => callTool(String(name), args), {
+    get: (_, k) => (typeof k !== "string" || k === "then" ? undefined : (args) => callTool(k, args)),
+  });
 
   g.displayImage = (data, mime = "image/png") => {
     if (typeof data === "string") return __n_image_b64(data, String(mime));

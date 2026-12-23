@@ -137,7 +137,7 @@ fn build_body(core: &Core, req: &CompletionRequest, stream: bool) -> Result<Byte
     let allow_sampling = profile.supports_sampling_params;
     let wire_msgs = paired_for_wire(&req.messages);
     let body = OrReq {
-        model: &core.cfg.model,
+        model: core.cfg.model_for(req),
         instructions: join_system(&req.system),
         input: to_responses_input(&wire_msgs, None, false),
         tools,
@@ -200,7 +200,7 @@ impl Provider for OpenAiResponsesProvider {
             loop {
                 let frame = match scan.next().await {
                     Ok(Some(f)) => f,
-                    Ok(None) => return,
+                    Ok(None) => { yield Err(LlmError::unexpected_eof("openai-responses")); return; }
                     Err(e) => { yield Err(e); return; }
                 };
                 if frame.data.is_empty() || frame.data.trim() == "[DONE]" {
@@ -459,6 +459,7 @@ mod tests {
             },
             client: crate::provider::default_http_client(None).unwrap(),
             limiter: None,
+            rejected: Default::default(),
         }
     }
 

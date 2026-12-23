@@ -256,13 +256,16 @@ pub(crate) fn to_responses_input(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct CachedDetails {
+    #[serde(deserialize_with = "de_null_default")]
     pub(crate) cached_tokens: u64,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct OrUsage {
+    #[serde(deserialize_with = "de_null_default")]
     pub(crate) input_tokens: u64,
+    #[serde(deserialize_with = "de_null_default")]
     pub(crate) output_tokens: u64,
     #[serde(deserialize_with = "de_null_default")]
     pub(crate) input_tokens_details: CachedDetails,

@@ -31,6 +31,7 @@ xxhash-rust.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bench]]
 name = "llm_hotpaths"

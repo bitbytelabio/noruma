@@ -3,6 +3,7 @@
 //! file helpers.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use noruma_llm::context::Ctx;
 use serde_json::value::RawValue;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
 use super::cell::{
@@ -23,8 +25,7 @@ use crate::{process, sys};
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(200);
 const PROGRESS_TAIL: usize = 2000;
-pub(crate) const FILES_DISABLED: &str =
-    "file access is disabled when Eval runs under a sandbox launcher; use tool.Read / tool.Write";
+pub(crate) const NO_LOAD: &str = "%load is not available when Eval runs under a sandbox launcher; run eval(readFile(path)) instead";
 
 pub(crate) enum EngineEvent {
     ToolCall {
@@ -137,10 +138,59 @@ impl CellPort for EmbeddedPort {
     }
 }
 
+/// Bytes kept of each of a cell's stdout, stderr, value and error, and of each stream of a shell
+/// command it runs. The embedded engines collect them in this process, so a cell that prints in a
+/// loop must not grow it without bound. `driver.py` applies the same limit.
+const MAX_CELL_TEXT: usize = 8 << 20;
+/// Images one cell may show. `driver.py` applies the same limit.
+const MAX_CELL_IMAGES: usize = 20;
+
+/// Drops what exceeds [`MAX_CELL_TEXT`] from the end of `s`, saying so.
+fn cap_text(s: &mut String) {
+    if s.len() > MAX_CELL_TEXT {
+        let dropped = s.len() - MAX_CELL_TEXT;
+        s.truncate(s.floor_char_boundary(MAX_CELL_TEXT));
+        let _ = write!(
+            s,
+            "\n[{dropped} more bytes dropped; write big output to a file]\n"
+        );
+    }
+}
+
+/// Output kept up to [`MAX_CELL_TEXT`] bytes; the rest is only counted.
+#[derive(Default)]
+struct CappedText {
+    text: String,
+    dropped: usize,
+}
+
+impl CappedText {
+    fn push(&mut self, s: &str) {
+        let keep = if self.dropped == 0 {
+            s.floor_char_boundary(MAX_CELL_TEXT - self.text.len())
+        } else {
+            0
+        };
+        self.text.push_str(&s[..keep]);
+        self.dropped += s.len() - keep;
+    }
+
+    fn into_text(mut self) -> String {
+        if self.dropped > 0 {
+            let _ = write!(
+                self.text,
+                "\n[{} more bytes dropped; write big output to a file]\n",
+                self.dropped
+            );
+        }
+        self.text
+    }
+}
+
 /// State of the running cell that natives write into.
 pub(crate) struct CellCtx {
-    stdout: String,
-    stderr: String,
+    stdout: CappedText,
+    stderr: CappedText,
     images: Vec<CellImage>,
     unsent: String,
     last: Option<Instant>,
@@ -152,8 +202,8 @@ pub(crate) struct CellCtx {
 impl CellCtx {
     pub(crate) fn new(job: &Job) -> Self {
         Self {
-            stdout: String::new(),
-            stderr: String::new(),
+            stdout: CappedText::default(),
+            stderr: CappedText::default(),
             images: Vec::new(),
             unsent: String::new(),
             last: None,
@@ -164,7 +214,7 @@ impl CellCtx {
     }
 
     fn out(&mut self, s: &str) {
-        self.stdout.push_str(s);
+        self.stdout.push(s);
         self.unsent.push_str(s);
         if self.last.is_none_or(|l| l.elapsed() >= PROGRESS_EVERY) {
             let text = tail(&self.unsent, PROGRESS_TAIL).to_owned();
@@ -175,11 +225,14 @@ impl CellCtx {
     }
 
     /// Sends the cell's report to the host.
-    pub(crate) fn finish(self, value: Option<String>, error: Option<String>) {
+    pub(crate) fn finish(self, mut value: Option<String>, mut error: Option<String>) {
+        for text in [&mut value, &mut error].into_iter().flatten() {
+            cap_text(text);
+        }
         let _ = self.events.send(EngineEvent::Finished(CellReply {
             id: 0,
-            stdout: self.stdout,
-            stderr: self.stderr,
+            stdout: self.stdout.into_text(),
+            stderr: self.stderr.into_text(),
             value,
             error,
             images: self.images,
@@ -239,14 +292,20 @@ impl KernelCtx {
 
     pub(crate) fn err(&self, s: &str) {
         if let Some(c) = self.cell().as_mut() {
-            c.stderr.push_str(s);
+            c.stderr.push(s);
         }
     }
 
     #[cfg_attr(not(feature = "eval-js"), allow(dead_code))]
     pub(crate) fn image(&self, data: String, media_type: String) {
         if let Some(c) = self.cell().as_mut() {
-            c.images.push(CellImage { data, media_type });
+            if c.images.len() < MAX_CELL_IMAGES {
+                c.images.push(CellImage { data, media_type });
+            } else {
+                c.stderr.push(&format!(
+                    "displayImage: more than {MAX_CELL_IMAGES} images in one cell; show the rest in the next one\n"
+                ));
+            }
         }
     }
 
@@ -296,9 +355,34 @@ pub(crate) struct ShOutput {
     pub(crate) exit_code: i32,
 }
 
-/// Runs `cmd` with `sh -c` in `cwd`, killing its process tree once `interrupt` trips.
+/// Reads `pipe` to its end, keeping its first [`MAX_CELL_TEXT`] bytes.
+async fn read_capped(pipe: Option<impl AsyncRead + Unpin>) -> String {
+    let Some(mut pipe) = pipe else {
+        return String::new();
+    };
+    let mut kept = Vec::new();
+    let mut dropped = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    while let Ok(n @ 1..) = pipe.read(&mut buf).await {
+        let keep = n.min(MAX_CELL_TEXT - kept.len());
+        kept.extend_from_slice(&buf[..keep]);
+        dropped += n - keep;
+    }
+    let mut text = String::from_utf8_lossy(&kept).into_owned();
+    if dropped > 0 {
+        let _ = write!(
+            text,
+            "\n[{dropped} more bytes dropped; write big output to a file]\n"
+        );
+    }
+    text
+}
+
+/// Runs `cmd` with `sh -c` in `cwd`, `input` on its stdin, killing its process tree once
+/// `interrupt` trips.
 pub(crate) async fn run_sh(
     cmd: &str,
+    input: Option<&str>,
     cwd: &Path,
     env: &[String],
     launcher: &[String],
@@ -307,7 +391,11 @@ pub(crate) async fn run_sh(
     let mut c = eval_command(launcher, "sh");
     c.args(["-c", cmd])
         .current_dir(cwd)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -318,7 +406,7 @@ pub(crate) async fn run_sh(
             c.env(k, v);
         }
     }
-    let child = match c.spawn() {
+    let mut child = match c.spawn() {
         Ok(child) => child,
         Err(e) => {
             return ShOutput {
@@ -329,16 +417,31 @@ pub(crate) async fn run_sh(
         }
     };
     let pid = child.id();
-    let out = child.wait_with_output();
+    let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+    let write = async {
+        if let (Some(mut stdin), Some(input)) = (stdin, input) {
+            // A command that ends without reading it all says so by its status.
+            let _ = stdin.write_all(input.as_bytes()).await;
+        }
+    };
+    let out = async {
+        let ((), stdout, stderr, status) = tokio::join!(
+            write,
+            read_capped(stdout),
+            read_capped(stderr),
+            child.wait()
+        );
+        status.map(|s| (stdout, stderr, s))
+    };
     tokio::pin!(out);
     loop {
         tokio::select! {
             r = &mut out => {
                 return match r {
-                    Ok(o) => ShOutput {
-                        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
-                        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-                        exit_code: o.status.code().unwrap_or(-1),
+                    Ok((stdout, stderr, status)) => ShOutput {
+                        stdout,
+                        stderr,
+                        exit_code: status.code().unwrap_or(-1),
                     },
                     Err(e) => ShOutput {
                         stdout: String::new(),
@@ -372,28 +475,64 @@ fn resolve(cwd: &Path, path: &str) -> PathBuf {
     }
 }
 
-/// Reads a UTF-8 file relative to `cwd`; refused under a sandbox launcher, which in-process
-/// natives would escape.
-pub(crate) fn read_text(cwd: &Path, launcher: &[String], path: &str) -> Result<String, String> {
-    if !launcher.is_empty() {
-        return Err(FILES_DISABLED.to_owned());
+/// Reads the text file `path`. Under a sandbox launcher a command behind it reads the file, with
+/// the sandbox's rights: this process has others.
+pub(crate) fn read_text(kc: &KernelCtx, path: &str) -> Result<String, String> {
+    let (cwd, env) = kc.cell_env()?;
+    let p = resolve(&cwd, path);
+    if kc.launcher.is_empty() {
+        return std::fs::read_to_string(&p).map_err(|e| sys::path_error("read", &p, &e));
     }
-    let p = resolve(cwd, path);
-    std::fs::read_to_string(&p).map_err(|e| sys::path_error("read", &p, &e))
+    let text = run_and_wait(kc, &format!("cat -- {}", quote(&p)), None, &cwd, &env)?;
+    if text.len() > MAX_CELL_TEXT {
+        return Err(format!(
+            "{} has more than {} MiB; read it in parts with sh",
+            p.display(),
+            MAX_CELL_TEXT >> 20
+        ));
+    }
+    Ok(text)
 }
 
-/// Writes a file relative to `cwd`; refused under a sandbox launcher.
-pub(crate) fn write_text(
-    cwd: &Path,
-    launcher: &[String],
-    path: &str,
-    text: &str,
-) -> Result<(), String> {
-    if !launcher.is_empty() {
-        return Err(FILES_DISABLED.to_owned());
+/// Writes the text file `path`, the way [`read_text`] reads one.
+pub(crate) fn write_text(kc: &KernelCtx, path: &str, text: &str) -> Result<(), String> {
+    let (cwd, env) = kc.cell_env()?;
+    let p = resolve(&cwd, path);
+    if kc.launcher.is_empty() {
+        return std::fs::write(&p, text).map_err(|e| sys::path_error("write", &p, &e));
     }
-    let p = resolve(cwd, path);
-    std::fs::write(&p, text).map_err(|e| sys::path_error("write", &p, &e))
+    run_and_wait(kc, &format!("cat > {}", quote(&p)), Some(text), &cwd, &env).map(drop)
+}
+
+/// `path` as one word of a shell command.
+fn quote(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
+/// Runs `cmd` like [`run_sh`] and waits for it, for natives that are no `async` functions. Its
+/// stdout, or what it says on stderr when it fails.
+fn run_and_wait(
+    kc: &KernelCtx,
+    cmd: &str,
+    input: Option<&str>,
+    cwd: &Path,
+    env: &[String],
+) -> Result<String, String> {
+    let run = || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(rt.block_on(run_sh(cmd, input, cwd, env, &kc.launcher, &kc.interrupt)))
+    };
+    // The engine thread may be running a runtime already, which cannot block on another one.
+    let out = std::thread::scope(|scope| scope.spawn(run).join())
+        .unwrap_or_else(|_| Err("the command could not be run".to_owned()))?;
+    if out.exit_code == 0 {
+        Ok(out.stdout)
+    } else {
+        Err(out.stderr.trim().to_owned())
+    }
 }
 
 /// Runs `code` on the engine in `slot` (spawning it with `spawn` when absent) and turns the

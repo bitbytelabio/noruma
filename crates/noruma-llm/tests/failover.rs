@@ -298,11 +298,98 @@ fn no_failover_after_emit() {
         0,
         "fell over after emitting output: would duplicate the turn"
     );
-    assert_eq!(
-        reg.get("1"),
-        State::default(),
-        "a committed failure is not the member's fault"
+    let st = reg.get("1");
+    assert_eq!((st.fails, st.open()), (1, false), "one cut is no trip");
+}
+
+/// A member that answers short prompts and cuts every long answer.
+struct CutsLong(Arc<Fake>, Arc<Fake>);
+
+impl Provider for CutsLong {
+    fn stream(&self, ctx: &Ctx, req: CompletionRequest) -> BoxStream<StreamEvent> {
+        let long = req.session_id.as_deref() == Some("long");
+        if long { &self.0 } else { &self.1 }.stream(ctx, req)
+    }
+    fn complete<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+        req: CompletionRequest,
+    ) -> BoxFuture<'a, noruma_llm::Result<Completion>> {
+        self.1.complete(ctx, req)
+    }
+}
+
+/// The harness asks up to four times for an answer that breaks off. A head that cuts it each
+/// time is left for the spare by then, also when it answers other conversations in between.
+#[test]
+fn a_head_that_cuts_every_long_answer_is_left_for_the_spare() {
+    for (session, others) in [(None, false), (Some("long"), false), (Some("long"), true)] {
+        let cuts = Arc::new(Fake {
+            calls: AtomicUsize::new(0),
+            events: vec![vec!["partial"]],
+            ends: vec![End::Text("anthropic: unexpected EOF")],
+        });
+        let short = ok_prov("short");
+        let mut head = member("1", "a", RANK_HEAD, &cuts);
+        if others {
+            head.prov = Arc::new(CutsLong(Arc::clone(&cuts), short));
+        }
+        let spare = ok_prov("full");
+        let reg = Arc::default();
+        let p = pool(vec![head, member("2", "b", 5, &spare)], &reg);
+        let ask = |session: Option<&str>| {
+            let session_id = session.map(str::to_owned);
+            let req = CompletionRequest {
+                session_id,
+                ..req()
+            };
+            drain(&p, &bg(), req)
+        };
+        let answered = (0..4).any(|_| {
+            if others {
+                assert_eq!(ask(Some("other")).0, "short", "the head serves the others");
+            }
+            ask(session).1.is_none()
+        });
+        assert!(answered, "session {session:?}, others {others}");
+        assert_eq!(spare.calls(), 1);
+    }
+}
+
+/// One cut says nothing about a healthy member: it answers the repeat, which clears the count.
+#[test]
+fn a_single_cut_does_not_move_a_healthy_head() {
+    let head = Arc::new(Fake {
+        calls: AtomicUsize::new(0),
+        events: vec![vec!["text"]],
+        ends: vec![End::Text("anthropic: unexpected EOF"), End::Clean],
+    });
+    let spare = ok_prov("full");
+    let reg = Arc::default();
+    let p = pool(
+        vec![
+            member("1", "a", RANK_HEAD, &head),
+            member("2", "b", 5, &spare),
+        ],
+        &reg,
     );
+    let ask = || {
+        let session_id = Some("s".to_owned());
+        drain(
+            &p,
+            &bg(),
+            CompletionRequest {
+                session_id,
+                ..req()
+            },
+        )
+        .1
+    };
+    assert!(ask().is_some());
+    assert!(!reg.is_open("1"));
+    assert!(ask().is_none());
+    assert_eq!((head.calls(), spare.calls()), (2, 0));
+    assert_eq!(reg.get("1"), State::default());
 }
 
 /// A member that opens the message, then fails with `Some(status)` before any output or answers
@@ -448,6 +535,40 @@ fn failover_and_hardness_by_status() {
         b"dial tcp: connection reset by peer",
         "a transport failure (no status) fails over"
     );
+}
+
+/// A 400 about the account (Anthropic's spend limit, Gemini's invalid key) fails only there: the
+/// next member answers and the breaker opens at once. Other bad requests stay where they are.
+#[test]
+fn a_bad_request_about_the_account_fails_over() {
+    for (body, account) in [
+        (
+            "You have reached your specified API usage limits. You will regain access on 2026-12-01.",
+            true,
+        ),
+        (
+            "You have reached your specified workspace API usage limits.",
+            true,
+        ),
+        (
+            "Your credit balance is too low to access the Anthropic API.",
+            true,
+        ),
+        ("API key not valid. Please pass a valid API key.", true),
+        (
+            "messages.3.content.0: check_rate_limit is not a tool",
+            false,
+        ),
+        ("prompt is too long: 210000 tokens > 200000 maximum", false),
+    ] {
+        let reg = Registry::default();
+        let mut err = http_err(400, "anthropic: status 400");
+        if let LlmError::HttpStatus(h) = &mut err {
+            h.body = body.to_owned();
+        }
+        let (tripped, msg) = reg.record_call(&bg(), "7", false, false, Some(&err));
+        assert_eq!((tripped, !msg.is_empty()), (account, account), "{body}");
+    }
 }
 
 /// The status is read from the error's source chain, not its text.
@@ -791,8 +912,9 @@ fn record_call_policy() {
     assert_eq!(counts(&reg), (1, 0), "a stream cancel keeps the failure");
 
     let reg = seed();
-    reg.record_call(&ctx, "7", true, true, Some(&soft_err));
-    assert_eq!(counts(&reg), (1, 0), "a committed failure is ignored");
+    let key = http_err(401, "openai: status 401: bad key");
+    reg.record_call(&ctx, "7", true, true, Some(&key));
+    assert_eq!(counts(&reg), (2, 0), "a cut answer is a transient failure");
 
     let reg = Registry::default();
     reg.record_call(&ctx, "7", true, false, Some(&soft_err));
@@ -800,7 +922,6 @@ fn record_call_policy() {
     assert!(!reg.get("7").open());
 
     let reg = Registry::default();
-    let key = http_err(401, "openai: status 401: bad key");
     reg.record_call(&ctx, "7", false, false, Some(&key));
     assert!(
         reg.get("7").trips == 1 && reg.get("7").open(),

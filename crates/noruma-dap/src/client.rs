@@ -40,9 +40,21 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().expect("no code panics while holding a debug lock")
 }
 
+/// Forgets a request that ended without its response.
+struct ForgetRequest<'a> {
+    pending: &'a Mutex<Pending>,
+    seq: i64,
+}
+
+impl Drop for ForgetRequest<'_> {
+    fn drop(&mut self) {
+        lock(self.pending).remove(&self.seq);
+    }
+}
+
 /// Connection to one debug adapter. Dropping it kills the adapter's process group.
 pub struct Client {
-    writer: tokio::sync::Mutex<Writer>,
+    writer: Arc<tokio::sync::Mutex<Writer>>,
     seq: AtomicI64,
     pending: Mutex<Pending>,
     closed: Mutex<Option<String>>,
@@ -107,7 +119,7 @@ impl Client {
             })
         });
         let client = Arc::new(Client {
-            writer: tokio::sync::Mutex::new(writer),
+            writer: Arc::new(tokio::sync::Mutex::new(writer)),
             seq: AtomicI64::new(1),
             pending: Mutex::new(HashMap::new()),
             closed: Mutex::new(None),
@@ -153,24 +165,17 @@ impl Client {
         }
         let msg =
             json!({"seq": seq, "type": "request", "command": command, "arguments": arguments});
-        let write = async {
-            let mut w = self.writer.lock().await;
-            write_message(&mut *w, &msg).await
+        let _forget = ForgetRequest {
+            pending: &self.pending,
+            seq,
         };
-        match timeout(WRITE_TIMEOUT, write).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                lock(&self.pending).remove(&seq);
-                return Err(DapError::Transport(
-                    self.close_with(format!("DAP write failed: {e}")),
-                ));
+        tokio::select! {
+            sent = self.write(msg) => {
+                if let Err(reason) = sent {
+                    return Err(DapError::Transport(self.close_with(reason)));
+                }
             }
-            Err(_) => {
-                lock(&self.pending).remove(&seq);
-                return Err(DapError::Transport(
-                    self.close_with("DAP write timed out".into()),
-                ));
-            }
+            () = ctx.done() => return Err(DapError::Canceled),
         }
         tokio::select! {
             r = rx => r.unwrap_or_else(|_| {
@@ -178,17 +183,30 @@ impl Client {
                     self.is_closed().unwrap_or_else(|| "DAP adapter closed".into()),
                 ))
             }),
-            () = sleep(limit) => {
-                lock(&self.pending).remove(&seq);
-                Err(DapError::Timeout {
-                    command: command.to_owned(),
-                    secs: limit.as_secs(),
-                })
-            }
-            () = ctx.done() => {
-                lock(&self.pending).remove(&seq);
-                Err(DapError::Canceled)
-            }
+            () = sleep(limit) => Err(DapError::Timeout {
+                command: command.to_owned(),
+                secs: limit.as_secs(),
+            }),
+            () = ctx.done() => Err(DapError::Canceled),
+        }
+    }
+
+    /// Writes one message, or says why the stream is unusable. The write goes on when the caller
+    /// is dropped: a message cut short would make the adapter read the next one as its rest.
+    async fn write(&self, msg: Value) -> std::result::Result<(), String> {
+        let writer = Arc::clone(&self.writer);
+        let write = tokio::spawn(async move {
+            let write = async {
+                let mut w = writer.lock().await;
+                write_message(&mut *w, &msg).await
+            };
+            timeout(WRITE_TIMEOUT, write).await
+        });
+        match write.await {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(e))) => Err(format!("DAP write failed: {e}")),
+            Ok(Err(_)) => Err("DAP write timed out".into()),
+            Err(e) => Err(format!("DAP write failed: {e}")),
         }
     }
 
@@ -272,18 +290,8 @@ impl Client {
                 msg["message"] = Value::String(m.to_string());
             }
         }
-        let written = {
-            let mut w = self.writer.lock().await;
-            timeout(WRITE_TIMEOUT, write_message(&mut *w, &msg)).await
-        };
-        match written {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                self.close_with(format!("DAP write failed: {e}"));
-            }
-            Err(_) => {
-                self.close_with("DAP write timed out".into());
-            }
+        if let Err(reason) = self.write(msg).await {
+            self.close_with(reason);
         }
     }
 
@@ -696,6 +704,37 @@ mod tests {
             wrapped.as_std().get_args().collect::<Vec<_>>(),
             ["--reuid=1000", "/usr/bin/lldb-dap", "-x", "y"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_request_given_up_while_written_is_still_whole() {
+        let (ours, theirs) = tokio::io::duplex(64);
+        let (r, w) = tokio::io::split(ours);
+        let client = Client::from_streams(
+            Box::new(BufReader::new(r)),
+            Box::new(w),
+            None,
+            Arc::new(|_, _| {}),
+            Arc::default(),
+            SpawnCfg {
+                env: Vec::new(),
+                cwd: PathBuf::new(),
+                launcher: Vec::new(),
+            },
+        );
+        let (ctx, limit) = (Ctx::background(), Duration::from_secs(5));
+        let big = json!({ "expression": "x".repeat(4096) });
+        let first = client.request(&ctx, "evaluate", big, limit);
+        // The adapter reads nothing yet, so the write is under way when the caller leaves.
+        assert!(timeout(Duration::from_millis(50), first).await.is_err());
+        assert!(lock(&client.pending).is_empty());
+        let _second = client.send_no_wait(ctx, "threads", json!({}), limit);
+        let mut adapter = BufReader::new(theirs);
+        for command in ["evaluate", "threads"] {
+            let msg = timeout(limit, read_message(&mut adapter)).await;
+            let msg = msg.expect("a message").expect("whole").expect("no end");
+            assert_eq!(msg["command"], command);
+        }
     }
 
     #[test]

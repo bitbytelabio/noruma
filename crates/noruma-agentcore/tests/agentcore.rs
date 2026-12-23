@@ -708,7 +708,7 @@ impl noruma_llm::Provider for HandoffRec {
         let handoff = req
             .messages
             .last()
-            .is_some_and(|m| m.text().contains("Write a handoff document"));
+            .is_some_and(|m| m.text().contains("write a handoff document"));
         self.0.lock().expect("requests lock").push(req);
         let reply = if handoff {
             "## Goal\nFinish\n\n## Next Steps\n1. Continue"
@@ -756,7 +756,7 @@ async fn builtin_compaction_defaults_to_cache_shaped_handoff() {
             .last()
             .expect("a prompt")
             .text()
-            .contains("Write a handoff document"),
+            .contains("write a handoff document"),
         "request 1 is the handoff"
     );
     assert_eq!(handoff.system, sent.system);

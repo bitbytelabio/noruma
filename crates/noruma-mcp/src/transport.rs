@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::types::RawJson;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde::de::{Error as _, IgnoredAny};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::cache::ResponseCache;
@@ -15,7 +16,7 @@ use crate::error::{McpError, Result};
 use crate::protocol::{
     CancelledNotification, GetTaskResult, JSONRPC_VERSION, NegotiatedProtocol,
     ProgressNotification, ProgressToken, RequestId, RpcError, SubscriptionEvent,
-    SubscriptionFilter, meta_key,
+    SubscriptionFilter, error_code, meta_key,
 };
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -69,11 +70,20 @@ pub(crate) trait Transport: Send + Sync {
 
     fn set_negotiated(&self, proto: NegotiatedProtocol, legacy_session_id: Option<String>);
 
+    /// Whether a legacy server may leave the `server/discover` probe unanswered. Such a transport
+    /// delivers responses in the order the server sends them.
+    fn may_ignore_unknown_requests(&self) -> bool {
+        false
+    }
+
     fn watch_task(&self, _task_id: &str) -> Option<mpsc::Receiver<GetTaskResult>> {
         None
     }
 
     fn unwatch_task(&self, _task_id: &str) {}
+
+    /// Whether every later call fails: the server exited, or [`Transport::close`] was called.
+    fn is_closed(&self) -> bool;
 
     fn close(&self) -> Result<()>;
 }
@@ -140,10 +150,41 @@ struct RawFrame {
     method: Option<String>,
     #[serde(default)]
     params: Option<Value>,
-    #[serde(default)]
+    /// `Some` for a `null` result too, which is a response, unlike a frame without the member.
+    #[serde(default, deserialize_with = "present")]
     result: Option<RawJson>,
     #[serde(default)]
     error: Option<RpcError>,
+}
+
+fn present<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<RawJson>, D::Error> {
+    RawJson::deserialize(d).map(Some)
+}
+
+/// What tells which request a frame answers, read from frames too large or malformed to decode.
+#[derive(Deserialize)]
+pub(crate) struct FrameId {
+    #[serde(default)]
+    id: Option<RequestId>,
+    #[serde(default)]
+    method: Option<IgnoredAny>,
+    #[serde(default)]
+    result: Option<IgnoredAny>,
+    #[serde(default)]
+    error: Option<IgnoredAny>,
+}
+
+impl FrameId {
+    /// The id, when the frame is a response.
+    pub(crate) fn response(self) -> Option<RequestId> {
+        let is_response = self.method.is_none() && (self.result.is_some() || self.error.is_some());
+        self.id.filter(|_| is_response)
+    }
+}
+
+/// The id of the response in `bytes`, a frame [`parse_frame`] refused.
+pub(crate) fn response_id(bytes: &[u8]) -> Option<RequestId> {
+    serde_json::from_slice::<FrameId>(bytes).ok()?.response()
 }
 
 /// Parses one JSON-RPC 2.0 frame from UTF-8 bytes.
@@ -158,12 +199,32 @@ pub(crate) fn parse_frame(bytes: &[u8]) -> std::result::Result<IncomingFrame, se
             params: raw.params.unwrap_or_else(|| Value::Object(Map::new())),
         });
     }
+    if raw.result.is_none() && raw.error.is_none() {
+        return Err(serde_json::Error::custom(
+            "neither a request, a notification nor a response",
+        ));
+    }
     let id = raw.id.unwrap_or(RequestId::Int(0));
     Ok(IncomingFrame::Response(RpcResponse {
         id,
         result: raw.result,
         error: raw.error,
     }))
+}
+
+/// The reply to a server-initiated request: `ping` is answered, the rest is not supported.
+pub(crate) fn server_request_reply(id: &RequestId, method: &str) -> Value {
+    if method == "ping" {
+        return json!({ "jsonrpc": JSONRPC_VERSION, "id": id, "result": {} });
+    }
+    json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "id": id,
+        "error": {
+            "code": error_code::METHOD_NOT_FOUND,
+            "message": format!("Method not found: {method}"),
+        }
+    })
 }
 
 /// Injects `progressToken` into `params._meta`, returning the allocated token.
@@ -240,6 +301,11 @@ impl NotificationRouter {
             token: token.clone(),
         };
         (token, guard)
+    }
+
+    /// Forgets every cached response: the server starts over.
+    pub(crate) fn clear_cache(&self) {
+        self.cache.clear_all();
     }
 
     pub(crate) fn unregister_progress(&self, token: &ProgressToken) {
@@ -423,7 +489,6 @@ pub(crate) fn to_subscription_event(method: &str, params: Value) -> Subscription
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use serde_json::json;
     use tokio::sync::{mpsc::error::TryRecvError, oneshot::error::TryRecvError as OneshotEmpty};
 
     use super::*;
@@ -484,6 +549,16 @@ mod tests {
             IncomingFrame::Response(r) => assert_eq!(r.id, RequestId::Str("7".into())),
             other => panic!("{other:?}"),
         }
+        // A log line is not an answer to request 7; a null result is one.
+        assert!(parse_frame(br#"{"level":30,"id":7,"msg":"started"}"#).is_err());
+        assert_eq!(response_id(br#"{"level":30,"id":7,"msg":"started"}"#), None);
+        assert!(matches!(
+            parse_frame(br#"{"id":7,"result":null}"#).unwrap(),
+            IncomingFrame::Response(r) if r.id == RequestId::Int(7) && r.error.is_none()
+        ));
+        let bad_error = br#"{"id":7,"error":{"code":"E_FAIL","message":"no"}}"#;
+        assert!(parse_frame(bad_error).is_err());
+        assert_eq!(response_id(bad_error), Some(RequestId::Int(7)));
         assert!(parse_frame(b"{").is_err());
         assert!(parse_frame(b"\"x\"").is_err());
     }

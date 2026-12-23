@@ -40,7 +40,7 @@ impl<'a> MotionClient<'a> {
         self.cdp
             .call(
                 self.ctx,
-                Some(self.session_id),
+                (!self.session_id.is_empty()).then_some(self.session_id),
                 method,
                 params,
                 self.timeout,
@@ -444,7 +444,12 @@ fn resolve_key(key: &str) -> (&str, String, i64, Option<&str>) {
                 } else {
                     String::new()
                 };
-                let vk = i64::from(ch.to_ascii_uppercase() as u32);
+                // Other characters' codes are those of other keys (`.` is Delete, `'` an arrow).
+                let vk = if ch.is_ascii_alphanumeric() {
+                    i64::from(ch.to_ascii_uppercase() as u32)
+                } else {
+                    0
+                };
                 (other, code, vk, Some(other))
             } else {
                 (other, other.to_owned(), 0, None)

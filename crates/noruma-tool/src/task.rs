@@ -1,17 +1,18 @@
 //! Background task execution manager.
 //!
 //! A [`Manager`] owns the background processes of one session. Each task runs in its own process
-//! group, streams stdout and stderr into a file, and queues a [`Notification`] when a backgrounded
-//! task exits.
+//! group, its stdout and stderr are copied from a pipe into a file, and a [`Notification`] is
+//! queued when a backgrounded task exits.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime};
@@ -20,11 +21,12 @@ use noruma_llm::context::{CancelFn, Ctx};
 use tokio::sync::{Notify, watch};
 
 use crate::error::{Result, ToolError};
-use crate::helpers::{DEFAULT_MAX_OUTPUT, cut_head};
-use crate::process::{self, ProcessCommand, split_kv};
+use crate::helpers::{DEFAULT_MAX_OUTPUT, capture_file, cut_head};
+use crate::process::{self, Leader, ProcessCommand, split_kv};
 use crate::sandbox::{self, SandboxConfig};
 use crate::shell_session::Sessions;
 use crate::sys::{self, OsSys, Sys};
+use crate::tool::ToolContext;
 
 pub const TASK_RUNNING: &str = "running";
 pub const TASK_COMPLETED: &str = "completed";
@@ -40,7 +42,16 @@ pub const KIND_BASH: &str = "bash";
 pub const KIND_MONITOR: &str = "monitor";
 pub const KIND_AGENT: &str = "agent";
 
-const MAX_TASK_OUTPUT_BYTES: u64 = 50 << 20;
+/// Output of a command that is saved; one that goes on writing after it is killed.
+pub(crate) const MAX_TASK_OUTPUT_BYTES: usize = 50 << 20;
+/// How long it may go on.
+const OVERSIZE_GRACE: Duration = Duration::from_secs(2);
+/// What the model is told when it was killed for that …
+pub(crate) const OVERSIZE_NOTE: &str =
+    "[command killed: its output exceeded 50 MB; redirect it to a file to keep all of it]";
+/// … and at the end of an output that is not complete.
+pub(crate) const OVERFLOW_NOTE: &str =
+    "\n[output beyond 50 MB was not saved; redirect it to a file to keep all of it]\n";
 const STALE_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -250,8 +261,12 @@ struct TaskData {
     backgrounded: bool,
     notified: bool,
     oversize: bool,
-    pid: u32,
-    /// Cancels an external task (`pid == 0`).
+    /// The process of the task; `None` for an external one.
+    leader: Option<Arc<Leader>>,
+    /// Set once nobody wants the output any more: the record was forgotten or the output file
+    /// could not be written.
+    discard: Arc<AtomicBool>,
+    /// Cancels an external task.
     cancel: Option<CancelFn>,
     /// While running, the query loop holds its stop transition for this task.
     hold_stop: bool,
@@ -282,12 +297,19 @@ pub(crate) struct State {
     order: Vec<String>,
     pub(crate) pending: Vec<Notification>,
     seq: i64,
+    /// Exited commands that left processes running (`server &`).
+    left_behind: Vec<Arc<Leader>>,
+    /// The model was told that commands run without the sandbox.
+    warned_unsandboxed: bool,
 }
 
 pub(crate) struct Inner {
     pub(crate) sys: Arc<dyn Sys>,
     pub(crate) mu: Mutex<State>,
     dir: PathBuf,
+    /// The session directory, share-locked for as long as the manager lives: how
+    /// [`clean_stale_sessions`] tells an idle session from a dead one.
+    _dir_lock: Option<fs::File>,
     pub(crate) root: Ctx,
     root_cancel: CancelFn,
     pub(crate) sessions: Sessions,
@@ -337,6 +359,16 @@ impl Manager {
         let dir = sys::join(&[&base, Path::new(session_id), Path::new("tasks")]);
         sys::mkdir_all(&dir, 0o755)
             .map_err(|e| ToolError::Task(sys::path_error("mkdir", &dir, &e)))?;
+        let dir_lock = dir.parent().and_then(|session| {
+            let f = fs::File::open(session).ok()?;
+            if f.try_lock().is_ok() {
+                // No other manager uses it: what is in there is left from a crash.
+                for e in sys::read_dir(&dir).unwrap_or_default() {
+                    sys::remove(&dir.join(&e.name));
+                }
+            }
+            f.try_lock_shared().ok().map(|()| f)
+        });
         clean_stale_sessions(&base, session_id);
         let (root, root_cancel) = Ctx::background().with_cancel();
         Ok(Manager {
@@ -344,6 +376,7 @@ impl Manager {
                 sys,
                 mu: Mutex::new(State::default()),
                 dir,
+                _dir_lock: dir_lock,
                 root,
                 root_cancel,
                 sessions: Sessions::default(),
@@ -352,27 +385,56 @@ impl Manager {
         })
     }
 
-    /// Spawns a detached background process streaming stdout+stderr to a file.
-    pub fn spawn(&self, spec: &SpawnSpec) -> Result<Task> {
-        let id = {
-            let mut st = lock(&self.inner.mu);
-            // External tasks pick their own ids; never reuse one of them.
-            loop {
+    /// Reserves a task id with its empty output file. Another manager of the same session (a turn
+    /// cancelled while the next one starts) may have taken an id already: its file stays its own.
+    fn new_output(&self) -> Result<(String, PathBuf, fs::File)> {
+        loop {
+            let id = {
+                let mut st = lock(&self.inner.mu);
                 st.seq = st.seq.wrapping_add(1);
-                let id = format!("task_{}", st.seq);
-                if !st.tasks.contains_key(&id) {
-                    break id;
-                }
+                format!("task_{}", st.seq)
+            };
+            // External tasks pick their own ids; never reuse one of them.
+            if lock(&self.inner.mu).tasks.contains_key(&id) {
+                continue;
             }
-        };
-        let out_path = self.inner.dir.join(format!("{id}.output"));
-        let f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&out_path)
-            .map_err(|e| ToolError::Task(sys::path_error("open", &out_path, &e)))?;
+            let path = self.inner.dir.join(format!("{id}.output"));
+            let open = || {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&path)
+            };
+            let opened = open().or_else(|e| {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e);
+                }
+                // Someone cleaned up the temp directory.
+                sys::mkdir_all(&self.inner.dir, 0o755)?;
+                open()
+            });
+            match opened {
+                Ok(f) => return Ok((id, path, f)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(ToolError::Task(sys::path_error("open", &path, &e))),
+            }
+        }
+    }
+
+    /// The warning of a command that runs without its sandbox, for the first one only.
+    pub(crate) fn unsandboxed_warning<'a>(
+        &self,
+        prepared: &'a sandbox::PreparedSandbox,
+    ) -> Option<&'a str> {
+        let warning = prepared.warning.as_deref()?;
+        let mut st = lock(&self.inner.mu);
+        (!std::mem::replace(&mut st.warned_unsandboxed, true)).then_some(warning)
+    }
+
+    /// Spawns a detached background process whose stdout and stderr go to a file.
+    pub fn spawn(&self, spec: &SpawnSpec) -> Result<Task> {
+        let (id, out_path, file) = self.new_output()?;
         let kind = if spec.kind.is_empty() {
             KIND_BASH.to_owned()
         } else {
@@ -386,7 +448,12 @@ impl Manager {
             &spec.env,
             true,
         );
-        let started = (|| -> Result<Child> {
+        let discard = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = watch::channel(false);
+        // The reader of the output comes first: once the command runs nothing may fail any more.
+        // It waits here for the task it is to read for.
+        let (task_tx, task_rx) = mpsc::channel::<(TaskRef, Arc<Leader>)>();
+        let started = (|| -> Result<Arc<Leader>> {
             if let Some(e) = self.inner.root.err() {
                 return Err(ToolError::Ctx(e));
             }
@@ -399,22 +466,39 @@ impl Manager {
             )
             .map_err(ToolError::Task)?;
             let mut c = prepared.prepare(sys).map_err(ToolError::Task)?;
-            let out = f
-                .try_clone()
-                .map_err(|e| ToolError::Task(prepared.cmd.spawn_error(&e)))?;
-            c.stdin(Stdio::null()).stdout(out).stderr(Stdio::from(f));
-            c.spawn()
-                .map_err(|e| ToolError::Task(prepared.cmd.spawn_error(&e)))
+            let failed = |e: std::io::Error| ToolError::Task(prepared.cmd.spawn_error(&e));
+            // A pipe, not the file itself: a program that opens /dev/stdout or /dev/stderr would
+            // truncate the file, and what a command leaves behind would go on filling it.
+            let (pipe, w) = process::output_pipe().map_err(failed)?;
+            if let Some(warning) = self.unsandboxed_warning(&prepared) {
+                (&file).write_all(warning.as_bytes()).map_err(failed)?;
+            }
+            let (exited_rx, exited_tx) = std::io::pipe().map_err(failed)?;
+            c.stdin(Stdio::null())
+                .stdout(w.try_clone().map_err(failed)?)
+                .stderr(w);
+            let (inner, discard) = (Arc::clone(&self.inner), Arc::clone(&discard));
+            thread::Builder::new()
+                .spawn(move || {
+                    let Ok((t, leader)) = task_rx.recv() else {
+                        return;
+                    };
+                    let save = |p: &[u8]| save_output(&inner, &t, &discard, &file, p);
+                    process::pump_output(pipe, &exited_rx, save, || {
+                        finish_task(&inner, &t, &leader, &done_tx);
+                    });
+                })
+                .map_err(failed)?;
+            Leader::start(c, prepared.cmd.setsid, move || drop(exited_tx)).map_err(failed)
         })();
-        let child = match started {
-            Ok(c) => c,
+        let leader = match started {
+            Ok(l) => l,
             Err(e) => {
                 sys::remove(&out_path);
                 return Err(e);
             }
         };
         let output_path = out_path.to_string_lossy().into_owned();
-        let (done_tx, done_rx) = watch::channel(false);
         let data = Arc::new(Mutex::new(TaskData {
             id: id.clone(),
             kind,
@@ -428,7 +512,8 @@ impl Manager {
             backgrounded: false,
             notified: false,
             oversize: false,
-            pid: child.id(),
+            leader: Some(Arc::clone(&leader)),
+            discard,
             cancel: None,
             hold_stop: false,
         }));
@@ -438,8 +523,14 @@ impl Manager {
                 .insert(id.clone(), (Arc::clone(&data), done_rx.clone()));
             st.order.push(id.clone());
         }
-        let inner = Arc::clone(&self.inner);
-        thread::spawn(move || watch_task(&inner, &data, child, &done_tx));
+        let _ = task_tx.send((data, Arc::clone(&leader)));
+        // `cleanup` cancels the root before it kills what is in the table: a task that came too
+        // late for that dies here.
+        if let Some(e) = self.inner.root.err() {
+            leader.kill();
+            self.forget(&id);
+            return Err(ToolError::Ctx(e));
+        }
         Ok(Task {
             id,
             output_path,
@@ -494,7 +585,8 @@ impl Manager {
             backgrounded: true,
             notified: false,
             oversize: false,
-            pid: 0,
+            leader: None,
+            discard: Arc::default(),
             cancel: spec.cancel,
             hold_stop: spec.hold_stop,
         }));
@@ -597,7 +689,9 @@ impl Manager {
         if let Some((t, _)) = removed {
             let path = {
                 let _st = lock(&self.inner.mu);
-                lock(&t).output_path.clone()
+                let d = lock(&t);
+                d.discard.store(true, Ordering::Relaxed);
+                d.output_path.clone()
             };
             sys::remove(Path::new(&path));
         }
@@ -642,7 +736,7 @@ impl Manager {
             .map(|(t, _)| Arc::clone(t));
         match t {
             Some(t) => {
-                terminate(&self.inner, &t, TASK_KILLED, false);
+                terminate(&self.inner, &t);
                 true
             }
             None => false,
@@ -656,18 +750,9 @@ impl Manager {
             .values()
             .map(|(t, _)| Arc::clone(t))
             .collect();
-        let mut n = 0;
-        for t in ts {
-            let running = {
-                let _st = lock(&self.inner.mu);
-                lock(&t).status == TASK_RUNNING
-            };
-            if running {
-                terminate(&self.inner, &t, TASK_KILLED, false);
-                n += 1;
-            }
-        }
-        n
+        ts.iter()
+            .filter(|t| kill_running(&self.inner, t, TASK_KILLED, false))
+            .count()
     }
 
     /// Snapshot of one task.
@@ -711,19 +796,62 @@ impl Manager {
         tail_file(Path::new(&path), max_bytes)
     }
 
+    /// The whole output of a task, bounded for the model like any tool output; what does not fit
+    /// inline is saved to `tc.output_dir`.
+    pub(crate) fn captured_output(&self, tc: &ToolContext, id: &str) -> Result<String> {
+        let path = self
+            .get(id)
+            .ok_or_else(|| ToolError::Task(format!("unknown task {id:?}")))?
+            .output_path;
+        capture_file(self.inner.sys.as_ref(), Some(tc), Path::new(&path))
+            .map_err(|e| ToolError::Task(sys::path_error("read", Path::new(&path), &e)))
+    }
+
+    /// Whether a task was killed because it wrote too much.
+    pub(crate) fn oversize(&self, id: &str) -> bool {
+        let st = lock(&self.inner.mu);
+        st.tasks.get(id).is_some_and(|(t, _)| lock(t).oversize)
+    }
+
     /// Returns and clears pending notifications.
     pub fn drain_notifications(&self) -> Vec<Notification> {
         std::mem::take(&mut lock(&self.inner.mu).pending)
     }
 
-    /// Kills all tasks, closes PTY sessions, deletes the session directory, and cancels root ctx.
+    /// Kills what finished commands and closed shells left running (`server &`, a tunnel) and
+    /// returns how many of them did. Nothing else ends these processes: [`Manager::cleanup`]
+    /// leaves them alone, a later session may use them.
+    pub fn kill_left_behind(&self) -> usize {
+        let left = std::mem::take(&mut lock(&self.inner.mu).left_behind);
+        let mut n = 0;
+        for l in left.iter().filter(|l| l.left_behind()) {
+            l.kill();
+            n += 1;
+        }
+        n
+    }
+
+    /// Cancels the root ctx, kills all tasks, closes PTY sessions, and deletes the session's
+    /// output files.
     pub fn cleanup(&self) {
+        self.inner.root_cancel.cancel();
         self.kill_all();
         self.close_all_sessions();
-        if let Some(parent) = self.inner.dir.parent() {
-            sys::remove_all(parent);
+        let outputs: Vec<PathBuf> = lock(&self.inner.mu)
+            .tasks
+            .values()
+            .map(|(t, _)| PathBuf::from(&lock(t).output_path))
+            .filter(|p| p.parent() == Some(self.inner.dir.as_path()))
+            .collect();
+        for p in outputs {
+            sys::remove(&p);
         }
-        self.inner.root_cancel.cancel();
+        // Only what is empty: another manager of the same session may still be at work in there.
+        if fs::remove_dir(&self.inner.dir).is_ok()
+            && let Some(session) = self.inner.dir.parent()
+        {
+            let _ = fs::remove_dir(session);
+        }
     }
 
     /// Task directory (`<base>/<session>/tasks`).
@@ -732,32 +860,51 @@ impl Manager {
     }
 }
 
-fn watch_task(inner: &Arc<Inner>, t: &TaskRef, mut child: Child, done: &watch::Sender<bool>) {
-    let (stop_tx, stop_rx) = mpsc::channel::<()>();
-    {
-        let inner = Arc::clone(inner);
-        let t = Arc::clone(t);
-        thread::spawn(move || watch_size(&inner, &t, &stop_rx));
+/// Appends a chunk of a task's output to its file. Once that is full nothing more is saved, and
+/// a task that does not end soon is killed.
+fn save_output(
+    inner: &Arc<Inner>,
+    t: &TaskRef,
+    discard: &AtomicBool,
+    mut file: &fs::File,
+    p: &[u8],
+) {
+    if discard.load(Ordering::Relaxed) {
+        return;
     }
-    let status = child.wait();
-    drop(stop_tx);
+    let room = file.stream_position().map_or(0, |at| {
+        MAX_TASK_OUTPUT_BYTES.saturating_sub(usize::try_from(at).unwrap_or(usize::MAX))
+    });
+    let written = file.write_all(&p[..p.len().min(room)]);
+    if p.len() > room || written.is_err() {
+        discard.store(true, Ordering::Relaxed);
+    }
+    if p.len() > room {
+        let _ = file.write_all(OVERFLOW_NOTE.as_bytes());
+        let (inner, t) = (Arc::clone(inner), Arc::clone(t));
+        let _ = thread::Builder::new().spawn(move || {
+            thread::sleep(OVERSIZE_GRACE);
+            kill_running(&inner, &t, TASK_FAILED, true);
+        });
+    } else if let Err(e) = written {
+        let _ = writeln!(file, "\n[output lost from here on: {e}]");
+    }
+}
+
+/// Records the exit of a task whose whole output has been read.
+fn finish_task(inner: &Inner, t: &TaskRef, leader: &Arc<Leader>, done: &watch::Sender<bool>) {
+    let status = leader.reap();
+    note_left_behind(inner, leader);
+    let code = |s: std::process::ExitStatus| s.code().map_or(-1, i64::from);
     let mut st = lock(&inner.mu);
     let mut d = lock(t);
+    d.exit_code = status.as_ref().map_or(-1, |s| code(*s));
     if d.status == TASK_RUNNING {
-        match status {
-            Ok(s) if s.success() => {
-                d.status = TASK_COMPLETED.to_owned();
-                d.exit_code = 0;
-            }
-            Ok(s) => {
-                d.status = TASK_FAILED.to_owned();
-                d.exit_code = s.code().map_or(-1, i64::from);
-            }
-            Err(_) => {
-                d.status = TASK_FAILED.to_owned();
-                d.exit_code = -1;
-            }
-        }
+        d.status = if status.is_ok_and(|s| s.success()) {
+            TASK_COMPLETED.to_owned()
+        } else {
+            TASK_FAILED.to_owned()
+        };
     }
     d.end_time = Some(SystemTime::now());
     done.send_replace(true);
@@ -770,44 +917,44 @@ fn watch_task(inner: &Arc<Inner>, t: &TaskRef, mut child: Child, done: &watch::S
     inner.changed.notify_waiters();
 }
 
-fn watch_size(inner: &Arc<Inner>, t: &TaskRef, stop: &mpsc::Receiver<()>) {
-    let path = {
-        let _st = lock(&inner.mu);
-        lock(t).output_path.clone()
-    };
-    loop {
-        match stop.recv_timeout(Duration::from_secs(2)) {
-            Err(RecvTimeoutError::Timeout) => {
-                if let Ok(m) = fs::metadata(&path)
-                    && m.len() > MAX_TASK_OUTPUT_BYTES
-                {
-                    terminate(inner, t, TASK_FAILED, true);
-                    return;
-                }
-            }
-            _ => return,
-        }
+/// Remembers an exited command that left processes running.
+pub(crate) fn note_left_behind(inner: &Inner, leader: &Arc<Leader>) {
+    if leader.left_behind() {
+        let mut st = lock(&inner.mu);
+        st.left_behind
+            .retain(|l| !Arc::ptr_eq(l, leader) && l.left_behind());
+        st.left_behind.push(Arc::clone(leader));
     }
 }
 
-fn terminate(inner: &Inner, t: &TaskRef, status: &str, oversize: bool) {
-    let (pid, cancel) = {
+/// Ends a task that still runs; false when it does not.
+fn kill_running(inner: &Inner, t: &TaskRef, status: &str, oversize: bool) -> bool {
+    let (leader, cancel) = {
         let _st = lock(&inner.mu);
         let mut d = lock(t);
         if d.status != TASK_RUNNING {
-            return;
+            return false;
         }
         d.status = status.to_owned();
         d.oversize = oversize;
-        (d.pid, d.cancel.clone())
+        (d.leader.clone(), d.cancel.clone())
     };
     inner.changed.notify_waiters();
-    if pid == 0 {
-        if let Some(c) = cancel {
-            c.cancel();
+    if let Some(l) = leader {
+        l.kill();
+    } else if let Some(c) = cancel {
+        c.cancel();
+    }
+    true
+}
+
+/// Ends a task, or what a finished one left running.
+fn terminate(inner: &Inner, t: &TaskRef) {
+    if !kill_running(inner, t, TASK_KILLED, false) {
+        let leader = lock(t).leader.clone();
+        if let Some(l) = leader.filter(|l| l.left_behind()) {
+            l.kill();
         }
-    } else {
-        process::tree_kill(pid);
     }
 }
 
@@ -852,7 +999,9 @@ fn clean_stale_sessions(base: &Path, current: &str) {
             continue;
         }
         let dir = base.join(&e.name);
-        if newest_mtime(&dir).is_none_or(|t| t < cutoff) {
+        // A manager that is still alive holds a share lock on its directory.
+        let dead = || fs::File::open(&dir).is_ok_and(|f| f.try_lock().is_ok());
+        if newest_mtime(&dir).is_none_or(|t| t < cutoff) && dead() {
             sys::remove_all(&dir);
         }
     }
@@ -934,15 +1083,18 @@ pub(crate) fn tail_file(path: &Path, max_bytes: Option<usize>) -> Result<String>
         .map_err(|e| ToolError::Task(sys::path_error("stat", path, &e)))?
         .len();
     let mut b = Vec::new();
+    // Never up to the end: a command that writes faster than this reads keeps moving it.
     if size <= max_bytes {
-        f.read_to_end(&mut b)
+        f.take(max_bytes)
+            .read_to_end(&mut b)
             .map_err(|e| ToolError::Task(sys::path_error("read", path, &e)))?;
         return Ok(String::from_utf8_lossy(&b).into_owned());
     }
     let off = size - max_bytes;
     f.seek(SeekFrom::Start(off))
         .map_err(|e| ToolError::Task(sys::path_error("seek", path, &e)))?;
-    f.read_to_end(&mut b)
+    f.take(max_bytes)
+        .read_to_end(&mut b)
         .map_err(|e| ToolError::Task(sys::path_error("read", path, &e)))?;
     // Skip any leading UTF-8 continuation bytes.
     let start = b
@@ -1028,7 +1180,8 @@ mod tests {
             backgrounded: true,
             notified: false,
             oversize: false,
-            pid: 0,
+            leader: None,
+            discard: Arc::default(),
             cancel: None,
             hold_stop: false,
         };
@@ -1191,5 +1344,226 @@ mod tests {
         );
         h.await.unwrap();
         m.cleanup();
+    }
+
+    fn sh(command: &str) -> SpawnSpec {
+        SpawnSpec {
+            command: command.into(),
+            ..SpawnSpec::default()
+        }
+    }
+
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        for _ in 0..100 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out: {what}");
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pids(m: &Manager, id: &str) -> Vec<u32> {
+        m.output(id, None)
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|p| p.parse().ok())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn children_left_by_finished_commands_end_on_request() {
+        let m = manager("left");
+        let (t, finished, out, err) = m
+            .run_foreground(
+                &Ctx::background(),
+                &sh("sleep 120 >/dev/null 2>&1 & echo $!"),
+                Duration::from_secs(5),
+            )
+            .await;
+        assert!(finished && err.is_none());
+        m.forget(&t.unwrap().id);
+        let pid: u32 = out.trim().parse().unwrap();
+        m.cleanup();
+        assert!(
+            process::alive(pid),
+            "a server started with & outlives its session"
+        );
+        assert_eq!(m.kill_left_behind(), 1);
+        until("child killed", || !process::alive(pid)).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn kill_reaches_children_outside_the_process_group() {
+        let m = manager("setsid");
+        let t = m.spawn(&sh("setsid sleep 120 & echo $!; wait")).unwrap();
+        until("pid printed", || pids(&m, &t.id).len() == 1).await;
+        let pid = pids(&m, &t.id)[0];
+        until("setsid done", || {
+            fs::read_to_string(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c.starts_with("sleep"))
+        })
+        .await;
+        assert!(m.kill(&t.id));
+        until("child killed", || !process::alive(pid)).await;
+        assert_eq!(m.get(&t.id).unwrap().status, TASK_KILLED);
+        m.cleanup();
+    }
+
+    /// The output is a pipe whose reader never leaves: a child left behind neither fills the
+    /// disk nor blocks once its command's record is gone.
+    #[tokio::test]
+    async fn child_left_behind_cannot_fill_the_disk() {
+        let m = manager("disk");
+        let pid_file = m.dir().parent().unwrap().join("pid");
+        let spec = SpawnSpec {
+            env: vec![format!("PID_FILE={}", pid_file.display())],
+            ..sh("(head -c 90000000 /dev/zero; sleep 60) & echo $! > \"$PID_FILE\"")
+        };
+        let (t, finished, ..) = m
+            .run_foreground(&Ctx::background(), &spec, Duration::from_secs(5))
+            .await;
+        assert!(finished);
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        fs::remove_file(&pid_file).unwrap();
+        let t = t.unwrap();
+        let used = || {
+            use std::os::unix::fs::MetadataExt as _;
+            fs::metadata(format!("/proc/{pid}/fd/1")).map_or(0, |m| m.blocks() * 512)
+                + fs::metadata(&t.output_path).map_or(0, |m| m.blocks() * 512)
+        };
+        m.forget(&t.id);
+        let mut max = 0;
+        for _ in 0..40 {
+            max = max.max(used());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(max <= 60_000_000, "{max} bytes of an unlinked file");
+        m.kill_left_behind();
+        m.cleanup();
+        until("child killed", || !process::alive(pid)).await;
+    }
+
+    #[tokio::test]
+    async fn output_read_while_a_task_writes_is_bounded() {
+        let m = manager("fast");
+        let t = m.spawn(&sh("timeout 10 yes")).unwrap();
+        until("some output", || {
+            fs::metadata(&t.output_path).is_ok_and(|m| m.len() > 200_000)
+        })
+        .await;
+        for _ in 0..20 {
+            let n = m.output(&t.id, None).unwrap().len();
+            assert!(n < DEFAULT_MAX_OUTPUT + 200, "{n}");
+        }
+        m.cleanup();
+    }
+
+    /// A session that stayed idle for a day keeps working after another one started.
+    #[tokio::test]
+    async fn idle_session_survives_the_stale_session_sweep() {
+        let m = manager("stale");
+        let t = m.spawn(&sh("echo kept")).unwrap();
+        t.done().await;
+        let session = m.dir().parent().unwrap().to_path_buf();
+        let old = SystemTime::now() - Duration::from_secs(30 * 60 * 60);
+        for p in [Path::new(&t.output_path), m.dir(), &session] {
+            fs::File::open(p).unwrap().set_modified(old).unwrap();
+        }
+        let base_tmp = session.parent().unwrap().parent().unwrap().to_path_buf();
+        let other = Manager::new_with(Arc::new(TmpSys(base_tmp)), "other").unwrap();
+        assert_eq!(m.output(&t.id, None).unwrap(), "kept\n");
+        fs::remove_dir_all(&session).unwrap();
+        let t = m
+            .spawn(&sh("echo again"))
+            .expect("the directory is made again");
+        t.done().await;
+        assert_eq!(m.output(&t.id, None).unwrap(), "again\n");
+        m.cleanup();
+        other.cleanup();
+    }
+
+    #[tokio::test]
+    async fn stale_sweep_still_removes_dead_sessions() {
+        let m = manager("sweep");
+        let base = m.dir().parent().unwrap().parent().unwrap().to_path_buf();
+        let dead = base.join("dead");
+        fs::create_dir_all(dead.join("tasks")).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(30 * 60 * 60);
+        for p in [dead.join("tasks"), dead.clone()] {
+            fs::File::open(p).unwrap().set_modified(old).unwrap();
+        }
+        let other = Manager::new_with(
+            Arc::new(TmpSys(base.parent().unwrap().to_path_buf())),
+            "other",
+        )
+        .unwrap();
+        assert!(!dead.exists());
+        other.cleanup();
+        m.cleanup();
+        assert!(
+            !m.dir().parent().unwrap().exists(),
+            "cleanup removes the session directory"
+        );
+    }
+
+    /// Two managers of one session id (a turn cancelled while the next one starts).
+    #[tokio::test]
+    async fn managers_of_one_session_do_not_share_files() {
+        let m1 = manager("twins");
+        let tmp = m1.dir().ancestors().nth(3).unwrap().to_path_buf();
+        let m2 = Manager::new_with(Arc::new(TmpSys(tmp)), "s").unwrap();
+        let a = m1.spawn(&sh("echo one")).unwrap();
+        a.done().await;
+        let b = m2.spawn(&sh("echo two")).unwrap();
+        b.done().await;
+        assert_eq!(m1.output(&a.id, None).unwrap(), "one\n");
+        assert_eq!(m2.output(&b.id, None).unwrap(), "two\n");
+        m1.cleanup();
+        assert_eq!(m2.output(&b.id, None).unwrap(), "two\n");
+        m2.cleanup();
+    }
+
+    #[test]
+    fn nothing_started_during_cleanup_survives_it() {
+        for round in 0..30 {
+            let m = manager(&format!("race{round}"));
+            let secs = 7000 + round;
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let spawner = {
+                let (m, stop) = (m.clone(), Arc::clone(&stop));
+                thread::spawn(move || {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = m.spawn(&sh(&format!("exec sleep {secs}")));
+                    }
+                })
+            };
+            thread::sleep(Duration::from_millis(15));
+            m.cleanup();
+            thread::sleep(Duration::from_millis(5));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            spawner.join().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let want = format!("sleep {secs}");
+            let ps = std::process::Command::new("ps")
+                .args(["-Ao", "pid=,args="])
+                .output()
+                .expect("ps runs");
+            let left: Vec<u32> = String::from_utf8_lossy(&ps.stdout)
+                .lines()
+                .filter_map(|l| l.trim().split_once(' '))
+                .filter(|(_, args)| args.trim() == want)
+                .filter_map(|(pid, _)| pid.parse().ok())
+                .collect();
+            for p in &left {
+                process::tree_kill(*p);
+            }
+            assert!(left.is_empty(), "round {round}: {left:?} outlived cleanup");
+        }
     }
 }

@@ -195,6 +195,10 @@ pub enum ContinueReason {
     ReactiveCompactRetry,
     /// Retried after withholding tool output the provider's content policy rejected.
     ContentPolicyRetry,
+    /// Asked again after the provider's stream broke in the middle of an answer.
+    StreamRetry,
+    /// Asked to go on after an answer with neither text nor a tool call.
+    EmptyAnswer,
     MaxOutputTokensEscalate,
     MaxOutputTokensRecovery,
     StopHookBlocking,
@@ -214,6 +218,8 @@ impl ContinueReason {
             Self::NextTurn => "next_turn",
             Self::ReactiveCompactRetry => "reactive_compact_retry",
             Self::ContentPolicyRetry => "content_policy_retry",
+            Self::StreamRetry => "stream_retry",
+            Self::EmptyAnswer => "empty_answer",
             Self::MaxOutputTokensEscalate => "max_output_tokens_escalate",
             Self::MaxOutputTokensRecovery => "max_output_tokens_recovery",
             Self::StopHookBlocking => "stop_hook_blocking",

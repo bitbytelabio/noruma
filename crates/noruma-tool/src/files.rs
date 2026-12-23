@@ -16,7 +16,9 @@ use crate::edit::hashline::format::{
     compute_file_hash, format_hashline_header, split_addressable_file_lines,
 };
 use crate::edit::normalize::Decoded;
-use crate::edit::write::{PlannedWrite, display_path, file_mode, record_snapshot, snap_key};
+use crate::edit::write::{
+    PlannedWrite, display_path, file_mode, record_snapshot, snap_key, write_whole,
+};
 use crate::error::Result;
 use crate::helpers::{capture, char_safe_len, max_out, resolve_path};
 use crate::input::decode;
@@ -27,8 +29,12 @@ use crate::tool::{
 };
 use crate::walk::split_delimited_path_entry;
 
+/// Bytes shown of a longer line when not everything fits the output limit.
 const MAX_LINE_LEN: usize = 2000;
-const READ_OUTPUT_BONUS: usize = 1000;
+/// Bytes of a result kept for the notice that says where to read on.
+const CUT_NOTICE_ROOM: usize = 256;
+/// Bytes one of several files read at once is shown at least.
+const MIN_SHARE: usize = 1000;
 
 /// Reads files (with line selectors), directories, images, PDF/DOCX text, archives, and SQLite.
 #[must_use]
@@ -78,6 +84,10 @@ struct ReadIn {
 const DEFAULT_LIMIT: i64 = 2000;
 const MAX_DIR_ENTRIES: usize = 1000;
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Read holds a file in memory several times over (text, lines, edit snapshot).
+const MAX_READ_BYTES: u64 = 256 * 1024 * 1024;
+/// Longest side Anthropic accepts, in pixels.
+const MAX_IMAGE_SIDE: u32 = 8000;
 
 // Selector grammar (omp v18.0.5 `tools/path-utils.ts`): `N` and `N-` read from N onward,
 // `N-M` and `N..M` are inclusive, `N+K` reads K lines; chunks join with `,`; `raw` combines
@@ -292,6 +302,21 @@ fn resolve_target(
     })
 }
 
+/// Why the file at `path` cannot be loaded: opening a FIFO or a terminal waits for someone to
+/// write, `/dev/zero` never ends, and a huge log does not fit in memory.
+fn refuse_to_load(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return Some("not a regular file".to_owned());
+    }
+    (meta.len() > MAX_READ_BYTES).then(|| {
+        format!(
+            "the file is too large to load ({}); use Grep, or `sed -n`, `head` or `tail` in Bash",
+            human_size(meta.len())
+        )
+    })
+}
+
 fn human_size(n: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if n < 1024 {
@@ -410,13 +435,29 @@ fn image_dims(data: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-fn image_result(shown: &str, data: &[u8], mime: &str) -> ToolResult {
+/// The media type of an image a provider accepts, or why it would refuse it: a request holding
+/// such an image fails, and so does every later request of the session.
+pub(crate) fn check_image(data: &[u8]) -> std::result::Result<&'static str, String> {
+    let mime = image_mime(data).ok_or("not a PNG, JPEG, GIF or WebP image")?;
     if data.len() > MAX_IMAGE_BYTES {
-        return error_result(format!(
+        return Err(format!(
             "image too large ({}); resize it first",
             human_size(data.len() as u64)
         ));
     }
+    match image_dims(data) {
+        Some((w, h)) if w.max(h) > MAX_IMAGE_SIDE => Err(format!(
+            "image too large ({w}x{h}, at most {MAX_IMAGE_SIDE} pixels a side); resize or split it first"
+        )),
+        _ => Ok(mime),
+    }
+}
+
+fn image_result(shown: &str, data: &[u8]) -> ToolResult {
+    let mime = match check_image(data) {
+        Ok(m) => m,
+        Err(why) => return error_result(why),
+    };
     let dims = image_dims(data)
         .map(|(w, h)| format!(" {w}x{h}"))
         .unwrap_or_default();
@@ -543,38 +584,27 @@ fn render_text(
     }
     let hashline = env.hashline() && !view.raw && src.snap_path.is_some();
     let record_seen = env.hashline() && src.snap_path.is_some();
-    let mut b = String::new();
-    // Per shown line: its 1-based number. Even column-truncated or `:raw` lines count as seen
-    // once shown (matching omp `file-snapshot-store.ts`), while lines dropped by the 30 KB
-    // output budget remain unseen.
-    let mut seen: Vec<usize> = Vec::with_capacity(picked.len());
-    for &i in &picked {
-        let line = lines[i];
-        let truncated = line.len() > MAX_LINE_LEN;
-        let body = if truncated {
-            let cut = char_safe_len(line, MAX_LINE_LEN);
-            format!("{}… [line truncated]", &line[..cut])
-        } else {
-            line.to_owned()
-        };
-        if view.raw {
-            b.push_str(&body);
-        } else if hashline {
-            let _ = write!(b, "{}:{body}", i + 1);
-        } else {
-            let _ = write!(b, "{:6}\t{body}", i + 1);
-        }
-        if record_seen {
-            seen.push(i + 1);
-        }
-        b.push('\n');
+    let numbering = match (view.raw, hashline) {
+        (true, _) => Numbering::Without,
+        (_, true) => Numbering::Hashline,
+        _ => Numbering::Column,
+    };
+    let mut around = CUT_NOTICE_ROOM + footer.as_ref().map_or(0, String::len);
+    around += notices.iter().map(|n| n.len() + 1).sum::<usize>();
+    if let Some(p) = src.snap_path.filter(|_| hashline) {
+        around += display_path(tc, p).len();
     }
-    let start = picked.first().copied().unwrap_or(0);
-    let mut body = read_capture(tc, &b, start);
-    let truncation_marker = "\n... [Read truncated";
-    let was_truncated = body.contains(truncation_marker) || body.starts_with("... [Read truncated");
-    let captured = !was_truncated;
-    if captured && let Some(f) = footer {
+    let room = max_out(tc).saturating_sub(around);
+    let shown = lay_out(&lines, &picked, numbering, room);
+    let mut body = shown.text;
+    if let Some(&next) = picked.get(shown.lines) {
+        let last = picked[..shown.lines].last().map_or(0, |&i| i + 1);
+        let _ = writeln!(
+            body,
+            "\n... [Read stopped at line {last} of {n} to fit the output limit. Continue with Read offset={} (and an optional limit), or narrow with Grep/`sed -n`.] ...",
+            next + 1
+        );
+    } else if let Some(f) = footer {
         let _ = writeln!(body, "\n{f}");
     }
     for notice in notices {
@@ -582,26 +612,9 @@ fn render_text(
         body.push('\n');
     }
     if let (true, Some(p)) = (record_seen, src.snap_path) {
-        // Lines cut by the output budget were not shown. Only complete lines before the
-        // truncation notice count as seen (a mid-line cut yields 0 seen lines for that line).
-        let kept = if captured {
-            seen.len()
-        } else if let Some((head, _)) = body.split_once(truncation_marker) {
-            if head.is_empty() {
-                0
-            } else {
-                // `read_capture` cuts at a line boundary unless line 0 alone exceeded the budget.
-                let prefix_lines = head.split('\n').count();
-                if prefix_lines == 1 && b.split('\n').next().is_some_and(|l| l.len() > head.len()) {
-                    0
-                } else {
-                    prefix_lines
-                }
-            }
-        } else {
-            0
-        };
-        let mut lines_seen = seen.into_iter().take(kept);
+        // Even a line cut at [`MAX_LINE_LEN`] or read `:raw` counts as seen once shown (matching
+        // omp `file-snapshot-store.ts`), one the output limit cut does not.
+        let mut lines_seen = picked[..shown.seen].iter().map(|&i| i + 1);
         let tag = env
             .snapshots
             .record(&snap_key(p), &lf, Some(&mut lines_seen));
@@ -624,8 +637,8 @@ async fn render_bytes(
     view: &View,
     r#in: &ReadIn,
 ) -> ToolResult {
-    if let Some(mime) = image_mime(&data) {
-        return image_result(shown, &data, mime);
+    if image_mime(&data).is_some() {
+        return image_result(shown, &data);
     }
     if data.starts_with(b"%PDF-") {
         return match docs::pdf_text(data).await {
@@ -678,11 +691,20 @@ async fn read_many(
     parts: &[String],
 ) -> ToolResult {
     let mut out = ToolResult::default();
-    out.content.push(ContentBlock::text(format!(
+    let note = format!(
         "Note: interpreted as {} paths: {}",
         parts.len(),
         parts.join(", ")
-    )));
+    );
+    // Together the blocks of a result are shown up to twice the limit of one.
+    let max = max_out(tc);
+    let share = (2 * max).saturating_sub(note.len()) / parts.len().max(1);
+    let shared = ToolContext {
+        max_output_chars: Some(share.max(MIN_SHARE).min(max)),
+        ..tc.cloned().unwrap_or_default()
+    };
+    let tc = Some(&shared);
+    out.content.push(ContentBlock::text(note));
     let mut any_ok = false;
     for p in parts {
         let one = ReadIn {
@@ -719,6 +741,9 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
     let path = match target {
         Target::Path(p) => p,
         Target::Inside(container, member) => {
+            if let Some(why) = refuse_to_load(&container) {
+                return error_result(format!("Error reading {shown}: {why}"));
+            }
             let head = match docs::head_bytes(&container, 512) {
                 Ok(h) => h,
                 Err(e) => {
@@ -799,6 +824,12 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
             });
         return list_dir(tc, shown, &path, window, view.tail);
     }
+    // An SQLite database is queried in place, whatever its size.
+    let sqlite = std::fs::metadata(&path).is_ok_and(|m| m.is_file())
+        && docs::head_bytes(&path, 16).is_ok_and(|h| h.starts_with(b"SQLite format 3\0"));
+    if !sqlite && let Some(why) = refuse_to_load(&path) {
+        return error_result(format!("Error reading {shown}: {why}"));
+    }
     if let Ok(head) = docs::head_bytes(&path, 16) {
         if head.starts_with(b"SQLite format 3\0") {
             return match docs::sqlite_tables(&path).await {
@@ -827,30 +858,81 @@ async fn read_one(env: &EditEnv, tc: Option<&ToolContext>, r#in: &ReadIn) -> Too
     render_bytes(env, tc, shown, Some(&path), data, &view, r#in).await
 }
 
-fn read_capture(tc: Option<&ToolContext>, s: &str, start: usize) -> String {
-    let max = max_out(tc).saturating_add(READ_OUTPUT_BONUS);
-    if s.len() <= max {
-        return s.to_owned();
-    }
-    let (head, head_lines) = head_within_budget(s, max);
-    let next_offset = start.saturating_add(head_lines).saturating_add(1);
-    format!(
-        "{head}\n... [Read truncated to fit the output limit. Continue reading the file with Read offset={next_offset} (and an optional limit), or narrow with Grep/`sed -n`.] ..."
-    )
+/// How the lines of a file are numbered.
+#[derive(Clone, Copy)]
+enum Numbering {
+    Without,
+    /// Right-aligned, then a tab.
+    Column,
+    /// `N:`
+    Hashline,
 }
 
-fn head_within_budget(s: &str, max: usize) -> (&str, usize) {
-    let count = |b: &str| b.bytes().filter(|&c| c == b'\n').count();
-    if s.len() <= max {
-        return (s, count(s));
-    }
-    let m = char_safe_len(s, max);
-    match s[..m].rfind('\n') {
-        None => (&s[..m], 0),
-        Some(cut) => {
-            let head = &s[..=cut];
-            (head, count(head))
+impl Numbering {
+    /// Bytes shown of line `number` beside its text and the line break.
+    fn width(self, number: usize) -> usize {
+        let digits = number.checked_ilog10().map_or(1, |d| d as usize + 1);
+        match self {
+            Self::Without => 0,
+            Self::Column => digits.max(6) + 1,
+            Self::Hashline => digits + 1,
         }
+    }
+}
+
+struct Shown {
+    text: String,
+    /// How many of the wanted lines `text` has.
+    lines: usize,
+    /// How many of them it has as far as a line is shown at all.
+    seen: usize,
+}
+
+/// The first lines of `picked` that fit `room` bytes. A line over [`MAX_LINE_LEN`] is cut only
+/// when not everything fits. One line is shown however little fits: a reader that is told to go
+/// on from the same line never gets past it.
+fn lay_out(lines: &[&str], picked: &[usize], numbering: Numbering, room: usize) -> Shown {
+    let size = |&i: &usize| numbering.width(i + 1) + lines[i].len() + 1;
+    let all: usize = picked.iter().map(size).sum();
+    let everything = all <= room;
+    let mut text = String::with_capacity(all.min(room));
+    for (before, &i) in picked.iter().enumerate() {
+        let (start, line) = (text.len(), lines[i]);
+        let _ = match numbering {
+            Numbering::Without => Ok(()),
+            Numbering::Column => write!(text, "{:6}\t", i + 1),
+            Numbering::Hashline => write!(text, "{}:", i + 1),
+        };
+        if everything || line.len() <= MAX_LINE_LEN {
+            text.push_str(line);
+        } else {
+            text.push_str(&line[..char_safe_len(line, MAX_LINE_LEN)]);
+            let _ = write!(
+                text,
+                "… [line cut at {MAX_LINE_LEN} of {} bytes]",
+                line.len()
+            );
+        }
+        text.push('\n');
+        if text.len() <= room {
+            continue;
+        }
+        if before == 0 {
+            text.truncate(char_safe_len(&text, room));
+            text.push('\n');
+        } else {
+            text.truncate(start);
+        }
+        return Shown {
+            text,
+            lines: before.max(1),
+            seen: before,
+        };
+    }
+    Shown {
+        text,
+        lines: picked.len(),
+        seen: picked.len(),
     }
 }
 
@@ -924,7 +1006,7 @@ fn run_write(env: &EditEnv, input: &RawValue, tc: Option<&ToolContext>) -> Resul
             sys::path_error("mkdir", parent, &e)
         )));
     }
-    if let Err(e) = sys::write_file(&path, r#in.content.as_bytes(), 0o644) {
+    if let Err(e) = write_whole(&path, r#in.content.as_bytes(), 0o644) {
         return Ok(error_result(format!(
             "Error writing {}: {}",
             r#in.file_path,
@@ -1160,6 +1242,18 @@ mod tests {
             Some(format!("[image p.png 3x2, {} B]", png.len()).as_str())
         );
         assert!(matches!(out.content[1], ContentBlock::Image { .. }));
+
+        // A full-page screenshot: no provider takes it, now or in a later request.
+        png[20..24].copy_from_slice(&20_000u32.to_be_bytes());
+        d.write("tall.png", &png);
+        let out = call(
+            &read_tool(&env),
+            &d,
+            serde_json::json!({"file_path":"tall.png"}),
+        )
+        .await;
+        assert!(out.is_error);
+        assert!(out.flatten().contains("3x20000"), "{}", out.flatten());
     }
 
     #[cfg(feature = "doc-readers")]
@@ -1276,12 +1370,164 @@ mod tests {
     }
 
     #[test]
-    fn binary_and_budget() {
+    fn binary_is_told_from_text() {
         assert!(is_binary(&[0, 1, 2]));
         assert!(!is_binary(&[1; 9000]));
-        let (h, n) = head_within_budget("aa\nbb\ncc", 5);
-        assert_eq!((h, n), ("aa\n", 1));
-        let (h, n) = head_within_budget("aaaaaa", 3);
-        assert_eq!((h, n), ("aaa", 0));
+    }
+
+    /// Reads with a limit of `max` bytes, as a session with a directory for large outputs does.
+    async fn read_within(d: &TestDir, max: usize, input: serde_json::Value) -> String {
+        let tc = ToolContext {
+            max_output_chars: Some(max),
+            output_dir: Some(d.path("spill")),
+            ..d.tc()
+        };
+        let raw = RawValue::from_string(input.to_string()).unwrap();
+        let ctx = noruma_llm::context::Ctx::background();
+        let out = read_tool(&replace_env()).call(&ctx, &raw, Some(&tc)).await;
+        let out = out.unwrap();
+        assert!(!out.is_error, "{}", out.flatten());
+        for block in out.content.iter().filter_map(ContentBlock::as_text) {
+            let again = crate::helpers::capture_once(Some(&tc), block);
+            assert_eq!(again, block, "it is not cut a second time");
+        }
+        out.flatten()
+    }
+
+    fn next_offset(out: &str) -> Option<usize> {
+        let (_, rest) = out.split_once("Read offset=")?;
+        let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+        digits.parse().ok()
+    }
+
+    /// Regression: 111 of 496 reads of one hunt reached the model as the first 4,000 and the last
+    /// 1,500 bytes of the lines they claimed to show.
+    #[tokio::test]
+    async fn reading_on_from_a_cut_shows_every_line() {
+        let d = TestDir::new("read-limit");
+        let all: Vec<String> = (1..=900)
+            .map(|i| format!("{i} {}", "é".repeat(i % 60)))
+            .collect();
+        d.write("log.txt", all.join("\n"));
+        let mut seen = std::collections::BTreeMap::new();
+        let mut offset = 1;
+        loop {
+            let input = serde_json::json!({"file_path": "log.txt", "offset": offset});
+            let out = read_within(&d, 11_400, input).await;
+            for line in out.lines() {
+                if let Some((n, text)) = line.split_once('\t') {
+                    seen.insert(n.trim().parse::<usize>().unwrap(), text.to_owned());
+                }
+            }
+            match next_offset(&out) {
+                Some(next) => {
+                    assert!(next > offset, "it goes on");
+                    assert!(out.contains(&format!("line {} of 900", next - 1)), "{out}");
+                    offset = next;
+                }
+                None => break,
+            }
+        }
+        assert!(offset > 1, "the file does not fit at once");
+        assert_eq!(seen.into_values().collect::<Vec<_>>(), all);
+    }
+
+    #[tokio::test]
+    async fn a_cut_between_ranges_goes_on_with_the_line_that_is_missing() {
+        let d = TestDir::new("read-limit-ranges");
+        let all: Vec<String> = (1..=300)
+            .map(|i| format!("{i} {}", "y".repeat(80)))
+            .collect();
+        d.write("log.txt", all.join("\n"));
+        let input = serde_json::json!({"file_path": "log.txt:raw:1-20,201-260"});
+        let out = read_within(&d, 4_000, input).await;
+        let last = out.lines().rfind(|l| l.ends_with('y')).unwrap();
+        let last: usize = last.split(' ').next().unwrap().parse().unwrap();
+        assert!((201..260).contains(&last), "{last}");
+        assert_eq!(next_offset(&out), Some(last + 1));
+    }
+
+    /// Regression: a list saved as one line of 11 KB could only be read with a program.
+    #[tokio::test]
+    async fn a_long_line_is_cut_only_when_not_everything_fits() {
+        let d = TestDir::new("read-long-line");
+        let row = "a".repeat(9_000);
+        d.write("rows.json", format!("[{row}]\n"));
+        let input = serde_json::json!({"file_path": "rows.json"});
+        let out = read_within(&d, 11_400, input.clone()).await;
+        assert!(out.contains(&format!("[{row}]")), "{}", out.len());
+
+        let out = read_within(&d, 6_000, input).await;
+        assert!(out.contains("[line cut at 2000 of 9002 bytes]"), "{out}");
+        assert_eq!(next_offset(&out), None, "{out}");
+    }
+
+    /// The model asked for four files: it gets a part of each, not the ends of the pile.
+    #[tokio::test]
+    async fn several_files_share_the_limit() {
+        let d = TestDir::new("read-many-limit");
+        let names = ["a.txt", "b.txt", "c.txt", "d.txt"];
+        for name in names {
+            let lines: Vec<String> = (1..=200).map(|i| format!("{name} {i}")).collect();
+            d.write(name, lines.join("\n"));
+        }
+        let input = serde_json::json!({"file_path": names.join(",")});
+        let out = read_within(&d, 4_000, input).await;
+        assert!(out.len() <= 2 * 4_000, "{}", out.len());
+        for name in names {
+            assert!(out.contains(&format!("{name} 1\n")), "{name}: {out}");
+        }
+    }
+
+    /// Runs one Read on a thread of its own, which is left behind when the read hangs.
+    fn read_with_timeout(d: &TestDir, path: &str) -> Option<ToolResult> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (tc, path) = (d.tc(), path.to_owned());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let raw =
+                RawValue::from_string(serde_json::json!({"file_path": path}).to_string()).unwrap();
+            let tool = read_tool(&replace_env());
+            let ctx = noruma_llm::context::Ctx::background();
+            let _ = tx.send(rt.block_on(tool.call(&ctx, &raw, Some(&tc))).unwrap());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).ok()
+    }
+
+    #[test]
+    fn read_refuses_a_file_that_does_not_fit_in_memory() {
+        let d = TestDir::new("read-huge");
+        let f = std::fs::File::create(d.path("huge.log")).unwrap();
+        f.set_len(3 << 30).unwrap();
+        let out = read_with_timeout(&d, "huge.log").expect("answers at once");
+        assert!(
+            out.is_error && out.flatten().contains("too large to load (3.0 GB)"),
+            "{}",
+            out.flatten()
+        );
+    }
+
+    #[test]
+    fn read_refuses_what_is_not_a_file() {
+        let d = TestDir::new("read-fifo");
+        let fifo = d.path("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        for path in ["pipe", "/dev/tty", "/dev/ptmx"] {
+            let out = read_with_timeout(&d, path).unwrap_or_else(|| panic!("Read {path} hangs"));
+            assert!(
+                out.is_error && out.flatten().contains("not a regular file"),
+                "{path}: {}",
+                out.flatten()
+            );
+        }
     }
 }

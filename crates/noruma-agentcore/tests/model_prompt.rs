@@ -182,10 +182,11 @@ async fn explicit_compaction_follows_model_switch() {
     s.set_model("b").expect("known model");
     prompt(&mut s, &"q".repeat(120_000)).await;
     prompt(&mut s, "next").await;
-    // b: first prompt, handoff (rejected: no `## Goal`), summary fallback, second prompt.
+    // b: first prompt, handoff (rejected: no `## Goal`), the summary asked for in the conversation
+    // (rejected: no heading), the standalone summary, second prompt.
     assert_eq!(
         (a.calls(), b.calls()),
-        (0, 4),
+        (0, 5),
         "compaction requests follow the selected model"
     );
     s.close_async().await;

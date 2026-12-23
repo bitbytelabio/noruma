@@ -1,19 +1,22 @@
 //! Stdio MCP server subprocess transport and client entrypoints.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{self, ErrorKind, PipeReader, PipeWriter, Read, Write};
+use std::io::{self, BufReader, ErrorKind, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::types::RawJson;
 use noruma_tool::sys::{self, OsSys, Sys};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -24,8 +27,9 @@ use crate::mcp::{Client, ClientConfig, Closer};
 use crate::process;
 use crate::protocol::{NegotiatedProtocol, RequestId};
 use crate::transport::{
-    CallMeta, IncomingFrame, NotificationRouter, RpcRequest, RpcResponse, SubscriptionHandle,
-    Transport, attach_progress_token, lock, parse_frame,
+    CallMeta, FrameId, IncomingFrame, NotificationRouter, RpcRequest, RpcResponse,
+    SubscriptionHandle, Transport, attach_progress_token, lock, parse_frame, response_id,
+    server_request_reply,
 };
 
 /// Configuration for connecting to a local MCP server subprocess over `stdio`.
@@ -69,18 +73,19 @@ pub async fn connect_stdio_with(sys: &dyn Sys, ctx: &Ctx, cfg: StdioConfig) -> R
         e.extend(cfg.env.iter().map(|(k, v)| (k.clone(), v.clone())));
         cmd.env = Some(e);
     }
-    let p = pipes().map_err(|e| McpError::Process(format!("{PIPE_SYSCALL}: {e}")))?;
     let mut c = cmd.prepare(sys)?;
+    let p = pipes().map_err(|e| McpError::Process(format!("{PIPE_SYSCALL}: {e}")))?;
     c.stdin(Stdio::from(p.child_stdin))
         .stdout(Stdio::from(p.child_stdout))
-        .stderr(Stdio::null());
-    let child = c.spawn().map_err(|e| cmd.spawn_error(&e))?;
-    drop(c);
+        .stderr(Stdio::null())
+        // Its own group, so that closing reaches the server behind an `npx` or shell wrapper.
+        .process_group(0);
     let (stdin, stdout) = (Arc::new(p.stdin), Arc::new(p.stdout));
     let cache = Arc::new(ResponseCache::new(cfg.client.cache_enabled));
     let router = NotificationRouter::new(Arc::clone(&cache));
+    let server = Arc::new(Mutex::new(None));
     let closer: Box<dyn Closer> = Box::new(StdioCloser {
-        child: Mutex::new(Some(child)),
+        child: Arc::clone(&server),
         stdin: Arc::clone(&stdin),
         stdout: Arc::clone(&stdout),
     });
@@ -89,7 +94,11 @@ pub async fn connect_stdio_with(sys: &dyn Sys, ctx: &Ctx, cfg: StdioConfig) -> R
         Box::new(SharedWriter(Arc::clone(&stdin))),
         Some(closer),
         router,
-    );
+    )
+    .map_err(|e| McpError::Process(format!("cannot start a thread: {e}")))?;
+    // Only once its threads run: a server without them could not be talked to.
+    *lock(&server) = Some(c.spawn().map_err(|e| cmd.spawn_error(&e))?);
+    drop(c);
     let client = Client::from_parts(cfg.server, transport, cache, cfg.client);
     if let Err(e) = client.handshake(ctx).await {
         let _ = client.close();
@@ -109,7 +118,7 @@ pub(crate) async fn new_client_with_conn(
 ) -> Result<(Client, Arc<StdioTransport>)> {
     let cache = Arc::new(ResponseCache::new(cfg.cache_enabled));
     let router = NotificationRouter::new(Arc::clone(&cache));
-    let transport = StdioTransport::new(r, w, closer, router);
+    let transport = StdioTransport::new(r, w, closer, router)?;
     let dyn_transport: Arc<dyn Transport> = Arc::clone(&transport) as Arc<dyn Transport>;
     let client = Client::from_parts(server.to_owned(), dyn_transport, cache, cfg);
     if let Err(e) = client.handshake(ctx).await {
@@ -126,7 +135,7 @@ const MAX_LINE: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct ConnState {
-    pub(crate) pending: HashMap<RequestId, oneshot::Sender<RpcResponse>>,
+    pub(crate) pending: HashMap<RequestId, oneshot::Sender<Result<RpcResponse>>>,
     pub(crate) subscription_ids: HashSet<RequestId>,
 }
 
@@ -150,26 +159,28 @@ impl StdioTransport {
         w: Box<dyn Write + Send>,
         closer: Option<Box<dyn Closer>>,
         router: Arc<NotificationRouter>,
-    ) -> Arc<Self> {
+    ) -> io::Result<Arc<Self>> {
         let st = Arc::new(Mutex::new(ConnState::default()));
         let closed = CancellationToken::new();
         let (jobs, queue) = mpsc::channel();
-        thread::spawn(move || write_loop(w, queue));
+        // `thread::spawn` panics when the system has no thread left to give.
+        thread::Builder::new().spawn(move || write_loop(w, queue))?;
         let (rst, rclosed, rrouter, rjobs) = (
             Arc::clone(&st),
             closed.clone(),
             Arc::clone(&router),
             jobs.clone(),
         );
-        thread::spawn(move || read_loop(&rst, &rclosed, &rrouter, &rjobs, &mut *r));
-        Arc::new(Self {
+        thread::Builder::new()
+            .spawn(move || read_loop(&rst, &rclosed, &rrouter, &rjobs, &mut *r))?;
+        Ok(Arc::new(Self {
             st,
             next_id: AtomicI64::new(1),
             jobs,
             closed,
             router,
             closer,
-        })
+        }))
     }
 
     fn alloc_id(&self) -> RequestId {
@@ -195,6 +206,7 @@ impl StdioTransport {
             .map_err(|_| McpError::Transport("mcp: connection closed".into()))?
     }
 
+    /// Queues `notifications/cancelled` for the request `id`.
     fn send_cancelled_best_effort(&self, id: &RequestId, reason: &str) {
         let params = json!({
             "requestId": id,
@@ -203,6 +215,29 @@ impl StdioTransport {
         let req = RpcRequest::notification("notifications/cancelled", &params);
         if let Ok(data) = Self::encode_line(&req) {
             let _ = self.jobs.send(WriteJob { data, wrote: None });
+        }
+    }
+}
+
+/// A call waiting for its response. Dropped before the response came (the context ended, the
+/// future was dropped, the write failed), it forgets the request and tells the server to stop.
+struct PendingCall<'a> {
+    transport: &'a StdioTransport,
+    ctx: &'a Ctx,
+    id: &'a RequestId,
+    /// `initialize` must not be cancelled.
+    cancellable: bool,
+}
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        let unanswered = lock(&self.transport.st).pending.remove(self.id).is_some();
+        if unanswered && self.cancellable && !self.transport.closed.is_cancelled() {
+            let reason = self
+                .ctx
+                .err()
+                .map_or_else(|| "request dropped".to_owned(), |e| e.to_string());
+            self.transport.send_cancelled_best_effort(self.id, &reason);
         }
     }
 }
@@ -225,36 +260,30 @@ impl Transport for StdioTransport {
             let data = Self::encode_line(&RpcRequest::request(&id, method, &params))?;
             let (tx, rx) = oneshot::channel();
             lock(&self.st).pending.insert(id.clone(), tx);
-
-            let write_fut = self.send_bytes(data);
-            tokio::pin!(write_fut);
-            let write_res = tokio::select! {
-                biased;
-                res = &mut write_fut => res,
-                () = ctx.done() => {
-                    lock(&self.st).pending.remove(&id);
-                    return Err(McpError::from_ctx(ctx));
-                }
+            let _pending = PendingCall {
+                transport: self,
+                ctx,
+                id: &id,
+                cancellable: method != "initialize",
             };
-            if let Err(e) = write_res {
-                lock(&self.st).pending.remove(&id);
-                return Err(e);
+
+            tokio::select! {
+                biased;
+                res = self.send_bytes(data) => res?,
+                () = ctx.done() => return Err(McpError::from_ctx(ctx)),
             }
 
             tokio::select! {
                 biased;
-                Ok(resp) = rx => match resp.error {
-                    Some(e) => Err(McpError::Rpc(e)),
-                    None => Ok(resp.result),
-                },
-                () = ctx.done() => {
-                    lock(&self.st).pending.remove(&id);
-                    let reason = ctx.err().map_or_else(|| "context canceled".to_owned(), |e| e.to_string());
-                    self.send_cancelled_best_effort(&id, &reason);
-                    Err(McpError::from_ctx(ctx))
+                Ok(resp) = rx => {
+                    let resp = resp?;
+                    match resp.error {
+                        Some(e) => Err(McpError::Rpc(e)),
+                        None => Ok(resp.result),
+                    }
                 }
+                () = ctx.done() => Err(McpError::from_ctx(ctx)),
                 () = self.closed.cancelled() => {
-                    lock(&self.st).pending.remove(&id);
                     Err(McpError::Transport("mcp: connection closed".into()))
                 }
             }
@@ -362,6 +391,10 @@ impl Transport for StdioTransport {
 
     fn set_negotiated(&self, _proto: NegotiatedProtocol, _legacy_session_id: Option<String>) {}
 
+    fn may_ignore_unknown_requests(&self) -> bool {
+        true
+    }
+
     fn watch_task(
         &self,
         task_id: &str,
@@ -371,6 +404,10 @@ impl Transport for StdioTransport {
 
     fn unwatch_task(&self, task_id: &str) {
         self.router.unregister_task_watcher(task_id);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.is_cancelled()
     }
 
     fn close(&self) -> Result<()> {
@@ -389,6 +426,19 @@ impl Drop for StdioTransport {
     }
 }
 
+/// Ends the call or subscription `id` with `err`, if it is waiting.
+fn fail_request(st: &Mutex<ConnState>, router: &NotificationRouter, id: &RequestId, err: McpError) {
+    let (call, is_sub) = {
+        let mut g = lock(st);
+        (g.pending.remove(id), g.subscription_ids.remove(id))
+    };
+    if let Some(call) = call {
+        let _ = call.send(Err(err));
+    } else if is_sub {
+        router.fail_subscription(id, err);
+    }
+}
+
 fn read_loop(
     st: &Mutex<ConnState>,
     closed: &CancellationToken,
@@ -398,11 +448,29 @@ fn read_loop(
 ) {
     let mut sc = Scanner::new();
     while let Some(line) = sc.scan(r) {
+        let line = match line {
+            Line::Whole(line) => line,
+            Line::TooLong(id) => {
+                if let Some(id) = id {
+                    let err = format!("mcp: response exceeds {MAX_LINE} bytes");
+                    fail_request(st, router, &id, McpError::Transport(err));
+                }
+                continue;
+            }
+        };
         if line.is_empty() {
             continue;
         }
-        let Ok(frame) = parse_frame(line) else {
-            continue;
+        let frame = match parse_frame(line) {
+            Ok(frame) => frame,
+            Err(e) => {
+                // Not a message (a log line), or a response this client cannot read.
+                if let Some(id) = response_id(line) {
+                    let err = format!("mcp: malformed response: {e}");
+                    fail_request(st, router, &id, McpError::Protocol(err));
+                }
+                continue;
+            }
         };
         match frame {
             IncomingFrame::Response(resp) => {
@@ -416,7 +484,7 @@ fn read_loop(
                     (ch, is_sub)
                 };
                 if let Some(ch) = ch {
-                    let _ = ch.send(resp);
+                    let _ = ch.send(Ok(resp));
                 } else if is_sub {
                     match resp.error {
                         Some(err) => router.fail_subscription(&resp.id, McpError::Rpc(err)),
@@ -428,22 +496,7 @@ fn read_loop(
                 router.dispatch_notification(&method, params);
             }
             IncomingFrame::ServerRequest { id, method } => {
-                let reply = if method == "ping" {
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {}
-                    })
-                } else {
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": {
-                            "code": crate::protocol::error_code::METHOD_NOT_FOUND,
-                            "message": format!("Method not found: {method}"),
-                        }
-                    })
-                };
+                let reply = server_request_reply(&id, &method);
                 if let Ok(mut data) = serde_json::to_vec(&reply) {
                     data.push(b'\n');
                     let _ = jobs.send(WriteJob { data, wrote: None });
@@ -457,6 +510,10 @@ fn read_loop(
 
 fn write_loop(mut w: Box<dyn Write + Send>, jobs: mpsc::Receiver<WriteJob>) {
     for job in jobs {
+        // Whoever queued it gave up while an earlier write was blocked.
+        if job.wrote.as_ref().is_some_and(oneshot::Sender::is_closed) {
+            continue;
+        }
         let res = w.write_all(&job.data).map_err(McpError::Io);
         if let Some(wrote) = job.wrote {
             let _ = wrote.send(res);
@@ -464,10 +521,19 @@ fn write_loop(mut w: Box<dyn Write + Send>, jobs: mpsc::Receiver<WriteJob>) {
     }
 }
 
+/// One line of the server's stdout.
+pub(crate) enum Line<'a> {
+    Whole(&'a [u8]),
+    /// A line over [`MAX_LINE`], read past without keeping it: the id of the response it held.
+    TooLong(Option<RequestId>),
+}
+
 pub(crate) struct Scanner {
     buf: Vec<u8>,
     start: usize,
     end: usize,
+    /// How many of the bytes from `start` are known to hold no newline.
+    searched: usize,
     done: bool,
 }
 
@@ -477,30 +543,29 @@ impl Scanner {
             buf: vec![0; START_BUF],
             start: 0,
             end: 0,
+            searched: 0,
             done: false,
         }
     }
 
-    pub(crate) fn scan(&mut self, r: &mut dyn Read) -> Option<&[u8]> {
+    pub(crate) fn scan(&mut self, r: &mut dyn Read) -> Option<Line<'_>> {
         loop {
-            if self.end > self.start || self.done {
-                let data = &self.buf[self.start..self.end];
-                if let Some(i) = data.iter().position(|&b| b == b'\n') {
-                    let s = self.start;
-                    self.start += i + 1;
-                    return Some(drop_cr(&self.buf[s..s + i]));
-                }
-                if self.done {
-                    if data.is_empty() {
-                        return None;
-                    }
-                    let (s, e) = (self.start, self.end);
-                    self.start = e;
-                    return Some(drop_cr(&self.buf[s..e]));
-                }
+            let from = self.start + self.searched;
+            if let Some(i) = self.buf[from..self.end].iter().position(|&b| b == b'\n') {
+                let s = self.start;
+                self.start = from + i + 1;
+                self.searched = 0;
+                return Some(Line::Whole(drop_cr(&self.buf[s..from + i])));
             }
+            self.searched = self.end - self.start;
             if self.done {
-                return None;
+                if self.start == self.end {
+                    return None;
+                }
+                let s = self.start;
+                self.start = self.end;
+                self.searched = 0;
+                return Some(Line::Whole(drop_cr(&self.buf[s..self.end])));
             }
             let len = self.buf.len();
             if self.start > 0 && (self.end == len || self.start > len / 2) {
@@ -510,22 +575,70 @@ impl Scanner {
             }
             if self.end == len {
                 if len >= MAX_LINE {
-                    self.done = true;
-                    self.start = self.end;
-                    return None;
+                    return Some(Line::TooLong(self.skip_line(r)));
                 }
                 self.buf.resize((len * 2).min(MAX_LINE), 0);
             }
-            loop {
-                match r.read(&mut self.buf[self.end..]) {
-                    Ok(0) => self.done = true,
-                    Ok(n) => self.end += n,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(_) => self.done = true,
-                }
-                break;
+            self.fill(r);
+        }
+    }
+
+    /// Reads once into the free end of the buffer.
+    fn fill(&mut self, r: &mut dyn Read) {
+        loop {
+            match r.read(&mut self.buf[self.end..]) {
+                Ok(0) => self.done = true,
+                Ok(n) => self.end += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => self.done = true,
+            }
+            return;
+        }
+    }
+
+    /// Reads past the current line, returning the id of the response in it.
+    fn skip_line(&mut self, r: &mut dyn Read) -> Option<RequestId> {
+        let mut rest = BufReader::new(RestOfLine {
+            scanner: self,
+            r,
+            ended: false,
+        });
+        let id = serde_json::from_reader::<_, FrameId>(&mut rest);
+        let _ = io::copy(&mut rest, &mut io::sink());
+        id.ok().and_then(FrameId::response)
+    }
+}
+
+/// The unread part of the scanner's current line.
+struct RestOfLine<'a> {
+    scanner: &'a mut Scanner,
+    r: &'a mut dyn Read,
+    ended: bool,
+}
+
+impl Read for RestOfLine<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let sc = &mut *self.scanner;
+        if self.ended {
+            return Ok(0);
+        }
+        if sc.start == sc.end {
+            (sc.start, sc.end, sc.searched) = (0, 0, 0);
+            if !sc.done {
+                sc.fill(self.r);
             }
         }
+        let n = out.len().min(sc.end - sc.start);
+        let data = &sc.buf[sc.start..sc.start + n];
+        let (n, newline) = match data.iter().position(|&b| b == b'\n') {
+            Some(i) => (i, 1),
+            None => (n, 0),
+        };
+        out[..n].copy_from_slice(&data[..n]);
+        sc.start += n + newline;
+        sc.searched = 0;
+        self.ended = newline == 1;
+        Ok(n)
     }
 }
 
@@ -671,7 +784,7 @@ impl Write for SharedWriter {
 }
 
 struct StdioCloser {
-    child: Mutex<Option<Child>>,
+    child: Arc<Mutex<Option<Child>>>,
     stdin: Arc<PollPipe<PipeWriter>>,
     stdout: Arc<PollPipe<PipeReader>>,
 }
@@ -680,12 +793,61 @@ impl Closer for StdioCloser {
     fn close(&self) -> Result<()> {
         self.stdin.close();
         let child = lock(&self.child).take();
-        if let Some(mut child) = child {
-            let _ = child.kill();
-            let _ = child.wait();
+        if child.is_none() {
+            return Ok(());
         }
-        self.stdout.close();
+        let child = Arc::new(Mutex::new(child));
+        let (server, stdout) = (Arc::clone(&child), Arc::clone(&self.stdout));
+        let stopping = thread::Builder::new().spawn(move || {
+            let server = lock(&server).take();
+            if let Some(server) = server {
+                stop(server);
+            }
+            stdout.close();
+        });
+        if stopping.is_err() {
+            // No thread to wait in: end the server at once.
+            let server = lock(&child).take();
+            if let Some(mut server) = server {
+                let _ = kill_process_group(Pid::from_child(&server), Signal::KILL);
+                let _ = server.wait();
+            }
+            self.stdout.close();
+        }
         Ok(())
+    }
+}
+
+/// How long a server may take to exit after its stdin closed, and again after `SIGTERM`.
+const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// Ends a server whose stdin is closed: it gets [`EXIT_GRACE`] to exit by itself and to run its
+/// clean-up, then its process group is terminated and at last killed.
+fn stop(mut child: Child) {
+    let pid = Pid::from_child(&child);
+    if !exits_within(pid, EXIT_GRACE) {
+        let _ = kill_process_group(pid, Signal::TERM);
+        exits_within(pid, EXIT_GRACE);
+    }
+    // The server is not reaped yet, so the group id is still its own. The kill also ends what
+    // an exited server left behind.
+    let _ = kill_process_group(pid, Signal::KILL);
+    let _ = child.wait();
+}
+
+/// Waits for the child `pid` to exit, without reaping it.
+fn exits_within(pid: Pid, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    loop {
+        match waitid(WaitId::Pid(pid), options) {
+            Ok(None) | Err(Errno::INTR) => {}
+            Ok(Some(_)) | Err(_) => return true,
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -712,34 +874,58 @@ mod tests {
         SubscriptionFilter, meta_key,
     };
 
-    fn lines(input: &[u8]) -> Vec<Vec<u8>> {
+    /// The lines of `input`; one over the limit as `too long: <response id>`.
+    fn lines(mut input: impl Read) -> Vec<Vec<u8>> {
         let mut sc = Scanner::new();
-        let mut r = input;
         let mut out = Vec::new();
-        while let Some(l) = sc.scan(&mut r) {
-            out.push(l.to_vec());
+        while let Some(l) = sc.scan(&mut input) {
+            out.push(match l {
+                Line::Whole(l) => l.to_vec(),
+                Line::TooLong(id) => format!("too long: {id:?}").into_bytes(),
+            });
         }
         out
     }
 
     #[test]
     fn scanner_splits_lines() {
-        assert_eq!(lines(b"a\r\nb\r\r\n\nc"), [&b"a"[..], b"b\r", b"", b"c"]);
-        assert_eq!(lines(b"x\r"), [b"x"]);
-        assert!(lines(b"").is_empty());
+        assert_eq!(
+            lines(&b"a\r\nb\r\r\n\nc"[..]),
+            [&b"a"[..], b"b\r", b"", b"c"]
+        );
+        assert_eq!(lines(&b"x\r"[..]), [b"x"]);
+        assert!(lines(&b""[..]).is_empty());
     }
 
     #[test]
     fn scanner_line_limit() {
         let ok = [vec![b'a'; MAX_LINE - 1], b"\nz".to_vec()].concat();
-        assert_eq!(lines(&ok).len(), 2);
-        let too_long = [vec![b'a'; MAX_LINE], b"\nz".to_vec()].concat();
-        assert!(lines(&too_long).is_empty());
-        let at_eof = vec![b'a'; MAX_LINE];
-        assert!(lines(&at_eof).is_empty());
-        assert_eq!(lines(&vec![b'a'; MAX_LINE - 1]).len(), 1);
-        let after = [b"first\n".to_vec(), vec![b'a'; MAX_LINE], b"\n".to_vec()].concat();
-        assert_eq!(lines(&after), [b"first"]);
+        assert_eq!(lines(&ok[..]).len(), 2);
+        assert_eq!(lines(&vec![b'a'; MAX_LINE - 1][..]).len(), 1);
+        let garbage = [vec![b'a'; MAX_LINE], b"\nz".to_vec()].concat();
+        assert_eq!(lines(&garbage[..]), [&b"too long: None"[..], b"z"]);
+    }
+
+    #[test]
+    fn scanner_reads_on_after_an_oversized_line() {
+        let text = "x".repeat(MAX_LINE + 100_000);
+        // The id comes first or last, depending on the server.
+        let first = format!(r#"{{"jsonrpc":"2.0","id":7,"result":{{"id":1,"text":"{text}"}}}}"#);
+        let last = format!(r#"{{"result":{{"id":1,"text":"{text}"}},"jsonrpc":"2.0","id":"b"}}"#);
+        let request = format!(r#"{{"id":9,"method":"x","params":"{text}"}}"#);
+        let input = format!("one\n{first}\n\n{last}\ntwo\n{request}\nthree");
+        assert_eq!(
+            lines(input.as_bytes()),
+            [
+                &b"one"[..],
+                b"too long: Some(Int(7))",
+                b"",
+                b"too long: Some(Str(\"b\"))",
+                b"two",
+                b"too long: None",
+                b"three",
+            ]
+        );
     }
 
     fn spawn_scripted<F>(
