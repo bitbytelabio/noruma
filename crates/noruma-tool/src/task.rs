@@ -1452,7 +1452,7 @@ mod tests {
     #[tokio::test]
     async fn output_read_while_a_task_writes_is_bounded() {
         let m = manager("fast");
-        let t = m.spawn(&sh("timeout 10 yes")).unwrap();
+        let t = m.spawn(&sh("yes")).unwrap();
         until("some output", || {
             fs::metadata(&t.output_path).is_ok_and(|m| m.len() > 200_000)
         })

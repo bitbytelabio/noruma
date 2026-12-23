@@ -147,12 +147,13 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
-      - run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+      # Tests that kill processes leave truncated profiles behind.
+      - run: cargo llvm-cov --workspace --locked --failure-mode all --lcov --output-path lcov.info
       - name: Summary
         run: |
           {
             echo '```'
-            cargo llvm-cov report --summary-only
+            cargo llvm-cov report --failure-mode all --summary-only
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
