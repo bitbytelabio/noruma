@@ -26,6 +26,8 @@ impl<T> Entry<T> {
 
 #[derive(Default)]
 struct CacheInner {
+    /// Counts invalidations.
+    epoch: u64,
     discover: Option<Entry<DiscoverResult>>,
     tools: Option<Entry<Vec<ToolDef>>>,
     /// Latest validated `x-mcp-header` mappings per tool name, retained across calls even when
@@ -113,6 +115,14 @@ impl ResponseCache {
     pub(crate) fn record_tool_header_params(&self, tools: &[ToolDef]) {
         let mut g = self.lock();
         record_header_params_locked(&mut g.tool_header_params, tools);
+    }
+
+    /// Sets the mappings of tool `name` unless this client listed the tool itself.
+    pub(crate) fn default_tool_header_params(&self, name: &str, params: &BTreeMap<String, String>) {
+        let known = &mut self.lock().tool_header_params;
+        if !params.is_empty() && !known.contains_key(name) {
+            known.insert(name.to_owned(), params.clone());
+        }
     }
 
     pub(crate) fn tool_header_params(&self, name: &str) -> Option<BTreeMap<String, String>> {
@@ -217,26 +227,40 @@ impl ResponseCache {
         g.prompts = self.make_entry(value, ttl_ms, scope);
     }
 
+    /// Changes with every invalidation: a response requested under an older epoch may be out of
+    /// date and must not be stored.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.lock().epoch
+    }
+
     pub(crate) fn invalidate_tools(&self) {
-        self.lock().tools = None;
+        let mut g = self.lock();
+        g.epoch += 1;
+        g.tools = None;
     }
 
     pub(crate) fn invalidate_prompts(&self) {
-        self.lock().prompts = None;
+        let mut g = self.lock();
+        g.epoch += 1;
+        g.prompts = None;
     }
 
     pub(crate) fn invalidate_resources(&self) {
         let mut g = self.lock();
+        g.epoch += 1;
         g.resources = None;
         g.resource_templates = None;
     }
 
     pub(crate) fn invalidate_resource_uri(&self, uri: &str) {
-        self.lock().resource_reads.remove(uri);
+        let mut g = self.lock();
+        g.epoch += 1;
+        g.resource_reads.remove(uri);
     }
 
     pub(crate) fn clear_all(&self) {
         let mut g = self.lock();
+        g.epoch += 1;
         g.discover = None;
         g.tools = None;
         g.resources = None;

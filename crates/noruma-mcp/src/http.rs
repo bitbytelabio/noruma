@@ -2,7 +2,7 @@
 //! for legacy MCP 1.x Streamable HTTP servers (`Mcp-Session-Id`).
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -15,7 +15,8 @@ use noruma_llm::error::{HttpStatusError, LlmError};
 use noruma_llm::provider::default_http_client;
 use noruma_llm::sse::SseScanner;
 use noruma_llm::types::RawJson;
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -26,11 +27,12 @@ use crate::guard::{self, DialGuard};
 use crate::mcp::{Client, ClientConfig};
 use crate::protocol::{
     NegotiatedProtocol, PROTOCOL_VERSION_2_0, ProtocolMode, RequestId, RpcError, SubscriptionEvent,
-    SubscriptionFilter, header, legacy_uses_protocol_header,
+    SubscriptionFilter, encode_header_value, header, legacy_uses_protocol_header,
 };
 use crate::transport::{
-    CallMeta, IncomingFrame, NotificationRouter, RpcRequest, SubscriptionHandle, Transport,
-    attach_progress_token, extract_subscription_id, lock, parse_frame, to_subscription_event,
+    CallMeta, IncomingFrame, NotificationRouter, RpcRequest, RpcResponse, SubscriptionHandle,
+    Transport, attach_progress_token, extract_subscription_id, lock, parse_frame,
+    server_request_reply, to_subscription_event,
 };
 
 /// Dynamic async header provider invoked before every HTTP request (e.g. rotating bearer/OAuth
@@ -108,7 +110,7 @@ pub async fn connect_http(ctx: &Ctx, cfg: HttpConfig) -> Result<Client> {
     };
     let cache = Arc::new(ResponseCache::new(cfg.client.cache_enabled));
     let router = NotificationRouter::new(Arc::clone(&cache));
-    let transport = Arc::new(HttpTransport {
+    let transport = Arc::new_cyclic(|me| HttpTransport {
         endpoint: cfg.endpoint,
         http_client,
         static_headers: cfg.headers,
@@ -118,9 +120,12 @@ pub async fn connect_http(ctx: &Ctx, cfg: HttpConfig) -> Result<Client> {
         state: Mutex::new(HttpState {
             proto: initial_proto,
             legacy_session_id: None,
+            initialize: None,
             closed: false,
         }),
         closed_token: CancellationToken::new(),
+        renewing: tokio::sync::Mutex::new(()),
+        me: Weak::clone(me),
     });
     let client = Client::from_parts(cfg.server, transport, cache, cfg.client);
     if let Err(e) = client.handshake(ctx).await {
@@ -133,6 +138,8 @@ pub async fn connect_http(ctx: &Ctx, cfg: HttpConfig) -> Result<Client> {
 struct HttpState {
     proto: NegotiatedProtocol,
     legacy_session_id: Option<String>,
+    /// The parameters of the legacy `initialize`, to open a new session with.
+    initialize: Option<Value>,
     closed: bool,
 }
 
@@ -145,6 +152,10 @@ pub(crate) struct HttpTransport {
     next_id: AtomicI64,
     state: Mutex<HttpState>,
     closed_token: CancellationToken,
+    /// Held while a legacy session is renewed: one renewal serves every waiting call.
+    renewing: tokio::sync::Mutex<()>,
+    /// This transport, for messages sent in the background.
+    me: Weak<HttpTransport>,
 }
 
 impl HttpTransport {
@@ -152,22 +163,16 @@ impl HttpTransport {
         RequestId::Int(self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
-    async fn build_post(
+    /// A request to the endpoint with the configured headers and, on a legacy connection, the
+    /// protocol version and `session`.
+    async fn base_request(
         &self,
         ctx: &Ctx,
-        method: &str,
-        body: Vec<u8>,
-        meta: &CallMeta,
+        verb: &str,
+        body: Bytes,
+        session: Option<&str>,
     ) -> Result<Request> {
-        let (proto, legacy_sid, closed) = {
-            let g = lock(&self.state);
-            (g.proto.clone(), g.legacy_session_id.clone(), g.closed)
-        };
-        if closed {
-            return Err(McpError::Transport("mcp http: client closed".into()));
-        }
-
-        let mut req = Request::new("POST", &self.endpoint, Bytes::from(body))?;
+        let mut req = Request::new(verb, &self.endpoint, body)?;
         for (k, v) in &self.static_headers {
             req.header.append(k.clone(), v.clone());
         }
@@ -179,50 +184,367 @@ impl HttpTransport {
                 }
             }
         }
+        let proto = lock(&self.state).proto.clone();
+        if let NegotiatedProtocol::Legacy1x(ver) = &proto {
+            if legacy_uses_protocol_header(ver) {
+                insert_header(&mut req.header, header::PROTOCOL_VERSION, ver)?;
+            }
+            if let Some(sid) = session {
+                insert_header(&mut req.header, header::LEGACY_SESSION_ID, sid)?;
+            }
+        }
+        Ok(req)
+    }
 
+    /// A POST of the JSON-RPC message `body`, and the legacy session it belongs to.
+    async fn build_post(
+        &self,
+        ctx: &Ctx,
+        method: &str,
+        body: Bytes,
+        meta: &CallMeta,
+    ) -> Result<(Request, Option<String>)> {
+        let (proto, session) = {
+            let g = lock(&self.state);
+            if g.closed {
+                return Err(closed_error());
+            }
+            (g.proto.clone(), g.legacy_session_id.clone())
+        };
+        // `initialize` opens a session.
+        let session = session.filter(|_| method != "initialize");
+        let mut req = self
+            .base_request(ctx, "POST", body, session.as_deref())
+            .await?;
         req.header
             .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         req.header.insert(
             ACCEPT,
             HeaderValue::from_static("application/json, text/event-stream"),
         );
-
-        match &proto {
-            NegotiatedProtocol::Stateless2026(ver) => {
-                insert_header(&mut req.header, header::PROTOCOL_VERSION, ver)?;
-                insert_header(&mut req.header, header::METHOD, method)?;
-                if let Some(name) = &meta.mcp_name {
-                    insert_header(&mut req.header, header::NAME, name)?;
-                }
-                for (token, val) in &meta.header_params {
-                    let hdr_name = format!("{}{token}", header::PARAM_PREFIX);
-                    insert_header(&mut req.header, &hdr_name, val)?;
-                }
+        if let NegotiatedProtocol::Stateless2026(ver) = &proto {
+            insert_header(&mut req.header, header::PROTOCOL_VERSION, ver)?;
+            insert_header(&mut req.header, header::METHOD, method)?;
+            if let Some(name) = &meta.mcp_name {
+                insert_header(&mut req.header, header::NAME, &encode_header_value(name))?;
             }
-            NegotiatedProtocol::Legacy1x(ver) => {
-                if legacy_uses_protocol_header(ver) {
-                    insert_header(&mut req.header, header::PROTOCOL_VERSION, ver)?;
-                }
-                if let Some(sid) = &legacy_sid {
-                    insert_header(&mut req.header, header::LEGACY_SESSION_ID, sid)?;
-                }
+            for (token, val) in &meta.header_params {
+                let hdr_name = format!("{}{token}", header::PARAM_PREFIX);
+                insert_header(&mut req.header, &hdr_name, val)?;
             }
         }
-        Ok(req)
+        Ok((req, session))
     }
 
-    fn maybe_capture_legacy_session(&self, method: &str, headers: &HeaderMap) {
-        if method != "initialize" {
+    fn maybe_capture_legacy_session(&self, method: &str, resp: &Response) {
+        if method != "initialize" || !(200..300).contains(&resp.status) {
             return;
         }
-        if let Some(val) = headers
+        lock(&self.state).legacy_session_id = resp
+            .header
             .get(header::LEGACY_SESSION_ID)
             .and_then(|v| v.to_str().ok())
             .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+
+    /// Opens a new legacy session after the server answered 404 to one of session `expired`.
+    async fn renew_session(&self, ctx: &Ctx, expired: &str) -> Result<()> {
+        let _one = self.renewing.lock().await;
+        let initialize = {
+            let g = lock(&self.state);
+            if g.legacy_session_id.as_deref() != Some(expired) {
+                return Ok(());
+            }
+            g.initialize.clone().unwrap_or_default()
+        };
+        self.call(ctx, "initialize", initialize, CallMeta::default())
+            .await?;
+        self.router.clear_cache();
+        self.notify(ctx, "notifications/initialized", json!({}))
+            .await
+    }
+
+    /// Posts a message to a legacy server without waiting for the answer.
+    fn post_detached(&self, method: &'static str, message: &impl Serialize) {
+        let (Some(me), Ok(handle), Ok(body)) = (
+            self.me.upgrade(),
+            tokio::runtime::Handle::try_current(),
+            serde_json::to_vec(message),
+        ) else {
+            return;
+        };
+        handle.spawn(async move {
+            let (ctx, _cancel) = Ctx::background().with_timeout(Duration::from_secs(5));
+            let meta = CallMeta::default();
+            if let Ok((req, _)) = me.build_post(&ctx, method, body.into(), &meta).await {
+                let _ = me.http_client.do_request(&ctx, req).await;
+            }
+        });
+    }
+
+    /// One request and its response.
+    async fn exchange(
+        &self,
+        ctx: &Ctx,
+        method: &'static str,
+        mut params: Value,
+        meta: CallMeta,
+    ) -> Result<Option<RawJson>> {
+        if method == "initialize" {
+            lock(&self.state).initialize = Some(params.clone());
+        }
+        let _progress_guard = meta.on_progress.clone().map(|cb| {
+            let (token, guard) = self.router.alloc_progress(cb);
+            attach_progress_token(&mut params, &token);
+            guard
+        });
+        let id = self.alloc_id();
+        let body = Bytes::from(serde_json::to_vec(&RpcRequest::request(
+            &id, method, &params,
+        ))?);
+        let (req, session) = self.build_post(ctx, method, body.clone(), &meta).await?;
+        let mut unanswered = Unanswered {
+            transport: self,
+            id: &id,
+            armed: method != "initialize",
+        };
+        let mut sent = self.http_client.do_request(ctx, req).await;
+        if let Some(expired) = session
+            && sent.as_ref().is_ok_and(|resp| resp.status == 404)
         {
-            lock(&self.state).legacy_session_id = Some(val.to_owned());
+            // The server forgot the session (it restarted, or the session expired) and did
+            // nothing with the request.
+            self.renew_session(ctx, &expired).await?;
+            let (req, _) = self.build_post(ctx, method, body, &meta).await?;
+            sent = self.http_client.do_request(ctx, req).await;
+        }
+        if sent.is_err() && ctx.err().is_none() {
+            unanswered.armed = false;
+        }
+        let mut resp = sent?;
+
+        self.maybe_capture_legacy_session(method, &resp);
+
+        if resp.status == 202 {
+            unanswered.armed = false;
+            return Ok(None);
+        }
+        if !(200..300).contains(&resp.status) {
+            unanswered.armed = false;
+            let bytes = read_error_body(&mut resp).await;
+            return Err(decode_http_error(resp.status, resp.header, &bytes));
+        }
+
+        if is_event_stream(&resp.header) {
+            let answer = self.read_event_stream(ctx, resp.body, &id).await?;
+            unanswered.armed = false;
+            return match answer.error {
+                Some(e) => Err(McpError::Rpc(e)),
+                None => Ok(answer.result),
+            };
+        }
+
+        let bytes = read_capped(&mut resp).await?;
+        unanswered.armed = false;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        match parse_frame(&bytes)
+            .map_err(|e| McpError::Http(format!("mcp http: bad JSON-RPC body: {e}")))?
+        {
+            IncomingFrame::Response(rpc) => match rpc.error {
+                Some(e) => Err(McpError::Rpc(e)),
+                None => Ok(rpc.result),
+            },
+            _ => Err(McpError::Http(
+                "mcp http: expected JSON-RPC response object".into(),
+            )),
         }
     }
+
+    /// Reads the response to `id` from an event stream. A legacy server that numbers its events
+    /// may end the stream first, or the connection may break: the stream is then resumed.
+    async fn read_event_stream(
+        &self,
+        ctx: &Ctx,
+        mut body: Body,
+        id: &RequestId,
+    ) -> Result<RpcResponse> {
+        let cursor = Arc::new(Mutex::new(SseCursor::default()));
+        let mut resumed_from = None;
+        let mut attempts = 0;
+        loop {
+            let broken = match self.read_events(ctx, body, id, &cursor).await {
+                Ok(Some(answer)) => return Ok(answer),
+                Ok(None) => McpError::Http(
+                    "mcp http: SSE response stream closed before JSON-RPC response".into(),
+                ),
+                Err(LlmError::Transport(e)) if !e.is_timeout() && ctx.err().is_none() => {
+                    McpError::Llm(LlmError::Transport(e))
+                }
+                Err(e) => return Err(e.into()),
+            };
+            body = loop {
+                let (last_event_id, retry) = {
+                    let g = lock(&cursor);
+                    (g.last_event_id.clone(), g.retry)
+                };
+                let (Some(last), false) = (last_event_id, self.is_stateless_v2()) else {
+                    return Err(broken);
+                };
+                if resumed_from.as_ref() != Some(&last) {
+                    resumed_from = Some(last.clone());
+                    attempts = 0;
+                }
+                attempts += 1;
+                if attempts > MAX_RESUMES {
+                    return Err(broken);
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(retry.unwrap_or(DEFAULT_SSE_RETRY).min(MAX_SSE_RETRY)) => {}
+                    () = ctx.done() => return Err(McpError::from_ctx(ctx)),
+                }
+                match self.resume(ctx, &last).await {
+                    Ok(Some(body)) => break body,
+                    Ok(None) => return Err(broken),
+                    Err(_) if ctx.err().is_some() => return Err(McpError::from_ctx(ctx)),
+                    Err(_) => {}
+                }
+            };
+        }
+    }
+
+    /// Reopens an event stream after the event `last`; `None` when the server refuses.
+    async fn resume(&self, ctx: &Ctx, last: &str) -> Result<Option<Body>> {
+        let session = lock(&self.state).legacy_session_id.clone();
+        let mut req = self
+            .base_request(ctx, "GET", Bytes::new(), session.as_deref())
+            .await?;
+        req.header
+            .insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        insert_header(&mut req.header, "Last-Event-ID", last)?;
+        let resp = self.http_client.do_request(ctx, req).await?;
+        let resumed = resp.status == 200 && is_event_stream(&resp.header);
+        Ok(resumed.then_some(resp.body))
+    }
+
+    /// Dispatches the events of one stream up to the response to `id`; `None` when it ended.
+    async fn read_events(
+        &self,
+        ctx: &Ctx,
+        body: Body,
+        id: &RequestId,
+        cursor: &Arc<Mutex<SseCursor>>,
+    ) -> noruma_llm::Result<Option<RpcResponse>> {
+        let mut scanner = SseScanner::new(track_cursor(cap_stream(body), Arc::clone(cursor)));
+        while let Some(frame) = tokio::select! {
+            biased;
+            next = scanner.next() => next?,
+            () = ctx.done() => return Err(ctx.into_error()),
+        } {
+            let trimmed = frame.data.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(parsed) = parse_frame(trimmed.as_bytes()) else {
+                continue;
+            };
+            match parsed {
+                IncomingFrame::Notification { method, params } => {
+                    self.router.dispatch_notification(&method, params);
+                }
+                IncomingFrame::Response(rpc) if rpc.id == *id => return Ok(Some(rpc)),
+                // A legacy server may hold its response until the request is answered.
+                IncomingFrame::ServerRequest { id, method } if !self.is_stateless_v2() => {
+                    self.post_detached("", &server_request_reply(&id, &method));
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
+    fn is_stateless_v2(&self) -> bool {
+        lock(&self.state).proto.is_stateless_v2()
+    }
+}
+
+/// A sent request without its response. Dropped while armed, it tells a legacy server to stop:
+/// there a closed connection does not cancel the request, as it does since MCP 2.0.
+struct Unanswered<'a> {
+    transport: &'a HttpTransport,
+    id: &'a RequestId,
+    armed: bool,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if self.armed && !self.transport.is_stateless_v2() {
+            let method = "notifications/cancelled";
+            let params = json!({ "requestId": self.id, "reason": "request dropped" });
+            self.transport
+                .post_detached(method, &RpcRequest::notification(method, &params));
+        }
+    }
+}
+
+fn closed_error() -> McpError {
+    McpError::Transport("mcp http: client closed".into())
+}
+
+/// How often one event stream is resumed without a new event in between.
+const MAX_RESUMES: u32 = 10;
+/// Wait before resuming when the server names none, and the longest wait it may name.
+const DEFAULT_SSE_RETRY: Duration = Duration::from_secs(1);
+const MAX_SSE_RETRY: Duration = Duration::from_secs(30);
+
+/// Where an event stream can be resumed.
+#[derive(Default)]
+struct SseCursor {
+    last_event_id: Option<String>,
+    retry: Option<Duration>,
+}
+
+/// `body`, recording the `id:` of each finished event and `retry:` in `cursor`.
+fn track_cursor(body: Body, cursor: Arc<Mutex<SseCursor>>) -> Body {
+    /// Longest line looked at; ids are short, `data:` lines are not.
+    const MAX_FIELD: usize = 1024;
+    let (mut line, mut long, mut event_id) = (Vec::new(), false, None);
+    body.inspect(move |chunk| {
+        let Ok(chunk) = chunk else { return };
+        for part in chunk.split_inclusive(|&b| b == b'\n') {
+            let (text, ended) = match part.strip_suffix(b"\n") {
+                Some(text) => (text, true),
+                None => (part, false),
+            };
+            if long || line.len() + text.len() > MAX_FIELD {
+                long = true;
+            } else {
+                line.extend_from_slice(text);
+            }
+            if !ended {
+                continue;
+            }
+            let field = std::str::from_utf8(&line).unwrap_or_default().trim_end();
+            if long {
+                // Not a field looked for.
+            } else if let Some(v) = field.strip_prefix("id:") {
+                event_id = Some(v.trim_start().to_owned());
+            } else if let Some(v) = field.strip_prefix("retry:") {
+                if let Ok(ms) = v.trim().parse() {
+                    lock(&cursor).retry = Some(Duration::from_millis(ms));
+                }
+            } else if field.is_empty()
+                && let Some(id) = event_id.take()
+            {
+                lock(&cursor).last_event_id = Some(id).filter(|id| !id.is_empty());
+            }
+            line.clear();
+            long = false;
+        }
+    })
+    .boxed()
 }
 
 fn insert_header(map: &mut HeaderMap, name: &str, value: &str) -> Result<()> {
@@ -329,76 +651,14 @@ impl Transport for HttpTransport {
         &'a self,
         ctx: &'a Ctx,
         method: &'static str,
-        mut params: Value,
+        params: Value,
         meta: CallMeta,
     ) -> BoxFuture<'a, Result<Option<RawJson>>> {
         Box::pin(async move {
-            let _progress_guard = meta.on_progress.clone().map(|cb| {
-                let (token, guard) = self.router.alloc_progress(cb);
-                attach_progress_token(&mut params, &token);
-                guard
-            });
-            let id = self.alloc_id();
-            let body = serde_json::to_vec(&RpcRequest::request(&id, method, &params))?;
-            let req = self.build_post(ctx, method, body, &meta).await?;
-            let mut resp = self.http_client.do_request(ctx, req).await?;
-
-            self.maybe_capture_legacy_session(method, &resp.header);
-
-            if resp.status == 202 {
-                return Ok(None);
-            }
-            if !(200..300).contains(&resp.status) {
-                let bytes = read_error_body(&mut resp).await;
-                return Err(decode_http_error(resp.status, resp.header, &bytes));
-            }
-
-            if is_event_stream(&resp.header) {
-                let mut scanner = SseScanner::new(cap_stream(resp.body));
-                while let Some(frame) = tokio::select! {
-                    biased;
-                    next = scanner.next() => next?,
-                    () = ctx.done() => return Err(McpError::from_ctx(ctx)),
-                } {
-                    let trimmed = frame.data.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let Ok(parsed) = parse_frame(trimmed.as_bytes()) else {
-                        continue;
-                    };
-                    match parsed {
-                        IncomingFrame::Notification { method, params } => {
-                            self.router.dispatch_notification(&method, params);
-                        }
-                        IncomingFrame::Response(rpc) if rpc.id == id => {
-                            return match rpc.error {
-                                Some(e) => Err(McpError::Rpc(e)),
-                                None => Ok(rpc.result),
-                            };
-                        }
-                        _ => {}
-                    }
-                }
-                return Err(McpError::Http(
-                    "mcp http: SSE response stream closed before JSON-RPC response".into(),
-                ));
-            }
-
-            let bytes = read_capped(&mut resp).await?;
-            if bytes.is_empty() {
-                return Ok(None);
-            }
-            match parse_frame(&bytes)
-                .map_err(|e| McpError::Http(format!("mcp http: bad JSON-RPC body: {e}")))?
-            {
-                IncomingFrame::Response(rpc) => match rpc.error {
-                    Some(e) => Err(McpError::Rpc(e)),
-                    None => Ok(rpc.result),
-                },
-                _ => Err(McpError::Http(
-                    "mcp http: expected JSON-RPC response object".into(),
-                )),
+            tokio::select! {
+                biased;
+                res = self.exchange(ctx, method, params, meta) => res,
+                () = self.closed_token.cancelled() => Err(closed_error()),
             }
         })
     }
@@ -411,8 +671,8 @@ impl Transport for HttpTransport {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let body = serde_json::to_vec(&RpcRequest::notification(method, &params))?;
-            let req = self
-                .build_post(ctx, method, body, &CallMeta::default())
+            let (req, _) = self
+                .build_post(ctx, method, body.into(), &CallMeta::default())
                 .await?;
             let mut resp = self.http_client.do_request(ctx, req).await?;
             if (200..300).contains(&resp.status) {
@@ -432,8 +692,13 @@ impl Transport for HttpTransport {
             let id = self.alloc_id();
             let body =
                 serde_json::to_vec(&RpcRequest::request(&id, "subscriptions/listen", &params))?;
-            let req = self
-                .build_post(ctx, "subscriptions/listen", body, &CallMeta::default())
+            let (req, _) = self
+                .build_post(
+                    ctx,
+                    "subscriptions/listen",
+                    body.into(),
+                    &CallMeta::default(),
+                )
                 .await?;
             // Subscription stream lifetime is owned by the Subscription handle (via child_cancel),
             // NOT the setup `ctx`. Bind only the handshake wait to `ctx`.
@@ -454,7 +719,7 @@ impl Transport for HttpTransport {
                 return Err(decode_http_error(resp.status, resp.header, &bytes));
             }
             if !is_event_stream(&resp.header) {
-                let bytes = resp.read_all_lossy().await;
+                let bytes = read_capped(&mut resp).await.unwrap_or_default();
                 stream_cancel_fn.cancel();
                 if let Ok(IncomingFrame::Response(rpc)) = parse_frame(&bytes)
                     && let Some(err) = rpc.error
@@ -614,6 +879,10 @@ impl Transport for HttpTransport {
         self.router.unregister_task_watcher(task_id);
     }
 
+    fn is_closed(&self) -> bool {
+        self.closed_token.is_cancelled()
+    }
+
     fn close(&self) -> Result<()> {
         let legacy_sid = {
             let mut g = lock(&self.state);
@@ -629,29 +898,16 @@ impl Transport for HttpTransport {
 
         // For legacy 1.x Streamable HTTP sessions, send best-effort DELETE with Mcp-Session-Id.
         if let Some(sid) = legacy_sid
+            && let Some(me) = self.me.upgrade()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            let endpoint = self.endpoint.clone();
-            let client = self.http_client.clone();
-            let static_headers = self.static_headers.clone();
-            let provider = self.header_provider.clone();
             handle.spawn(async move {
                 let (ctx, _cancel) = Ctx::background().with_timeout(Duration::from_secs(2));
-                if let Ok(mut req) = Request::new("DELETE", &endpoint, Bytes::new()) {
-                    for (k, v) in &static_headers {
-                        req.header.append(k.clone(), v.clone());
-                    }
-                    if let Some(p) = &provider
-                        && let Ok(dynamic) = p(&ctx).await
-                    {
-                        for (k, v) in dynamic {
-                            if let Some(name) = k {
-                                req.header.insert(name, v);
-                            }
-                        }
-                    }
-                    let _ = insert_header(&mut req.header, header::LEGACY_SESSION_ID, &sid);
-                    let _ = client.do_request(&ctx, req).await;
+                if let Ok(req) = me
+                    .base_request(&ctx, "DELETE", Bytes::new(), Some(&sid))
+                    .await
+                {
+                    let _ = me.http_client.do_request(&ctx, req).await;
                 }
             });
         }
@@ -666,7 +922,6 @@ mod tests {
 
     use noruma_llm::context::RoundTripper;
     use noruma_tool::tool::{ProgressInfo, ToolContext};
-    use serde_json::json;
 
     use super::*;
     use crate::mcp::elicit_handler;
@@ -1085,7 +1340,7 @@ mod tests {
             ..Default::default()
         };
 
-        let client = Client::connect_http(&Ctx::background(), cfg)
+        let client = Client::connect_http(&Ctx::background(), cfg.clone())
             .await
             .expect("http connect");
         assert_eq!(client.server_info().unwrap().name, "cloud-mcp");
@@ -1109,6 +1364,21 @@ mod tests {
             .expect("tool call");
         assert_eq!(res.flatten(), "rows=10");
         assert_eq!(lock(&progress).as_slice(), ["scanning"]);
+
+        // A client that never listed the tools sends the same headers.
+        let defs = client
+            .list_tools(&Ctx::background())
+            .await
+            .expect("definitions");
+        let source: crate::ClientSource = Arc::new(move || {
+            let cfg = cfg.clone();
+            Box::pin(async move { Client::connect_http(&Ctx::background(), cfg).await })
+        });
+        let res = crate::mcp::wrap_tools("cloud", defs, &source)[0]
+            .call(&Ctx::background(), &input, None)
+            .await
+            .expect("tool call");
+        assert_eq!(res.flatten(), "rows=10");
 
         // MRTR over stateless HTTP.
         let mrtr = client
