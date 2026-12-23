@@ -353,11 +353,13 @@ async fn serve(
     }
 }
 
-/// Stack per token of the cell for parsing it and walking its tree: about four times what the
-/// deepest nesting per token takes in an unoptimized build.
-const STACK_PER_TOKEN: usize = 4 * 1024;
-/// Largest stack given to one cell.
-const MAX_COMPILE_STACK: usize = 512 << 20;
+/// How much larger stack frames are taken to be in an unoptimized build. With full debug info the
+/// deepest nesting there takes 4 to 6 KiB per token.
+const FRAME_SCALE: usize = if cfg!(debug_assertions) { 4 } else { 1 };
+/// Stack per token of the cell for parsing it and walking its tree.
+const STACK_PER_TOKEN: usize = FRAME_SCALE * 4 * 1024;
+/// Largest stack given to one cell; the same number of tokens in every build.
+const MAX_COMPILE_STACK: usize = FRAME_SCALE * (512 << 20);
 
 /// Upper bound of the number of tokens of `code`, and so of the depth of its syntax tree.
 fn max_tokens(code: &str) -> usize {
