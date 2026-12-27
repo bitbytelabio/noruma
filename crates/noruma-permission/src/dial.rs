@@ -15,11 +15,12 @@ use vstd::prelude::*;
 
 verus! {
 
-// Cloud metadata outside the link-local range: Alibaba Cloud (100.100.100.200) and the Azure
-// WireServer (168.63.129.16); over IPv6 AWS (fd00:ec2::254), the credentials of an EKS pod
+// Cloud metadata outside the link-local range: Alibaba Cloud (100.100.100.200), the Azure
+// WireServer (168.63.129.16) and Oracle Cloud (192.0.0.192); over IPv6 AWS (fd00:ec2::254), the credentials of an EKS pod
 // (fd00:ec2::23) and GCP (fd20:ce::254).
 const META4_ALIBABA: u32 = 0x6464_64c8;
 const META4_AZURE: u32 = 0xa83f_8110;
+const META4_ORACLE: u32 = 0xc000_00c0;
 const META6_AWS: u128 = 0xfd00_0ec2_0000_0000_0000_0000_0000_0254;
 const META6_EKS: u128 = 0xfd00_0ec2_0000_0000_0000_0000_0000_0023;
 const META6_GCP: u128 = 0xfd20_00ce_0000_0000_0000_0000_0000_0254;
@@ -49,7 +50,7 @@ spec fn is_loop4(a: u32) -> bool {
 /// Loopback, link-local, unspecified, multicast or metadata.
 spec fn is_blocked4(a: u32) -> bool {
     is_loop4(a) || 0xa9fe_0000 <= a <= 0xa9fe_ffff || a == 0 || 0xe000_0000 <= a <= 0xefff_ffff || a
-        == META4_ALIBABA || a == META4_AZURE
+        == META4_ALIBABA || a == META4_AZURE || a == META4_ORACLE
 }
 
 /// The same for IPv6, with the RFC 8215 local-use NAT64 prefix (`64:ff9b:1::/48`) as a whole.
@@ -93,7 +94,7 @@ fn blocked4(a: u32) -> (r: bool)
     assert(a >> 16 == 0xa9fe <==> 0xa9fe_0000 <= a <= 0xa9fe_ffff) by (bit_vector);
     assert(a >> 28 == 0xe <==> 0xe000_0000 <= a <= 0xefff_ffff) by (bit_vector);
     a >> 24 == 127 || a >> 16 == 0xa9fe || a == 0 || a >> 28 == 0xe || a == META4_ALIBABA || a
-        == META4_AZURE
+        == META4_AZURE || a == META4_ORACLE
 }
 
 /// The IPv4 address that `a` is a translation of.

@@ -207,6 +207,8 @@ mod tests {
             ("fd20:ce::253", true, true),
             ("100.100.100.200", false, false),
             ("168.63.129.16", false, false),
+            ("192.0.0.192", false, false),
+            ("64:ff9b::192.0.0.192", false, false),
             ("64:ff9b::169.254.169.254", false, false),
             ("64:ff9b::127.0.0.1", false, false),
             ("64:ff9b:1::1", false, false),
