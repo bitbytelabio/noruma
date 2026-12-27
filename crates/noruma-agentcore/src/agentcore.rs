@@ -35,6 +35,7 @@ use noruma_llm::error::LlmError;
 use noruma_llm::provider::{ModelEntry, Provider};
 use noruma_llm::skillmsg::{loaded_skills, skill_invocation_name};
 use noruma_llm::thinking::{ThinkingBudgets, ThinkingLevel};
+use noruma_llm::ttsrmsg::is_ttsr_message;
 use noruma_llm::types::{CacheRetention, CompletionRequest, ContentBlock, Message, Role, Usage};
 #[cfg(test)]
 use noruma_llm::{context::BoxStream, provider::Completion, types::StreamEvent};
@@ -462,6 +463,10 @@ impl Default for TtsrOptions {
     }
 }
 
+/// Rules that load a skill, applied to one prompt: the ones whose classes it names first. A
+/// prompt that names every class says nothing about which one is meant.
+const MAX_PROMPT_SKILL_RULES: usize = 3;
+
 /// A long-lived conversation. State (messages, usage) persists across prompts;
 /// [`Session::prompt`] borrows it mutably so prompts cannot overlap.
 pub struct Session {
@@ -531,6 +536,16 @@ pub struct Session {
 
 /// Event stream returned by [`Session::prompt`]. Errors arrive in [`Event::Result`].
 pub type PromptStream<'s> = futures::stream::BoxStream<'s, Event>;
+
+/// What the memory backend learns of the messages a prompt added: not the rules and skills the
+/// host put ahead of it.
+fn remembered(added: &[Message]) -> Vec<Message> {
+    added
+        .iter()
+        .filter(|m| skill_invocation_name(m).is_none() && !is_ttsr_message(m))
+        .cloned()
+        .collect()
+}
 
 impl Session {
     /// Builds a session, applying defaults.
@@ -1955,20 +1970,35 @@ impl Session {
                 ..TtsrCheckContext::default()
             },
         )?;
+        let mut rules = hit.rules;
+        rules.sort_by_key(|r| r.offset);
+        let mut loading = 0;
+        rules.retain(|r| {
+            loading += usize::from(!r.skills.is_empty());
+            r.skills.is_empty() || loading <= MAX_PROMPT_SKILL_RULES
+        });
         let mut loaded = loaded_skills(&self.messages);
         loaded.extend(invoked.and_then(skill_invocation_name));
-        let mut msgs = vec![Message::user_text(hit.rendered)];
-        msgs.extend(mgr.skill_messages(&hit.rules, &loaded));
-        mgr.mark_injected(&hit.rule_names, false);
-        if let Some(w) = &self.writer {
-            w.record_ttsr_injection(&hit.rule_names);
-        }
+        let mut msgs = vec![Message::user_text(
+            mgr.render_message(TtsrAction::Prompt, &rules),
+        )];
+        msgs.extend(mgr.skill_messages(&rules, &loaded));
         let event = TtsrEvent {
             action: TtsrAction::Prompt,
-            rules: hit.rules,
+            rules,
             discarded: false,
         };
         Some((msgs, event))
+    }
+
+    fn mark_rules_injected(&self, event: &TtsrEvent) {
+        let names: Vec<String> = event.rules.iter().map(|r| r.name.clone()).collect();
+        if let Some(mgr) = &self.ttsr_manager {
+            mgr.mark_injected(&names, false);
+        }
+        if let Some(w) = &self.writer {
+            w.record_ttsr_injection(&names);
+        }
     }
 
     /// Appends the user message (after memory injection, hooks, and pending task notifications)
@@ -2079,6 +2109,9 @@ impl Session {
                 Arc::make_mut(&mut self.messages).push(im);
             }
         }
+        if let Some(event) = &rule_event {
+            self.mark_rules_injected(event);
+        }
         for m in rule_msgs.into_iter().chain(skill_msg) {
             if let Some(w) = &self.writer {
                 w.record_message(&m, Usage::default());
@@ -2113,7 +2146,7 @@ impl Session {
                 delta: self
                     .memory_backend
                     .as_ref()
-                    .map(|_| Mutex::new(self.messages[prev_msg_len..].to_vec())),
+                    .map(|_| Mutex::new(remembered(&self.messages[prev_msg_len..]))),
             })
         });
         // Keep the hidden prefix in the session until the attempt commits. A

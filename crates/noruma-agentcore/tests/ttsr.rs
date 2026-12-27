@@ -614,31 +614,27 @@ fn skill_rule(name: &str, condition: &str, scope: &str, skill: &str) -> Rule {
     rule
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn prompt_rules_load_their_skills_before_the_first_request_and_only_once() {
-    let skills = ["authz", "sqli"].map(|name| Skill {
+/// [`tool_turn`] that says `text` before the call.
+fn said_tool_turn(text: &str, id: &str, name: &str, input: &str) -> Vec<StreamEvent> {
+    let mut events = vec![StreamEvent::TextDelta(text.into())];
+    events.extend(tool_turn(id, name, input));
+    events
+}
+
+fn skill_session(names: &[&str], rules: Vec<Rule>, brief: &str, model: CallModelFn) -> Session {
+    let skills = names.iter().map(|&name| Skill {
         name: name.into(),
         instructions: format!("STEPS OF {name}"),
         ..Skill::default()
     });
-    let (model, reqs) = recording_script(vec![
-        tool_turn("t1", "Skill", r#"{"name":"sqli"}"#),
-        text_turn("Testing for IDOR and SQLi now."),
-        text_turn("Going on."),
-        text_turn("Second answer."),
-    ]);
-    let mut s = Session::new(Options {
+    Session::new(Options {
         tools: Some(Vec::new()),
         disable_background_tasks: true,
         permission_mode: PermissionMode::BypassPermissions,
         skills: Some(Arc::new(Skills::new(skills))),
         ttsr: Some(TtsrOptions {
-            rules: Some(vec![
-                skill_rule("load-authz", r"^technique: authz", "prompt", "authz"),
-                skill_rule("again-authz", "IDOR", "text", "authz"),
-                skill_rule("again-sqli", "SQLi", "text", "sqli"),
-            ]),
-            prompt_text: Some("technique: authz\nRead the order of another user".into()),
+            rules: Some(rules),
+            prompt_text: Some(brief.into()),
             ..TtsrOptions::default()
         }),
         deps: QueryDeps {
@@ -646,12 +642,37 @@ async fn prompt_rules_load_their_skills_before_the_first_request_and_only_once()
             ..QueryDeps::default()
         },
         ..Options::default()
-    });
+    })
+}
 
-    let (kinds, _) = run_prompt(&mut s, "The graph so far, then the task.").await;
+#[tokio::test(flavor = "multi_thread")]
+async fn prompt_rules_load_their_skills_before_the_first_request_and_only_once() {
+    let (model, reqs) = recording_script(vec![
+        tool_turn("t1", "Skill", r#"{"name":"sqli"}"#),
+        said_tool_turn(
+            "Testing for IDOR and SQLi.",
+            "t2",
+            "Skill",
+            r#"{"name":"none"}"#,
+        ),
+        text_turn("No SSRF found."),
+        text_turn("Second answer."),
+    ]);
+    let rules = vec![
+        skill_rule("load-authz", r"(?m)^technique: authz", "prompt", "authz"),
+        skill_rule("again-authz", "IDOR", "text", "authz"),
+        skill_rule("again-sqli", "SQLi", "text", "sqli"),
+        skill_rule("load-ssrf", "SSRF", "text", "ssrf"),
+    ];
+    let brief = "technique: authz\nRead the order of another user";
+    let mut s = skill_session(&["authz", "sqli", "ssrf"], rules, brief, model);
+
+    let (kinds, answer) = run_prompt(&mut s, "The graph so far, then the task.").await;
     assert_eq!(kinds.first(), Some(&"ttsr"), "{kinds:?}");
-    let (again, _) = run_prompt(&mut s, "Go on.").await;
+    assert_eq!(answer, "No SSRF found.", "a finished answer stays");
+    let (again, answer) = run_prompt(&mut s, "Go on.").await;
     assert!(!again.contains(&"ttsr"), "{again:?}");
+    assert_eq!(answer, "Second answer.");
 
     let reqs = reqs.lock().unwrap();
     let [.., rule, skill, prompt] = reqs[0].messages.as_slice() else {
@@ -664,4 +685,18 @@ async fn prompt_rules_load_their_skills_before_the_first_request_and_only_once()
     let last = &reqs.last().unwrap().messages;
     assert_eq!(loaded_skills(last), ["authz", "sqli"]);
     assert!(last.iter().any(|m| m.text().contains("Follow sqli.")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prompt_that_names_every_class_loads_the_first_three() {
+    let names = ["a", "b", "c", "d", "e"];
+    let rules = names
+        .iter()
+        .map(|n| skill_rule(&format!("load-{n}"), &format!(r"\b{n}\b"), "prompt", n))
+        .collect();
+    let (model, reqs) = recording_script(vec![text_turn("Done.")]);
+    let mut s = skill_session(&names, rules, "e d c b a", model);
+    run_prompt(&mut s, "Go.").await;
+    let reqs = reqs.lock().unwrap();
+    assert_eq!(loaded_skills(&reqs[0].messages), ["e", "d", "c"]);
 }

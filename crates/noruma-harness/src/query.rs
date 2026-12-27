@@ -1333,8 +1333,9 @@ impl Loop {
                     let reason = self.settle_reason;
                     return self.finish(reason, None, final_text).await;
                 }
+                // A skill is for work that goes on: it does not reopen a finished answer.
                 turn.ttsr_prose_rules
-                    .retain(|r| served.insert(r.name.clone()));
+                    .retain(|r| r.skills.is_empty() && served.insert(r.name.clone()));
                 if !turn.ttsr_prose_rules.is_empty()
                     && let Some(ttsr) = &i.ttsr
                 {

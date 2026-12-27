@@ -30,6 +30,8 @@ pub struct TtsrRuleInfo {
     pub source: String,
     pub tool_name: String,
     pub excerpt: String,
+    /// Byte offset of the earliest match in the checked text.
+    pub offset: usize,
     pub is_builtin: bool,
     /// Skills the rule loads when it triggers (`skills` frontmatter).
     pub skills: Vec<String>,

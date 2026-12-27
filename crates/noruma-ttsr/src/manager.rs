@@ -149,13 +149,14 @@ impl CompiledRule {
         true
     }
 
-    fn first_match_excerpt(&self, text: &str) -> Option<String> {
-        for re in &self.regexes {
-            if let Some(m) = re.find(text) {
-                return Some(bounded_excerpt(text, m.start()..m.end()));
-            }
-        }
-        None
+    /// The earliest match of any condition: its offset and an excerpt around it.
+    fn first_match(&self, text: &str) -> Option<(usize, String)> {
+        let m = self
+            .regexes
+            .iter()
+            .filter_map(|re| re.find(text))
+            .min_by_key(regex::Match::start)?;
+        Some((m.start(), bounded_excerpt(text, m.range())))
     }
 }
 
@@ -778,8 +779,8 @@ fn evaluate_slice(
         if !c.matches_scope_and_globs(ctx.source, ctx.tool_name, paths) {
             continue;
         }
-        if let Some(excerpt) = c.first_match_excerpt(text) {
-            let info = to_rule_info(&c.rule, ctx, excerpt);
+        if let Some(found) = c.first_match(text) {
+            let info = to_rule_info(&c.rule, ctx, found);
             if interrupts {
                 interrupting_hits.push(info);
             } else {
@@ -807,8 +808,8 @@ fn evaluate_slice(
             if !c.matches_scope_and_globs(ctx.source, ctx.tool_name, paths) {
                 continue;
             }
-            if let Some(excerpt) = c.first_match_excerpt(text) {
-                deferred_hits.push(to_rule_info(&c.rule, ctx, excerpt));
+            if let Some(found) = c.first_match(text) {
+                deferred_hits.push(to_rule_info(&c.rule, ctx, found));
             }
         }
     }
@@ -834,7 +835,11 @@ fn evaluate_slice(
     finalize_outcome(&core.settings, ctx.source, any_interrupt, combined)
 }
 
-fn to_rule_info(rule: &Rule, ctx: &TtsrCheckContext<'_>, excerpt: String) -> TtsrRuleInfo {
+fn to_rule_info(
+    rule: &Rule,
+    ctx: &TtsrCheckContext<'_>,
+    (offset, excerpt): (usize, String),
+) -> TtsrRuleInfo {
     TtsrRuleInfo {
         name: rule.name.clone(),
         path: rule.path.to_string_lossy().into_owned(),
@@ -842,6 +847,7 @@ fn to_rule_info(rule: &Rule, ctx: &TtsrCheckContext<'_>, excerpt: String) -> Tts
         source: source_label(ctx.source).to_owned(),
         tool_name: ctx.tool_name.to_owned(),
         excerpt,
+        offset,
         is_builtin: rule.is_builtin(),
         skills: rule.skills.clone().unwrap_or_default(),
     }
