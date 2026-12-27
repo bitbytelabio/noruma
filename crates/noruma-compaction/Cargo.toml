@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 description = "Conversation compaction and summarization for noruma"
 
+[package.metadata.verus]
+verify = true
+
 [dependencies]
 futures.workspace = true
 noruma-llm.workspace = true
@@ -15,9 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 vstd.workspace = true
-
-[package.metadata.verus]
-verify = true
 
 [lints]
 workspace = true
