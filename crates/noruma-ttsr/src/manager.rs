@@ -56,6 +56,7 @@ impl ToolScopeFilter {
 struct ParsedScope {
     match_text: bool,
     match_thinking: bool,
+    match_prompt: bool,
     match_all_tools: bool,
     tool_filters: Vec<ToolScopeFilter>,
 }
@@ -64,15 +65,15 @@ impl ParsedScope {
     fn default_monitored() -> ParsedScope {
         ParsedScope {
             match_text: true,
-            match_thinking: false,
             match_all_tools: true,
-            tool_filters: Vec::new(),
+            ..ParsedScope::default()
         }
     }
 
     fn is_empty(&self) -> bool {
         !self.match_text
             && !self.match_thinking
+            && !self.match_prompt
             && !self.match_all_tools
             && self.tool_filters.is_empty()
     }
@@ -89,6 +90,7 @@ impl ParsedScope {
         match source {
             TtsrSource::Text => self.match_text,
             TtsrSource::Thinking => self.match_thinking,
+            TtsrSource::Prompt => self.match_prompt,
             TtsrSource::Tool => {
                 self.match_all_tools
                     || self
@@ -118,6 +120,10 @@ impl CompiledRule {
     }
 
     fn interrupts(&self, source: TtsrSource, global: InterruptMode) -> bool {
+        // Nothing streams yet when the prompt is checked.
+        if source == TtsrSource::Prompt {
+            return false;
+        }
         match self.effective_interrupt_mode(global) {
             InterruptMode::Always => true,
             InterruptMode::Never => false,
@@ -524,6 +530,7 @@ impl TtsrRunner for TtsrManager {
         let any_interrupting = match ctx.source {
             TtsrSource::Text => core.has_interrupting_text,
             TtsrSource::Thinking => core.has_interrupting_thinking,
+            TtsrSource::Prompt => false,
             TtsrSource::Tool => {
                 core.has_interrupting_tool
                     && core.rules.iter().any(|c| {
@@ -544,7 +551,7 @@ impl TtsrRunner for TtsrManager {
         buf.text.push_str(delta);
 
         match ctx.source {
-            TtsrSource::Text | TtsrSource::Thinking => {
+            TtsrSource::Text | TtsrSource::Thinking | TtsrSource::Prompt => {
                 evaluate_slice(core, &buf.text, ctx, &[], false)
             }
             TtsrSource::Tool => {
@@ -568,7 +575,7 @@ impl TtsrRunner for TtsrManager {
         }
 
         match ctx.source {
-            TtsrSource::Text | TtsrSource::Thinking => {
+            TtsrSource::Text | TtsrSource::Thinking | TtsrSource::Prompt => {
                 evaluate_slice(&mut g.core, content, ctx, &[], true)
             }
             TtsrSource::Tool => {
@@ -614,16 +621,16 @@ impl TtsrRunner for TtsrManager {
         render_rules(action, rules)
     }
 
-    fn skill_messages(&self, rules: &[TtsrRuleInfo]) -> Vec<Message> {
+    fn skill_messages(&self, rules: &[TtsrRuleInfo], loaded: &[String]) -> Vec<Message> {
         // Cloned out so the resolver (which locks the skill registry) never runs under our lock.
         let Some(resolve) = self.lock().core.skill_resolver.clone() else {
             return Vec::new();
         };
-        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        let mut seen: FxHashSet<&str> = loaded.iter().map(String::as_str).collect();
         let mut out = Vec::new();
         for rule in rules {
             for name in &rule.skills {
-                if !seen.insert(name.as_str()) {
+                if !seen.insert(name.strip_prefix("skill://").unwrap_or(name)) {
                     continue;
                 }
                 let msgs = resolve(name);
@@ -658,6 +665,7 @@ fn source_label(source: TtsrSource) -> &'static str {
         TtsrSource::Text => "text",
         TtsrSource::Thinking => "thinking",
         TtsrSource::Tool => "tool",
+        TtsrSource::Prompt => "prompt",
     }
 }
 
@@ -859,10 +867,12 @@ fn finalize_outcome(
     }
     let action = if any_interrupt {
         TtsrAction::Interrupt
-    } else if source == TtsrSource::Tool {
-        TtsrAction::ToolReminder
     } else {
-        TtsrAction::DeferProse
+        match source {
+            TtsrSource::Tool => TtsrAction::ToolReminder,
+            TtsrSource::Prompt => TtsrAction::Prompt,
+            TtsrSource::Text | TtsrSource::Thinking => TtsrAction::DeferProse,
+        }
     };
     let rendered = render_rules(action, &deduped);
     Some(TtsrMatchOutcome {
@@ -885,6 +895,7 @@ fn parse_scope(tokens: &[String], rule_name: &str, warnings: &mut Vec<String>) -
         match lower.as_str() {
             "text" => out.match_text = true,
             "thinking" => out.match_thinking = true,
+            "prompt" => out.match_prompt = true,
             "tool" | "toolcall" => out.match_all_tools = true,
             _ if lower.starts_with("tool:") => {
                 let rest = &tok[5..];
@@ -1197,7 +1208,10 @@ mod tests {
             skills: vec!["a".into(), "a".into(), "zz".into()],
             ..TtsrRuleInfo::default()
         };
-        assert!(mgr.skill_messages(std::slice::from_ref(&info)).is_empty());
+        assert!(
+            mgr.skill_messages(std::slice::from_ref(&info), &[])
+                .is_empty()
+        );
         mgr.set_skill_resolver(Some(Arc::new(|name: &str| {
             if name == "a" {
                 vec![Message::user_text(format!("SKILL:{name}"))]
@@ -1205,12 +1219,40 @@ mod tests {
                 Vec::new()
             }
         })));
-        let msgs = mgr.skill_messages(&[info]);
+        let msgs = mgr.skill_messages(std::slice::from_ref(&info), &[]);
         assert_eq!(
             msgs.len(),
             1,
             "duplicate skill resolved twice or unknown kept"
         );
         assert_eq!(msgs[0].text(), "SKILL:a");
+        assert!(mgr.skill_messages(&[info], &["a".into()]).is_empty());
+    }
+
+    #[test]
+    fn prompt_scope_sees_the_prompt_alone_and_never_interrupts() {
+        let mgr = TtsrManager::new(Settings::default());
+        let mut r = Rule::ttsr("authz", r"(?i)\bidor\b", "Use two accounts.");
+        r.scope = Some(vec!["prompt".into()]);
+        r.interrupt_mode = Some(InterruptMode::Always);
+        assert!(mgr.add_rule(r));
+        let prompt = TtsrCheckContext {
+            source: TtsrSource::Prompt,
+            stream_key: "prompt",
+            is_final: true,
+            ..TtsrCheckContext::default()
+        };
+
+        assert!(mgr.check_delta("an IDOR", &ctx_text()).is_none());
+        assert!(mgr.check_final("an IDOR", &ctx_thinking()).is_none());
+        let hit = mgr
+            .check_final("Test /orders for IDOR", &prompt)
+            .expect("the prompt matches");
+        assert!(!hit.interrupt);
+        assert!(hit.rendered.contains("Use two accounts."));
+        assert!(!hit.rendered.contains("rule_violation"), "{}", hit.rendered);
+        mgr.mark_injected(&hit.rule_names, false);
+        mgr.reset_attempt();
+        assert!(mgr.check_final("Test IDOR again", &prompt).is_none());
     }
 }

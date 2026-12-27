@@ -226,6 +226,7 @@ fn child_options(f: &SessionFactory, spec: &ChildSpec, tree: &AgentTree) -> Opti
             }
             t.settings = mgr.settings();
         }
+        t.prompt_text = None;
         t.agent_name.clone_from(&def.name);
         t
     });

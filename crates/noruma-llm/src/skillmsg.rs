@@ -1,5 +1,6 @@
 //! Self-identifying `<system-reminder>` user messages (skill instructions, todo reminders).
 
+use crate::boundary::last_boundary_index;
 use crate::types::{ContentBlock, Message, Role};
 
 const SKILL_REMINDER_LEAD: &str =
@@ -53,6 +54,16 @@ pub fn skill_invocation_name(m: &Message) -> Option<String> {
     let end = rest.find('"')?;
     let name = &rest[..end];
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// The skills whose instructions stand in the active part of `msgs`, after the last compaction
+/// boundary.
+#[must_use]
+pub fn loaded_skills(msgs: &[Message]) -> Vec<String> {
+    msgs[last_boundary_index(msgs).unwrap_or(0)..]
+        .iter()
+        .filter_map(skill_invocation_name)
+        .collect()
 }
 
 /// Clips the body so the message stays within about `max_bytes` bytes (on a UTF-8 char boundary),

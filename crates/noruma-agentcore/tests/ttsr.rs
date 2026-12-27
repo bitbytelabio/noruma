@@ -12,10 +12,12 @@ use noruma_harness::query::CallModelFn;
 use noruma_harness::{Event, QueryDeps};
 use noruma_llm::context::Ctx;
 use noruma_llm::error::LlmError;
+use noruma_llm::skillmsg::{loaded_skills, skill_invocation_name};
 use noruma_llm::types::{CompletionRequest, ContentBlock, StreamEvent, Usage};
 use noruma_permission::PermissionMode;
+use noruma_skill::skill::{Registry as Skills, Skill};
 use noruma_transcript::Store as TranscriptStore;
-use noruma_ttsr::{DiscoveryOptions, DiscoverySources, RepeatMode, Settings};
+use noruma_ttsr::{DiscoveryOptions, DiscoverySources, InterruptMode, RepeatMode, Rule, Settings};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -601,4 +603,65 @@ async fn ttsr_rule_loads_manual_skill() {
         .expect("skill injected");
     assert!(skill_at > rule_at, "skill must follow the rule reminder");
     assert!(msgs[skill_at].text().contains("1. run smoke tests"));
+}
+
+/// A rule that loads the skill `skill` when `condition` matches in `scope`.
+fn skill_rule(name: &str, condition: &str, scope: &str, skill: &str) -> Rule {
+    let mut rule = Rule::ttsr(name, condition, format!("Follow {skill}."));
+    rule.scope = Some(vec![scope.into()]);
+    rule.interrupt_mode = Some(InterruptMode::Never);
+    rule.skills = Some(vec![skill.into()]);
+    rule
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prompt_rules_load_their_skills_before_the_first_request_and_only_once() {
+    let skills = ["authz", "sqli"].map(|name| Skill {
+        name: name.into(),
+        instructions: format!("STEPS OF {name}"),
+        ..Skill::default()
+    });
+    let (model, reqs) = recording_script(vec![
+        tool_turn("t1", "Skill", r#"{"name":"sqli"}"#),
+        text_turn("Testing for IDOR and SQLi now."),
+        text_turn("Going on."),
+        text_turn("Second answer."),
+    ]);
+    let mut s = Session::new(Options {
+        tools: Some(Vec::new()),
+        disable_background_tasks: true,
+        permission_mode: PermissionMode::BypassPermissions,
+        skills: Some(Arc::new(Skills::new(skills))),
+        ttsr: Some(TtsrOptions {
+            rules: Some(vec![
+                skill_rule("load-authz", r"^technique: authz", "prompt", "authz"),
+                skill_rule("again-authz", "IDOR", "text", "authz"),
+                skill_rule("again-sqli", "SQLi", "text", "sqli"),
+            ]),
+            prompt_text: Some("technique: authz\nRead the order of another user".into()),
+            ..TtsrOptions::default()
+        }),
+        deps: QueryDeps {
+            call_model: Some(model),
+            ..QueryDeps::default()
+        },
+        ..Options::default()
+    });
+
+    let (kinds, _) = run_prompt(&mut s, "The graph so far, then the task.").await;
+    assert_eq!(kinds.first(), Some(&"ttsr"), "{kinds:?}");
+    let (again, _) = run_prompt(&mut s, "Go on.").await;
+    assert!(!again.contains(&"ttsr"), "{again:?}");
+
+    let reqs = reqs.lock().unwrap();
+    let [.., rule, skill, prompt] = reqs[0].messages.as_slice() else {
+        panic!("{:?}", reqs[0].messages);
+    };
+    assert!(rule.text().contains("Follow authz."));
+    assert_eq!(skill_invocation_name(skill).as_deref(), Some("authz"));
+    assert!(skill.text().contains("STEPS OF authz"));
+    assert_eq!(prompt.text(), "The graph so far, then the task.");
+    let last = &reqs.last().unwrap().messages;
+    assert_eq!(loaded_skills(last), ["authz", "sqli"]);
+    assert!(last.iter().any(|m| m.text().contains("Follow sqli.")));
 }

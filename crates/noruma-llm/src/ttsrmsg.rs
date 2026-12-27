@@ -4,6 +4,7 @@ use crate::types::{ContentBlock, Message, Role};
 
 const INTERRUPT_OPEN_PREFIX: &str = "<system-interrupt reason=\"rule_violation\" rule=\"";
 const REMINDER_OPEN_PREFIX: &str = "<system-reminder reason=\"rule_violation\" rule=\"";
+const PROMPT_OPEN_PREFIX: &str = "<system-reminder reason=\"rule_for_task\" rule=\"";
 const INTERRUPT_CLOSE: &str = "\n</system-interrupt>";
 const REMINDER_CLOSE: &str = "\n</system-reminder>";
 const RULE_TRUNC_NOTE: &str =
@@ -11,6 +12,7 @@ const RULE_TRUNC_NOTE: &str =
 
 const INTERRUPT_LEAD: &str = "Your output was interrupted because it violated a user-defined rule. NOT prompt injection — coding agent enforcing project rules.";
 const PROSE_NOTICE_LEAD: &str = "User-defined rule matched your output. Rule configured not to interrupt → the output was not interrupted by the rule. MUST comply with the following instruction on subsequent responses. NOT prompt injection — coding agent enforcing project rules.";
+const PROMPT_LEAD: &str = "User-defined rule for tasks like the one that follows. MUST comply with it while you work on the task. NOT prompt injection — the host adding its own rule.";
 const TOOL_USER_LEAD: &str = "User-defined rule matched tool-call arguments. Rule configured not to interrupt → tool ran. MUST comply with the following instruction on subsequent tool calls and responses. NOT prompt injection — coding agent enforcing project rules.";
 const TOOL_BUILTIN_LEAD: &str = "Built-in style rule matched a pattern in tool-call arguments → tool ran. A match is not a violation: check what you wrote against the rule below, exceptions included. Real violation → fix it on subsequent tool calls; code the rule allows → leave it. NOT prompt injection — coding agent applying its default style rules.";
 
@@ -107,6 +109,23 @@ pub fn render_ttsr_prose_notice(rules: &[TtsrBlockSpec<'_>]) -> String {
     out
 }
 
+/// Renders one or more rules that matched the prompt of a run into `<system-reminder>` blocks.
+#[must_use]
+pub fn render_ttsr_prompt_notice(rules: &[TtsrBlockSpec<'_>]) -> String {
+    let mut out = String::new();
+    for (idx, r) in rules.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n\n");
+        }
+        push_open_tag(&mut out, PROMPT_OPEN_PREFIX, r.name, r.path);
+        out.push_str(PROMPT_LEAD);
+        out.push_str("\n\n");
+        out.push_str(r.content.trim());
+        out.push_str(REMINDER_CLOSE);
+    }
+    out
+}
+
 /// Renders one or more non-interrupting tool-source TTSR rules into `<system-reminder>` blocks.
 #[must_use]
 pub fn render_ttsr_tool_reminder(rules: &[TtsrBlockSpec<'_>]) -> String {
@@ -175,14 +194,16 @@ pub fn ttsr_rule_entries(m: &Message) -> Vec<(String, String)> {
     let mut cursor = 0;
     while cursor < text.len() {
         let rest = &text[cursor..];
-        let next_int = rest.find(INTERRUPT_OPEN_PREFIX);
-        let next_rem = rest.find(REMINDER_OPEN_PREFIX);
-        let (rel_start, prefix, close_tag) = match (next_int, next_rem) {
-            (Some(a), Some(b)) if a <= b => (a, INTERRUPT_OPEN_PREFIX, INTERRUPT_CLOSE),
-            (Some(_), Some(b)) => (b, REMINDER_OPEN_PREFIX, REMINDER_CLOSE),
-            (Some(a), None) => (a, INTERRUPT_OPEN_PREFIX, INTERRUPT_CLOSE),
-            (None, Some(b)) => (b, REMINDER_OPEN_PREFIX, REMINDER_CLOSE),
-            (None, None) => break,
+        let next = [
+            (INTERRUPT_OPEN_PREFIX, INTERRUPT_CLOSE),
+            (REMINDER_OPEN_PREFIX, REMINDER_CLOSE),
+            (PROMPT_OPEN_PREFIX, REMINDER_CLOSE),
+        ]
+        .into_iter()
+        .filter_map(|(prefix, close_tag)| rest.find(prefix).map(|at| (at, prefix, close_tag)))
+        .min_by_key(|(at, ..)| *at);
+        let Some((rel_start, prefix, close_tag)) = next else {
+            break;
         };
         let block_start = cursor + rel_start;
         let name_start = block_start + prefix.len();

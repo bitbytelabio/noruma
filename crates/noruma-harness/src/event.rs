@@ -17,6 +17,8 @@ pub enum TtsrAction {
     DeferProse,
     /// Non-interrupting tool match; reminder appended after tool results settle.
     ToolReminder,
+    /// The prompt of the run matched; the rule was put ahead of it.
+    Prompt,
 }
 
 /// Metadata about one triggered TTSR rule surfaced in [`TtsrEvent`].

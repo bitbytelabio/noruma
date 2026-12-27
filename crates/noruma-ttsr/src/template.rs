@@ -4,7 +4,8 @@ use std::ops::Range;
 
 use noruma_harness::{TtsrAction, TtsrRuleInfo};
 use noruma_llm::ttsrmsg::{
-    TtsrBlockSpec, render_ttsr_interrupt, render_ttsr_prose_notice, render_ttsr_tool_reminder,
+    TtsrBlockSpec, render_ttsr_interrupt, render_ttsr_prompt_notice, render_ttsr_prose_notice,
+    render_ttsr_tool_reminder,
 };
 
 const MAX_EXCERPT_BYTES: usize = 160;
@@ -66,6 +67,7 @@ pub fn render_rules(action: TtsrAction, rules: &[TtsrRuleInfo]) -> String {
         TtsrAction::Interrupt => render_ttsr_interrupt(&specs),
         TtsrAction::DeferProse => render_ttsr_prose_notice(&specs),
         TtsrAction::ToolReminder => render_ttsr_tool_reminder(&specs),
+        TtsrAction::Prompt => render_ttsr_prompt_notice(&specs),
     }
 }
 

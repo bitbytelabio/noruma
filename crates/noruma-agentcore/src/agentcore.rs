@@ -22,10 +22,10 @@ use noruma_compaction::summarizer::{metered_handoff, metered_summarizer};
 #[cfg(feature = "dap")]
 use noruma_dap::{DebugManager, DebugOptions};
 use noruma_harness::error::HarnessError;
-use noruma_harness::event::{Event, Terminal, TerminalReason};
+use noruma_harness::event::{Event, Terminal, TerminalReason, TtsrAction, TtsrEvent};
 use noruma_harness::query::{
     Compactor, GoalGate, HookRunner, ModeFn, QueryDeps, QueryInput, Recorder, Settlement,
-    TtsrRunner, query,
+    TtsrCheckContext, TtsrRunner, TtsrSource, query,
 };
 use noruma_harness::{Inbox, frame_untrusted};
 use noruma_llm::boundary::{BoundaryMeta, pair_tool_blocks};
@@ -33,6 +33,7 @@ use noruma_llm::context::{BoxFuture, Ctx};
 #[cfg(test)]
 use noruma_llm::error::LlmError;
 use noruma_llm::provider::{ModelEntry, Provider};
+use noruma_llm::skillmsg::{loaded_skills, skill_invocation_name};
 use noruma_llm::thinking::{ThinkingBudgets, ThinkingLevel};
 use noruma_llm::types::{CacheRetention, CompletionRequest, ContentBlock, Message, Role, Usage};
 #[cfg(test)]
@@ -440,6 +441,9 @@ pub struct TtsrOptions {
     pub include_rules_in_prompt: bool,
     /// Register the read-only `ReadRule` tool when `rulebook` rules are present (default `true`).
     pub enable_read_rule_tool: bool,
+    /// What the rules of scope `prompt` are matched against in place of the prompt, for a host
+    /// whose prompt wraps the task in other context. Not handed on to subagents.
+    pub prompt_text: Option<String>,
 }
 
 impl Default for TtsrOptions {
@@ -453,6 +457,7 @@ impl Default for TtsrOptions {
             agent_name: String::new(),
             include_rules_in_prompt: true,
             enable_read_rule_tool: true,
+            prompt_text: None,
         }
     }
 }
@@ -849,9 +854,10 @@ impl Session {
                 }
             }
             ttsr_manager = Some(mgr);
-            // Retain lightweight flag for `system()`.
+            // What `system()` and `prompt()` read later.
             opts.ttsr = Some(TtsrOptions {
                 include_rules_in_prompt,
+                prompt_text: t.prompt_text,
                 ..TtsrOptions::default()
             });
         }
@@ -1926,6 +1932,45 @@ impl Session {
         Some(inv.message)
     }
 
+    /// The rules of scope `prompt` that `input` triggers: the messages to put ahead of it (the
+    /// rules, then the skills they load that are not in the conversation yet) and their event.
+    fn prompt_rules(
+        &self,
+        input: &str,
+        invoked: Option<&Message>,
+    ) -> Option<(Vec<Message>, TtsrEvent)> {
+        let mgr = self.ttsr_manager.as_ref()?;
+        let text = self
+            .opts
+            .ttsr
+            .as_ref()
+            .and_then(|t| t.prompt_text.as_deref())
+            .unwrap_or(input);
+        let hit = mgr.check_final(
+            text,
+            &TtsrCheckContext {
+                source: TtsrSource::Prompt,
+                stream_key: "prompt",
+                is_final: true,
+                ..TtsrCheckContext::default()
+            },
+        )?;
+        let mut loaded = loaded_skills(&self.messages);
+        loaded.extend(invoked.and_then(skill_invocation_name));
+        let mut msgs = vec![Message::user_text(hit.rendered)];
+        msgs.extend(mgr.skill_messages(&hit.rules, &loaded));
+        mgr.mark_injected(&hit.rule_names, false);
+        if let Some(w) = &self.writer {
+            w.record_ttsr_injection(&hit.rule_names);
+        }
+        let event = TtsrEvent {
+            action: TtsrAction::Prompt,
+            rules: hit.rules,
+            discarded: false,
+        };
+        Some((msgs, event))
+    }
+
     /// Appends the user message (after memory injection, hooks, and pending task notifications)
     /// and returns the loop's event stream.
     pub async fn prompt<'s>(&'s mut self, ctx: &Ctx, input: impl Into<String>) -> PromptStream<'s> {
@@ -1974,6 +2019,9 @@ impl Session {
             }
         }
         let skill_msg = self.expand_skill_command(&mut input);
+        let (rule_msgs, rule_event) = self
+            .prompt_rules(&input, skill_msg.as_ref())
+            .map_or_else(Default::default, |(msgs, event)| (msgs, Some(event)));
         let is_first_turn = self.messages.is_empty();
         let prev_msg_len = self.messages.len();
         if let Some(mb) = &self.memory_backend {
@@ -2031,7 +2079,7 @@ impl Session {
                 Arc::make_mut(&mut self.messages).push(im);
             }
         }
-        if let Some(m) = skill_msg {
+        for m in rule_msgs.into_iter().chain(skill_msg) {
             if let Some(w) = &self.writer {
                 w.record_message(&m, Usage::default());
             }
@@ -2158,7 +2206,8 @@ impl Session {
         let bg_checkpoints = self.checkpoints.clone();
 
         let (messages, usage) = (&mut self.messages, &mut self.usage);
-        inner
+        futures::stream::iter(rule_event.map(Event::Ttsr))
+            .chain(inner)
             .then(move |mut ev| {
                 match &mut ev {
                     Event::ToolResult(_) => {

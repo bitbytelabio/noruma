@@ -151,6 +151,7 @@ pub async fn run_parallel(
             }
             t.settings = mgr.settings();
         }
+        t.prompt_text = None;
         t.agent_name = WORKER_AGENT.into();
         t
     });

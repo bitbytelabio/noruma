@@ -22,7 +22,7 @@ use noruma_llm::boundary::{
 use noruma_llm::context::{BoxFuture, BoxStream, CancelFn, Ctx};
 use noruma_llm::error::LlmError;
 use noruma_llm::provider::{Completion, Provider};
-use noruma_llm::skillmsg::{is_todo_reminder, todo_reminder_message};
+use noruma_llm::skillmsg::{is_todo_reminder, loaded_skills, todo_reminder_message};
 use noruma_llm::thinking::{ThinkingBudgets, ThinkingLevel};
 use noruma_llm::types::{
     CacheRetention, CompletionRequest, ContentBlock, Message, RawJson, Role, StreamEvent,
@@ -314,6 +314,8 @@ pub enum TtsrSource {
     Text,
     Thinking,
     Tool,
+    /// What the run was asked to do, checked before its first request.
+    Prompt,
 }
 
 /// Context passed into [`TtsrRunner::check_delta`] and [`TtsrRunner::check_final`].
@@ -375,8 +377,9 @@ pub trait TtsrRunner: Send + Sync {
     fn render_message(&self, action: TtsrAction, rules: &[TtsrRuleInfo]) -> String;
 
     /// Guidance messages for the skills `rules` load, appended right after the rendered rule
-    /// message. Default: none.
-    fn skill_messages(&self, _rules: &[TtsrRuleInfo]) -> Vec<Message> {
+    /// message; the skills in `loaded` are in the conversation already and are left out.
+    /// Default: none.
+    fn skill_messages(&self, _rules: &[TtsrRuleInfo], _loaded: &[String]) -> Vec<Message> {
         Vec::new()
     }
 }
@@ -1121,7 +1124,7 @@ impl Loop {
                 let skill_msgs = i
                     .ttsr
                     .as_ref()
-                    .map(|t| t.skill_messages(&outcome.rules))
+                    .map(|t| t.skill_messages(&outcome.rules, &loaded_skills(&self.messages)))
                     .unwrap_or_default();
                 self.emit(Event::Ttsr(TtsrEvent {
                     action: TtsrAction::Interrupt,
@@ -1337,7 +1340,7 @@ impl Loop {
                 {
                     let (rules, names) = dedup_rules(turn.ttsr_prose_rules);
                     let rendered = ttsr.render_message(TtsrAction::DeferProse, &rules);
-                    let skill_msgs = ttsr.skill_messages(&rules);
+                    let skill_msgs = ttsr.skill_messages(&rules, &loaded_skills(&self.messages));
                     self.notify_ttsr_turn_end();
                     ttsr.mark_injected(&names, false);
                     if !rendered.is_empty() {
@@ -1540,7 +1543,7 @@ impl Loop {
                     if !rendered.is_empty() {
                         self.push(Message::user_text(rendered), Usage::default());
                     }
-                    for m in ttsr.skill_messages(&rules) {
+                    for m in ttsr.skill_messages(&rules, &loaded_skills(&self.messages)) {
                         self.push(m, Usage::default());
                     }
                     ttsr.mark_injected(&names, false);
@@ -1558,7 +1561,7 @@ impl Loop {
                     if !rendered.is_empty() {
                         self.push(Message::user_text(rendered), Usage::default());
                     }
-                    for m in ttsr.skill_messages(&rules) {
+                    for m in ttsr.skill_messages(&rules, &loaded_skills(&self.messages)) {
                         self.push(m, Usage::default());
                     }
                     self.record_ttsr_injection(&names);
