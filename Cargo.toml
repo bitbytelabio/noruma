@@ -79,6 +79,9 @@ tree-sitter-language = "0.1"
 unicode-normalization = "0.1.26"
 url = "2"
 uuid = { version = "1", features = ["v4", "v5"] }
+# Proofs (scripts/verus.sh). Verus checks the code against exactly this version; kage, noruma
+# and sato end up in one binary, so all three pin the same one.
+vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false }
 webpki-roots = "1"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 xxhash-rust = { version = "0.8", features = ["xxh64", "xxh32"] }
@@ -113,6 +116,8 @@ noruma-noa-adapter = { version = "2.5.0", path = "crates/noruma-noa-adapter" }
 unsafe_code = "deny"
 unused_lifetimes = "warn"
 trivial_numeric_casts = "warn"
+# Set by Verus, for imports that only proofs use.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

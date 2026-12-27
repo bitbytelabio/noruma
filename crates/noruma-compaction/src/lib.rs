@@ -3,6 +3,7 @@
 pub mod compaction;
 pub mod error;
 pub mod summarizer;
+mod window;
 
 pub use compaction::{
     Compactor, Config, DEFAULT_CONTEXT_WINDOW, DEFAULT_KEEP_RECENT, DEFAULT_MAX_OUTPUT_TOKENS,

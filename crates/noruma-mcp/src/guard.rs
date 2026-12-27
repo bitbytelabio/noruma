@@ -4,13 +4,14 @@
 //! as they resolve (`GuardResolver`); IP-literal hosts never reach a resolver, so
 //! `check_url_host` checks them before connecting and on each redirect.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use noruma_llm::LlmError;
 use noruma_llm::context::HttpClient;
 use noruma_llm::provider::ReqwestTransport;
+use noruma_permission::dial;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use url::{Host, Url};
@@ -20,13 +21,6 @@ use crate::http::HttpConfig;
 
 /// The most redirects one request follows.
 const MAX_REDIRECTS: usize = 10;
-
-/// Alibaba Cloud's metadata service, the Azure WireServer and the AWS IMDS IPv6 endpoint.
-const METADATA_IPS: [IpAddr; 3] = [
-    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
-    IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16)),
-    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
-];
 
 /// Restricts which addresses the HTTP client may connect to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,35 +42,13 @@ pub struct BlockedDial {
 /// (`64:ff9b::/96`) by their embedded IPv4 address, and the RFC 8215 local-use prefix
 /// (`64:ff9b:1::/48`) as a whole.
 pub fn is_blocked_dial_ip(ip: IpAddr) -> bool {
-    let ip = ip.to_canonical();
-    if METADATA_IPS.contains(&ip) {
-        return true;
-    }
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_multicast()
-        }
-        IpAddr::V6(v6) => {
-            let s = v6.segments();
-            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
-                let [.., a, b, c, d] = v6.octets();
-                return is_blocked_dial_ip(IpAddr::from([a, b, c, d]));
-            }
-            if s[..3] == [0x64, 0xff9b, 1] {
-                return true;
-            }
-            v6.is_loopback()
-                || v6.is_unicast_link_local()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-        }
-    }
+    dial::is_blocked(ip)
 }
 
 /// Whether the guard lets `ip` through; with `allow_loopback`, loopback (and only loopback)
 /// passes.
 pub fn dial_allowed(ip: IpAddr, allow_loopback: bool) -> bool {
-    (allow_loopback && ip.to_canonical().is_loopback()) || !is_blocked_dial_ip(ip)
+    (allow_loopback && dial::is_loopback(ip)) || !dial::is_blocked(ip)
 }
 
 fn guard(ip: IpAddr, g: DialGuard) -> std::result::Result<(), BlockedDial> {

@@ -122,6 +122,16 @@ jobs:
       - run: python3 scripts/publish-crates.py --check-versions
       - run: cargo publish --workspace --dry-run --locked
 
+  verus:
+    name: verus
+    # The proofs. scripts/verus.sh pins Verus and the toolchain it needs.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: scripts/verus.sh
+
   docs:
     name: rustdoc
     runs-on: ubuntu-latest

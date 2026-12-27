@@ -289,7 +289,10 @@ cargo build --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
+scripts/verus.sh
 ```
+
+`scripts/verus.sh` checks the [Verus](https://github.com/verus-lang/verus) proofs in `verus! { … }` blocks: the permission gate and dial guard of `noruma-permission`, the thresholds of `noruma-compaction`.
 
 PostgreSQL integration tests self-skip unless `NORUMA_TEST_PG_DSN` is set. To run all PostgreSQL suites (`noruma-transcript`, `noruma-auth`, `noruma-nemo`) against an ephemeral Docker Postgres 17 container:
 

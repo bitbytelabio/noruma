@@ -8,6 +8,7 @@ use std::sync::{Arc, LazyLock};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 
+use crate::gate::{self, Call, Grants, Outcome};
 use crate::rules;
 
 /// Raw JSON payload alias (`Box<RawValue>`).
@@ -248,63 +249,57 @@ pub struct Request {
 }
 
 /// Four-stage permission evaluation pipeline. Explicit deny rules win over every mode.
+///
+/// `gate` decides, and proves the order; this function matches the rules for it.
 #[must_use]
 pub fn evaluate(req: &Request) -> Decision {
     let name = req.tool_name.as_str();
-    let mode = req.ctx.mode;
     let input = req.input.as_deref();
     let wd = req.ctx.working_dir.as_str();
-    // Stage 1: deny rules, then a tool's hard deny.
     // Denying `Edit` (or `Edit(pattern)`) covers every edit variant, so a model switch or AstEdit
     // cannot bypass it.
     let deny_alias = matches!(name, "MultiEdit" | "apply_patch" | "AstEdit").then_some("Edit");
-    if rules::matches_any_deny(&req.ctx.disallowed, name, deny_alias, input, wd) {
-        return Decision::deny(format!("denied: tool '{name}' is disallowed by policy"));
-    }
-    if let Some(d) = &req.tool_decision
-        && d.is_deny()
-    {
-        return d.clone();
-    }
-    // Stage 2: mode short-circuits.
-    if mode == PermissionMode::BypassPermissions
-        || (mode == PermissionMode::Plan && req.is_read_only)
-    {
-        return Decision::allow();
-    }
-    if mode == PermissionMode::Plan {
-        return Decision::deny("denied: plan mode permits read-only tools only");
-    }
-    // Stage 3: allow rules and mode-based auto-allows.
-    let allow_alias = matches!(name, "MultiEdit" | "apply_patch").then_some("Edit");
-    let edit_tool = matches!(
-        name,
-        "Write" | "Edit" | "MultiEdit" | "apply_patch" | "AstEdit" | "NotebookEdit"
-    );
-    if rules::matches_any_allow(&req.ctx.allowed, name, allow_alias, input, wd)
-        || (mode == PermissionMode::AcceptEdits && edit_tool)
-        || req.is_read_only
-    {
-        return Decision::allow();
-    }
-    if let Some(d) = &req.tool_decision
-        && d.is_allow()
-    {
-        return d.clone();
-    }
-    // Stage 4: interactive confirmation, if the mode permits prompting.
-    match (mode, &req.ask) {
-        (PermissionMode::DontAsk, _) => Decision::deny(format!(
-            "denied: '{name}' requires approval but mode is dontAsk"
-        )),
-        (PermissionMode::Auto, _) => Decision::deny(format!(
-            "denied: '{name}' not permitted by rules in auto mode"
-        )),
-        (_, Some(ask)) => {
-            let raw: &RawValue = req.input.as_deref().unwrap_or(EMPTY_RAW.as_ref());
+    let call = Call {
+        mode: req.ctx.mode,
+        read_only: req.is_read_only,
+        denied: rules::matches_any_deny(&req.ctx.disallowed, name, deny_alias, input, wd),
+        tool: req.tool_decision.as_ref().map(|d| d.behavior),
+    };
+    let outcome = gate::before_rules(call).unwrap_or_else(|| {
+        let allow_alias = matches!(name, "MultiEdit" | "apply_patch").then_some("Edit");
+        let grants = Grants {
+            allowed: rules::matches_any_allow(&req.ctx.allowed, name, allow_alias, input, wd),
+            edits: matches!(
+                name,
+                "Write" | "Edit" | "MultiEdit" | "apply_patch" | "AstEdit" | "NotebookEdit"
+            ),
+            can_ask: req.ask.is_some(),
+        };
+        gate::after_rules(call, grants)
+    });
+    match (outcome, &req.tool_decision, &req.ask) {
+        (Outcome::Allow, _, _) => Decision::allow(),
+        (Outcome::AllowByTool | Outcome::DenyByTool, Some(d), _) => d.clone(),
+        (Outcome::Ask, _, Some(ask)) => {
+            let raw: &RawValue = input.unwrap_or(EMPTY_RAW.as_ref());
             ask(name, raw, &req.ctx)
         }
-        (_, None) => Decision::deny(format!(
+        (Outcome::DenyByRule, _, _) => {
+            Decision::deny(format!("denied: tool '{name}' is disallowed by policy"))
+        }
+        (Outcome::DenyPlanMode, _, _) => {
+            Decision::deny("denied: plan mode permits read-only tools only")
+        }
+        (Outcome::DenyDontAsk, _, _) => Decision::deny(format!(
+            "denied: '{name}' requires approval but mode is dontAsk"
+        )),
+        (Outcome::DenyAuto, _, _) => Decision::deny(format!(
+            "denied: '{name}' not permitted by rules in auto mode"
+        )),
+        // The gate asks only when there is a handler, and cites a tool verdict only when there
+        // is one.
+        (Outcome::DenyNoHandler | Outcome::Ask, _, _)
+        | (Outcome::AllowByTool | Outcome::DenyByTool, None, _) => Decision::deny(format!(
             "denied: no approval handler configured for '{name}'"
         )),
     }

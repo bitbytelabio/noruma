@@ -31,6 +31,7 @@ use regex::RegexSet;
 use serde::{Deserialize, Serialize};
 
 pub use crate::error::{CompactionError, Result};
+use crate::window::{Window, micro_cleared_count};
 
 /// Default total context window in tokens (`200_000`).
 pub const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
@@ -195,17 +196,10 @@ const COMPACTABLE_TOOLS: [&str; 15] = [
     "Browser",
     "shell_read",
 ];
-/// Maximum token budget reserved for summary output.
-const MAX_SUMMARY_RESERVATION: u64 = 20_000;
 /// Estimated char budget per image block (~2000 tokens at 4 chars/token).
 const IMAGE_ESTIMATED_CHARS: usize = 8_000;
 /// Replacement marker written into cleared tool-result blocks.
 const MICRO_CLEARED_MESSAGE: &str = "[Old tool result content cleared]";
-/// Compactable results MicroCompact keeps intact.
-/// Recent compactable results MicroCompact always keeps.
-const MICRO_KEEP_MIN: usize = 2;
-/// MicroCompact clears old results in batches of this size.
-const MICRO_BATCH: usize = 8;
 /// Consecutive summarizer failures that trip the circuit breaker.
 const MAX_AUTO_COMPACT_FAILS: u32 = 3;
 /// Continuation preamble prepended to auto-compact summaries.
@@ -309,45 +303,8 @@ impl Compactor {
         self
     }
 
-    /// Summary token reservation: `min(max_output_tokens, 20_000)`; `0` reserves the full `20_000`.
-    const fn reserved_for_summary(&self) -> u64 {
-        match self.cfg.max_output_tokens {
-            0 => MAX_SUMMARY_RESERVATION,
-            r if r > MAX_SUMMARY_RESERVATION => MAX_SUMMARY_RESERVATION,
-            r => r,
-        }
-    }
-
-    const fn effective_window(&self) -> u64 {
-        self.cfg
-            .context_window
-            .saturating_sub(self.reserved_for_summary())
-    }
-
-    /// Room kept free below the effective window, so that the turn crossing the AutoCompact
-    /// threshold still leaves a request the summarizer can extend.
-    const fn buffer(&self) -> u64 {
-        let window = self.effective_window();
-        let tier = match window {
-            800_000.. => 50_000,
-            400_000.. => 30_000,
-            _ => 13_000,
-        };
-        if tier < window / 8 { tier } else { window / 8 }
-    }
-
-    const fn auto_threshold(&self) -> u64 {
-        self.effective_window().saturating_sub(self.buffer())
-    }
-
-    const fn micro_threshold(&self) -> u64 {
-        self.effective_window().saturating_mul(6) / 10
-    }
-
-    /// The least a clear or a compaction must save. Both make the provider read the rest of the
-    /// conversation at full price again.
-    const fn min_saving(&self) -> u64 {
-        self.effective_window() / 5
+    const fn window(&self) -> Window {
+        Window::new(self.cfg.context_window, self.cfg.max_output_tokens)
     }
 
     /// Token count of the API view. A positive `last_input_tokens` (the size the previous model
@@ -382,7 +339,7 @@ impl Compactor {
     fn restart_view(&mut self, msgs: &[Message], overhead: u64) {
         self.cleared = 0;
         let mut left = self.count(msgs, 0).saturating_add(overhead);
-        if left >= self.auto_threshold() {
+        if left >= self.window().auto_threshold() {
             let active = boundary::api_view(msgs);
             let mut saved = 0;
             visit_old_results(&self.cfg, &active, |i, j| {
@@ -391,29 +348,8 @@ impl Compactor {
             });
             left = left.saturating_sub((saved / 3) as u64);
         }
-        self.retry_at = self.next_attempt(left);
+        self.retry_at = self.window().next_attempt(left);
         self.retry_estimated = self.retry_at > 0;
-    }
-
-    /// Where to compact again after a compaction left `left` tokens: at once past the threshold,
-    /// or, when `left` is past it already, once there is enough to gain or the window is full.
-    const fn next_attempt(&self, left: u64) -> u64 {
-        if left < self.auto_threshold() {
-            0
-        } else {
-            self.after_growth(left, self.min_saving())
-        }
-    }
-
-    /// The size of a `tok`-token request grown by `growth`, but no size past the effective window
-    /// unless it is past it already.
-    const fn after_growth(&self, tok: u64, growth: u64) -> u64 {
-        let (at, window) = (tok.saturating_add(growth), self.effective_window());
-        if tok < window && at > window {
-            window
-        } else {
-            at
-        }
     }
 
     /// Conditions `msgs` before a model request (MicroCompact, or AutoCompact at the threshold).
@@ -444,9 +380,11 @@ impl Compactor {
         live: Option<&CompletionRequest>,
     ) -> Vec<Message> {
         if measured > 0 && mem::take(&mut self.retry_estimated) {
-            self.retry_at = self.retry_at.min(self.next_attempt(measured));
+            self.retry_at = self.retry_at.min(self.window().next_attempt(measured));
         }
-        if self.cfg.context_window == 0 || (measured > 0 && measured <= self.micro_threshold()) {
+        if self.cfg.context_window == 0
+            || (measured > 0 && measured <= self.window().micro_threshold())
+        {
             return msgs;
         }
         let active = boundary::api_view(&msgs);
@@ -466,9 +404,9 @@ impl Compactor {
         };
         drop(active);
         let (saving, clearable) = (tokens(fresh), savings.len());
-        let limit = self.auto_threshold();
-        if tok > self.micro_threshold()
-            && saving >= self.min_saving()
+        let limit = self.window().auto_threshold();
+        if tok > self.window().micro_threshold()
+            && saving >= self.window().min_saving()
             && tok.saturating_sub(saving) < limit
         {
             self.cleared = clearable;
@@ -489,8 +427,9 @@ impl Compactor {
     /// summary. A request over the window has no choice.
     fn worth_summarizing(&self, msgs: &[Message], tok: u64) -> bool {
         let (start, tail_start) = self.working_bounds(msgs, tok, false);
-        tok > self.effective_window()
-            || estimate_tokens(&msgs[start..tail_start]).saturating_mul(4) / 3 >= self.min_saving()
+        tok > self.window().effective
+            || estimate_tokens(&msgs[start..tail_start]).saturating_mul(4) / 3
+                >= self.window().min_saving()
     }
 
     /// Forces one AutoCompact after a prompt-too-long error.
@@ -533,7 +472,8 @@ impl Compactor {
         let room = if overflowed {
             conversation
         } else {
-            self.auto_threshold()
+            self.window()
+                .auto_threshold()
                 .saturating_sub(tok.saturating_sub(conversation))
         };
         let mut keep = self.cfg.keep_recent;
@@ -718,7 +658,9 @@ impl Compactor {
         // Still over the threshold after a compaction that saved under a tenth: the next turn
         // would summarize again for nothing, so it counts toward the breaker.
         let after = estimate_tokens(&boundary::api_view(msgs)).saturating_mul(4) / 3;
-        if after >= self.auto_threshold() && after.saturating_mul(10) >= before.saturating_mul(9) {
+        if after >= self.window().auto_threshold()
+            && after.saturating_mul(10) >= before.saturating_mul(9)
+        {
             self.note_failure(pre_tok);
         } else {
             self.failures = 0;
@@ -729,7 +671,10 @@ impl Compactor {
     /// Counts a failed compaction of a `tok`-token request toward the breaker and spaces the
     /// attempts it still allows over the room left in the window.
     fn note_failure(&mut self, tok: u64) {
-        self.retry_at = self.after_growth(tok, self.buffer() / u64::from(MAX_AUTO_COMPACT_FAILS));
+        self.retry_at = self.window().after_growth(
+            tok,
+            self.window().buffer() / u64::from(MAX_AUTO_COMPACT_FAILS),
+        );
         self.retry_estimated = false;
         self.failures = self.failures.saturating_add(1);
         if self.failures >= MAX_AUTO_COMPACT_FAILS {
@@ -807,17 +752,6 @@ fn last_n_non_marker_start(msgs: &[Message], keep: usize) -> usize {
         }
     }
     i
-}
-
-/// How many of `n` paired compactable results MicroCompact clears (oldest first): a multiple of
-/// [`MICRO_BATCH`] that keeps at least [`MICRO_KEEP_MIN`] recent ones. Clearing in batches keeps
-/// the request prefix byte-stable between batches; clearing one more result every turn changed
-/// an old message each turn and broke the provider's prompt cache.
-const fn micro_cleared_count(n: usize) -> usize {
-    if n <= MICRO_KEEP_MIN {
-        return 0;
-    }
-    (n - MICRO_KEEP_MIN) / MICRO_BATCH * MICRO_BATCH
 }
 
 /// Visit the paired results MicroCompact clears ([`micro_cleared_count`]), skipping already
@@ -967,6 +901,7 @@ mod tests {
     use noruma_llm::types::{Role, empty_raw_json, raw_json_or_empty};
 
     use super::*;
+    use crate::window::{MICRO_BATCH, MICRO_KEEP_MIN, reserved_for_summary};
 
     /// The most compactable results that MicroCompact leaves all uncleared.
     const MICRO_KEEP_RECENT: usize = MICRO_KEEP_MIN + MICRO_BATCH - 1;
@@ -1548,11 +1483,17 @@ mod tests {
     #[test]
     fn threshold_math() {
         let c = Compactor::new(cfg(200_000, 8_000, 8), None);
-        assert_eq!(c.effective_window(), 192_000);
-        assert_eq!(c.buffer(), 13_000);
-        assert_eq!(c.auto_threshold(), 179_000);
+        assert_eq!(c.window().effective, 192_000);
+        assert_eq!(c.window().buffer(), 13_000);
+        assert_eq!(c.window().auto_threshold(), 179_000);
         let big = Compactor::new(cfg(1_000_000, 32_000, 8), None);
-        assert_eq!((big.buffer(), big.reserved_for_summary()), (50_000, 20_000));
+        assert_eq!(
+            (
+                big.window().buffer(),
+                reserved_for_summary(big.cfg.max_output_tokens)
+            ),
+            (50_000, 20_000)
+        );
         for (mo, want) in [
             (0, 20_000),
             (1, 1),
@@ -1562,11 +1503,7 @@ mod tests {
             (20_001, 20_000),
             (64_000, 20_000),
         ] {
-            assert_eq!(
-                Compactor::new(cfg(200_000, mo, 8), None).reserved_for_summary(),
-                want,
-                "mo={mo}"
-            );
+            assert_eq!(reserved_for_summary(mo), want, "mo={mo}");
         }
         for (cw, mo, want) in [
             (200_000, 8_000, 192_000),
@@ -1575,7 +1512,7 @@ mod tests {
             (16_000, 1_000, 15_000),
         ] {
             assert_eq!(
-                Compactor::new(cfg(cw, mo, 8), None).effective_window(),
+                Compactor::new(cfg(cw, mo, 8), None).window().effective,
                 want
             );
         }
@@ -1586,24 +1523,27 @@ mod tests {
             (820_000, 50_000, 800_000),
         ] {
             let c = Compactor::new(cfg(cw, 20_000, 8), None);
-            assert_eq!((c.effective_window(), c.buffer()), (eff, want));
+            assert_eq!((c.window().effective, c.window().buffer()), (eff, want));
         }
         let c = Compactor::new(cfg(200_000, 8_000, 8), None);
         assert_eq!(
-            (c.auto_threshold(), c.micro_threshold()),
+            (c.window().auto_threshold(), c.window().micro_threshold()),
             (179_000, 115_200)
         );
         let small = Compactor::new(cfg(64_000, 8_000, 8), None);
-        assert_eq!((small.buffer(), small.auto_threshold()), (7_000, 49_000));
+        assert_eq!(
+            (small.window().buffer(), small.window().auto_threshold()),
+            (7_000, 49_000)
+        );
     }
 
     #[test]
     fn saturating_arithmetic_bounds() {
         let huge = Compactor::new(cfg(u64::MAX, 8_000, 8), None);
-        assert_eq!(huge.micro_threshold(), u64::MAX / 10);
+        assert_eq!(huge.window().micro_threshold(), u64::MAX / 10);
         let tiny = Compactor::new(cfg(1_000, 8_000, 8), None);
-        assert_eq!(tiny.effective_window(), 0);
-        assert_eq!(tiny.auto_threshold(), 0);
+        assert_eq!(tiny.window().effective, 0);
+        assert_eq!(tiny.window().auto_threshold(), 0);
     }
 
     #[test]
@@ -1684,7 +1624,7 @@ mod tests {
         let (s, _) = rec("D");
         let mut c = Compactor::new(Config::default(), Some(s));
         assert_eq!(
-            (c.effective_window(), c.auto_threshold()),
+            (c.window().effective, c.window().auto_threshold()),
             (192_000, 179_000)
         );
         let mut msgs: Vec<Message> = (0..10).map(|_| big_msg(Role::User, 1000)).collect();
@@ -2277,7 +2217,7 @@ mod tests {
             let got = boundary_count(&msgs);
             assert!(got > prev, "cycle {cycle}");
             prev = got;
-            assert!(c.count(&msgs, 0) < c.auto_threshold());
+            assert!(c.count(&msgs, 0) < c.window().auto_threshold());
         }
     }
 

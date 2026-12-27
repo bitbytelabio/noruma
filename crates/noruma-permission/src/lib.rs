@@ -1,5 +1,7 @@
 //! Tool permission evaluation pipeline for noruma.
 
+pub mod dial;
+mod gate;
 pub mod pipeline;
 pub mod rules;
 mod shell_input;
