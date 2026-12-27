@@ -38,8 +38,8 @@ pub struct BlockedDial {
 }
 
 /// Whether the guard refuses `ip`: metadata, loopback, link-local, unspecified and multicast
-/// addresses. IPv4-mapped addresses are judged as IPv4, RFC 6052 NAT64 addresses
-/// (`64:ff9b::/96`) by their embedded IPv4 address, and the RFC 8215 local-use prefix
+/// addresses. An address that carries an IPv4 address (IPv4-mapped, IPv4-compatible, SIIT,
+/// NAT64, 6to4, Teredo) is judged by it, and the RFC 8215 local-use NAT64 prefix
 /// (`64:ff9b:1::/48`) as a whole.
 pub fn is_blocked_dial_ip(ip: IpAddr) -> bool {
     dial::is_blocked(ip)
@@ -202,11 +202,24 @@ mod tests {
             ("169.254.10.1", false, false),
             ("fe80::1", false, false),
             ("fd00:ec2::254", false, false),
+            ("fd00:ec2::23", false, false),
+            ("fd20:ce::254", false, false),
+            ("fd20:ce::253", true, true),
             ("100.100.100.200", false, false),
             ("168.63.129.16", false, false),
             ("64:ff9b::169.254.169.254", false, false),
             ("64:ff9b::127.0.0.1", false, false),
             ("64:ff9b:1::1", false, false),
+            ("::169.254.169.254", false, false),
+            ("::ffff:0:169.254.169.254", false, false),
+            ("2002:a9fe:a9fe::1", false, false),
+            ("2002:7f00:1::", false, false),
+            // Teredo: 169.254.169.254 as the server, then inverted as the client.
+            ("2001:0:a9fe:a9fe::1", false, false),
+            ("2001:0:4136:e378:8000:63bf:5601:5601", false, false),
+            ("2001:0:4136:e378:8000:63bf:3fff:fdd2", true, true),
+            ("2002:808:808::1", true, true),
+            ("::ffff:0:10.0.0.5", true, true),
             ("0.0.0.0", false, false),
             ("::", false, false),
             ("224.0.0.1", false, false),
