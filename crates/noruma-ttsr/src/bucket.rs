@@ -149,7 +149,7 @@ fn invoke_read_rule(rules: &ActiveRules, input: &RawValue) -> noruma_tool::Resul
 
 /// Routes discovered/explicit rules through OMP's 3-bucket pipeline:
 /// 1. Filter out `disabled_rules`, disabled `builtin_rules`, and non-matching `agents` globs.
-/// 2. Register rules with `condition` into `manager` (**TTSR-only** when accepted).
+/// 2. Register rules with `condition` or `promptCondition` into `manager` (**TTSR-only** when accepted).
 /// 3. Route remaining `always_apply == true` rules to `always_apply`.
 /// 4. Route remaining rules with non-empty `description` to `rulebook`.
 pub fn bucket_rules(rules: Vec<Rule>, manager: &TtsrManager, opts: &BucketOptions) -> RuleBuckets {
@@ -176,7 +176,7 @@ pub fn bucket_rules(rules: Vec<Rule>, manager: &TtsrManager, opts: &BucketOption
             continue;
         }
 
-        let has_cond = rule.condition.as_ref().is_some_and(|c| !c.is_empty());
+        let has_cond = rule.has_condition();
         let has_unsupported_only = !has_cond
             && (rule.ast_condition.as_ref().is_some_and(|a| !a.is_empty())
                 || rule.question.as_ref().is_some_and(|q| !q.trim().is_empty()));

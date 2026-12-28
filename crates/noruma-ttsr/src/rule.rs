@@ -79,6 +79,9 @@ pub struct Rule {
     pub always_apply: Option<bool>,
     pub description: Option<String>,
     pub condition: Option<Vec<String>>,
+    /// Patterns tried on the prompt only, next to `condition`: wording that says what a run is
+    /// about, but occurs in passing in what an agent writes. They put `prompt` in the scope.
+    pub prompt_condition: Option<Vec<String>>,
     /// Parsed for compatibility; not executed by the pure-Rust regex engine in v1.
     pub ast_condition: Option<Vec<String>>,
     /// Parsed for compatibility; not executed by the pure-Rust regex engine in v1.
@@ -111,6 +114,14 @@ impl Rule {
             },
             ..Rule::default()
         }
+    }
+
+    /// Whether the rule is matched against streams or the prompt (a TTSR rule).
+    pub fn has_condition(&self) -> bool {
+        [&self.condition, &self.prompt_condition]
+            .into_iter()
+            .flatten()
+            .any(|patterns| !patterns.is_empty())
     }
 
     pub fn is_builtin(&self) -> bool {

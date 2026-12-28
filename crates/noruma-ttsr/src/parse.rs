@@ -22,6 +22,10 @@ struct Frontmatter {
     #[serde(rename = "applyTo")]
     apply_to: StringOrList,
     condition: StringOrList,
+    #[serde(rename = "promptCondition")]
+    prompt_condition: StringOrList,
+    #[serde(rename = "prompt_condition")]
+    prompt_condition_snake: StringOrList,
     ttsr_trigger: StringOrList,
     #[serde(rename = "ttsrTrigger")]
     ttsr_trigger_camel: StringOrList,
@@ -186,6 +190,18 @@ pub fn parse_detailed(
                 };
                 if !conds.is_empty() {
                     rule.condition = Some(conds);
+                }
+
+                let prompt_conds = {
+                    let primary = fm.prompt_condition.into_vec();
+                    if !primary.is_empty() {
+                        primary
+                    } else {
+                        fm.prompt_condition_snake.into_vec()
+                    }
+                };
+                if !prompt_conds.is_empty() {
+                    rule.prompt_condition = Some(prompt_conds);
                 }
 
                 let ast = {

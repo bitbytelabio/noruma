@@ -2,6 +2,7 @@
 //! scope/glob filtering, incremental stream buffering, per-file tool isolation, repeat/cooldown
 //! tracking, and live settings updates.
 
+use std::cell::OnceCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -9,6 +10,7 @@ use noruma_harness::{
     TtsrAction, TtsrCheckContext, TtsrMatchOutcome, TtsrRuleInfo, TtsrRunner, TtsrSource,
 };
 use noruma_llm::types::Message;
+use noruma_tool::deferred::EXECUTE_EXTRA_TOOL_NAME;
 use regex::{Regex, RegexSet};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::warn;
@@ -71,11 +73,15 @@ impl ParsedScope {
     }
 
     fn is_empty(&self) -> bool {
-        !self.match_text
-            && !self.match_thinking
-            && !self.match_prompt
-            && !self.match_all_tools
-            && self.tool_filters.is_empty()
+        !self.match_prompt && !self.watches_stream()
+    }
+
+    /// Whether anything besides the prompt is watched.
+    fn watches_stream(&self) -> bool {
+        self.match_text
+            || self.match_thinking
+            || self.match_all_tools
+            || !self.tool_filters.is_empty()
     }
 
     fn matches_tool_name_any_path(&self, actual: &str) -> bool {
@@ -106,6 +112,8 @@ impl ParsedScope {
 struct CompiledRule {
     rule: Rule,
     regexes: Vec<Regex>,
+    /// Tried on the prompt only.
+    prompt_regexes: Vec<Regex>,
     scope: ParsedScope,
     globs: Vec<CompiledGlob>,
 }
@@ -149,14 +157,70 @@ impl CompiledRule {
         true
     }
 
-    /// The earliest match of any condition: its offset and an excerpt around it.
-    fn first_match(&self, text: &str) -> Option<(usize, String)> {
+    /// The earliest match of any condition for `source`: its offset and an excerpt around it.
+    fn first_match(&self, source: TtsrSource, text: &str) -> Option<(usize, String)> {
+        let prompt_only = match source {
+            TtsrSource::Prompt => self.prompt_regexes.as_slice(),
+            TtsrSource::Text | TtsrSource::Thinking | TtsrSource::Tool => &[],
+        };
         let m = self
             .regexes
             .iter()
+            .chain(prompt_only)
             .filter_map(|re| re.find(text))
             .min_by_key(regex::Match::start)?;
         Some((m.start(), bounded_excerpt(text, m.range())))
+    }
+}
+
+/// One pass over the patterns that watch a stream, to leave out the rules that cannot match.
+struct StreamSet {
+    set: RegexSet,
+    /// The rule of each pattern in `set`.
+    pattern_to_rule: Vec<usize>,
+    /// Rules with the pattern `.*`, which is not in `set`.
+    catch_all_rules: Vec<usize>,
+}
+
+impl StreamSet {
+    /// `None` when the patterns are too large for one set.
+    fn new(rules: &[CompiledRule]) -> Option<StreamSet> {
+        let mut patterns: Vec<&str> = Vec::new();
+        let mut pattern_to_rule = Vec::new();
+        let mut catch_all_rules = Vec::new();
+        for (idx, c) in rules.iter().enumerate() {
+            if !c.scope.watches_stream() {
+                continue;
+            }
+            for re in &c.regexes {
+                if re.as_str() == ".*" {
+                    catch_all_rules.push(idx);
+                } else {
+                    patterns.push(re.as_str());
+                    pattern_to_rule.push(idx);
+                }
+            }
+        }
+        Some(StreamSet {
+            set: RegexSet::new(&patterns).ok()?,
+            pattern_to_rule,
+            catch_all_rules,
+        })
+    }
+
+    /// Which of the `rules` rules may match `text`; `None` when none does.
+    fn candidates(&self, rules: usize, text: &str) -> Option<Vec<bool>> {
+        if self.catch_all_rules.is_empty() && !self.set.is_match(text) {
+            return None;
+        }
+        let mut mask = vec![false; rules];
+        for pattern in &self.set.matches(text) {
+            mask[self.pattern_to_rule[pattern]] = true;
+        }
+        for &rule in &self.catch_all_rules {
+            mask[rule] = true;
+        }
+        Some(mask)
     }
 }
 
@@ -164,12 +228,8 @@ struct CoreState {
     settings: Settings,
     rules: Vec<CompiledRule>,
     by_name: FxHashSet<String>,
-    /// Single-pass SIMD prefilter over all non-catch-all rule patterns.
-    regex_set: Option<RegexSet>,
-    /// Maps each pattern index inside `regex_set` back to its index in `rules`.
-    pattern_to_rule: Vec<usize>,
-    /// Rule indices containing catch-all `.*` patterns (evaluated without `regex_set`).
-    catch_all_rules: Vec<usize>,
+    /// Compiled at the first check that uses it; `None` inside when it cannot be compiled.
+    stream_set: OnceCell<Option<StreamSet>>,
     /// Cached per-source interrupting capability flags.
     has_interrupting_text: bool,
     has_interrupting_thinking: bool,
@@ -203,28 +263,13 @@ impl CoreState {
                 && c.interrupts(TtsrSource::Tool, global_im)
         });
 
-        self.pattern_to_rule.clear();
-        self.catch_all_rules.clear();
-        let mut patterns: Vec<&str> = Vec::new();
-        for (idx, c) in self.rules.iter().enumerate() {
-            let mut is_catch_all = false;
-            for re in &c.regexes {
-                if re.as_str() == ".*" {
-                    is_catch_all = true;
-                } else {
-                    patterns.push(re.as_str());
-                    self.pattern_to_rule.push(idx);
-                }
-            }
-            if is_catch_all {
-                self.catch_all_rules.push(idx);
-            }
-        }
-        self.regex_set = if patterns.is_empty() {
-            Some(RegexSet::empty())
-        } else {
-            RegexSet::new(&patterns).ok()
-        };
+        self.stream_set = OnceCell::new();
+    }
+
+    fn stream_set(&self) -> Option<&StreamSet> {
+        self.stream_set
+            .get_or_init(|| StreamSet::new(&self.rules))
+            .as_ref()
     }
 
     fn insert_compiled_rule(&mut self, rule: Rule) -> (bool, Vec<String>) {
@@ -235,15 +280,15 @@ impl CoreState {
         if rule.name.is_empty() || self.by_name.contains(&rule.name) {
             return (false, warnings);
         }
-        let Some(conds) = rule.condition.as_ref().filter(|c| !c.is_empty()) else {
+        if !rule.has_condition() {
             return (false, warnings);
-        };
+        }
 
         let mut regexes = Vec::new();
         let mut glob_shorthand_filters = Vec::new();
         let mut has_glob_shorthand = false;
 
-        for raw in conds {
+        for raw in rule.condition.iter().flatten() {
             let pat = raw.trim();
             if pat.is_empty() {
                 continue;
@@ -260,11 +305,19 @@ impl CoreState {
             } else {
                 match Regex::new(pat) {
                     Ok(re) => regexes.push(re),
-                    Err(e) => warnings.push(format!(
-                        "ttsr: rule {:?} invalid regex {:?}: {e}",
-                        rule.name, pat
-                    )),
+                    Err(e) => warnings.push(invalid_regex(&rule.name, pat, &e)),
                 }
+            }
+        }
+        let mut prompt_regexes = Vec::new();
+        for raw in rule.prompt_condition.iter().flatten() {
+            let pat = raw.trim();
+            if pat.is_empty() {
+                continue;
+            }
+            match Regex::new(pat) {
+                Ok(re) => prompt_regexes.push(re),
+                Err(e) => warnings.push(invalid_regex(&rule.name, pat, &e)),
             }
         }
 
@@ -275,16 +328,17 @@ impl CoreState {
             regexes.push(re);
         }
 
-        if regexes.is_empty() {
+        if regexes.is_empty() && prompt_regexes.is_empty() {
             return (false, warnings);
         }
 
         let mut scope = match rule.scope.as_ref().filter(|s| !s.is_empty()) {
             Some(tokens) => parse_scope(tokens, &rule.name, &mut warnings),
-            None if has_glob_shorthand => ParsedScope::default(),
+            None if has_glob_shorthand || regexes.is_empty() => ParsedScope::default(),
             None => ParsedScope::default_monitored(),
         };
         scope.tool_filters.extend(glob_shorthand_filters);
+        scope.match_prompt |= !prompt_regexes.is_empty();
 
         if scope.is_empty() {
             warnings.push(format!(
@@ -303,6 +357,7 @@ impl CoreState {
         self.rules.push(CompiledRule {
             rule,
             regexes,
+            prompt_regexes,
             scope,
             globs,
         });
@@ -381,9 +436,7 @@ impl TtsrManager {
                         settings: settings.normalized(),
                         rules: Vec::new(),
                         by_name: FxHashSet::default(),
-                        regex_set: Some(RegexSet::empty()),
-                        pattern_to_rule: Vec::new(),
-                        catch_all_rules: Vec::new(),
+                        stream_set: OnceCell::new(),
                         has_interrupting_text: false,
                         has_interrupting_thinking: false,
                         has_interrupting_tool: false,
@@ -580,8 +633,14 @@ impl TtsrRunner for TtsrManager {
                 evaluate_slice(&mut g.core, content, ctx, &[], true)
             }
             TtsrSource::Tool => {
-                let insp = inspect_tool_final(ctx.tool_name, content);
-                evaluate_tool_inspection(&mut g.core, &insp, content, ctx, true)
+                let deferred = deferred_call(ctx.tool_name, content);
+                let (tool_name, args) = match &deferred {
+                    Some((name, params)) => (name.as_str(), params.as_str()),
+                    None => (ctx.tool_name, content),
+                };
+                let ctx = TtsrCheckContext { tool_name, ..*ctx };
+                let insp = inspect_tool_final(tool_name, args);
+                evaluate_tool_inspection(&mut g.core, &insp, args, &ctx, true)
             }
         }
     }
@@ -646,6 +705,32 @@ impl TtsrRunner for TtsrManager {
         }
         out
     }
+}
+
+fn invalid_regex(rule: &str, pattern: &str, err: &regex::Error) -> String {
+    format!("ttsr: rule {rule:?} invalid regex {pattern:?}: {err}")
+}
+
+/// The tool an `ExecuteExtraTool` call runs and its arguments: a rule for a tool holds however
+/// the model calls it. `None` for any other call and for one that names no tool.
+fn deferred_call(tool_name: &str, args: &str) -> Option<(String, String)> {
+    #[derive(serde::Deserialize)]
+    struct Call {
+        tool_name: String,
+        #[serde(default)]
+        params: serde_json::Value,
+    }
+    if !tool_name.eq_ignore_ascii_case(EXECUTE_EXTRA_TOOL_NAME) {
+        return None;
+    }
+    let call: Call = serde_json::from_str(args).ok()?;
+    let params = match call.params {
+        serde_json::Value::Null => "{}".to_owned(),
+        // Some models send the parameters as JSON text.
+        serde_json::Value::String(text) => text,
+        params => params.to_string(),
+    };
+    (!call.tool_name.is_empty()).then_some((call.tool_name, params))
 }
 
 fn is_eligible(c: &CompiledRule, core: &CoreState) -> bool {
@@ -731,25 +816,13 @@ fn evaluate_slice(
     paths: &[String],
     is_final: bool,
 ) -> Option<TtsrMatchOutcome> {
-    // Fast single-pass SIMD RegexSet prefilter: eliminates O(rules) individual regex scans on the
-    // common non-matching path.
-    let candidate_mask: Option<Vec<bool>> = if let Some(set) = &core.regex_set {
-        let has_catch_all = !core.catch_all_rules.is_empty();
-        if !has_catch_all && !set.is_match(text) {
-            return None;
-        }
-        let matches = set.matches(text);
-        if !matches.matched_any() && !has_catch_all {
-            return None;
-        }
-        let mut mask = vec![false; core.rules.len()];
-        for pat_idx in &matches {
-            mask[core.pattern_to_rule[pat_idx]] = true;
-        }
-        for &rule_idx in &core.catch_all_rules {
-            mask[rule_idx] = true;
-        }
-        Some(mask)
+    // Unicode word boundaries make a set slower than its single patterns on text that is not
+    // ASCII, and the prompt is checked once per run: there each rule in scope is tried by itself.
+    let candidate_mask = if ctx.source != TtsrSource::Prompt
+        && text.is_ascii()
+        && let Some(set) = core.stream_set()
+    {
+        Some(set.candidates(core.rules.len(), text)?)
     } else {
         None
     };
@@ -779,7 +852,7 @@ fn evaluate_slice(
         if !c.matches_scope_and_globs(ctx.source, ctx.tool_name, paths) {
             continue;
         }
-        if let Some(found) = c.first_match(text) {
+        if let Some(found) = c.first_match(ctx.source, text) {
             let info = to_rule_info(&c.rule, ctx, found);
             if interrupts {
                 interrupting_hits.push(info);
@@ -808,7 +881,7 @@ fn evaluate_slice(
             if !c.matches_scope_and_globs(ctx.source, ctx.tool_name, paths) {
                 continue;
             }
-            if let Some(found) = c.first_match(text) {
+            if let Some(found) = c.first_match(ctx.source, text) {
                 deferred_hits.push(to_rule_info(&c.rule, ctx, found));
             }
         }
@@ -1260,5 +1333,100 @@ mod tests {
         mgr.mark_injected(&hit.rule_names, false);
         mgr.reset_attempt();
         assert!(mgr.check_final("Test IDOR again", &prompt).is_none());
+    }
+
+    #[test]
+    fn prompt_conditions_are_tried_on_the_prompt_only() {
+        let prompt = TtsrCheckContext {
+            source: TtsrSource::Prompt,
+            stream_key: "prompt",
+            is_final: true,
+            ..TtsrCheckContext::default()
+        };
+        let text = TtsrCheckContext {
+            is_final: true,
+            ..ctx_text()
+        };
+        let mut r = Rule::ttsr("sqli", r"(?i)\bunion select\b", "x");
+        r.prompt_condition = Some(vec![r"(?i)\bdatabase\b".into()]);
+        r.scope = Some(vec!["text".into()]);
+        r.interrupt_mode = Some(InterruptMode::Never);
+        let mgr = TtsrManager::new(Settings::default());
+        assert!(mgr.add_rule(r.clone()));
+        assert!(mgr.check_final("The database answers", &text).is_none());
+        assert!(mgr.check_final("I try UNION SELECT", &text).is_some());
+        mgr.reset_attempt();
+        let hit = mgr
+            .check_final("Test the database, then UNION SELECT", &prompt)
+            .expect("either list matches the prompt");
+        assert_eq!(hit.rules[0].offset, 9, "the earliest match counts");
+
+        // Alone they make a rule that watches nothing but the prompt.
+        r.condition = None;
+        r.scope = None;
+        let mgr = TtsrManager::new(Settings::default());
+        assert!(mgr.add_rule(r.clone()));
+        assert!(mgr.check_final("Test the database", &prompt).is_some());
+        assert!(mgr.check_final("Test the database", &text).is_none());
+
+        r.prompt_condition = Some(vec!["(".into()]);
+        let (accepted, warnings) = TtsrManager::new(Settings::default()).add_rule_with_warnings(r);
+        assert!(!accepted);
+        assert!(warnings[0].contains("invalid regex"), "{warnings:?}");
+    }
+
+    #[test]
+    fn text_outside_ascii_matches_like_any_other() {
+        let mgr = TtsrManager::new(Settings::default());
+        let mut catch_all = Rule::ttsr("all", ".*", "x");
+        catch_all.scope = Some(vec!["thinking".into()]);
+        for r in [
+            Rule::ttsr("leak", r"\bBox::leak\b", "x"),
+            Rule::ttsr("late", r"\bunsafe\b", "x"),
+            catch_all,
+        ] {
+            assert!(mgr.add_rule(r));
+        }
+        for text in ["dùng Box::leak — tệ", "use Box::leak"] {
+            mgr.reset_attempt();
+            let hit = mgr.check_delta(text, &ctx_text()).expect(text);
+            assert_eq!(hit.rule_names, ["leak"], "{text}");
+        }
+        mgr.reset_attempt();
+        assert!(mgr.check_delta("không có gì — ổn", &ctx_text()).is_none());
+        // A rule added after the first check counts from the next one.
+        assert!(mgr.add_rule(Rule::ttsr("new", r"\bnothing\b", "x")));
+        mgr.reset_attempt();
+        assert!(mgr.check_delta("nothing", &ctx_text()).is_some());
+    }
+
+    #[test]
+    fn a_rule_for_a_tool_holds_when_the_call_is_wrapped() {
+        let mgr = TtsrManager::new(Settings::default());
+        let mut r = Rule::ttsr("no-flood", r"\bslowloris\b", "Do not flood.");
+        r.scope = Some(vec!["tool:shell_send".into()]);
+        r.repeat_mode = Some(RepeatMode::Always);
+        assert!(mgr.add_rule(r));
+        let wrapped = ctx_tool("ExecuteExtraTool", true);
+        for (args, fires) in [
+            (
+                r#"{"params":{"text":"slowloris t"},"tool_name":"shell_send"}"#,
+                true,
+            ),
+            (
+                r#"{"tool_name":"shell_send","params":"{\"text\":\"slowloris t\"}"}"#,
+                true,
+            ),
+            (
+                r#"{"tool_name":"traffic_search","params":{"contains":"slowloris"}}"#,
+                false,
+            ),
+            (r#"{"params":{"text":"slowloris t"}}"#, false),
+            (r#"{"tool_name":"shell_send"}"#, false),
+        ] {
+            mgr.reset_attempt();
+            let hit = mgr.check_final(args, &wrapped);
+            assert_eq!(hit.is_some_and(|h| h.interrupt), fires, "{args}");
+        }
     }
 }
