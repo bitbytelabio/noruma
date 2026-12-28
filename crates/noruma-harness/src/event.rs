@@ -32,6 +32,9 @@ pub struct TtsrRuleInfo {
     pub excerpt: String,
     /// Byte offset of the earliest match in the checked text.
     pub offset: usize,
+    /// Only a `promptCondition` matched: wording that suggests what the prompt is about and names
+    /// nothing outright.
+    pub prompt_only: bool,
     pub is_builtin: bool,
     /// Skills the rule loads when it triggers (`skills` frontmatter).
     pub skills: Vec<String>,

@@ -688,15 +688,22 @@ async fn prompt_rules_load_their_skills_before_the_first_request_and_only_once()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_prompt_that_names_every_class_loads_the_first_three() {
-    let names = ["a", "b", "c", "d", "e"];
-    let rules = names
+async fn a_prompt_that_names_every_class_loads_the_four_it_names_best() {
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let mut rules: Vec<_> = names
         .iter()
         .map(|n| skill_rule(&format!("load-{n}"), &format!(r"\b{n}\b"), "prompt", n))
         .collect();
-    let (model, reqs) = recording_script(vec![text_turn("Done.")]);
-    let mut s = skill_session(&names, rules, "e d c b a", model);
+    // What the prompt only suggests comes after what it names, wherever it stands.
+    for r in &mut rules[4..] {
+        r.prompt_condition = r.condition.take();
+    }
+    let (model, reqs) = recording_script(vec![text_turn("Done."), text_turn("Done.")]);
+    let mut s = skill_session(&names, rules, "f e c b a", model);
     run_prompt(&mut s, "Go.").await;
+    s.set_rule_prompt("");
+    let (again, _) = run_prompt(&mut s, "Go on.").await;
+    assert!(!again.contains(&"ttsr"), "{again:?}");
     let reqs = reqs.lock().unwrap();
-    assert_eq!(loaded_skills(&reqs[0].messages), ["e", "d", "c"]);
+    assert_eq!(loaded_skills(&reqs[0].messages), ["c", "b", "a", "f"]);
 }

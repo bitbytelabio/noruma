@@ -463,9 +463,10 @@ impl Default for TtsrOptions {
     }
 }
 
-/// Rules that load a skill, applied to one prompt: the ones whose classes it names first. A
-/// prompt that names every class says nothing about which one is meant.
-const MAX_PROMPT_SKILL_RULES: usize = 3;
+/// Rules that load a skill, applied to one prompt: those whose class it names outright, then
+/// those it only suggests, each in the order of the text. A prompt that names every class says
+/// nothing about which one is meant.
+const MAX_PROMPT_SKILL_RULES: usize = 4;
 
 /// A long-lived conversation. State (messages, usage) persists across prompts;
 /// [`Session::prompt`] borrows it mutably so prompts cannot overlap.
@@ -1947,6 +1948,14 @@ impl Session {
         Some(inv.message)
     }
 
+    /// Replaces [`TtsrOptions::prompt_text`]: a resumed conversation has the rules of its first
+    /// prompt already, and only what is new can trigger more.
+    pub fn set_rule_prompt(&mut self, text: impl Into<String>) {
+        if let Some(ttsr) = &mut self.opts.ttsr {
+            ttsr.prompt_text = Some(text.into());
+        }
+    }
+
     /// The rules of scope `prompt` that `input` triggers: the messages to put ahead of it (the
     /// rules, then the skills they load that are not in the conversation yet) and their event.
     fn prompt_rules(
@@ -1971,7 +1980,7 @@ impl Session {
             },
         )?;
         let mut rules = hit.rules;
-        rules.sort_by_key(|r| r.offset);
+        rules.sort_by_key(|r| (r.prompt_only, r.offset));
         let mut loading = 0;
         rules.retain(|r| {
             loading += usize::from(!r.skills.is_empty());

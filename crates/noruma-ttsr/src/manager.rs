@@ -108,6 +108,14 @@ impl ParsedScope {
     }
 }
 
+/// Where a rule matched.
+struct Found {
+    offset: usize,
+    excerpt: String,
+    /// See [`TtsrRuleInfo::prompt_only`].
+    prompt_only: bool,
+}
+
 #[derive(Clone, Debug)]
 struct CompiledRule {
     rule: Rule,
@@ -146,7 +154,9 @@ impl CompiledRule {
         tool_name: &str,
         paths: &[String],
     ) -> bool {
-        if !self.scope.matches_source(source, tool_name, paths) {
+        let watched = self.scope.matches_source(source, tool_name, paths)
+            || (source == TtsrSource::Prompt && !self.prompt_regexes.is_empty());
+        if !watched {
             return false;
         }
         if !self.globs.is_empty() {
@@ -157,19 +167,27 @@ impl CompiledRule {
         true
     }
 
-    /// The earliest match of any condition for `source`: its offset and an excerpt around it.
-    fn first_match(&self, source: TtsrSource, text: &str) -> Option<(usize, String)> {
-        let prompt_only = match source {
-            TtsrSource::Prompt => self.prompt_regexes.as_slice(),
-            TtsrSource::Text | TtsrSource::Thinking | TtsrSource::Tool => &[],
+    /// The earliest match for `source`; on the prompt a `condition` goes before a
+    /// `promptCondition`.
+    fn first_match(&self, source: TtsrSource, text: &str) -> Option<Found> {
+        let earliest = |regexes: &[Regex]| {
+            regexes
+                .iter()
+                .filter_map(|re| re.find(text).map(|m| m.range()))
+                .min_by_key(|range| range.start)
         };
-        let m = self
-            .regexes
-            .iter()
-            .chain(prompt_only)
-            .filter_map(|re| re.find(text))
-            .min_by_key(regex::Match::start)?;
-        Some((m.start(), bounded_excerpt(text, m.range())))
+        let on_prompt = source == TtsrSource::Prompt;
+        let by_condition = (!on_prompt || self.scope.match_prompt)
+            .then(|| earliest(&self.regexes))
+            .flatten();
+        let prompt_only = by_condition.is_none();
+        let range =
+            by_condition.or_else(|| on_prompt.then(|| earliest(&self.prompt_regexes)).flatten())?;
+        Some(Found {
+            offset: range.start,
+            excerpt: bounded_excerpt(text, range),
+            prompt_only,
+        })
     }
 }
 
@@ -338,9 +356,8 @@ impl CoreState {
             None => ParsedScope::default_monitored(),
         };
         scope.tool_filters.extend(glob_shorthand_filters);
-        scope.match_prompt |= !prompt_regexes.is_empty();
 
-        if scope.is_empty() {
+        if scope.is_empty() && prompt_regexes.is_empty() {
             warnings.push(format!(
                 "ttsr: rule {:?} excluded because parsed scope matches no stream",
                 rule.name
@@ -633,14 +650,21 @@ impl TtsrRunner for TtsrManager {
                 evaluate_slice(&mut g.core, content, ctx, &[], true)
             }
             TtsrSource::Tool => {
-                let deferred = deferred_call(ctx.tool_name, content);
-                let (tool_name, args) = match &deferred {
-                    Some((name, params)) => (name.as_str(), params.as_str()),
-                    None => (ctx.tool_name, content),
+                let core = &mut g.core;
+                let insp = inspect_tool_final(ctx.tool_name, content);
+                let call = evaluate_tool_inspection(core, &insp, content, ctx, true);
+                let Some((tool_name, args)) = deferred_call(ctx.tool_name, content) else {
+                    return call;
                 };
-                let ctx = TtsrCheckContext { tool_name, ..*ctx };
-                let insp = inspect_tool_final(tool_name, args);
-                evaluate_tool_inspection(&mut g.core, &insp, args, &ctx, true)
+                let inner = TtsrCheckContext {
+                    tool_name: &tool_name,
+                    ..*ctx
+                };
+                let insp = inspect_tool_final(&tool_name, &args);
+                let run = evaluate_tool_inspection(core, &insp, &args, &inner, true);
+                let interrupt = [&call, &run].into_iter().flatten().any(|o| o.interrupt);
+                let rules = [call, run].into_iter().flatten().flat_map(|o| o.rules);
+                finalize_outcome(&core.settings, ctx.source, interrupt, rules.collect())
             }
         }
     }
@@ -908,19 +932,16 @@ fn evaluate_slice(
     finalize_outcome(&core.settings, ctx.source, any_interrupt, combined)
 }
 
-fn to_rule_info(
-    rule: &Rule,
-    ctx: &TtsrCheckContext<'_>,
-    (offset, excerpt): (usize, String),
-) -> TtsrRuleInfo {
+fn to_rule_info(rule: &Rule, ctx: &TtsrCheckContext<'_>, found: Found) -> TtsrRuleInfo {
     TtsrRuleInfo {
         name: rule.name.clone(),
         path: rule.path.to_string_lossy().into_owned(),
         content: rule.content.clone(),
         source: source_label(ctx.source).to_owned(),
         tool_name: ctx.tool_name.to_owned(),
-        excerpt,
-        offset,
+        excerpt: found.excerpt,
+        offset: found.offset,
+        prompt_only: found.prompt_only,
         is_builtin: rule.is_builtin(),
         skills: rule.skills.clone().unwrap_or_default(),
     }
@@ -1351,24 +1372,42 @@ mod tests {
         r.prompt_condition = Some(vec![r"(?i)\bdatabase\b".into()]);
         r.scope = Some(vec!["text".into()]);
         r.interrupt_mode = Some(InterruptMode::Never);
-        let mgr = TtsrManager::new(Settings::default());
-        assert!(mgr.add_rule(r.clone()));
-        assert!(mgr.check_final("The database answers", &text).is_none());
-        assert!(mgr.check_final("I try UNION SELECT", &text).is_some());
-        mgr.reset_attempt();
-        let hit = mgr
-            .check_final("Test the database, then UNION SELECT", &prompt)
-            .expect("either list matches the prompt");
-        assert_eq!(hit.rules[0].offset, 9, "the earliest match counts");
+        let rule = |scope: &[&str], condition: Option<&str>| {
+            let mgr = TtsrManager::new(Settings::default());
+            let mut r = r.clone();
+            r.scope = Some(scope.iter().map(|s| (*s).into()).collect());
+            r.condition = condition.map(|c| vec![c.into()]);
+            assert!(mgr.add_rule(r));
+            move |text: &str, ctx: &TtsrCheckContext<'_>| {
+                mgr.reset_attempt();
+                let hit = mgr.check_final(text, ctx)?;
+                Some((hit.rules[0].offset, hit.rules[0].prompt_only))
+            }
+        };
+        let union = r"(?i)\bunion select\b";
+        let both = "Test the database, then UNION SELECT";
+
+        let check = rule(&["text"], Some(union));
+        assert_eq!(check("The database answers", &text), None);
+        assert_eq!(check(both, &text), Some((24, false)));
+        assert_eq!(check(both, &prompt), Some((9, true)));
+        assert_eq!(check("Try UNION SELECT", &prompt), None);
+
+        // With `prompt` in the scope a condition counts there too, and more.
+        let check = rule(&["text", "prompt"], Some(union));
+        assert_eq!(check(both, &prompt), Some((24, false)));
+        assert_eq!(check("Test the database", &prompt), Some((9, true)));
+
+        // A file glob becomes `.*` for edits: it says nothing about a prompt.
+        let check = rule(&[], Some("*.php"));
+        assert_eq!(check("Test the login", &prompt), None);
 
         // Alone they make a rule that watches nothing but the prompt.
-        r.condition = None;
-        r.scope = None;
-        let mgr = TtsrManager::new(Settings::default());
-        assert!(mgr.add_rule(r.clone()));
-        assert!(mgr.check_final("Test the database", &prompt).is_some());
-        assert!(mgr.check_final("Test the database", &text).is_none());
+        let check = rule(&[], None);
+        assert_eq!(check("Test the database", &prompt), Some((9, true)));
+        assert_eq!(check("Test the database", &text), None);
 
+        r.condition = None;
         r.prompt_condition = Some(vec!["(".into()]);
         let (accepted, warnings) = TtsrManager::new(Settings::default()).add_rule_with_warnings(r);
         assert!(!accepted);
@@ -1428,5 +1467,15 @@ mod tests {
             let hit = mgr.check_final(args, &wrapped);
             assert_eq!(hit.is_some_and(|h| h.interrupt), fires, "{args}");
         }
+
+        // A rule that watches every tool sees the wrapper too, and fires once.
+        let mut r = Rule::ttsr("wrapper", r#""tool_name"\s*:\s*"wipe"|\bwipe-all\b"#, "No.");
+        r.scope = Some(vec!["tool".into()]);
+        assert!(mgr.add_rule(r));
+        mgr.reset_attempt();
+        let args = r#"{"tool_name":"wipe","params":{"what":"wipe-all"}}"#;
+        let hit = mgr.check_final(args, &wrapped).expect("fires");
+        assert!(hit.interrupt);
+        assert_eq!(hit.rule_names, ["wrapper"]);
     }
 }
