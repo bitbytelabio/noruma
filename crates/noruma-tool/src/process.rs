@@ -415,7 +415,7 @@ impl Leader {
         let Some(p) = to_pid(self.pid).filter(|_| !reaped || self.pid_is_free()) else {
             return Some(false);
         };
-        if reaped && test_kill_process_group(p) != Err(Errno::SRCH) {
+        if test_kill_process_group(p) != Err(Errno::SRCH) {
             return Some(true);
         }
         (!self.has_session).then_some(false)
@@ -554,6 +554,23 @@ mod tests {
         let (_r, mut w) = output_pipe().expect("a pipe");
         rustix::io::ioctl_fionbio(&w, true).expect("a pipe can be non-blocking");
         assert_eq!(w.write(&vec![b'x'; 800_000]).ok(), Some(800_000));
+    }
+
+    #[test]
+    fn left_behind_fast_probes_group_before_reap() {
+        use std::process::Stdio;
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60")
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let leader = Leader::start(cmd, false, || {}).expect("spawn sleep");
+        assert_eq!(leader.left_behind_fast(), Some(true));
+        leader.kill();
+        let _ = leader.reap();
+        assert_eq!(leader.left_behind_fast(), Some(false));
     }
 
     #[test]

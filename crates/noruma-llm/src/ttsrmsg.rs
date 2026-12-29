@@ -76,13 +76,21 @@ fn push_reminder_open(out: &mut String, r: &TtsrBlockSpec<'_>, prefix: &str, lea
     out.push_str(lead);
 }
 
-/// Renders one or more interrupted TTSR rules into `<system-interrupt>` blocks.
+/// Renders one or more interrupted TTSR rules into `<system-interrupt>` blocks. Entries that
+/// load a skill render as `<system-reminder>` blocks so they are never framed as rule violations.
 #[must_use]
 pub fn render_ttsr_interrupt(rules: &[TtsrBlockSpec<'_>]) -> String {
     let mut out = String::new();
     for (idx, r) in rules.iter().enumerate() {
         if idx > 0 {
             out.push_str("\n\n");
+        }
+        if r.loads_skill {
+            push_reminder_open(&mut out, r, PROMPT_OPEN_PREFIX, SKILL_LEAD);
+            out.push_str("\n\n");
+            out.push_str(r.content.trim());
+            out.push_str(REMINDER_CLOSE);
+            continue;
         }
         push_open_tag(&mut out, INTERRUPT_OPEN_PREFIX, r.name, r.path);
         out.push_str(INTERRUPT_LEAD);
@@ -383,6 +391,41 @@ mod tests {
                 assert_eq!(ttsr_rule_names(&m), ["skill-deploy"]);
             }
         }
+    }
+
+    #[test]
+    fn render_ttsr_interrupt_keeps_skill_rules_as_reminders() {
+        let m = ttsr_interrupt_message(&[
+            TtsrBlockSpec {
+                name: "no-leak",
+                path: "/r/no-leak.md",
+                content: "Do not call Box::leak.",
+                source: "text",
+                excerpt: "Box::leak(s)",
+                ..Default::default()
+            },
+            TtsrBlockSpec {
+                name: "skill-deploy",
+                path: "/r/skill-deploy.md",
+                content: "Follow the checklist.",
+                source: "text",
+                excerpt: "deploy",
+                loads_skill: true,
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(ttsr_rule_names(&m), vec!["no-leak", "skill-deploy"]);
+        let entries = ttsr_rule_entries(&m);
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].1.starts_with(INTERRUPT_OPEN_PREFIX));
+        assert!(entries[0].1.ends_with(INTERRUPT_CLOSE.trim_start()));
+        assert!(entries[0].1.contains("You MUST comply"));
+        assert!(entries[1].1.starts_with(PROMPT_OPEN_PREFIX));
+        assert!(entries[1].1.ends_with(REMINDER_CLOSE.trim_start()));
+        assert!(entries[1].1.contains("follow it from step 1 now"));
+        assert!(!entries[1].1.contains("violat"));
+        assert!(!entries[1].1.contains("system-interrupt"));
+        assert!(!entries[1].1.contains("You MUST comply"));
     }
 
     #[test]

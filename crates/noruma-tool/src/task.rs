@@ -300,8 +300,11 @@ pub(crate) struct State {
     order: Vec<String>,
     pub(crate) pending: Vec<Notification>,
     seq: i64,
+    /// Monotonic sequence assigned to each `left_behind` entry so a concurrent flush cannot
+    /// evict leaders recorded after its process-table snapshot was taken.
+    left_seq: u64,
     /// Exited commands that left processes running (`server &`).
-    left_behind: Vec<Arc<Leader>>,
+    left_behind: Vec<(u64, Arc<Leader>)>,
     /// Finished commands whose session may still hold processes: their check needs a scan of
     /// `/proc`, which waits for the rest of the batch.
     left_pending: Vec<Arc<Leader>>,
@@ -832,7 +835,7 @@ impl Manager {
         let left = std::mem::take(&mut lock(&self.inner.mu).left_behind);
         let procs = process::ProcSnapshot::take();
         let mut n = 0;
-        for l in left.iter().filter(|l| l.left_behind_with(&procs)) {
+        for (_, l) in left.iter().filter(|(_, l)| l.left_behind_with(&procs)) {
             l.kill();
             n += 1;
         }
@@ -932,8 +935,10 @@ pub(crate) fn note_left_behind(inner: &Inner, leader: &Arc<Leader>) {
         Some(true) => {
             let mut st = lock(&inner.mu);
             st.left_behind
-                .retain(|l| !Arc::ptr_eq(l, leader) && l.left_behind_fast() != Some(false));
-            st.left_behind.push(Arc::clone(leader));
+                .retain(|(_, l)| !Arc::ptr_eq(l, leader) && l.left_behind_fast() != Some(false));
+            st.left_seq = st.left_seq.wrapping_add(1);
+            let seq = st.left_seq;
+            st.left_behind.push((seq, Arc::clone(leader)));
         }
         Some(false) => {}
         None => {
@@ -953,18 +958,29 @@ pub(crate) fn note_left_behind(inner: &Inner, leader: &Arc<Leader>) {
 
 /// Checks the finished commands waiting for a process-table scan in one snapshot.
 fn flush_left_pending(inner: &Inner) {
-    let pending = std::mem::take(&mut lock(&inner.mu).left_pending);
+    flush_left_pending_with(inner, process::ProcSnapshot::take);
+}
+
+fn flush_left_pending_with(inner: &Inner, take_procs: impl FnOnce() -> process::ProcSnapshot) {
+    let (pending, cutoff) = {
+        let mut st = lock(&inner.mu);
+        let pending = std::mem::take(&mut st.left_pending);
+        (pending, st.left_seq)
+    };
     if pending.is_empty() {
         return;
     }
-    let procs = process::ProcSnapshot::take();
+    let procs = take_procs();
     let mut st = lock(&inner.mu);
+    st.left_behind
+        .retain(|(entry_seq, l)| *entry_seq > cutoff || l.left_behind_with(&procs));
     for l in pending {
-        if l.left_behind_with(&procs) && !st.left_behind.iter().any(|x| Arc::ptr_eq(x, &l)) {
-            st.left_behind.push(l);
+        if l.left_behind_with(&procs) && !st.left_behind.iter().any(|(_, x)| Arc::ptr_eq(x, &l)) {
+            st.left_seq = st.left_seq.wrapping_add(1);
+            let seq = st.left_seq;
+            st.left_behind.push((seq, l));
         }
     }
-    st.left_behind.retain(|l| l.left_behind_with(&procs));
 }
 
 /// Ends a task that still runs; false when it does not.
@@ -1567,6 +1583,52 @@ mod tests {
         m1.cleanup();
         assert_eq!(m2.output(&b.id, None).unwrap(), "two\n");
         m2.cleanup();
+    }
+
+    #[test]
+    fn flush_left_pending_keeps_leaders_recorded_during_snapshot() {
+        use std::os::unix::process::CommandExt as _;
+
+        fn reaped_session_leader() -> Arc<Leader> {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", "true"])
+                .process_group(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let leader = Leader::start(cmd, true, || {}).expect("spawn leader");
+            let _ = leader.reap();
+            leader
+        }
+
+        let m = manager("flush-seq");
+        let stale = reaped_session_leader();
+        let pending = reaped_session_leader();
+        let added_mid_flush = reaped_session_leader();
+        let pending_mid_flush = reaped_session_leader();
+        {
+            let mut st = lock(&m.inner.mu);
+            st.left_seq = 1;
+            st.left_behind.push((1, Arc::clone(&stale)));
+            st.left_pending.push(Arc::clone(&pending));
+        }
+
+        flush_left_pending_with(&m.inner, || {
+            let mut st = lock(&m.inner.mu);
+            st.left_seq = st.left_seq.wrapping_add(1);
+            let seq = st.left_seq;
+            st.left_behind.push((seq, Arc::clone(&added_mid_flush)));
+            st.left_pending.push(Arc::clone(&pending_mid_flush));
+            process::ProcSnapshot::take()
+        });
+
+        let st = lock(&m.inner.mu);
+        assert_eq!(st.left_behind.len(), 1);
+        assert!(Arc::ptr_eq(&st.left_behind[0].1, &added_mid_flush));
+        assert_eq!(st.left_pending.len(), 1);
+        assert!(Arc::ptr_eq(&st.left_pending[0], &pending_mid_flush));
+        drop(st);
+        m.cleanup();
     }
 
     #[test]

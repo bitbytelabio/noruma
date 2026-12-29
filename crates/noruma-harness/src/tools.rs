@@ -160,6 +160,7 @@ async fn run_call(
         rewritten = true;
     }
 
+    let mut pre_permitted = false;
     if let Some(hooks) = &i.hooks {
         if tool_ctx.err().is_some() {
             return ToolResult::error("tool execution interrupted");
@@ -167,61 +168,73 @@ async fn run_call(
         let pre = hooks.pre_tool_use(&tool_ctx, &tool_name, &input).await;
         if pre.block {
             return ToolResult::error(format!("Blocked by hook: {}", pre.message));
-        } else if let Some(updated) = pre.updated
+        }
+        pre_permitted = true;
+        if let Some(updated) = pre.updated
             && !updated.get().is_empty()
         {
             input = updated;
             rewritten = true;
         }
     }
+
+    let mut early_err = None;
     if rewritten {
         if !t.accepts_raw_input()
             && let Err(e) = validate_input(t.input_schema(), input.get())
         {
-            return ToolResult::error(format!("Error: invalid tool input after a rewrite: {e}"));
+            early_err = Some(ToolResult::error(format!(
+                "Error: invalid tool input after a rewrite: {e}"
+            )));
+        } else {
+            // The host rewrote it and is not asked again, but its deny rules hold for any input.
+            let approved = i
+                .can_use_tool
+                .as_ref()
+                .map(|_| Arc::new(|_: &str, _: &RawValue, _: &_| Decision::allow()) as CanUseTool);
+            let dec = permission::evaluate(&request(&input, approved));
+            if dec.behavior != Behavior::Allow {
+                early_err = Some(ToolResult::error(format!(
+                    "Tool call was not permitted after a rewrite: {}",
+                    dec.message
+                )));
+            }
         }
-        // The host rewrote it and is not asked again, but its deny rules hold for any input.
-        let approved = i
-            .can_use_tool
-            .as_ref()
-            .map(|_| Arc::new(|_: &str, _: &RawValue, _: &_| Decision::allow()) as CanUseTool);
-        let dec = permission::evaluate(&request(&input, approved));
-        if dec.behavior != Behavior::Allow {
-            return ToolResult::error(format!(
-                "Tool call was not permitted after a rewrite: {}",
-                dec.message
+    }
+
+    let mut res = if let Some(err) = early_err {
+        err
+    } else {
+        let mut tc = ToolContext {
+            working_dir: i.working_dir.clone(),
+            agent_id: i.agent_id.clone(),
+            tool_use_id: tool_use_id.clone(),
+            emit: emit.clone(),
+            output_dir: i.tool_output_dir.clone(),
+            max_output_chars: i.max_tool_output_chars,
+            tasks: i.tasks.clone(),
+            env: i.bash_env.clone(),
+            sandbox: i.sandbox.clone(),
+            dispatch: Some(nested_dispatch(&sh, &tool_use_id, emit.clone())),
+        };
+        if i.untrusted_output_boundary {
+            tc.max_output_chars = Some(boundary_cap(
+                max_output(Some(&tc)),
+                boundary_reserve(sh.sys.as_ref(), i.tool_output_dir.as_deref()),
             ));
         }
-    }
-
-    let mut tc = ToolContext {
-        working_dir: i.working_dir.clone(),
-        agent_id: i.agent_id.clone(),
-        tool_use_id: tool_use_id.clone(),
-        emit: emit.clone(),
-        output_dir: i.tool_output_dir.clone(),
-        max_output_chars: i.max_tool_output_chars,
-        tasks: i.tasks.clone(),
-        env: i.bash_env.clone(),
-        sandbox: i.sandbox.clone(),
-        dispatch: Some(nested_dispatch(&sh, &tool_use_id, emit.clone())),
+        if tool_ctx.err().is_some() {
+            ToolResult::error("tool execution interrupted")
+        } else {
+            let res = match t.call(&tool_ctx, &input, Some(&tc)).await {
+                Ok(res) => res,
+                Err(e) => tool::error_result(format!("Error: {e}")),
+            };
+            cap_output(sh.sys.as_ref(), &tc, res, i.untrusted_output_boundary)
+        }
     };
-    if i.untrusted_output_boundary {
-        tc.max_output_chars = Some(boundary_cap(
-            max_output(Some(&tc)),
-            boundary_reserve(sh.sys.as_ref(), i.tool_output_dir.as_deref()),
-        ));
-    }
-    if tool_ctx.err().is_some() {
-        return ToolResult::error("tool execution interrupted");
-    }
-    let res = match t.call(&tool_ctx, &input, Some(&tc)).await {
-        Ok(res) => res,
-        Err(e) => tool::error_result(format!("Error: {e}")),
-    };
-    let mut res = cap_output(sh.sys.as_ref(), &tc, res, i.untrusted_output_boundary);
 
-    if let Some(hooks) = &i.hooks {
+    if pre_permitted && let Some(hooks) = &i.hooks {
         let raw = serde_json::to_string(&res.flatten()).unwrap_or_default();
         let extra_ctx = hooks
             .post_tool_use_context(&sh.ctx, &tool_name, &input, &raw, res.is_error)

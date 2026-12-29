@@ -1192,6 +1192,33 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_sweep_renders_skill_rule_as_reminder() {
+        let mgr = TtsrManager::new(Settings::default());
+        let r1 = Rule::ttsr("hard", "BAD_TOKEN", "Hard rule");
+        let mut r2 = Rule::ttsr("skill-deploy", "BAD_TOKEN", "Follow the checklist.");
+        r2.interrupt_mode = Some(InterruptMode::Never);
+        r2.skills = Some(vec!["deploy".into()]);
+        assert!(mgr.add_rule(r1));
+        assert!(mgr.add_rule(r2));
+
+        let hit = mgr
+            .check_delta("emit BAD_TOKEN here", &ctx_text())
+            .expect("hard interrupts");
+        assert!(hit.interrupt);
+        assert_eq!(hit.rule_names, vec!["hard", "skill-deploy"]);
+        let entries = noruma_llm::ttsrmsg::ttsr_rule_entries(&Message::user_text(&hit.rendered));
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].1.starts_with("<system-interrupt "));
+        assert!(
+            entries[1]
+                .1
+                .starts_with("<system-reminder reason=\"rule_for_task\" ")
+        );
+        assert!(entries[1].1.contains("follow it from step 1 now"));
+        assert!(!entries[1].1.contains("violat"));
+    }
+
+    #[test]
     fn repeat_modes_once_after_gap_and_always() {
         let mgr = TtsrManager::new(Settings {
             repeat_mode: RepeatMode::AfterGap,

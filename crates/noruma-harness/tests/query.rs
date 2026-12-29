@@ -2203,6 +2203,121 @@ impl noruma_harness::HookRunner for Rewrite {
     }
 }
 
+struct AccountingHook {
+    block: bool,
+    updated: Option<&'static str>,
+    cancel_on_pre: Option<noruma_llm::context::CancelFn>,
+    post_calls: Arc<Mutex<Vec<(bool, String)>>>,
+}
+
+impl noruma_harness::HookRunner for AccountingHook {
+    fn pre_tool_use<'a>(
+        &'a self,
+        _: &'a Ctx,
+        _: &'a str,
+        _: &'a RawValue,
+    ) -> BoxFuture<'a, noruma_harness::query::PreToolUse> {
+        let block = self.block;
+        let updated = self
+            .updated
+            .and_then(|s| RawValue::from_string(s.to_owned()).ok());
+        let cancel = self.cancel_on_pre.clone();
+        Box::pin(async move {
+            if let Some(c) = cancel {
+                c.cancel();
+            }
+            noruma_harness::query::PreToolUse {
+                block,
+                message: if block { "nope".into() } else { String::new() },
+                updated,
+            }
+        })
+    }
+    fn post_tool_use<'a>(
+        &'a self,
+        _: &'a Ctx,
+        _: &'a str,
+        _: &'a RawValue,
+        _: &'a str,
+        _: bool,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+    fn post_tool_use_context<'a>(
+        &'a self,
+        _: &'a Ctx,
+        _: &'a str,
+        _: &'a RawValue,
+        result: &'a str,
+        is_err: bool,
+    ) -> BoxFuture<'a, String> {
+        self.post_calls
+            .lock()
+            .unwrap()
+            .push((is_err, result.to_owned()));
+        Box::pin(async { String::new() })
+    }
+    fn stop<'a>(
+        &'a self,
+        _: &'a Ctx,
+        _: &'a [Message],
+    ) -> BoxFuture<'a, noruma_harness::query::StopOutcome> {
+        Box::pin(async { Default::default() })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn post_tool_use_runs_once_on_early_errors_after_pre_allows() {
+    let cases: [(&str, bool, Option<&'static str>, bool, usize); 4] = [
+        ("schema", false, Some(r#"{"command":7}"#), false, 1),
+        ("deny", false, Some(r#"{"command":"rm -rf /"}"#), false, 1),
+        ("cancel", false, None, true, 1),
+        ("blocked", true, None, false, 0),
+    ];
+    for (label, block, updated, do_cancel, want_posts) in cases {
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        let post_calls = Arc::new(Mutex::new(Vec::new()));
+        let bash = tool::build(Spec {
+            name: "Bash".into(),
+            description: String::new(),
+            prompt: String::new(),
+            schema: Some(schema_requiring("command")),
+            read_only: None,
+            concurrent: None,
+            permissions: None,
+            run: run_fn(|_, _, _| Box::pin(async { Ok(text("ran")) })),
+            raw_input: false,
+        });
+        let input = QueryInput {
+            hooks: Some(Arc::new(AccountingHook {
+                block,
+                updated,
+                cancel_on_pre: do_cancel.then_some(cancel),
+                post_calls: Arc::clone(&post_calls),
+            })),
+            disallowed: vec!["Bash(rm *)".into()],
+            ..tool_input_query(vec![bash], None)
+        };
+        let model = scripted(
+            vec![
+                vec![
+                    tool_start("c", "Bash"),
+                    tool_input(r#"{"command":"ls"}"#),
+                    stop("tool_use", 1),
+                ],
+                text_reply("done"),
+            ],
+            Arc::default(),
+        );
+        let _ = run_bounded(&ctx, input, model).await;
+        let calls = post_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), want_posts, "{label}: {calls:?}");
+        if want_posts == 1 {
+            assert!(calls[0].0, "{label}: expected is_err=true, got {calls:?}");
+        }
+    }
+}
+
 /// What a hook rewrote passes the same schema and deny rules as what the model wrote.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rewritten_input_is_checked_again() {
