@@ -46,6 +46,13 @@ pub struct WebFetchConfig {
 
 pub(crate) const MAX_FETCH_BYTES: usize = 2 << 20;
 
+/// Browser profile headers presented to fetched pages.
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+const BROWSER_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
+const BROWSER_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
+const BROWSER_SEC_CH_UA: &str =
+    "\"Google Chrome\";v=\"159\", \"Chromium\";v=\"159\", \"Not?A_Brand\";v=\"24\"";
+
 /// Builds the WebFetch tool.
 #[must_use]
 pub fn web_fetch_tool(cfg: &WebFetchConfig) -> Tool {
@@ -308,10 +315,31 @@ async fn web_fetch(
             return Err("IP literal URLs are not allowed with a custom DNS resolver".to_owned());
         }
         let mut req = reqwest::Request::new(Method::GET, u);
-        req.headers_mut().insert(
+        let headers = req.headers_mut();
+        headers.insert(
             reqwest::header::USER_AGENT,
-            reqwest::header::HeaderValue::from_static("noruma/0.1"),
+            reqwest::header::HeaderValue::from_static(BROWSER_USER_AGENT),
         );
+        for (name, value) in [
+            (reqwest::header::ACCEPT, BROWSER_ACCEPT),
+            (reqwest::header::ACCEPT_LANGUAGE, BROWSER_ACCEPT_LANGUAGE),
+            (
+                reqwest::header::HeaderName::from_static("sec-ch-ua"),
+                BROWSER_SEC_CH_UA,
+            ),
+            (
+                reqwest::header::HeaderName::from_static("sec-ch-ua-mobile"),
+                "?0",
+            ),
+            (
+                reqwest::header::HeaderName::from_static("sec-ch-ua-platform"),
+                "\"Windows\"",
+            ),
+        ] {
+            if !headers.contains_key(&name) {
+                headers.insert(name, reqwest::header::HeaderValue::from_static(value));
+            }
+        }
         Ok(req)
     };
     let req = match new_req() {
@@ -826,6 +854,35 @@ mod tests {
         ] {
             assert!(!proxy_likely_err(s), "{s}");
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_sends_browser_headers() {
+        let seen = Arc::new(std::sync::Mutex::new(reqwest::header::HeaderMap::new()));
+        let capture = Arc::clone(&seen);
+        let transport: Transport = Arc::new(move |req| {
+            *capture.lock().unwrap() = req.headers().clone();
+            let mut header = http::HeaderMap::new();
+            header.insert("content-type", http::HeaderValue::from_static("text/plain"));
+            let resp = crate::http::FetchResponse::from_bytes(200, header, b"ok".to_vec(), None);
+            Box::pin(async move { Ok(resp) })
+        });
+        let tool = web_fetch_tool_with(&WebFetchConfig::default(), Some(&transport));
+        let input = RawValue::from_string(r#"{"url":"http://x/"}"#.to_owned()).expect("JSON");
+        let _ = tool
+            .call(&Ctx::background(), &input, None)
+            .await
+            .expect("WebFetch returns a result");
+        let headers = seen.lock().unwrap();
+        assert_eq!(
+            headers.get("user-agent").and_then(|v| v.to_str().ok()),
+            Some(BROWSER_USER_AGENT)
+        );
+        assert!(
+            headers.get("accept-language").is_some(),
+            "missing Accept-Language"
+        );
+        assert!(headers.get("sec-ch-ua").is_some(), "missing Sec-CH-UA");
     }
 
     #[test]
