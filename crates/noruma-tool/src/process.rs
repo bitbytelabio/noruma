@@ -233,57 +233,87 @@ pub(crate) fn tree_kill(pid: u32) {
     }
 }
 
-/// Live processes in the session of `leader` or descending from it that a signal to its process
-/// group does not reach.
-#[cfg(target_os = "linux")]
-fn strays(leader: Pid) -> Vec<Pid> {
-    let leader = leader.as_raw_nonzero().get();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    // pid → (parent, group, session)
-    let mut all = std::collections::HashMap::new();
-    for e in dir.flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read(e.path().join("stat")) else {
-            continue;
-        };
-        // The command name between the parentheses may hold anything, `)` included.
-        let Some(end) = stat.iter().rposition(|&b| b == b')') else {
-            continue;
-        };
-        let rest = String::from_utf8_lossy(&stat[end + 1..]);
-        let mut f = rest.split_ascii_whitespace();
-        if matches!(f.next(), None | Some("Z" | "X")) {
-            continue;
-        }
-        let mut num = || f.next().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
-        all.insert(pid, (num(), num(), num()));
-    }
-    let descends = |mut pid: i32| {
-        // Bounded: the snapshot is not atomic, so parents read at different times may form a loop.
-        for _ in 0..all.len() {
-            match all.get(&pid) {
-                Some(&(parent, ..)) if parent == leader => return true,
-                Some(&(parent, ..)) => pid = parent,
-                None => return false,
-            }
-        }
-        false
-    };
-    all.iter()
-        .filter(|&(&pid, &(_, group, session))| {
-            pid != leader && group != leader && (session == leader || descends(pid))
-        })
-        .filter_map(|(&pid, _)| Pid::from_raw(pid))
-        .collect()
+/// Snapshot of the live processes: pid → (parent, group, session). One snapshot can answer the
+/// session/descendant check for many leaders, so a scan of `/proc` is shared rather than paid
+/// for every finished command.
+pub(crate) struct ProcSnapshot {
+    #[cfg(target_os = "linux")]
+    all: std::collections::HashMap<i32, (i32, i32, i32)>,
 }
 
-#[cfg(not(target_os = "linux"))]
-fn strays(_leader: Pid) -> Vec<Pid> {
-    Vec::new()
+impl ProcSnapshot {
+    /// Reads the live processes from `/proc`.
+    pub(crate) fn take() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let Ok(dir) = std::fs::read_dir("/proc") else {
+                return Self {
+                    all: std::collections::HashMap::new(),
+                };
+            };
+            let mut all = std::collections::HashMap::new();
+            for e in dir.flatten() {
+                let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+                    continue;
+                };
+                let Ok(stat) = std::fs::read(e.path().join("stat")) else {
+                    continue;
+                };
+                // The command name between the parentheses may hold anything, `)` included.
+                let Some(end) = stat.iter().rposition(|&b| b == b')') else {
+                    continue;
+                };
+                let rest = String::from_utf8_lossy(&stat[end + 1..]);
+                let mut f = rest.split_ascii_whitespace();
+                if matches!(f.next(), None | Some("Z" | "X")) {
+                    continue;
+                }
+                let mut num = || f.next().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                all.insert(pid, (num(), num(), num()));
+            }
+            Self { all }
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self {}
+    }
+
+    /// Live processes in the session of `leader` or descending from it that a signal to its
+    /// process group does not reach.
+    fn strays(&self, leader: Pid) -> Vec<Pid> {
+        #[cfg(target_os = "linux")]
+        {
+            let leader = leader.as_raw_nonzero().get();
+            let descends = |mut pid: i32| {
+                // Bounded: the snapshot is not atomic, so parents read at different times may form a loop.
+                for _ in 0..self.all.len() {
+                    match self.all.get(&pid) {
+                        Some(&(parent, ..)) if parent == leader => return true,
+                        Some(&(parent, ..)) => pid = parent,
+                        None => return false,
+                    }
+                }
+                false
+            };
+            self.all
+                .iter()
+                .filter(|&(&pid, &(_, group, session))| {
+                    pid != leader && group != leader && (session == leader || descends(pid))
+                })
+                .filter_map(|(&pid, _)| Pid::from_raw(pid))
+                .collect()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = leader;
+            Vec::new()
+        }
+    }
+}
+
+/// Live processes in the session of `leader` or descending from it that a signal to its process
+/// group does not reach.
+fn strays(leader: Pid) -> Vec<Pid> {
+    ProcSnapshot::take().strays(leader)
 }
 
 /// The first process of a command, leader of its process group. It is reaped under the lock
@@ -377,14 +407,34 @@ impl Leader {
         to_pid(self.pid).is_some_and(|p| test_kill_process(p) == Err(Errno::SRCH))
     }
 
-    /// Whether the command, once ended or killed, left processes running (`server &`).
-    pub(crate) fn left_behind(&self) -> bool {
+    /// Whether the command left processes running, when this takes no process-table scan:
+    /// `Some(false)` when it cannot have, `Some(true)` when its process group still has one,
+    /// `None` when only a scan of its session and descendants can tell.
+    pub(crate) fn left_behind_fast(&self) -> Option<bool> {
         let reaped = self.child().is_none();
         let Some(p) = to_pid(self.pid).filter(|_| !reaped || self.pid_is_free()) else {
-            return false;
+            return Some(false);
         };
-        (reaped && test_kill_process_group(p) != Err(Errno::SRCH))
-            || (self.has_session && !strays(p).is_empty())
+        if reaped && test_kill_process_group(p) != Err(Errno::SRCH) {
+            return Some(true);
+        }
+        (!self.has_session).then_some(false)
+    }
+
+    /// Whether the command, once ended or killed, left processes running (`server &`).
+    pub(crate) fn left_behind(&self) -> bool {
+        if let Some(left) = self.left_behind_fast() {
+            return left;
+        }
+        self.left_behind_with(&ProcSnapshot::take())
+    }
+
+    /// [`Leader::left_behind`] reusing a process snapshot.
+    pub(crate) fn left_behind_with(&self, procs: &ProcSnapshot) -> bool {
+        match self.left_behind_fast() {
+            Some(left) => left,
+            None => to_pid(self.pid).is_some_and(|p| !procs.strays(p).is_empty()),
+        }
     }
 }
 

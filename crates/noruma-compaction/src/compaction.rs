@@ -2238,7 +2238,7 @@ mod tests {
                     source: "tool",
                     tool_name: "Edit",
                     excerpt: "Box::leak",
-                    is_builtin: false,
+                    ..Default::default()
                 },
                 TtsrBlockSpec {
                     name: "typed-retries",
@@ -2247,7 +2247,7 @@ mod tests {
                     source: "tool",
                     tool_name: "Edit",
                     excerpt: "as any",
-                    is_builtin: false,
+                    ..Default::default()
                 },
             ]),
             ttsr_tool_reminder_message(&[TtsrBlockSpec {

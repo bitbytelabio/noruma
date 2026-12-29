@@ -61,6 +61,7 @@ pub fn render_rules(action: TtsrAction, rules: &[TtsrRuleInfo]) -> String {
             tool_name: &r.tool_name,
             excerpt: &r.excerpt,
             is_builtin: r.is_builtin,
+            loads_skill: !r.skills.is_empty(),
         })
         .collect();
     match action {

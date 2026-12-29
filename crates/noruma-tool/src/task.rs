@@ -53,6 +53,9 @@ pub(crate) const OVERSIZE_NOTE: &str =
 pub(crate) const OVERFLOW_NOTE: &str =
     "\n[output beyond 50 MB was not saved; redirect it to a file to keep all of it]\n";
 const STALE_SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// How many finished commands whose session may still hold processes may wait before one
+/// process-table scan resolves them all.
+const LEFT_CHECK_BATCH: usize = 64;
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().expect("no code panics while holding a tool lock")
@@ -299,6 +302,9 @@ pub(crate) struct State {
     seq: i64,
     /// Exited commands that left processes running (`server &`).
     left_behind: Vec<Arc<Leader>>,
+    /// Finished commands whose session may still hold processes: their check needs a scan of
+    /// `/proc`, which waits for the rest of the batch.
+    left_pending: Vec<Arc<Leader>>,
     /// The model was told that commands run without the sandbox.
     warned_unsandboxed: bool,
 }
@@ -822,9 +828,11 @@ impl Manager {
     /// returns how many of them did. Nothing else ends these processes: [`Manager::cleanup`]
     /// leaves them alone, a later session may use them.
     pub fn kill_left_behind(&self) -> usize {
+        flush_left_pending(&self.inner);
         let left = std::mem::take(&mut lock(&self.inner.mu).left_behind);
+        let procs = process::ProcSnapshot::take();
         let mut n = 0;
-        for l in left.iter().filter(|l| l.left_behind()) {
+        for l in left.iter().filter(|l| l.left_behind_with(&procs)) {
             l.kill();
             n += 1;
         }
@@ -917,14 +925,46 @@ fn finish_task(inner: &Inner, t: &TaskRef, leader: &Arc<Leader>, done: &watch::S
     inner.changed.notify_waiters();
 }
 
-/// Remembers an exited command that left processes running.
+/// Remembers an exited command that left processes running. A command whose session may still
+/// hold processes is checked together with the next batch, so `/proc` is not scanned per command.
 pub(crate) fn note_left_behind(inner: &Inner, leader: &Arc<Leader>) {
-    if leader.left_behind() {
-        let mut st = lock(&inner.mu);
-        st.left_behind
-            .retain(|l| !Arc::ptr_eq(l, leader) && l.left_behind());
-        st.left_behind.push(Arc::clone(leader));
+    match leader.left_behind_fast() {
+        Some(true) => {
+            let mut st = lock(&inner.mu);
+            st.left_behind
+                .retain(|l| !Arc::ptr_eq(l, leader) && l.left_behind_fast() != Some(false));
+            st.left_behind.push(Arc::clone(leader));
+        }
+        Some(false) => {}
+        None => {
+            let full = {
+                let mut st = lock(&inner.mu);
+                if !st.left_pending.iter().any(|l| Arc::ptr_eq(l, leader)) {
+                    st.left_pending.push(Arc::clone(leader));
+                }
+                st.left_pending.len() >= LEFT_CHECK_BATCH
+            };
+            if full {
+                flush_left_pending(inner);
+            }
+        }
     }
+}
+
+/// Checks the finished commands waiting for a process-table scan in one snapshot.
+fn flush_left_pending(inner: &Inner) {
+    let pending = std::mem::take(&mut lock(&inner.mu).left_pending);
+    if pending.is_empty() {
+        return;
+    }
+    let procs = process::ProcSnapshot::take();
+    let mut st = lock(&inner.mu);
+    for l in pending {
+        if l.left_behind_with(&procs) && !st.left_behind.iter().any(|x| Arc::ptr_eq(x, &l)) {
+            st.left_behind.push(l);
+        }
+    }
+    st.left_behind.retain(|l| l.left_behind_with(&procs));
 }
 
 /// Ends a task that still runs; false when it does not.

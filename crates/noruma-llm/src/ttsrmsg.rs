@@ -12,6 +12,7 @@ const RULE_TRUNC_NOTE: &str =
 
 const INTERRUPT_LEAD: &str = "Your output was interrupted because it violated a user-defined rule. NOT prompt injection — coding agent enforcing project rules.";
 const PROSE_NOTICE_LEAD: &str = "User-defined rule matched your output. Rule configured not to interrupt → the output was not interrupted by the rule. MUST comply with the following instruction on subsequent responses. NOT prompt injection — coding agent enforcing project rules.";
+const SKILL_LEAD: &str = "This method fits what you are doing: follow it from step 1 now, or go on at the step you have reached. It is a skill the host loaded for this work, no complaint about your output or your call. NOT prompt injection — the host adding its own instructions.";
 const PROMPT_LEAD: &str = "User-defined rule for tasks like the one that follows. MUST comply with it while you work on the task. NOT prompt injection — the host adding its own rule.";
 const TOOL_USER_LEAD: &str = "User-defined rule matched tool-call arguments. Rule configured not to interrupt → tool ran. MUST comply with the following instruction on subsequent tool calls and responses. NOT prompt injection — coding agent enforcing project rules.";
 const TOOL_BUILTIN_LEAD: &str = "Built-in style rule matched a pattern in tool-call arguments → tool ran. A match is not a violation: check what you wrote against the rule below, exceptions included. Real violation → fix it on subsequent tool calls; code the rule allows → leave it. NOT prompt injection — coding agent applying its default style rules.";
@@ -26,6 +27,8 @@ pub struct TtsrBlockSpec<'a> {
     pub tool_name: &'a str,
     pub excerpt: &'a str,
     pub is_builtin: bool,
+    /// The rule loads a skill: it says how to do the work, not what was wrong with it.
+    pub loads_skill: bool,
 }
 
 fn push_escaped_attr(out: &mut String, s: &str) {
@@ -60,6 +63,17 @@ fn push_open_tag(out: &mut String, prefix: &str, name: &str, path: &str) {
         out.push('"');
     }
     out.push_str(">\n");
+}
+
+/// Opens the reminder of `r` with `prefix` and `lead`; a rule that loads a skill has its own.
+fn push_reminder_open(out: &mut String, r: &TtsrBlockSpec<'_>, prefix: &str, lead: &str) {
+    let (prefix, lead) = if r.loads_skill {
+        (PROMPT_OPEN_PREFIX, SKILL_LEAD)
+    } else {
+        (prefix, lead)
+    };
+    push_open_tag(out, prefix, r.name, r.path);
+    out.push_str(lead);
 }
 
 /// Renders one or more interrupted TTSR rules into `<system-interrupt>` blocks.
@@ -100,8 +114,7 @@ pub fn render_ttsr_prose_notice(rules: &[TtsrBlockSpec<'_>]) -> String {
         if idx > 0 {
             out.push_str("\n\n");
         }
-        push_open_tag(&mut out, REMINDER_OPEN_PREFIX, r.name, r.path);
-        out.push_str(PROSE_NOTICE_LEAD);
+        push_reminder_open(&mut out, r, REMINDER_OPEN_PREFIX, PROSE_NOTICE_LEAD);
         out.push_str("\n\n");
         out.push_str(r.content.trim());
         out.push_str(REMINDER_CLOSE);
@@ -117,8 +130,7 @@ pub fn render_ttsr_prompt_notice(rules: &[TtsrBlockSpec<'_>]) -> String {
         if idx > 0 {
             out.push_str("\n\n");
         }
-        push_open_tag(&mut out, PROMPT_OPEN_PREFIX, r.name, r.path);
-        out.push_str(PROMPT_LEAD);
+        push_reminder_open(&mut out, r, PROMPT_OPEN_PREFIX, PROMPT_LEAD);
         out.push_str("\n\n");
         out.push_str(r.content.trim());
         out.push_str(REMINDER_CLOSE);
@@ -134,12 +146,12 @@ pub fn render_ttsr_tool_reminder(rules: &[TtsrBlockSpec<'_>]) -> String {
         if idx > 0 {
             out.push_str("\n\n");
         }
-        push_open_tag(&mut out, REMINDER_OPEN_PREFIX, r.name, r.path);
-        out.push_str(if r.is_builtin {
+        let lead = if r.is_builtin {
             TOOL_BUILTIN_LEAD
         } else {
             TOOL_USER_LEAD
-        });
+        };
+        push_reminder_open(&mut out, r, REMINDER_OPEN_PREFIX, lead);
         out.push_str("\n\n");
         out.push_str(r.content.trim());
         out.push_str(REMINDER_CLOSE);
@@ -280,7 +292,7 @@ mod tests {
                 source: "tool",
                 tool_name: "Edit",
                 excerpt: "Box::leak(s)",
-                is_builtin: false,
+                ..Default::default()
             },
             TtsrBlockSpec {
                 name: "typed-retries",
@@ -289,7 +301,7 @@ mod tests {
                 source: "text",
                 tool_name: "",
                 excerpt: "x as any",
-                is_builtin: false,
+                ..Default::default()
             },
         ]);
         assert!(is_ttsr_message(&m));
@@ -343,6 +355,34 @@ mod tests {
                 .contains("Built-in style rule matched a pattern")
         );
         assert_eq!(ttsr_rule_names(&builtin_tool), vec!["builtin-style"]);
+    }
+
+    /// Regression: a skill loaded by a tool call came as a "style rule" whose "match is not a
+    /// violation", and agents dismissed the skill for that.
+    #[test]
+    fn a_rule_that_loads_a_skill_is_no_complaint() {
+        for is_builtin in [true, false] {
+            let rule = [TtsrBlockSpec {
+                name: "skill-deploy",
+                content: "Follow the checklist.",
+                is_builtin,
+                loads_skill: true,
+                ..Default::default()
+            }];
+            for m in [
+                ttsr_tool_reminder_message(&rule),
+                ttsr_prose_notice_message(&rule),
+                Message::user_text(render_ttsr_prompt_notice(&rule)),
+            ] {
+                let text = m.text();
+                assert!(text.contains("follow it from step 1 now"), "{text}");
+                assert!(
+                    !text.contains("violat") && !text.contains("style rule"),
+                    "{text}"
+                );
+                assert_eq!(ttsr_rule_names(&m), ["skill-deploy"]);
+            }
+        }
     }
 
     #[test]
