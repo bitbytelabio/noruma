@@ -2173,12 +2173,14 @@ impl Loop {
         can_interrupt: bool,
         tool_reminders: &mut Vec<TtsrRuleInfo>,
     ) -> Option<TtsrMatchOutcome> {
+        let len = cur.input.len();
         let (raw, refusal) = match parse_arguments(&cur.input) {
-            Some(raw) if !(cut && cur.input.trim().is_empty()) => (raw, None),
-            _ => (
-                empty_raw_json(),
-                Some(broken_arguments(cut, cur.input.len())),
-            ),
+            Ok(_) if cut && cur.input.trim().is_empty() => {
+                (empty_raw_json(), Some(cut_arguments(len)))
+            }
+            Ok(raw) => (raw, None),
+            Err(_) if cut => (empty_raw_json(), Some(cut_arguments(len))),
+            Err(why) => (empty_raw_json(), Some(broken_arguments(len, &why))),
         };
         let block = ContentBlock::ToolUse {
             id: cur.id,
@@ -2360,7 +2362,7 @@ impl Loop {
                     let cut = cut_short(&c.stop_reason)
                         && k == last
                         && input.as_deref().is_none_or(|raw| raw.get().trim() == "{}");
-                    let refusal = cut.then(|| broken_arguments(true, 0));
+                    let refusal = cut.then(|| cut_arguments(0));
                     kept_blocks.push(b.clone());
                     self.emit(Event::ToolUse(b.clone())).await;
                     exec.add(b.clone(), refusal);
@@ -2405,31 +2407,116 @@ fn cut_short(stop_reason: &str) -> bool {
     matches!(stop_reason, "max_tokens" | WINDOW_EXCEEDED)
 }
 
-/// The arguments object of a call; empty input is a call without arguments. `None` when the text
-/// is anything else.
-fn parse_arguments(input: &str) -> Option<RawJson> {
+/// The arguments object of a call; empty input is a call without arguments. When the text is
+/// anything else, the error says why and where.
+///
+/// Models forget to escape line breaks and backslashes in long strings, so text that is no JSON is
+/// read once more with those escaped.
+fn parse_arguments(input: &str) -> Result<RawJson, String> {
     let s = input.trim();
     if s.is_empty() || s == "null" {
-        return Some(empty_raw_json());
+        return Ok(empty_raw_json());
     }
     if !s.starts_with('{') {
-        return None;
+        return Err(failure_at(s, 0, "expected `{`"));
     }
-    RawValue::from_string(s.to_owned()).ok()
+    if let Ok(raw) = RawValue::from_string(s.to_owned()) {
+        return Ok(raw);
+    }
+    let Escaped { text, added } = escape_strings(s);
+    // The error counts lines and columns of the escaped text.
+    let err = match serde_json::from_str::<&RawValue>(&text) {
+        Ok(raw) => return Ok(raw.to_owned()),
+        Err(err) => err,
+    };
+    let lines = text
+        .split_inclusive('\n')
+        .take(err.line().saturating_sub(1));
+    let at = lines.map(str::len).sum::<usize>() + err.column().saturating_sub(1);
+    let at = at - added.partition_point(|own| *own < at);
+    let why = err.to_string();
+    let why = why.split(" at line ").next().unwrap_or_default();
+    Err(failure_at(s, at, why))
 }
 
-/// The answer to a call whose arguments arrived broken (`len` bytes of them). Running it with
-/// none instead would act on the tool's defaults, or complain about fields the model did write.
-fn broken_arguments(cut: bool, len: usize) -> String {
-    if cut {
-        format!(
-            "Error: this call did not run: your answer hit the output token limit inside its arguments (after {len} bytes). Send it again with shorter arguments; write a long file in several parts."
-        )
-    } else {
-        format!(
-            "Error: this call did not run: its arguments ({len} bytes) are not a valid JSON object. Send it again with valid JSON; escape quotes, backslashes and newlines inside strings."
-        )
+/// Says that `text` fails at the byte `at` because of `why`, with what stands around there.
+fn failure_at(text: &str, at: usize, why: &str) -> String {
+    const BEFORE: usize = 60;
+    const AFTER: usize = 20;
+    let at = text.floor_char_boundary(at);
+    let start = text.ceil_char_boundary(at.saturating_sub(BEFORE));
+    let end = text.floor_char_boundary(at + AFTER);
+    let line = text[..at].rfind('\n').map_or(0, |end| end + 1);
+    let excerpt = text[start..end].replace(char::is_control, " ");
+    format!(
+        "{why} at line {}, column {}, near `{excerpt}`",
+        text[..line].matches('\n').count() + 1,
+        text[line..at].chars().count() + 1,
+    )
+}
+
+/// JSON text with its strings escaped.
+struct Escaped {
+    text: String,
+    /// Where bytes were added to it, in order.
+    added: Vec<usize>,
+}
+
+/// `json` with the control characters in its strings escaped, and every backslash there that
+/// begins no escape doubled: `\d` and `\'` stand for what the model wrote, backslash included.
+fn escape_strings(json: &str) -> Escaped {
+    let mut text = String::with_capacity(json.len() + 16);
+    let mut added = Vec::new();
+    let mut in_string = false;
+    let mut rest = json.chars();
+    while let Some(c) = rest.next() {
+        let whole = text.len();
+        match c {
+            '\\' if in_string => {
+                let is_escape = match rest.as_str().as_bytes() {
+                    [b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't', ..] => true,
+                    [b'u', a, b, c, d, ..] => [a, b, c, d].iter().all(|b| b.is_ascii_hexdigit()),
+                    _ => false,
+                };
+                text.push('\\');
+                if is_escape {
+                    text.extend(rest.next());
+                } else {
+                    text.push('\\');
+                    added.push(whole + 1);
+                }
+            }
+            '\0'..='\u{1f}' if in_string => {
+                match c {
+                    '\n' => text.push_str("\\n"),
+                    '\r' => text.push_str("\\r"),
+                    '\t' => text.push_str("\\t"),
+                    _ => text.push_str(&format!("\\u{:04x}", u32::from(c))),
+                }
+                added.extend(whole + 1..text.len());
+            }
+            _ => {
+                in_string ^= c == '"';
+                text.push(c);
+            }
+        }
     }
+    Escaped { text, added }
+}
+
+/// The answer to a call whose arguments the output limit cut off after `len` bytes. Running it with
+/// none instead would act on the tool's defaults, or complain about fields the model did write.
+fn cut_arguments(len: usize) -> String {
+    format!(
+        "Error: this call did not run: your answer hit the output token limit inside its arguments (after {len} bytes). Send it again with shorter arguments; write a long file in several parts."
+    )
+}
+
+/// [`cut_arguments`] for arguments of `len` bytes that are no JSON object, and `why`.
+fn broken_arguments(len: usize, why: &str) -> String {
+    format!(
+        "Error: this call did not run: its arguments ({len} bytes) are not a valid JSON object: {why}. Send it again with valid JSON; escape quotes, backslashes and newlines inside strings."
+    )
 }
 
 fn dedup_rules(rules: Vec<TtsrRuleInfo>) -> (Vec<TtsrRuleInfo>, Vec<String>) {
@@ -2557,6 +2644,60 @@ mod tests {
             assert!(!json_valid(bad), "{bad:?} does not balance");
         }
         assert!(json_valid("{\"a\":\"\\é\"}"));
+    }
+
+    /// Regression: long notes were refused for one line break or `\'` in them.
+    #[test]
+    fn strings_that_are_not_escaped_are_repaired() {
+        let field = |json: &str| {
+            let raw = parse_arguments(json).unwrap_or_else(|why| panic!("{json}: {why}"));
+            let args: HashMap<String, String> =
+                serde_json::from_str(raw.get()).expect("an object of strings");
+            args["a"].clone()
+        };
+        for (json, want) in [
+            (
+                "{\"a\":\"one\ntwo\r\n\tthree\u{1}\"}",
+                "one\ntwo\r\n\tthree\u{1}",
+            ),
+            (r#"{"a":"it\'s"}"#, r"it\'s"),
+            (
+                r#"{"a":"\d+\.\w \u12 \x41 \\d \"q\" \u00e9"}"#,
+                "\\d+\\.\\w \\u12 \\x41 \\d \"q\" é",
+            ),
+            ("{\"a\":\"curl \\\n  -d x\"}", "curl \\\n  -d x"),
+            ("{\n \"b\": \"é\n\", \"a\": \"x\"\n}", "x"),
+        ] {
+            assert_eq!(field(json), want, "{json}");
+        }
+        let valid = r#"{ "a" : "\u000a\/" }"#;
+        let raw = parse_arguments(valid).expect("valid JSON");
+        assert_eq!(raw.get(), valid, "what is valid stays as it is");
+    }
+
+    #[test]
+    fn arguments_that_stay_broken_say_where() {
+        for (json, want) in [
+            (
+                r#"{"path":"a","body":"xxx"#,
+                r#"EOF while parsing a string at line 1, column 23, near `{"path":"a","body":"xxx`"#,
+            ),
+            (
+                r#"{"a":"say "hi" now"}"#,
+                r#"expected `,` or `}` at line 1, column 12, near `{"a":"say "hi" now"}`"#,
+            ),
+            // Counted in what the model wrote, not in what was made of it.
+            (
+                "{\"a\":\"é\n\n\\'\", nope}",
+                "key must be a string at line 3, column 6, near `{\"a\":\"é  \\'\", nope}`",
+            ),
+            ("[1]", "expected `{` at line 1, column 1, near `[1]`"),
+        ] {
+            assert_eq!(parse_arguments(json).unwrap_err(), want, "{json}");
+        }
+        let long = format!(r#"{{"a":"{}" x}}"#, "é".repeat(400));
+        let why = parse_arguments(&long).unwrap_err();
+        assert!(why.len() < 200, "only an excerpt: {why}");
     }
 
     fn asst(text: &str) -> Message {

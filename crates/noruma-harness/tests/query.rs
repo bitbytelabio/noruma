@@ -1649,7 +1649,7 @@ async fn calls_with_broken_arguments_are_refused_not_run_empty() {
         (
             r#"{"path":"a","body":"xxx"#,
             "tool_use",
-            "not a valid JSON object",
+            r#"not a valid JSON object: EOF while parsing a string at line 1, column 23, near `{"path":"a","body":"xxx`"#,
         ),
         (r#"{"path": nope}"#, "tool_use", "not a valid JSON object"),
     ] {

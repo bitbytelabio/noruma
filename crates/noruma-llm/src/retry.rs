@@ -10,7 +10,7 @@ use futures::StreamExt as _;
 use http::HeaderMap;
 use tokio::time::timeout;
 
-use crate::anthropic::adopt_required_claude_code_version;
+use crate::anthropic::{adopt_required_claude_code_version, truncate};
 use crate::context::{Body, Ctx, Request, Response, sleep};
 use crate::credentials::{KeyAttempt, ResolvedKey, is_anthropic_oauth_token};
 use crate::error::{HttpStatusError, LlmError, Result};
@@ -201,6 +201,7 @@ where
                         && transient_attempt < max_retries
                     {
                         let delay = retry_delay_with_headers(cfg, &headers, transient_attempt);
+                        log_wait(cfg, provider_name, transient_attempt, delay, &err);
                         if !backoff_sleep(ctx, delay).await {
                             return Err(ctx.into_error());
                         }
@@ -217,6 +218,7 @@ where
                     && should_retry_header(&headers)
                 {
                     let delay = retry_delay_with_headers(cfg, &headers, transient_attempt);
+                    log_wait(cfg, provider_name, transient_attempt, delay, &err);
                     if !backoff_sleep(ctx, delay).await {
                         return Err(ctx.into_error());
                     }
@@ -228,7 +230,9 @@ where
             }
             Err(e) => {
                 if transient_attempt < max_retries && ctx.err().is_none() {
-                    if !backoff_sleep(ctx, cfg.retry_delay(transient_attempt)).await {
+                    let delay = cfg.retry_delay(transient_attempt);
+                    log_wait(cfg, provider_name, transient_attempt, delay, &e);
+                    if !backoff_sleep(ctx, delay).await {
                         return Err(ctx.into_error());
                     }
                     transient_attempt += 1;
@@ -402,6 +406,25 @@ fn retry_delay_with_headers(cfg: &ProviderConfig, headers: &HeaderMap, attempt: 
     }
 }
 
+/// Logs why a call is about to wait and for how long, next to the wait the provider asked for,
+/// which [`MAX_RETRY_AFTER`] may have cut.
+fn log_wait(cfg: &ProviderConfig, provider: &str, attempt: u32, delay: Duration, err: &LlmError) {
+    let http = err.as_http_status();
+    let header = |name: &str| http.and_then(|h| h.headers.get(name)?.to_str().ok());
+    tracing::warn!(
+        provider,
+        model = %cfg.model,
+        status = http.map(|h| h.status),
+        retry_after = header("retry-after"),
+        retry_after_ms = header("retry-after-ms"),
+        wait_ms = delay.as_millis() as u64,
+        attempt = attempt + 1,
+        max_retries = cfg.resolved_retries(),
+        reason = truncate(&err.to_string(), 300),
+        "[llm] waiting before a retry"
+    );
+}
+
 /// Exponential backoff: 0.5s, 1s, 2s, … capped at 8s.
 pub(crate) fn exp_backoff(attempt: u32) -> Duration {
     let shift = attempt.min(10);
@@ -422,6 +445,7 @@ pub(crate) async fn backoff_sleep(ctx: &Ctx, d: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -498,6 +522,7 @@ mod tests {
 
     struct Scripted {
         replies: Mutex<Vec<(u16, String)>>,
+        headers: HeaderMap,
         calls: AtomicUsize,
         seen_tokens: Mutex<Vec<String>>,
     }
@@ -522,7 +547,7 @@ mod tests {
             Box::pin(async move {
                 Ok(Response {
                     status,
-                    header: HeaderMap::new(),
+                    header: self.headers.clone(),
                     body: stream,
                 })
             })
@@ -611,6 +636,7 @@ mod tests {
         let replies: Vec<(u16, String)> = (0..12).map(|_| (429, "rate_limit".into())).collect();
         let transport = Arc::new(Scripted {
             replies: Mutex::new(replies),
+            headers: HeaderMap::new(),
             calls: AtomicUsize::new(0),
             seen_tokens: Mutex::new(Vec::new()),
         });
@@ -654,6 +680,7 @@ mod tests {
                 (401, "still bad".into()),
                 (200, "ok".into()),
             ]),
+            headers: HeaderMap::new(),
             calls: AtomicUsize::new(0),
             seen_tokens: Mutex::new(Vec::new()),
         });
@@ -692,6 +719,7 @@ mod tests {
     async fn single_account_429_falls_back_to_transient_retry() {
         let transport = Arc::new(Scripted {
             replies: Mutex::new(vec![(429, "rate_limit".into()), (200, "ok".into())]),
+            headers: HeaderMap::new(),
             calls: AtomicUsize::new(0),
             seen_tokens: Mutex::new(Vec::new()),
         });
@@ -725,5 +753,85 @@ mod tests {
         .unwrap();
         assert_eq!(used.token, "tok-only");
         assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Keeps the events of this crate, one `name=value` list each.
+    #[derive(Clone, Default)]
+    struct Events(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Events {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().target() != "noruma_llm::retry" {
+                return;
+            }
+            let mut line = String::new();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    let _ = write!(line, "{field}={value:?} ");
+                },
+            );
+            self.0.lock().unwrap().push(line);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_is_logged_with_its_reason_and_what_the_provider_asked_for() {
+        let events = Events::default();
+        // While only one subscriber exists, tracing asks the thread that logs first whether an
+        // event is wanted, which can be the one of another test. A second one avoids that.
+        let _second = tracing::Dispatch::new(events.clone());
+        let _guard = tracing::subscriber::set_default(events.clone());
+        let core = Core {
+            cfg: ProviderConfig {
+                model: "test-model".to_owned(),
+                retries: RetryPolicy::Count(2),
+                ..ProviderConfig::default()
+            },
+            client: HttpClient::new(Arc::new(Scripted {
+                replies: Mutex::new(vec![(429, "slow down".into()), (200, "ok".into())]),
+                headers: HeaderMap::from_iter([(
+                    http::header::RETRY_AFTER,
+                    http::HeaderValue::from_static("300"),
+                )]),
+                calls: AtomicUsize::new(0),
+                seen_tokens: Mutex::new(Vec::new()),
+            })),
+            limiter: None,
+            rejected: RejectedSignatures::default(),
+        };
+        do_stream(
+            &Ctx::background(),
+            &core,
+            ProviderFormat::Anthropic,
+            "s1",
+            build_fn,
+            "anthropic",
+        )
+        .await
+        .unwrap();
+        let events = events.0.lock().unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        for field in [
+            "provider=\"anthropic\"",
+            "model=test-model",
+            "status=429",
+            "retry_after=\"300\"",
+            "wait_ms=60000",
+            "attempt=1",
+            "max_retries=2",
+            "reason=\"anthropic: status 429: slow down\"",
+        ] {
+            assert!(events[0].contains(field), "{field} in {}", events[0]);
+        }
     }
 }
