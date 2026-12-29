@@ -314,6 +314,7 @@ async fn web_fetch(
         if reject_ip_literals && is_ip_literal(&u) {
             return Err("IP literal URLs are not allowed with a custom DNS resolver".to_owned());
         }
+        let is_https = u.scheme() == "https";
         let mut req = reqwest::Request::new(Method::GET, u);
         let headers = req.headers_mut();
         headers.insert(
@@ -323,21 +324,29 @@ async fn web_fetch(
         for (name, value) in [
             (reqwest::header::ACCEPT, BROWSER_ACCEPT),
             (reqwest::header::ACCEPT_LANGUAGE, BROWSER_ACCEPT_LANGUAGE),
-            (
-                reqwest::header::HeaderName::from_static("sec-ch-ua"),
-                BROWSER_SEC_CH_UA,
-            ),
-            (
-                reqwest::header::HeaderName::from_static("sec-ch-ua-mobile"),
-                "?0",
-            ),
-            (
-                reqwest::header::HeaderName::from_static("sec-ch-ua-platform"),
-                "\"Windows\"",
-            ),
         ] {
             if !headers.contains_key(&name) {
                 headers.insert(name, reqwest::header::HeaderValue::from_static(value));
+            }
+        }
+        if is_https {
+            for (name, value) in [
+                (
+                    reqwest::header::HeaderName::from_static("sec-ch-ua"),
+                    BROWSER_SEC_CH_UA,
+                ),
+                (
+                    reqwest::header::HeaderName::from_static("sec-ch-ua-mobile"),
+                    "?0",
+                ),
+                (
+                    reqwest::header::HeaderName::from_static("sec-ch-ua-platform"),
+                    "\"Windows\"",
+                ),
+            ] {
+                if !headers.contains_key(&name) {
+                    headers.insert(name, reqwest::header::HeaderValue::from_static(value));
+                }
             }
         }
         Ok(req)
@@ -856,8 +865,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn fetch_sends_browser_headers() {
+    async fn capture_request_headers(url: &str) -> reqwest::header::HeaderMap {
         let seen = Arc::new(std::sync::Mutex::new(reqwest::header::HeaderMap::new()));
         let capture = Arc::clone(&seen);
         let transport: Transport = Arc::new(move |req| {
@@ -868,21 +876,61 @@ mod tests {
             Box::pin(async move { Ok(resp) })
         });
         let tool = web_fetch_tool_with(&WebFetchConfig::default(), Some(&transport));
-        let input = RawValue::from_string(r#"{"url":"http://x/"}"#.to_owned()).expect("JSON");
+        let input = RawValue::from_string(format!(r#"{{"url":"{url}"}}"#)).expect("JSON");
         let _ = tool
             .call(&Ctx::background(), &input, None)
             .await
             .expect("WebFetch returns a result");
-        let headers = seen.lock().unwrap();
+        seen.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn fetch_sends_browser_headers() {
+        let headers = capture_request_headers("https://x/").await;
         assert_eq!(
             headers.get("user-agent").and_then(|v| v.to_str().ok()),
             Some(BROWSER_USER_AGENT)
         );
+        assert!(headers.get("accept").is_some(), "missing Accept");
         assert!(
             headers.get("accept-language").is_some(),
             "missing Accept-Language"
         );
         assert!(headers.get("sec-ch-ua").is_some(), "missing Sec-CH-UA");
+        assert!(
+            headers.get("sec-ch-ua-mobile").is_some(),
+            "missing Sec-CH-UA-Mobile"
+        );
+        assert!(
+            headers.get("sec-ch-ua-platform").is_some(),
+            "missing Sec-CH-UA-Platform"
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_omits_client_hints_on_http() {
+        let headers = capture_request_headers("http://x/").await;
+        assert_eq!(
+            headers.get("user-agent").and_then(|v| v.to_str().ok()),
+            Some(BROWSER_USER_AGENT)
+        );
+        assert!(headers.get("accept").is_some(), "missing Accept");
+        assert!(
+            headers.get("accept-language").is_some(),
+            "missing Accept-Language"
+        );
+        assert!(
+            headers.get("sec-ch-ua").is_none(),
+            "unexpected Sec-CH-UA on http"
+        );
+        assert!(
+            headers.get("sec-ch-ua-mobile").is_none(),
+            "unexpected Sec-CH-UA-Mobile on http"
+        );
+        assert!(
+            headers.get("sec-ch-ua-platform").is_none(),
+            "unexpected Sec-CH-UA-Platform on http"
+        );
     }
 
     #[test]
