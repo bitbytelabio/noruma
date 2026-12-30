@@ -15,7 +15,7 @@ use crate::boundary::paired_for_wire;
 use crate::context::{BoxStream, Ctx};
 use crate::credentials::ResolvedKey;
 use crate::error::{LlmError, Result};
-use crate::provider::{Completion, Core, Provider, RequestThinking, join_system};
+use crate::provider::{Completion, Core, Provider, ProviderConfig, RequestThinking, join_system};
 use crate::responses_common::image_source_to_url;
 use crate::retry::{BuiltRequest, backoff_sleep, do_stream};
 use crate::sse::SseScanner;
@@ -538,6 +538,29 @@ fn is_empty_response_retryable(stop_reason: &str) -> bool {
     stop_reason == "end_turn" || stop_reason.is_empty()
 }
 
+/// Logs that a response held nothing and waits before the call is made again; `false` when
+/// `ctx` ends first.
+pub(crate) async fn wait_after_empty(
+    ctx: &Ctx,
+    cfg: &ProviderConfig,
+    provider: &str,
+    stop_reason: &str,
+    attempt: u32,
+) -> bool {
+    let delay = cfg.empty_retry_delay(attempt);
+    tracing::warn!(
+        provider,
+        model = %cfg.model,
+        stop_reason,
+        wait_ms = delay.as_millis() as u64,
+        attempt = attempt + 1,
+        max_retries = cfg.resolved_empty_retries(),
+        reason = "empty response",
+        "[llm] waiting before a retry"
+    );
+    backoff_sleep(ctx, delay).await
+}
+
 fn build_headers(req: &CompletionRequest, key: &ResolvedKey, accept: &str) -> HeaderMap {
     let mut h = req.extra_headers.clone();
     h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -633,7 +656,7 @@ impl Provider for OpenAiProvider {
                 }
                 drop(scan);
                 if !emitted && is_empty_response_retryable(&stop_reason) && attempt < core.cfg.resolved_empty_retries() {
-                    if !backoff_sleep(&ctx, core.cfg.empty_retry_delay(attempt)).await {
+                    if !wait_after_empty(&ctx, &core.cfg, "openai", &stop_reason, attempt).await {
                         yield Err(ctx.into_error());
                         return;
                     }
@@ -693,7 +716,7 @@ impl Provider for OpenAiProvider {
                     && is_empty_response_retryable(&c.stop_reason)
                     && attempt < core.cfg.resolved_empty_retries()
                 {
-                    if !backoff_sleep(ctx, core.cfg.empty_retry_delay(attempt)).await {
+                    if !wait_after_empty(ctx, &core.cfg, "openai", &c.stop_reason, attempt).await {
                         return Err(ctx.into_error());
                     }
                     attempt += 1;
@@ -1002,7 +1025,123 @@ fn map_finish(r: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use futures::StreamExt as _;
+
     use super::*;
+    use crate::context::{HttpClient, Request, Response, RoundTripper};
+
+    /// Answers every call with nothing in it.
+    struct Empty(&'static str);
+
+    impl RoundTripper for Empty {
+        fn round_trip<'a>(
+            &'a self,
+            _ctx: &'a Ctx,
+            _req: Request,
+        ) -> BoxFuture<'a, Result<Response>> {
+            let body = Bytes::from_static(self.0.as_bytes());
+            Box::pin(async move {
+                Ok(Response {
+                    status: 200,
+                    header: HeaderMap::new(),
+                    body: futures::stream::once(async move { Ok(body) }).boxed(),
+                })
+            })
+        }
+    }
+
+    /// Keeps the waits that [`wait_after_empty`] logs, one `name=value` list each.
+    #[derive(Clone, Default)]
+    struct Waits(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Waits {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().target() != "noruma_llm::openai" {
+                return;
+            }
+            let mut line = String::new();
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    let _ = write!(line, "{field}={value:?} ");
+                },
+            );
+            self.0.lock().unwrap().push(line);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_after_an_empty_response_is_logged() {
+        let waits = Waits::default();
+        // While only one subscriber exists, tracing asks the thread that logs first whether an
+        // event is wanted, which can be the one of another test. A second one avoids that.
+        let _second = tracing::Dispatch::new(waits.clone());
+        let _guard = tracing::subscriber::set_default(waits.clone());
+        for (format, provider, whole, stream) in [
+            (
+                ProviderFormat::OpenAi,
+                "openai",
+                r#"{"choices":[{"message":{"content":""},"finish_reason":"stop"}]}"#,
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ),
+            (
+                ProviderFormat::Gemini,
+                "gemini",
+                r#"{"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}]}"#,
+                "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"STOP\"}]}\n\n",
+            ),
+        ] {
+            for (body, streams) in [(whole, false), (stream, true)] {
+                let provider_of_empty = ProviderConfig {
+                    format,
+                    base_url: Some("http://llm.test".to_owned()),
+                    api_key: Some("k".to_owned()),
+                    model: "m".to_owned(),
+                    http_client: Some(HttpClient::new(Arc::new(Empty(body)))),
+                    empty_response_interval: Some(Duration::from_secs(3)),
+                    ..ProviderConfig::default()
+                }
+                .build()
+                .unwrap();
+                let req = CompletionRequest {
+                    messages: vec![Message::user_text("hi")],
+                    ..Default::default()
+                };
+                let ctx = Ctx::background();
+                if streams {
+                    provider_of_empty.stream(&ctx, req).count().await;
+                } else {
+                    let _ = provider_of_empty.complete(&ctx, req).await;
+                }
+                let logged = std::mem::take(&mut *waits.0.lock().unwrap());
+                assert_eq!(logged.len(), 2, "{provider} streams={streams}: {logged:?}");
+                for field in [
+                    &format!("provider=\"{provider}\""),
+                    "model=m",
+                    "stop_reason=\"end_turn\"",
+                    "wait_ms=3000",
+                    "attempt=1",
+                    "max_retries=2",
+                    "reason=\"empty response\"",
+                ] {
+                    assert!(logged[0].contains(field), "{field} in {}", logged[0]);
+                }
+            }
+        }
+    }
 
     fn tool_use(id: &str) -> ContentBlock {
         ContentBlock::tool_use(id, "Bash", Some(raw_json_or_empty("{\"command\":\"ls\"}")))

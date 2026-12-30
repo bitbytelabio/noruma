@@ -51,7 +51,7 @@ const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Appl
 const BROWSER_ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
 const BROWSER_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 const BROWSER_SEC_CH_UA: &str =
-    "\"Google Chrome\";v=\"159\", \"Chromium\";v=\"159\", \"Not?A_Brand\";v=\"24\"";
+    "\"Google Chrome\";v=\"159\", \"Not/A)Brand\";v=\"8\", \"Chromium\";v=\"159\"";
 
 /// Builds the WebFetch tool.
 #[must_use]
@@ -896,7 +896,10 @@ mod tests {
             headers.get("accept-language").is_some(),
             "missing Accept-Language"
         );
-        assert!(headers.get("sec-ch-ua").is_some(), "missing Sec-CH-UA");
+        assert_eq!(
+            headers.get("sec-ch-ua").and_then(|v| v.to_str().ok()),
+            Some(r#""Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159""#)
+        );
         assert!(
             headers.get("sec-ch-ua-mobile").is_some(),
             "missing Sec-CH-UA-Mobile"

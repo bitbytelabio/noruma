@@ -21,9 +21,10 @@ use crate::boundary::paired_for_wire;
 use crate::context::{BoxStream, Ctx, Response};
 use crate::credentials::ResolvedKey;
 use crate::error::{LlmError, Result};
+use crate::openai::wait_after_empty;
 use crate::provider::{Completion, Core, Provider, RequestThinking, join_system};
 use crate::rejected::LeftOut;
-use crate::retry::{BuiltRequest, backoff_sleep, do_stream};
+use crate::retry::{BuiltRequest, do_stream};
 use crate::sse::SseScanner;
 use crate::thinking::{
     DisablePolicy, GOOGLE_DEFAULT_BUDGETS, MIN_OUTPUT_TOKENS, ResolvedThinking,
@@ -1265,7 +1266,7 @@ impl Provider for GeminiProvider {
                     && is_empty_response_retryable(&state.stop_reason)
                     && attempt < core.cfg.resolved_empty_retries()
                 {
-                    if !backoff_sleep(&ctx, core.cfg.empty_retry_delay(attempt)).await {
+                    if !wait_after_empty(&ctx, &core.cfg, "gemini", &state.stop_reason, attempt).await {
                         yield Err(ctx.into_error());
                         return;
                     }
@@ -1303,7 +1304,8 @@ impl Provider for GeminiProvider {
                     && is_empty_response_retryable(&comp.stop_reason)
                     && attempt < core.cfg.resolved_empty_retries()
                 {
-                    if !backoff_sleep(ctx, core.cfg.empty_retry_delay(attempt)).await {
+                    if !wait_after_empty(ctx, &core.cfg, "gemini", &comp.stop_reason, attempt).await
+                    {
                         return Err(ctx.into_error());
                     }
                     attempt += 1;
