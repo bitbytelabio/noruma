@@ -8,7 +8,7 @@ mod window;
 pub use compaction::{
     Compactor, Config, DEFAULT_CONTEXT_WINDOW, DEFAULT_KEEP_RECENT, DEFAULT_MAX_OUTPUT_TOKENS,
     HandoffWriter, History, Method, PreCompactionContextFn, Summarizer, estimate_tokens,
-    handoff_writer, is_overflow, summarizer,
+    handoff_writer, is_overflow, is_summary, summarizer,
 };
 pub use error::{CompactionError, Result};
 pub use summarizer::provider_summarizer;

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use chrono::DateTime;
 use futures::StreamExt as _;
 use http::HeaderMap;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::anthropic::{adopt_required_claude_code_version, truncate};
 use crate::context::{Body, Ctx, Request, Response, sleep};
@@ -83,6 +83,7 @@ where
     let mut adopted_version_retried = false;
     let mut cred_attempts: usize = 1;
     let mut transient_attempt: u32 = 0;
+    let mut waited_long = false;
     let max_retries = cfg.resolved_retries();
 
     loop {
@@ -200,11 +201,15 @@ where
                         && should_retry_header(&headers)
                         && transient_attempt < max_retries
                     {
-                        let delay = retry_delay_with_headers(cfg, &headers, transient_attempt);
-                        log_wait(cfg, provider_name, transient_attempt, delay, &err);
-                        if !backoff_sleep(ctx, delay).await {
-                            return Err(ctx.into_error());
-                        }
+                        let delay = retry_delay_with_headers(
+                            ctx,
+                            cfg,
+                            &headers,
+                            transient_attempt,
+                            &mut waited_long,
+                        );
+                        wait_to_retry(ctx, cfg, provider_name, transient_attempt, delay, err)
+                            .await?;
                         transient_attempt += 1;
                         cred_attempts += 1;
                         continue;
@@ -217,11 +222,14 @@ where
                     && is_retryable_status(status)
                     && should_retry_header(&headers)
                 {
-                    let delay = retry_delay_with_headers(cfg, &headers, transient_attempt);
-                    log_wait(cfg, provider_name, transient_attempt, delay, &err);
-                    if !backoff_sleep(ctx, delay).await {
-                        return Err(ctx.into_error());
-                    }
+                    let delay = retry_delay_with_headers(
+                        ctx,
+                        cfg,
+                        &headers,
+                        transient_attempt,
+                        &mut waited_long,
+                    );
+                    wait_to_retry(ctx, cfg, provider_name, transient_attempt, delay, err).await?;
                     transient_attempt += 1;
                     continue;
                 }
@@ -230,11 +238,8 @@ where
             }
             Err(e) => {
                 if transient_attempt < max_retries && ctx.err().is_none() {
-                    let delay = cfg.retry_delay(transient_attempt);
-                    log_wait(cfg, provider_name, transient_attempt, delay, &e);
-                    if !backoff_sleep(ctx, delay).await {
-                        return Err(ctx.into_error());
-                    }
+                    let delay = Ok(cfg.retry_delay(transient_attempt));
+                    wait_to_retry(ctx, cfg, provider_name, transient_attempt, delay, e).await?;
                     transient_attempt += 1;
                     continue;
                 }
@@ -343,7 +348,16 @@ fn should_retry_header(headers: &HeaderMap) -> bool {
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"))
 }
 
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// The longest wait a provider may ask for as often as retries are left.
+const SHORT_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// The longest wait a provider may ask for at all, once per call. Limits counted per minute are
+/// over by then; a longer one is for the caller, which may have another model. Callers that drop
+/// a call without an answer after three minutes still see the one that follows the wait.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
+/// What a context must have left after a requested wait, for the attempt that follows.
+const ATTEMPT_ROOM: Duration = Duration::from_secs(5);
+/// Above this a requested wait is only known to be longer.
+const DAY: Duration = Duration::from_hours(24);
 
 /// The server-requested wait from `retry-after-ms` / `retry-after` (seconds or HTTP date),
 /// capped at `cap`; `None` when absent, unparsable, or not in the future.
@@ -396,25 +410,119 @@ fn jitter_duration(base: Duration, attempt: u32) -> Duration {
     Duration::from_millis(base_ms.saturating_sub(spread).saturating_add(offset))
 }
 
-fn retry_delay_with_headers(cfg: &ProviderConfig, headers: &HeaderMap, attempt: u32) -> Duration {
-    if let Some(d) = parse_retry_after(headers, MAX_RETRY_AFTER) {
-        return d;
+/// A provider asks for a longer wait than a call may take.
+struct TooLong {
+    asked: Duration,
+    bound: Duration,
+}
+
+/// The wait before the next attempt: what the provider asks for, in full and only when `ctx` has
+/// the time for it and [`ATTEMPT_ROOM`], else the backoff.
+/// `waited_long` remembers that the call has used its one wait above [`SHORT_RETRY_AFTER`].
+fn retry_delay_with_headers(
+    ctx: &Ctx,
+    cfg: &ProviderConfig,
+    headers: &HeaderMap,
+    attempt: u32,
+    waited_long: &mut bool,
+) -> Result<Duration, TooLong> {
+    if let Some(asked) = parse_retry_after(headers, DAY) {
+        let cap = if *waited_long {
+            SHORT_RETRY_AFTER
+        } else {
+            MAX_RETRY_AFTER
+        };
+        // A wait that takes all the time left would end in a timeout, which nobody fails over from.
+        let bound = ctx.deadline().map_or(cap, |d| {
+            let left = d.saturating_duration_since(Instant::now());
+            left.saturating_sub(ATTEMPT_ROOM).min(cap)
+        });
+        if asked > bound {
+            return Err(TooLong { asked, bound });
+        }
+        *waited_long |= asked > SHORT_RETRY_AFTER;
+        return Ok(asked);
     }
-    match cfg.retry_interval {
+    Ok(match cfg.retry_interval {
         Some(d) if !d.is_zero() => d,
         _ => jitter_duration(exp_backoff(attempt), attempt),
+    })
+}
+
+/// Waits before the next attempt, or fails when the wait is too long or `ctx` ends first. `err`,
+/// the reason to wait, is the error of a wait that is too long: it keeps its status, by which a
+/// caller moves on to another model, and says why nothing was retried.
+async fn wait_to_retry(
+    ctx: &Ctx,
+    cfg: &ProviderConfig,
+    provider: &str,
+    attempt: u32,
+    delay: Result<Duration, TooLong>,
+    mut err: LlmError,
+) -> Result<()> {
+    if ctx.err().is_some() {
+        return Err(ctx.into_error());
+    }
+    match delay {
+        Ok(delay) => {
+            log_wait(cfg, provider, attempt, delay, &err);
+            if backoff_sleep(ctx, delay).await {
+                Ok(())
+            } else {
+                Err(ctx.into_error())
+            }
+        }
+        Err(TooLong { asked, bound }) => {
+            if let LlmError::HttpStatus(http) = &mut err {
+                let asked = if asked < DAY {
+                    format!("{} s", asked.as_secs_f64().ceil())
+                } else {
+                    "a day or more".to_owned()
+                };
+                // In front, for logs cut the text of an error at its end.
+                http.message = format!(
+                    "not retried, the provider asks to wait {asked} and at most {} s are left to wait: {}",
+                    bound.as_secs(),
+                    http.message
+                );
+            }
+            let header = |name| header_text(&err, name);
+            tracing::warn!(
+                provider,
+                model = %cfg.model,
+                retry_after = header("retry-after"),
+                retry_after_ms = header("retry-after-ms"),
+                max_wait_ms = bound.as_millis() as u64,
+                attempt = attempt + 1,
+                max_retries = cfg.resolved_retries(),
+                reason = truncate(&err.to_string(), 300),
+                "[llm] giving up instead of waiting"
+            );
+            Err(err)
+        }
     }
 }
 
-/// Logs why a call is about to wait and for how long, next to the wait the provider asked for,
-/// which [`MAX_RETRY_AFTER`] may have cut.
+/// The header `name` of the response `err` is about, for the log: the start of a number or a date.
+/// Anything else a server puts there may be long or secret and is only said to be there.
+fn header_text<'a>(err: &'a LlmError, name: &str) -> Option<&'a str> {
+    let value = err.as_http_status()?.headers.get(name)?;
+    let text = value.to_str().unwrap_or_default().trim();
+    let is_date = || !text.contains('(') && DateTime::parse_from_rfc2822(text).is_ok();
+    if text.parse::<f64>().is_ok() || is_date() {
+        Some(text.get(..32).unwrap_or(text))
+    } else {
+        Some("unreadable")
+    }
+}
+
+/// Logs why a call is about to wait and for how long, next to the headers it goes by.
 fn log_wait(cfg: &ProviderConfig, provider: &str, attempt: u32, delay: Duration, err: &LlmError) {
-    let http = err.as_http_status();
-    let header = |name: &str| http.and_then(|h| h.headers.get(name)?.to_str().ok());
+    let header = |name| header_text(err, name);
     tracing::warn!(
         provider,
         model = %cfg.model,
-        status = http.map(|h| h.status),
+        status = err.as_http_status().map(|h| h.status),
         retry_after = header("retry-after"),
         retry_after_ms = header("retry-after-ms"),
         wait_ms = delay.as_millis() as u64,
@@ -444,7 +552,7 @@ pub(crate) async fn backoff_sleep(ctx: &Ctx, d: Duration) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fmt::Write as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -755,9 +863,27 @@ mod tests {
         assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
     }
 
-    /// Keeps the events of this crate, one `name=value` list each.
+    /// Keeps what this crate logs about waits: the level and a `name=value` list of each event.
     #[derive(Clone, Default)]
-    struct Events(Arc<Mutex<Vec<String>>>);
+    pub(crate) struct Events(Arc<Mutex<Vec<String>>>);
+
+    impl Events {
+        /// The events of this thread until the guard goes.
+        pub(crate) fn capture() -> (Events, Capture) {
+            let events = Events::default();
+            // While only one subscriber exists, tracing asks the thread that logs first whether an
+            // event is wanted, which can be the one of another test. A second one avoids that.
+            let second = tracing::Dispatch::new(events.clone());
+            let guard = tracing::subscriber::set_default(events.clone());
+            (events, (second, guard))
+        }
+
+        pub(crate) fn lines(&self) -> Vec<String> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    type Capture = (tracing::Dispatch, tracing::subscriber::DefaultGuard);
 
     impl tracing::Subscriber for Events {
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
@@ -769,10 +895,11 @@ mod tests {
         fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
         fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
         fn event(&self, event: &tracing::Event<'_>) {
-            if event.metadata().target() != "noruma_llm::retry" {
+            let meta = event.metadata();
+            if !matches!(meta.target(), "noruma_llm::retry" | "noruma_llm::ratelimit") {
                 return;
             }
-            let mut line = String::new();
+            let mut line = format!("{} ", meta.level());
             event.record(
                 &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
                     let _ = write!(line, "{field}={value:?} ");
@@ -784,49 +911,207 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_wait_is_logged_with_its_reason_and_what_the_provider_asked_for() {
-        let events = Events::default();
-        // While only one subscriber exists, tracing asks the thread that logs first whether an
-        // event is wanted, which can be the one of another test. A second one avoids that.
-        let _second = tracing::Dispatch::new(events.clone());
-        let _guard = tracing::subscriber::set_default(events.clone());
+    /// A provider without credentials that answers every call with 429 and `headers`, but the
+    /// last of `calls` with 200.
+    fn limited(calls: usize, headers: HeaderMap) -> (Core, Arc<Scripted>) {
+        let mut replies = vec![(429, "slow down".to_owned()); calls - 1];
+        replies.push((200, "ok".to_owned()));
+        let transport = Arc::new(Scripted {
+            replies: Mutex::new(replies),
+            headers,
+            calls: AtomicUsize::new(0),
+            seen_tokens: Mutex::new(Vec::new()),
+        });
         let core = Core {
             cfg: ProviderConfig {
                 model: "test-model".to_owned(),
                 retries: RetryPolicy::Count(2),
                 ..ProviderConfig::default()
             },
-            client: HttpClient::new(Arc::new(Scripted {
-                replies: Mutex::new(vec![(429, "slow down".into()), (200, "ok".into())]),
-                headers: HeaderMap::from_iter([(
-                    http::header::RETRY_AFTER,
-                    http::HeaderValue::from_static("300"),
-                )]),
-                calls: AtomicUsize::new(0),
-                seen_tokens: Mutex::new(Vec::new()),
-            })),
+            client: HttpClient::new(transport.clone()),
             limiter: None,
             rejected: RejectedSignatures::default(),
         };
-        do_stream(
-            &Ctx::background(),
-            &core,
-            ProviderFormat::Anthropic,
-            "s1",
-            build_fn,
-            "anthropic",
-        )
-        .await
-        .unwrap();
-        let events = events.0.lock().unwrap();
+        (core, transport)
+    }
+
+    fn header(name: &'static str, value: &str) -> HeaderMap {
+        HeaderMap::from_iter([(
+            http::HeaderName::from_static(name),
+            http::HeaderValue::from_str(value).unwrap(),
+        )])
+    }
+
+    async fn call(ctx: &Ctx, core: &Core) -> Result<()> {
+        let format = ProviderFormat::Anthropic;
+        do_stream(ctx, core, format, "s1", build_fn, "anthropic")
+            .await
+            .map(|_| ())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_requested_wait_up_to_the_bound_is_kept_in_full() {
+        for (name, value, want) in [
+            ("retry-after", "7", 7),
+            ("retry-after", "61", 61),
+            ("retry-after", "120", 120),
+            ("retry-after-ms", "90000", 90),
+        ] {
+            let (core, transport) = limited(2, header(name, value));
+            let start = Instant::now();
+            call(&Ctx::background(), &core).await.unwrap();
+            assert_eq!(start.elapsed().as_secs(), want, "{name}: {value}");
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_longer_wait_fails_at_once_and_says_why() {
+        for (value, asked) in [
+            ("121", "wait 121 s"),
+            ("3600", "wait 3600 s"),
+            ("1e300", "wait a day or more"),
+            ("99999999999999999999999999", "wait a day or more"),
+        ] {
+            let (core, transport) = limited(2, header("retry-after", value));
+            let start = Instant::now();
+            let err = call(&Ctx::background(), &core).await.unwrap_err();
+            assert_eq!(start.elapsed(), Duration::ZERO, "{value}");
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 1, "{value}");
+            // The status is what makes a pool go on to its next member.
+            assert_eq!(err.as_http_status().map(|h| h.status), Some(429));
+            let text = err.to_string();
+            assert!(text.contains(asked) && text.contains("slow down"), "{text}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_the_context_has_no_time_for_fails_at_once() {
+        for (budget, asked, fits) in [(60, "45", true), (60, "56", false), (30, "45", false)] {
+            let (core, transport) = limited(2, header("retry-after", asked));
+            let (ctx, _cancel) = Ctx::background().with_timeout(Duration::from_secs(budget));
+            let start = Instant::now();
+            let res = call(&ctx, &core).await;
+            assert_eq!(res.is_ok(), fits, "{asked} s of {budget} s");
+            if let Err(err) = res {
+                assert_eq!(start.elapsed(), Duration::ZERO);
+                assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(err.as_http_status().map(|h| h.status), Some(429), "{err}");
+                assert!(ctx.err().is_none(), "time is left for another model");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_context_ends_the_call_with_its_own_error() {
+        let (core, _) = limited(2, header("retry-after", "7"));
+        let (ctx, _cancel) = Ctx::background().with_timeout(Duration::ZERO);
+        let err = call(&ctx, &core).await.unwrap_err();
+        assert_eq!(err.as_ctx_error(), Some(crate::CtxError::DeadlineExceeded));
+        assert!(err.as_http_status().is_none(), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unusable_header_leaves_the_backoff_and_is_not_copied_to_the_log() {
+        let digits = "9".repeat(400);
+        for (value, logged) in [
+            ("inf", "inf"),
+            ("NaN", "NaN"),
+            (digits.as_str(), &digits[..32]),
+            ("Bearer sk-secret", "unreadable"),
+            ("Mon, 02 Jan 2006 15:04:05 GMT (sk-secret)", "unreadable"),
+        ] {
+            let (events, _guard) = Events::capture();
+            let (core, transport) = limited(2, header("retry-after", value));
+            let start = Instant::now();
+            call(&Ctx::background(), &core).await.unwrap();
+            let waited = start.elapsed().as_millis();
+            assert!((400..=601).contains(&waited), "{value}: {waited} ms");
+            assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+            let lines = events.lines();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            let field = format!("retry_after=\"{logged}\" ");
+            assert!(lines[0].contains(&field), "{field} in {}", lines[0]);
+        }
+    }
+
+    #[test]
+    fn a_wait_that_is_no_number_is_no_wait() {
+        let cap = Duration::from_secs(3600);
+        for value in ["inf", "NaN", "-5", "0", "soon"] {
+            assert_eq!(parse_retry_after(&header("retry-after", value), cap), None);
+        }
+        let mut both = header("retry-after-ms", "inf");
+        both.extend(header("retry-after", "10"));
+        assert_eq!(parse_retry_after(&both, cap), Some(Duration::from_secs(10)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_waits_above_a_minute_only_once() {
+        let (core, transport) = limited(3, header("retry-after", "120"));
+        let start = Instant::now();
+        let err = call(&Ctx::background(), &core).await.unwrap_err();
+        assert_eq!(start.elapsed().as_secs(), 120);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
+        assert!(err.to_string().contains("asks to wait 120 s"), "{err}");
+
+        let (core, _) = limited(3, header("retry-after", "60"));
+        let start = Instant::now();
+        call(&Ctx::background(), &core).await.unwrap();
+        assert_eq!(start.elapsed().as_secs(), 120, "two waits of a minute");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_requested_wait_may_be_an_http_date() {
+        let at = |secs: i64| {
+            let t = chrono::Utc::now() + chrono::TimeDelta::seconds(secs);
+            header(
+                "retry-after",
+                &t.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
+            )
+        };
+        // A date has whole seconds, and the wall clock goes on during the test.
+        for (secs, want) in [(100, 90..=100), (-120, 0..=1)] {
+            let (core, _) = limited(2, at(secs));
+            let start = Instant::now();
+            call(&Ctx::background(), &core).await.unwrap();
+            let waited = start.elapsed().as_secs();
+            assert!(want.contains(&waited), "{secs}: waited {waited} s");
+        }
+        let (core, transport) = limited(2, at(7200));
+        assert!(call(&Ctx::background(), &core).await.is_err());
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_wait_ends_with_its_context() {
+        let (core, transport) = limited(2, header("retry-after", "120"));
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        let start = Instant::now();
+        let (res, ()) = tokio::join!(call(&ctx, &core), async {
+            tokio::time::sleep(Duration::from_secs(90)).await;
+            cancel.cancel();
+        });
+        assert!(res.unwrap_err().is_canceled());
+        assert_eq!(start.elapsed().as_secs(), 90);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wait_is_logged_before_it_starts_with_its_reason() {
+        let (events, _guard) = Events::capture();
+        let (core, _) = limited(2, header("retry-after", "120"));
+        let ctx = Ctx::background();
+        let waiting = timeout(Duration::from_secs(1), call(&ctx, &core)).await;
+        assert!(waiting.is_err(), "still waiting");
+        let events = events.lines();
         assert_eq!(events.len(), 1, "{events:?}");
         for field in [
             "provider=\"anthropic\"",
             "model=test-model",
             "status=429",
-            "retry_after=\"300\"",
-            "wait_ms=60000",
+            "retry_after=\"120\"",
+            "wait_ms=120000",
             "attempt=1",
             "max_retries=2",
             "reason=\"anthropic: status 429: slow down\"",

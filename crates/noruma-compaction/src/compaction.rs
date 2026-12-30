@@ -167,6 +167,14 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The request size in tokens from which AutoCompact summarizes the conversation; `None` when
+    /// compaction is off.
+    #[must_use]
+    pub fn auto_threshold(&self) -> Option<u64> {
+        (self.context_window > 0)
+            .then(|| Window::new(self.context_window, self.max_output_tokens).auto_threshold())
+    }
+
     /// Whether MicroCompact may clear `name`'s results.
     fn compactable(&self, name: &str) -> bool {
         COMPACTABLE_TOOLS.contains(&name)
@@ -683,6 +691,18 @@ impl Compactor {
     }
 }
 
+/// Whether `m` is the summary a compaction put in the place of the messages before it.
+#[must_use]
+pub fn is_summary(m: &Message) -> bool {
+    m.role.is_user()
+        && m.blocks()
+            .first()
+            .and_then(ContentBlock::as_text)
+            .is_some_and(|t| {
+                t.starts_with(COMPACT_CONTINUATION_PREAMBLE) || t.starts_with(HANDOFF_CONTEXT_OPEN)
+            })
+}
+
 /// Estimates token count at about 4 characters (bytes) per token, counted per block type.
 #[must_use]
 pub fn estimate_tokens(msgs: &[Message]) -> u64 {
@@ -1158,7 +1178,10 @@ mod tests {
                 assert_eq!(*history, boundary::messages_for_api(&original), "{name}");
             }
             let Some(out) = out else { continue };
-            let first = boundary::messages_for_api(&out)[0].text();
+            let view = boundary::messages_for_api(&out);
+            assert!(is_summary(&view[0]), "{name}");
+            assert!(!view[1..].iter().any(is_summary), "{name}");
+            let first = view[0].text();
             if case.handoff {
                 assert!(first.starts_with("Context replaced."), "{name}: {first}");
                 assert!(
@@ -1486,6 +1509,8 @@ mod tests {
         assert_eq!(c.window().effective, 192_000);
         assert_eq!(c.window().buffer(), 13_000);
         assert_eq!(c.window().auto_threshold(), 179_000);
+        assert_eq!(c.cfg.auto_threshold(), Some(179_000));
+        assert_eq!(cfg(0, 8_000, 8).auto_threshold(), None);
         let big = Compactor::new(cfg(1_000_000, 32_000, 8), None);
         assert_eq!(
             (

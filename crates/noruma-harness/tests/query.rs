@@ -6,14 +6,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use noruma_harness::query::{CallModelFn, RequestPrefix, query};
+use noruma_harness::query::{
+    CallModelFn, LastCompaction, RequestPrefix, call_model_sync_fn, query,
+};
 use noruma_harness::{
     Compactor, Event, QueryDeps, QueryInput, Terminal, TerminalReason, TtsrAction,
     TtsrCheckContext, TtsrMatchOutcome, TtsrRuleInfo, TtsrRunner,
 };
+use noruma_llm::boundary::{BoundaryMeta, boundary_message};
 use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::error::LlmError;
-use noruma_llm::types::{CompletionRequest, ContentBlock, Message, StreamEvent, Usage};
+use noruma_llm::provider::Completion;
+use noruma_llm::types::{
+    CompletionRequest, ContentBlock, Message, Role, StreamEvent, Usage, empty_raw_json,
+};
 use noruma_permission::pipeline::Context;
 use noruma_permission::{Decision, PermissionMode};
 use noruma_tool::Result as ToolCallResult;
@@ -449,6 +455,92 @@ async fn compaction_sees_how_the_next_request_starts() {
     assert_eq!(want.messages, [Message::user_text("today")]);
     want.messages.extend(history);
     assert_eq!(sent[0], want);
+}
+
+/// Replaces the history by a summary before the second turn.
+#[derive(Default)]
+struct SecondTurn(AtomicUsize);
+
+impl Compactor for SecondTurn {
+    fn pre<'a>(
+        &'a self,
+        _: &'a Ctx,
+        mut msgs: Vec<Message>,
+        _: u64,
+    ) -> BoxFuture<'a, Vec<Message>> {
+        Box::pin(async move {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 1 {
+                let meta = BoundaryMeta {
+                    pre_tokens: 42,
+                    ..BoundaryMeta::default()
+                };
+                msgs.push(boundary_message(&meta));
+                msgs.push(Message::user_text("summary"));
+            }
+            msgs
+        })
+    }
+    fn reactive<'a>(&'a self, _: &'a Ctx, _: &[Message]) -> BoxFuture<'a, Option<Vec<Message>>> {
+        Box::pin(async move { None })
+    }
+    fn is_overflow(&self, _: &(dyn std::error::Error + 'static)) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn a_call_knows_the_compaction_its_history_starts_after() {
+    for non_streaming in [false, true] {
+        let seen: Arc<Mutex<Vec<Option<u64>>>> = Arc::default();
+        let note = {
+            let seen = Arc::clone(&seen);
+            move |ctx: &Ctx| {
+                let mut seen = seen.lock().unwrap();
+                seen.push(LastCompaction::of(ctx).map(|c| c.pre_tokens));
+                seen.len()
+            }
+        };
+        let streamed = note.clone();
+        let deps = QueryDeps {
+            call_model: Some(Arc::new(move |ctx: &Ctx, _| {
+                let turn = match streamed(ctx) {
+                    1 => vec![
+                        tool_start("a", "Lookup"),
+                        tool_input("{}"),
+                        stop("tool_use", 0),
+                    ],
+                    _ => text_reply("done"),
+                };
+                futures::stream::iter(turn.into_iter().map(Ok)).boxed()
+            })),
+            call_model_sync: Some(call_model_sync_fn(move |ctx, _| {
+                let first = note(ctx) == 1;
+                Box::pin(async move {
+                    let block = if first {
+                        ContentBlock::tool_use("a", "Lookup", Some(empty_raw_json()))
+                    } else {
+                        ContentBlock::text("done")
+                    };
+                    Ok(Completion {
+                        message: Message::new(Role::Assistant, vec![block]),
+                        ..Completion::default()
+                    })
+                })
+            })),
+            ..QueryDeps::default()
+        };
+        let tool = exec_tool("Lookup", false, |_, _| {
+            Box::pin(async { Ok(text("found")) })
+        });
+        let input = QueryInput {
+            compactor: Some(Arc::new(SecondTurn::default())),
+            non_streaming,
+            ..tool_input_query(vec![tool], None)
+        };
+        let evs = drain(input, deps).await;
+        assert_eq!(terminal(&evs).text, "done", "non_streaming={non_streaming}");
+        assert_eq!(*seen.lock().unwrap(), [None, Some(42)]);
+    }
 }
 
 struct EmptyView;

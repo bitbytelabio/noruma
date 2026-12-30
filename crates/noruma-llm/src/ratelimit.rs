@@ -58,7 +58,12 @@ pub struct RateLimiter {
     sec: Option<Bucket>,
     min: Option<Bucket>,
     on_wait: Option<OnWait>,
+    // When a wait was last logged for everyone to see.
+    noted: Mutex<Option<Instant>>,
 }
+
+/// How often a limiter tells that requests queue up.
+const NOTE_EVERY: Duration = Duration::from_secs(60);
 
 impl RateLimiter {
     /// Returns `None` when `rl` imposes no limit.
@@ -80,6 +85,7 @@ impl RateLimiter {
             sec,
             min,
             on_wait: rl.on_wait.clone(),
+            noted: Mutex::new(None),
         })
     }
 
@@ -96,6 +102,7 @@ impl RateLimiter {
             self.report(Duration::ZERO);
             return Ok(());
         }
+        self.log_wait(d);
         let mut unused = Reserved(Some(self));
         tokio::select! {
             () = ctx.done() => Err(ctx.into_error()),
@@ -105,6 +112,31 @@ impl RateLimiter {
                 Ok(())
             }
         }
+    }
+
+    /// Logs that a request is about to wait for its turn. Pacing within a second happens on most
+    /// calls, and a queue makes every request wait: of those only one a minute is no detail.
+    fn log_wait(&self, d: Duration) {
+        let wait_ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let reason = "own request rate limit";
+        if d >= Duration::from_secs(1) && self.is_news() {
+            tracing::info!(wait_ms, reason, "[llm] waiting before a request");
+        } else {
+            tracing::debug!(wait_ms, reason, "[llm] waiting before a request");
+        }
+    }
+
+    /// Whether no wait was told of within [`NOTE_EVERY`]; then this one is.
+    fn is_news(&self) -> bool {
+        let mut noted = self
+            .noted
+            .lock()
+            .expect("note lock: no code panics while holding it");
+        let news = noted.is_none_or(|at| at.elapsed() >= NOTE_EVERY);
+        if news {
+            *noted = Some(Instant::now());
+        }
+        news
     }
 
     fn report(&self, d: Duration) {
@@ -208,6 +240,7 @@ impl Provider for RateLimitedProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::retry::tests::Events;
 
     #[test]
     fn bucket_reserves_into_debt() {
@@ -219,6 +252,35 @@ mod tests {
             "second request waits ~0.5s, got {d:?}"
         );
         assert!(RateLimiter::new(&RateLimit::default()).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queue_is_told_of_once_a_minute() {
+        let l = RateLimiter::new(&RateLimit {
+            per_minute: 1.0,
+            ..Default::default()
+        })
+        .expect("limited");
+        let (events, _guard) = Events::capture();
+        for wait in [Duration::from_millis(200), NOTE_EVERY, Duration::MAX] {
+            l.log_wait(wait);
+        }
+        tokio::time::advance(NOTE_EVERY).await;
+        l.log_wait(NOTE_EVERY);
+        let lines = events.lines();
+        let want = [
+            "DEBUG wait_ms=200 ".to_owned(),
+            "INFO wait_ms=60000 ".to_owned(),
+            format!("DEBUG wait_ms={} ", u64::MAX),
+            "INFO wait_ms=60000 ".to_owned(),
+        ];
+        assert_eq!(lines.len(), want.len(), "{lines:?}");
+        for (line, want) in lines.iter().zip(&want) {
+            // The message is the first field.
+            let line = line.replace("message=[llm] waiting before a request ", "");
+            assert!(line.starts_with(want), "{want} in {line}");
+            assert!(line.contains("reason=\"own request rate limit\""), "{line}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -294,6 +294,28 @@ impl RequestPrefix {
     }
 }
 
+/// The last compaction of the history that a model call continues. Requests do not show where it
+/// was, so every call of the loop has it on its context: whoever records the call can tell the
+/// summary, the first message of the history then, from a message that only reads like one.
+pub struct LastCompaction(BoundaryMeta);
+
+impl LastCompaction {
+    /// `ctx` for a model call that continues `history`.
+    #[must_use]
+    pub fn note(ctx: &Ctx, history: &[Message]) -> Ctx {
+        match last_boundary_index(history).and_then(|i| parse_boundary_meta(&history[i])) {
+            Some(meta) => ctx.with_extension(Self(meta)),
+            None => ctx.clone(),
+        }
+    }
+
+    /// The compaction noted on `ctx`; `None` for a history that was never compacted.
+    #[must_use]
+    pub fn of(ctx: &Ctx) -> Option<&BoundaryMeta> {
+        ctx.extension::<Self>().map(|c| &c.0)
+    }
+}
+
 /// Transcript persistence (implemented by `noruma-transcript`).
 pub trait Recorder: Send + Sync {
     /// Records one new message in birth order; `usage` is the turn's token delta for assistant
@@ -1248,6 +1270,15 @@ impl Loop {
                 {
                     let backoff = STREAM_RETRY_BACKOFF * 2u32.pow(self.stream_retries);
                     self.stream_retries += 1;
+                    let mut reason = err.to_string();
+                    reason.truncate(reason.floor_char_boundary(300));
+                    tracing::warn!(
+                        wait_ms = backoff.as_millis() as u64,
+                        attempt = self.stream_retries,
+                        max_retries = MAX_STREAM_RETRIES,
+                        reason,
+                        "[llm] waiting before a retry"
+                    );
                     tokio::select! {
                         () = tokio::time::sleep(backoff) => {}
                         () = self.ctx.done() => {}
@@ -1860,7 +1891,7 @@ impl Loop {
             Some(f) => Arc::clone(f),
             None => panic!("harness: no QueryDeps.call_model and no QueryInput.provider"),
         };
-        let mut stream = call(&attempt_ctx, req);
+        let mut stream = call(&LastCompaction::note(&attempt_ctx, &self.messages), req);
         let mut err = None;
         let mut begun = false;
         let cancelled = self.ctx.done();
@@ -2234,7 +2265,8 @@ impl Loop {
             Some(f) => Arc::clone(f),
             None => panic!("harness: no QueryDeps.call_model_sync and no QueryInput.provider"),
         };
-        let mut c = match call(&self.ctx, req).await {
+        let call_ctx = LastCompaction::note(&self.ctx, &self.messages);
+        let mut c = match call(&call_ctx, req).await {
             Ok(c) => c,
             Err(e) => {
                 return Turn {
