@@ -13,6 +13,7 @@ use serde_json::value::RawValue;
 use crate::error::{Result, ToolError};
 use crate::sandbox::SandboxConfig;
 use crate::schema::Schema;
+use crate::script::ScriptScope;
 use crate::task::Manager;
 
 fn de_null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
@@ -53,6 +54,8 @@ pub struct ToolContext {
     pub sandbox: Option<SandboxConfig>,
     /// Host tool dispatcher for programmatic (nested) tool calls; `None` when the host provides none.
     pub dispatch: Option<DispatchFn>,
+    /// What a script that the tool runs may call through `dispatch`.
+    pub scripts: Option<Arc<ScriptScope>>,
 }
 
 impl fmt::Debug for ToolContext {
@@ -68,6 +71,7 @@ impl fmt::Debug for ToolContext {
             .field("env", &self.env)
             .field("sandbox", &self.sandbox)
             .field("dispatch", &self.dispatch.is_some())
+            .field("scripts", &self.scripts.is_some())
             .finish()
     }
 }

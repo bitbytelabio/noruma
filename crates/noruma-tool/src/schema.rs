@@ -201,6 +201,103 @@ fn text_in(raw: &str, is_wanted: fn(&Value) -> bool) -> Option<String> {
     is_wanted(&value).then(|| text.trim().to_owned())
 }
 
+/// Longest text that [`correct_input`] repeats, and longest input it writes.
+const REPEATED: usize = 80;
+const CORRECTED: usize = 1_200;
+
+/// The input `raw` the way `schema` takes it, to show to a model that wrote it wrong: misspelled
+/// names are put right, unknown ones left out, and `<…>` stands for what is missing or of the wrong
+/// type. Long texts are cut. `None` when there is nothing to show.
+#[must_use]
+pub fn correct_input(schema: &Schema, raw: &str) -> Option<String> {
+    let given: Value = serde_json::from_str(raw).unwrap_or_else(|_| Value::Object(Map::new()));
+    let right = corrected(schema, given).to_string();
+    (right.len() <= CORRECTED && right != "{}").then_some(right)
+}
+
+fn corrected(schema: &Schema, value: Value) -> Value {
+    let fields = schema.get("properties").and_then(Value::as_object);
+    let field = |name: &str| fields?.get(name)?.as_object();
+    match value {
+        Value::Object(given) if matches!(type_of(schema), "object" | "") => {
+            let closed = matches!(schema.get("additionalProperties"), Some(Value::Bool(false)));
+            let names = || fields.into_iter().flat_map(Map::keys).map(String::as_str);
+            let mut right = Map::new();
+            for (name, value) in &given {
+                let known = field(name).is_some();
+                let name = if known || !closed {
+                    name.as_str()
+                } else {
+                    let free = names().filter(|name| !given.contains_key(*name));
+                    match crate::script::closest(name, free) {
+                        Some(meant) => meant,
+                        None => continue,
+                    }
+                };
+                let value = match field(name) {
+                    Some(schema) => corrected(schema, value.clone()),
+                    None => shortened(value.clone()),
+                };
+                right.insert(name.to_owned(), value);
+            }
+            for name in to_strings(schema.get("required")) {
+                if !right.contains_key(name) {
+                    let value = field(name).map_or_else(|| s("<value>"), placeholder);
+                    right.insert(name.to_owned(), value);
+                }
+            }
+            Value::Object(right)
+        }
+        Value::Array(items) if type_of(schema) == "array" => {
+            let schema = schema.get("items").and_then(Value::as_object);
+            let item = |item| match schema {
+                Some(schema) => corrected(schema, item),
+                None => shortened(item),
+            };
+            Value::Array(items.into_iter().map(item).collect())
+        }
+        value => {
+            let text = value.to_string();
+            match fit_input(Some(schema), &text) {
+                Ok(fitted) => {
+                    let fitted = fitted.and_then(|text| serde_json::from_str(&text).ok());
+                    shortened(fitted.unwrap_or(value))
+                }
+                Err(_) => placeholder(schema),
+            }
+        }
+    }
+}
+
+fn type_of(schema: &Schema) -> &str {
+    schema.get("type").and_then(Value::as_str).unwrap_or("")
+}
+
+/// Stands for a value of `schema`.
+fn placeholder(schema: &Schema) -> Value {
+    let choices = to_strings(schema.get("enum"));
+    let typ = match type_of(schema) {
+        "" => "value",
+        typ => typ,
+    };
+    let what = if choices.is_empty() {
+        typ.to_owned()
+    } else {
+        choices.join("|")
+    };
+    s(&format!("<{what}>"))
+}
+
+fn shortened(value: Value) -> Value {
+    match value {
+        Value::String(text) if text.len() > REPEATED => {
+            let head = &text[..text.floor_char_boundary(REPEATED)];
+            s(&format!("{head}…"))
+        }
+        other => other,
+    }
+}
+
 fn validate_value(schema: &Schema, v: &Value, path: &str) -> Result<(), String> {
     let typ = match schema.get("type") {
         Some(Value::String(t)) => t.as_str(),

@@ -77,6 +77,7 @@ Depend on the `noruma` façade; it re-exports every crate below under a short na
 | `noruma-harness` | Streaming query loop: parallel read-only tools, serial mutating tools, a `tool_result` for every `tool_use`, turn and time bounds, `Ctx` cancellation. |
 | `noruma-llm` | Vendor-neutral `Message` / `ContentBlock` / `StreamEvent` model, the `Provider` trait, and the Anthropic, OpenAI Chat, OpenAI Responses, and Codex adapters. |
 | `noruma-tool` | Fail-closed `Tool` contract, `Registry`, JSON Schema validation, file, search and shell tools (`Read`, `Write`, per-model `Edit` / `MultiEdit` / `apply_patch` variants with syntax auto-repair, `Glob`, `Grep`, `AstGrep`, `AstEdit`, `Find`, `Eval`, `Bash`), `WebFetch`, `WebSearch`, `TodoWrite`, `AskUserQuestion`, background tasks, deferred tools. |
+| `noruma-toolcmd` | Tools as commands of the agent's shell: the supervisor of a command (`traffic_get --id 7 \| jq .status` in `Bash`), the client behind each tool name, `import tool` for Python. Linux only. |
 | `noruma-syntax` | Tree-sitter structure probes (block spans, parse checks) and ast-grep search/rewrite used by the edit and AST tools. |
 | `noruma-permission` | `allow` / `deny` / `ask` decisions, six permission modes, deny-first rule matching, four-stage `evaluate` pipeline. |
 

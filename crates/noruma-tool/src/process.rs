@@ -94,6 +94,29 @@ impl ProcessCommand {
         self
     }
 
+    /// The same command started by `launcher` (a program and its arguments; empty for the command
+    /// itself), which finds `variable` set to `value`. It gets a session: the launcher puts the
+    /// command into a process group of its own, and by the session it is still found.
+    pub(crate) fn supervised_by(
+        mut self,
+        launcher: &[String],
+        variable: &str,
+        value: &str,
+    ) -> Self {
+        self.env
+            .get_or_insert_default()
+            .push((variable.to_owned(), value.to_owned()));
+        self.setsid = true;
+        let Some((program, args)) = launcher.split_first() else {
+            return self;
+        };
+        let shell = std::mem::replace(&mut self.arg0, program.clone());
+        let rest = std::mem::take(&mut self.args);
+        self.args = args.iter().cloned().chain([shell]).chain(rest).collect();
+        self.path = Ok(PathBuf::from(program));
+        self
+    }
+
     /// Validates paths/env and builds a `std::process::Command` ready to spawn.
     pub(crate) fn prepare(&self, sys: &dyn Sys) -> Result<Command, String> {
         let path = self.path.clone()?;

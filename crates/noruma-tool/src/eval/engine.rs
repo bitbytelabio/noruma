@@ -42,6 +42,9 @@ pub(crate) struct Job {
     pub(crate) code: String,
     pub(crate) cwd: PathBuf,
     pub(crate) env: Vec<String>,
+    /// The tools the cell may call, for an engine that has to know them.
+    #[cfg_attr(not(feature = "eval-rhai"), allow(dead_code))]
+    pub(crate) tools: Vec<String>,
     /// Notified when the host interrupts the cell (Rhai polls the interrupt flag instead).
     #[cfg_attr(not(feature = "eval-js"), allow(dead_code))]
     pub(crate) cancel: Arc<Notify>,
@@ -72,15 +75,19 @@ impl EngineHandle {
     }
 
     /// Queues `code`; `None` means the engine thread is gone.
-    pub(crate) fn run(&self, code: String, cwd: PathBuf, env: Vec<String>) -> Option<EmbeddedPort> {
+    pub(crate) fn run(&self, code: String, tc: Option<&ToolContext>) -> Option<EmbeddedPort> {
         self.interrupt.store(false, Ordering::Release);
         let (events, rx) = mpsc::unbounded_channel();
         let cancel = Arc::new(Notify::new());
         self.jobs
             .send(Job {
                 code,
-                cwd,
-                env,
+                cwd: working_dir(tc),
+                env: tc.map(|t| t.env.clone()).unwrap_or_default(),
+                tools: tc
+                    .and_then(|t| t.scripts.as_ref())
+                    .map(|scope| scope.names())
+                    .unwrap_or_default(),
                 cancel: Arc::clone(&cancel),
                 events,
             })
@@ -556,8 +563,7 @@ pub(crate) async fn run_embedded(
         old.kill();
     }
     let handle = guard.get_or_insert_with(spawn);
-    let env = tc.map(|t| t.env.clone()).unwrap_or_default();
-    let Some(mut port) = handle.run(code, working_dir(tc), env) else {
+    let Some(mut port) = handle.run(code, tc) else {
         *guard = None;
         return error_result(format!(
             "Eval ({label}): engine stopped unexpectedly; restarting on the next call"

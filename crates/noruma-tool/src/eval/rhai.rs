@@ -1,10 +1,12 @@
 //! Embedded Rhai kernel for `Eval`: variables and `fn` definitions persist across cells.
 
-use std::sync::Arc;
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use noruma_llm::context::Ctx;
+use regex::Regex;
 use rhai::{AST, Array, Dynamic, Engine, EvalAltResult, Map, Scope};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
@@ -38,6 +40,71 @@ fn await_call(rx: oneshot::Receiver<ToolReply>) -> RhaiResult<String> {
     }
 }
 
+/// The answer of a tool that answers in JSON, read.
+fn call_json(kc: &KernelCtx, name: &str, args: &Map) -> RhaiResult<Dynamic> {
+    let text = await_call(send_call(kc, name, args)?)?;
+    serde_json::from_str(&text).map_err(|e| format!("{name} did not answer in JSON: {e}").into())
+}
+
+/// The variable `tool` of a script.
+#[derive(Clone)]
+struct Tools;
+
+/// Runs `calls`, a list of `[name, #{…}]`, at the same time.
+fn call_all(kc: &KernelCtx, calls: Array) -> RhaiResult<Array> {
+    const EXPECTED: &str = "ToolError: tool.all expects [[name, #{...}], ...]";
+    let mut pending = Vec::with_capacity(calls.len());
+    for item in calls {
+        let pair = item.try_cast::<Array>().ok_or(EXPECTED)?;
+        let name = pair.first().and_then(|n| n.clone().into_string().ok());
+        let args = match pair.get(1) {
+            Some(args) => args.clone().try_cast::<Map>(),
+            None => Some(Map::new()),
+        };
+        let (name, args) = name.zip(args).ok_or(EXPECTED)?;
+        pending.push(send_call(kc, &name, &args)?);
+    }
+    pending
+        .into_iter()
+        .map(|rx| await_call(rx).map(Dynamic::from))
+        .collect()
+}
+
+/// `tool.<name>` in a script.
+static TOOL_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\btool\s*\.\s*([A-Za-z_]\w*)").expect("fixed pattern compiles"));
+
+/// Lets scripts write `tool.<name>(#{…})` for each of `names` that is new. The engine only knows
+/// functions of a fixed name, so those that `code` writes are among them: one that is no tool gets
+/// the answer that says so.
+fn add_tools(
+    engine: &mut Engine,
+    kc: &Arc<KernelCtx>,
+    known: &mut HashSet<String>,
+    names: &[String],
+    code: &str,
+) {
+    let written = TOOL_NAME
+        .captures_iter(code)
+        .filter_map(|found| Some(found.get(1)?.as_str()));
+    for name in names.iter().map(String::as_str).chain(written) {
+        if !known.insert(name.to_owned()) {
+            continue;
+        }
+        let (k, called) = (Arc::clone(kc), name.to_owned());
+        engine.register_fn(
+            name,
+            move |_: &mut Tools, args: Map| -> RhaiResult<String> {
+                await_call(send_call(&k, &called, &args)?)
+            },
+        );
+        let (k, called) = (Arc::clone(kc), name.to_owned());
+        engine.register_fn(name, move |_: &mut Tools| -> RhaiResult<String> {
+            await_call(send_call(&k, &called, &Map::new())?)
+        });
+    }
+}
+
 fn build_engine(kc: &Arc<KernelCtx>, rt: &Arc<tokio::runtime::Runtime>) -> Engine {
     let mut engine = Engine::new();
     engine.set_max_operations(0);
@@ -57,27 +124,24 @@ fn build_engine(kc: &Arc<KernelCtx>, rt: &Arc<tokio::runtime::Runtime>) -> Engin
         await_call(send_call(&k, name, &Map::new())?)
     });
     let k = Arc::clone(kc);
-    engine.register_fn("tool_all", move |calls: Array| -> RhaiResult<Array> {
-        let mut pending = Vec::with_capacity(calls.len());
-        for item in calls {
-            let pair = item
-                .try_cast::<Array>()
-                .ok_or("ToolError: tool_all expects [[name, #{...}], ...]")?;
-            let (Some(name), args) = (
-                pair.first().and_then(|n| n.clone().into_string().ok()),
-                pair.get(1)
-                    .map_or_else(|| Some(Map::new()), |a| a.clone().try_cast::<Map>()),
-            ) else {
-                return Err("ToolError: tool_all expects [[name, #{...}], ...]".into());
-            };
-            let args = args.ok_or("ToolError: tool_all expects [[name, #{...}], ...]")?;
-            pending.push(send_call(&k, &name, &args)?);
-        }
-        pending
-            .into_iter()
-            .map(|rx| await_call(rx).map(Dynamic::from))
-            .collect()
-    });
+    engine.register_fn(
+        "all",
+        move |_: &mut Tools, calls: Array| -> RhaiResult<Array> { call_all(&k, calls) },
+    );
+    let k = Arc::clone(kc);
+    engine.register_fn(
+        "json",
+        move |_: &mut Tools, name: &str, args: Map| -> RhaiResult<Dynamic> {
+            call_json(&k, name, &args)
+        },
+    );
+    let k = Arc::clone(kc);
+    engine.register_fn(
+        "json",
+        move |_: &mut Tools, name: &str| -> RhaiResult<Dynamic> {
+            call_json(&k, name, &Map::new())
+        },
+    );
     let k = Arc::clone(kc);
     let r = Arc::clone(rt);
     engine.register_fn("sh", move |cmd: &str| -> RhaiResult<Map> {
@@ -121,11 +185,14 @@ fn engine_main(
         }
     };
     let kc = Arc::new(KernelCtx::new(flag, launcher));
-    let engine = build_engine(&kc, &rt);
+    let mut engine = build_engine(&kc, &rt);
+    let mut known = HashSet::from(["all", "json"].map(str::to_owned));
     let mut scope: Scope<'static> = Scope::new();
+    scope.push_constant("tool", Tools);
     let mut fns = AST::empty();
     while let Some(job) = jobs.blocking_recv() {
         *kc.cell() = Some(CellCtx::new(&job));
+        add_tools(&mut engine, &kc, &mut known, &job.tools, &job.code);
         let (value, error) = match engine.compile_with_scope(&scope, &job.code) {
             Err(e) => (None, Some(e.to_string())),
             Ok(ast) => {
@@ -227,12 +294,29 @@ mod tests {
         assert!(out.flatten().contains("nope"), "{out:?}");
         assert_eq!(
             run(
-                "tool_all([[\"Echo\", #{i: 1}], [\"Echo\", #{i: 2}]]).len()",
+                "tool.all([[\"Echo\", #{i: 1}], [\"Echo\", #{i: 2}]]).len()",
                 None
             )
             .await
             .flatten(),
             "→ 2"
+        );
+        assert_eq!(
+            run(
+                "tool.Echo(#{a: 1}) + tool.json(\"Args\").len() + tool . Args()",
+                None
+            )
+            .await
+            .flatten(),
+            "→ \"echo:{\\\"a\\\":1}0{}\""
+        );
+        let out = run("tool.Nope()", None).await;
+        assert!(out.flatten().contains("unknown tool Nope"), "{out:?}");
+        assert_eq!(
+            run("tool.json(\"Args\", #{n: 4}).n + 1", None)
+                .await
+                .flatten(),
+            "→ 5"
         );
         assert_eq!(
             run("tool(\"Slow\")", Some(1)).await.flatten(),

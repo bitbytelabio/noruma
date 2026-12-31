@@ -21,3 +21,12 @@ tracing.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+noruma-tool = { workspace = true, features = ["eval-js", "eval-rhai"] }
+noruma-toolcmd.workspace = true
+
+# It is also the supervisor and the commands of the shells under test.
+[[test]]
+name = "script_tools"
+harness = false

@@ -8,14 +8,13 @@ use std::sync::{Arc, RwLock, Weak};
 
 use noruma_llm::context::Ctx;
 use noruma_llm::types::{RawJson, empty_raw_json};
-use noruma_permission::Behavior;
 use noruma_permission::pipeline::{self as permission, Context as PermissionContext, Decision};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::input::decode_lenient;
 use crate::registry::Registry;
-use crate::schema::{Value, any_strings, fit_input, map, prop, s, validate_input};
+use crate::schema::{Value, any_strings, correct_input, fit_input, map, prop, s, validate_input};
 use crate::tool::{Spec, Tool, ToolResult, build, constant, error_result, run_fn, text};
 
 pub const SEARCH_EXTRA_TOOLS_NAME: &str = "SearchExtraTools";
@@ -369,6 +368,20 @@ pub fn fit_call(reg: &Registry, tool: &Tool, raw: &str) -> Result<Option<String>
     })
 }
 
+/// The tool that a call of `tool` runs: the one that `input`, as [`fit_call`] leaves it, names to
+/// the runner of deferred tools, or `tool` itself. Of a name given twice the last one counts.
+#[must_use]
+pub fn called_tool(tool: &str, input: &str) -> String {
+    if tool != EXECUTE_EXTRA_TOOL_NAME {
+        return tool.to_owned();
+    }
+    let once = fit_input(None, input).ok().flatten();
+    let call = serde_json::from_str::<ExecuteIn>(once.as_deref().unwrap_or(input)).ok();
+    call.map(|call| call.tool_name)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| tool.to_owned())
+}
+
 /// Always-loaded invoker of deferred tools. `unlock` gates only names in `deferred`; other
 /// registered tools run directly.
 #[must_use]
@@ -540,29 +553,17 @@ pub fn execute_extra_tool(
                 if !t.accepts_raw_input()
                     && let Err(e) = validate_input(t.input_schema(), params.get())
                 {
+                    let right = t
+                        .input_schema()
+                        .and_then(|s| correct_input(s, params.get()));
+                    let right = right
+                        .map_or_else(String::new, |right| format!("\nCorrected params: {right}"));
                     return Ok(error_result(format!(
-                        "Error: invalid params for {}: {e}",
+                        "Error: invalid params for {}: {e}{right}",
                         args.tool_name
                     )));
                 }
-                let pc = PermissionContext {
-                    working_dir: tc
-                        .and_then(|c| c.working_dir.as_deref())
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    ..PermissionContext::default()
-                };
-                let d = t.check_permissions(ctx, &params, &pc);
-                if d.behavior == Behavior::Deny {
-                    return Ok(error_result(if d.message.is_empty() {
-                        format!(
-                            "denied: tool {} blocked by permission policy",
-                            args.tool_name
-                        )
-                    } else {
-                        d.message
-                    }));
-                }
+                // Whether it may run was judged with the rules of the run (`permissions` above).
                 t.call(ctx, &params, tc).await
             })
         }),
@@ -573,6 +574,7 @@ pub fn execute_extra_tool(
 #[cfg(test)]
 mod tests {
     use noruma_llm::context::Ctx;
+    use noruma_permission::Behavior;
 
     use super::*;
 
@@ -759,6 +761,23 @@ mod tests {
         assert!(out.contains("Pass skip for the next page."), "{out}");
     }
 
+    #[test]
+    fn a_call_is_named_by_the_last_of_two_names() {
+        let runner = EXECUTE_EXTRA_TOOL_NAME;
+        for (tool, input, called) in [
+            (
+                runner,
+                r#"{"tool_name":"a","tool_name":"b","params":{}}"#,
+                "b",
+            ),
+            (runner, r#"{"params":{"tool_name":"c"}}"#, runner),
+            (runner, "[]", runner),
+            ("Read", r#"{"tool_name":"a"}"#, "Read"),
+        ] {
+            assert_eq!(called_tool(tool, input), called, "{input}");
+        }
+    }
+
     #[tokio::test]
     async fn execute_never_runs_itself() {
         let reg = registry();
@@ -821,7 +840,7 @@ mod tests {
             ),
             (
                 r#"{"tool_name":"Strict","params":{}}"#,
-                "Error: invalid params for Strict: input: missing required property \"q\"",
+                "Error: invalid params for Strict: input: missing required property \"q\"\nCorrected params: {\"q\":\"<value>\"}",
             ),
         ];
         for (input, want) in cases {

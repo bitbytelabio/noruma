@@ -2,8 +2,8 @@
 //! calls, streaming its stdout as progress, and enforcing timeout/cancel with a state-keeping
 //! interrupt.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -12,18 +12,18 @@ use noruma_llm::types::{ContentBlock, Message};
 use serde::Deserialize;
 use serde_json::json;
 use serde_json::value::RawValue;
-use tokio::task::{Id, JoinSet};
+use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep_until};
 
 use super::{INTERRUPT_GRACE, MAX_TIMEOUT};
-use crate::deferred::EXECUTE_EXTRA_TOOL_NAME;
+use crate::deferred::{EXECUTE_EXTRA_TOOL_NAME, called_tool, fit_call};
 use crate::files::check_image;
+use crate::script::calls::Calls;
+use crate::script::{MAX_ANSWER, MAX_CALLS, MAX_PARALLEL, ScriptScope, answer_size};
 use crate::tool::{self, ToolContext, ToolResult};
 
-/// Concurrent nested tool calls one cell may have in flight.
-pub(crate) const MAX_NESTED_CALLS: usize = 32;
-/// Time canceled nested calls get to stop what they started.
-const CALL_CLEANUP: Duration = Duration::from_secs(10);
+/// How long an engine may take to read what it is told.
+pub(crate) const REPLY_LIMIT: Duration = Duration::from_secs(60);
 /// Reply sent to tool calls cut off by a timeout or cancel.
 pub(crate) const INTERRUPTED: &str = "eval cell was interrupted";
 
@@ -91,6 +91,8 @@ pub(crate) enum CellOutcome {
 #[derive(Default)]
 pub(crate) struct Nested {
     pub(crate) images: Vec<ContentBlock>,
+    /// Bytes of `images`.
+    held: usize,
     pub(crate) extra: Vec<Message>,
 }
 
@@ -99,41 +101,38 @@ pub(crate) struct CellRun {
     pub(crate) nested: Nested,
 }
 
-struct Calls {
-    set: JoinSet<(u64, ToolResult)>,
-    ids: HashMap<Id, u64>,
+/// Answers every pending call with [`INTERRUPTED`]. The calls themselves, whose context the caller
+/// has canceled, keep running until they have cleaned up.
+async fn refuse_pending<T: Send + 'static, P: CellPort>(calls: &mut Calls<T>, port: &mut P) {
+    for call in calls.take_pending() {
+        let _ = port.reply(call, refuse(INTERRUPTED)).await;
+    }
 }
 
-impl Calls {
-    /// Answers every pending call with [`INTERRUPTED`]. The calls themselves, whose context the
-    /// caller has canceled, keep running until they have cleaned up.
-    async fn refuse_pending<P: CellPort>(&mut self, port: &mut P) {
-        for (_, call) in self.ids.drain() {
-            let _ = port
-                .reply(
-                    call,
-                    ToolReply {
-                        ok: false,
-                        text: INTERRUPTED.to_owned(),
-                    },
-                )
-                .await;
+/// Answers tool call `call`. `Some` is how the cell ends because the engine died or, though it
+/// lives, does not read: the end of the cell must not wait for it.
+async fn answer<P: CellPort>(
+    port: &mut P,
+    call: u64,
+    reply: ToolReply,
+    hard: Instant,
+    ctx: &Ctx,
+) -> Option<CellOutcome> {
+    let is_late = async {
+        tokio::select! {
+            () = ctx.done() => tokio::time::sleep(INTERRUPT_GRACE).await,
+            () = sleep_until(hard + INTERRUPT_GRACE) => {}
+            () = tokio::time::sleep(REPLY_LIMIT) => {}
         }
-    }
-
-    /// Waits in the background for calls whose context is canceled: aborting them at once would
-    /// drop them before they stop what they started (a Bash command would run on). Whatever is
-    /// left after [`CALL_CLEANUP`] is aborted.
-    fn finish_in_background(mut self) {
-        if self.set.is_empty() {
-            return;
-        }
-        tokio::spawn(async move {
-            let _ = tokio::time::timeout(CALL_CLEANUP, async {
-                while self.set.join_next().await.is_some() {}
-            })
-            .await;
-        });
+    };
+    tokio::select! {
+        biased;
+        sent = port.reply(call, reply) => sent.is_err().then_some(CellOutcome::Died),
+        () = is_late => Some(CellOutcome::Unresponsive(if ctx.err().is_some() {
+            CellEnd::Canceled
+        } else {
+            CellEnd::TimedOut
+        })),
     }
 }
 
@@ -146,14 +145,16 @@ fn refuse(text: &str) -> ToolReply {
 
 /// Whether a nested call runs `Eval`, directly or through `ExecuteExtraTool`: it would wait for
 /// the kernel its own cell holds.
-fn runs_eval(name: &str, args: &RawValue) -> bool {
-    #[derive(Deserialize)]
-    struct Deferred {
-        tool_name: String,
+fn runs_eval(scope: Option<&ScriptScope>, name: &str, args: &RawValue) -> bool {
+    if name != EXECUTE_EXTRA_TOOL_NAME {
+        return name == "Eval";
     }
-    name == "Eval"
-        || (name == EXECUTE_EXTRA_TOOL_NAME
-            && serde_json::from_str::<Deferred>(args.get()).is_ok_and(|d| d.tool_name == "Eval"))
+    // Judged as the runner takes it.
+    let fitted = scope.and_then(|scope| {
+        let runner = scope.registry.get(name)?;
+        fit_call(&scope.registry, &runner, args.get()).ok()?
+    });
+    called_tool(name, fitted.as_deref().unwrap_or(args.get())) == "Eval"
 }
 
 /// Runs one cell whose request the caller has already sent. The timeout clock stops while
@@ -166,10 +167,8 @@ pub(crate) async fn run_cell<P: CellPort>(
 ) -> CellRun {
     let (call_ctx, cancel_calls) = ctx.with_cancel();
     let dispatch = tc.and_then(|t| t.dispatch.clone());
-    let mut calls = Calls {
-        set: JoinSet::new(),
-        ids: HashMap::new(),
-    };
+    let mut calls = Calls::new();
+    let slots = Arc::new(Semaphore::new(MAX_PARALLEL));
     let start = Instant::now();
     let hard = start + MAX_TIMEOUT;
     let mut deadline = (start + timeout).min(hard);
@@ -199,60 +198,79 @@ pub(crate) async fn run_cell<P: CellPort>(
                 Some(PortEvent::ToolCall { call, name, args }) => {
                     let refusal = if !running {
                         Some(INTERRUPTED)
-                    } else if runs_eval(&name, &args) {
+                    } else if runs_eval(tc.and_then(|tc| tc.scripts.as_deref()), &name, &args) {
                         Some("Eval cannot be called from inside an Eval cell")
                     } else if dispatch.is_none() {
                         Some("tool calls are unavailable: the host did not provide a tool dispatcher")
-                    } else if calls.set.len() >= MAX_NESTED_CALLS {
-                        Some("too many concurrent tool calls from one cell (max 32)")
+                    } else if calls.len() >= MAX_CALLS {
+                        Some("too many tool calls of one cell at the same time")
                     } else {
                         None
                     };
                     if let Some(text) = refusal {
-                        if port.reply(call, refuse(text)).await.is_err() {
-                            break CellOutcome::Died;
+                        if let Some(end) = answer(port, call, refuse(text), hard, ctx).await {
+                            break end;
                         }
                     } else if let Some(dispatch) = &dispatch {
-                        let fut = dispatch(call_ctx.clone(), name, args);
-                        let handle = calls.set.spawn(async move { (call, fut.await) });
-                        calls.ids.insert(handle.id(), call);
-                        if calls.set.len() == 1 {
+                        let run = dispatch(call_ctx.clone(), name, args);
+                        let slots = Arc::clone(&slots);
+                        let scope = tc.and_then(|tc| tc.scripts.clone());
+                        calls.start(call, async move {
+                            let _slot = slots.acquire_owned().await;
+                            let result = run.await;
+                            let room = match scope {
+                                Some(scope) => scope.room_for(answer_size(&result)).await,
+                                None => None,
+                            };
+                            (result, room)
+                        });
+                        if calls.len() == 1 {
                             paused = Some(Instant::now());
                         }
                     }
                 }
             },
-            Some(joined) = calls.set.join_next_with_id(), if !calls.set.is_empty() => {
-                let reply = match joined {
-                    Ok((id, (call, mut res))) => calls.ids.remove(&id).map(|_| {
+            Some((call, ended)) = calls.next(), if !calls.is_empty() => {
+                let (ended, _room) = match ended {
+                    Ok((result, room)) => (Ok(result), room),
+                    Err(error) => (Err(error), None),
+                };
+                let reply = match ended {
+                    Ok(mut res) => call.map(|call| {
+                        let all = answer_size(&res);
                         let (images, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut res.content)
                             .into_iter()
                             .partition(|b| matches!(b, ContentBlock::Image { .. }));
                         res.content = rest;
+                        let size = all - answer_size(&res);
                         let moved = images.len();
-                        nested.images.extend(images);
                         nested.extra.append(&mut res.extra);
                         let mut text = res.flatten();
-                        if moved > 0 {
+                        if nested.held + size > MAX_ANSWER {
+                            let most = MAX_ANSWER >> 20;
+                            let _ = write!(text, "\n[{moved} image(s) left out: one cell shows at most {most} MiB]");
+                        } else if moved > 0 {
+                            nested.held += size;
+                            nested.images.extend(images);
                             let _ = write!(text, "\n[{moved} image(s) attached to the Eval result]");
                         }
                         (call, ToolReply { ok: !res.is_error, text })
                     }),
                     Err(e) if e.is_cancelled() => None,
-                    Err(e) => calls.ids.remove(&e.id()).map(|call| (call, refuse("tool call panicked"))),
+                    Err(_) => call.map(|call| (call, refuse("tool call panicked"))),
                 };
                 if let Some((call, r)) = reply
-                    && port.reply(call, r).await.is_err()
+                    && let Some(end) = answer(port, call, r, hard, ctx).await
                 {
-                    break CellOutcome::Died;
+                    break end;
                 }
-                if calls.set.is_empty()
+                if calls.is_empty()
                     && let Some(p) = paused.take()
                 {
                     deadline = (deadline + p.elapsed()).min(hard);
                 }
             },
-            () = sleep_until(deadline), if running && calls.set.is_empty() => end = Some(CellEnd::TimedOut),
+            () = sleep_until(deadline), if running && calls.is_empty() => end = Some(CellEnd::TimedOut),
             // The pause never extends past the hard cap, even while calls stay outstanding.
             () = sleep_until(hard), if running => end = Some(CellEnd::TimedOut),
             () = ctx.done(), if running => end = Some(CellEnd::Canceled),
@@ -262,13 +280,21 @@ pub(crate) async fn run_cell<P: CellPort>(
         }
         if let Some(end) = end {
             cancel_calls.cancel();
-            calls.refuse_pending(port).await;
+            let refused = refuse_pending(&mut calls, port);
+            if tokio::time::timeout(INTERRUPT_GRACE, refused)
+                .await
+                .is_err()
+            {
+                break CellOutcome::Unresponsive(end);
+            }
             port.interrupt();
             interrupting = Some((end, Instant::now() + INTERRUPT_GRACE));
         }
     };
     cancel_calls.cancel();
-    calls.finish_in_background();
+    for (mut late, _) in calls.settle().await {
+        nested.extra.append(&mut late.extra);
+    }
     CellRun { outcome, nested }
 }
 
@@ -364,21 +390,25 @@ pub(crate) fn render(
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::sync::Arc;
-
     use super::*;
     use crate::tool::{DispatchFn, Tool, error_result, text};
 
-    /// Dispatcher with `Echo`, `Fail`, `Slow` (1.5 s) and `Hang` (until canceled) tools.
+    /// Dispatcher with `Echo`, `Args` (its input), `Fail`, `Slow` (1.5 s), `Large` (1 MB after 1 s)
+    /// and `Hang` (until canceled) tools.
     pub(crate) fn fake_dispatch() -> DispatchFn {
         Arc::new(|ctx: Ctx, name: String, input: Box<RawValue>| {
             Box::pin(async move {
                 match name.as_str() {
                     "Echo" => text(format!("echo:{}", input.get())),
+                    "Args" => text(input.get()),
                     "Fail" => error_result("nope"),
                     "Slow" => {
                         tokio::time::sleep(Duration::from_millis(1500)).await;
                         text("slow-done")
+                    }
+                    "Large" => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        text("x".repeat(1_000_000))
                     }
                     "Hang" => {
                         ctx.done().await;

@@ -30,13 +30,12 @@ use noruma_llm::types::{
 };
 use noruma_permission::PermissionMode;
 use noruma_permission::pipeline::CanUseTool;
-use noruma_tool::deferred::EXECUTE_EXTRA_TOOL_NAME;
 use noruma_tool::registry::Registry;
 use noruma_tool::sandbox::SandboxConfig;
+use noruma_tool::script::{ScriptScope, ScriptTools};
 use noruma_tool::sys::{OsSys, Sys};
 use noruma_tool::task::{Manager, WaitOutcome};
 use noruma_tool::todo::{TodoStore, render_todo_reminder};
-use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
@@ -146,6 +145,13 @@ pub struct QueryInput {
     pub sandbox: Option<SandboxConfig>,
     /// Autonomous goal-mode gate intercepting premature stops until criteria are verified.
     pub goal: Option<Arc<dyn GoalGate>>,
+    /// Starts calls that change something while the model still streams, before the turn is
+    /// recorded, unless rules are active ([`Self::ttsr`]). Only for a run that nobody resumes: a
+    /// resumed one would not know of them and make the same change again.
+    pub eager_calls: bool,
+    /// How the scripts of `Bash` and `Eval` reach the tools (`None`: as
+    /// [`ScriptTools::install`] set it for the process).
+    pub script_tools: Option<Arc<ScriptTools>>,
 }
 
 /// Wrap-up phase run when `max_turns` or `max_duration` is hit, or a hook ends the run
@@ -589,7 +595,16 @@ pub fn query(ctx: &Ctx, mut input: QueryInput, mut deps: QueryDeps) -> EventStre
     } else {
         ctx.clone()
     };
+    let scripts = input.tools.as_ref().map(|registry| {
+        let tools = input.script_tools.clone();
+        Arc::new(ScriptScope::new(
+            tools.or_else(ScriptTools::installed).unwrap_or_default(),
+            Arc::clone(registry),
+            input.deferred_tools.iter().cloned().collect(),
+        ))
+    });
     let shared = Arc::new(Shared {
+        scripts,
         ctx: ctx.clone(),
         tool_ctx: RwLock::new(ctx.clone()),
         settling: AtomicBool::new(false),
@@ -695,6 +710,8 @@ impl Stream for Gen {
 // ---------------------------------------------------------------- the loop
 
 pub(crate) struct Shared {
+    /// What scripts may call; `None` without tools.
+    pub(crate) scripts: Option<Arc<ScriptScope>>,
     pub(crate) ctx: Ctx,
     tool_ctx: RwLock<Ctx>,
     /// Set once the wrap-up starts: calls to `Settlement::disabled_tools` are refused from then.
@@ -706,22 +723,14 @@ pub(crate) struct Shared {
 
 impl Shared {
     /// Whether the wrap-up refuses calls to `tool`.
-    pub(crate) fn settlement_refuses(&self, tool: &str, input: &RawValue) -> bool {
-        #[derive(Default, Deserialize)]
-        #[serde(default)]
-        struct Extra {
-            tool_name: String,
-        }
+    pub(crate) fn settlement_refuses(&self, tool: &str) -> bool {
         if !self.settling.load(Ordering::Relaxed) {
             return false;
         }
         let Some(s) = &self.input.settlement else {
             return false;
         };
-        let disabled = |name: &str| s.disabled_tools.iter().any(|d| d == name);
-        disabled(tool)
-            || (tool == EXECUTE_EXTRA_TOOL_NAME
-                && serde_json::from_str::<Extra>(input.get()).is_ok_and(|e| disabled(&e.tool_name)))
+        s.disabled_tools.iter().any(|disabled| disabled == tool)
     }
 
     fn set_tool_ctx(&self, ctx: Ctx) {
@@ -791,7 +800,6 @@ struct Turn {
     err: Option<HarnessError>,
     /// The provider delivered at least one event of the answer.
     begun: bool,
-    aborted: bool,
     ttsr_interrupt: Option<TtsrMatchOutcome>,
     ttsr_prose_rules: Vec<TtsrRuleInfo>,
     ttsr_tool_reminders: Vec<TtsrRuleInfo>,
@@ -1023,6 +1031,11 @@ impl Loop {
             schemas = tools.schemas();
             if !i.deferred_tools.is_empty() {
                 schemas = filter_tool_schemas(schemas, &i.deferred_tools);
+            }
+            if let Some(scope) = sh.scripts.as_ref().filter(|scope| scope.has_commands())
+                && let Some(bash) = schemas.iter_mut().find(|s| s.name == "Bash")
+            {
+                bash.description.push_str(&scope.note());
             }
         }
         self.turn_count = 1;
@@ -1318,6 +1331,9 @@ impl Loop {
             };
             self.push(asst, turn_usage);
             measured_extent = self.messages.len();
+            // The turn is recorded: when the process ends while a call runs, the transcript shows it.
+            turn.exec.release_mutating();
+            let aborted = turn.exec.finish(&self.co).await;
             if self.usage != Usage::default() {
                 self.emit(Event::Usage(self.usage + self.auxiliary)).await;
             }
@@ -1513,8 +1529,7 @@ impl Loop {
                 }
                 if let Some(nudge) = self.budget_continuation() {
                     self.notify_ttsr_turn_end();
-                    if turn.aborted || max_duration.is_some_and(|d| self.start_time.elapsed() >= d)
-                    {
+                    if aborted || max_duration.is_some_and(|d| self.start_time.elapsed() >= d) {
                         if self.begin_settlement(TerminalReason::Timeout) {
                             sh.set_tool_ctx(self.ctx.clone());
                             self.last_continue = ContinueReason::NextTurn;
@@ -1554,7 +1569,7 @@ impl Loop {
                 self.push(em, Usage::default());
             }
             if self.ctx_err().is_none()
-                && !turn.aborted
+                && !aborted
                 && let Some(hooks) = &i.hooks
                 && hooks.stop_after_tools(&self.messages)
             {
@@ -1566,7 +1581,7 @@ impl Loop {
             self.inject_inbox();
             let mut deferred_prose_names = Vec::new();
             if self.ctx_err().is_none()
-                && !turn.aborted
+                && !aborted
                 && let Some(ttsr) = &i.ttsr
             {
                 if !turn.ttsr_tool_reminders.is_empty() {
@@ -1612,7 +1627,7 @@ impl Loop {
                     .finish(TerminalReason::AbortedTools, Some(err), String::new())
                     .await;
             }
-            if turn.aborted {
+            if aborted {
                 if self.settling {
                     self.notify_ttsr_turn_end();
                     let reason = self.settle_reason;
@@ -1878,7 +1893,7 @@ impl Loop {
             Arc::clone(&self.sh),
             attempt_tool_ctx,
             cancel_attempt_tools.clone(),
-            can_interrupt,
+            ttsr_active || !self.sh.input.eager_calls,
         );
         let mut acc = Accumulator::new();
         let mut pending = std::collections::VecDeque::<ToolBlock>::new();
@@ -2076,7 +2091,6 @@ impl Loop {
                 stop_reason,
                 err: None,
                 begun: true,
-                aborted: false,
                 ttsr_interrupt,
                 ttsr_prose_rules: Vec::new(),
                 ttsr_tool_reminders: Vec::new(),
@@ -2094,7 +2108,6 @@ impl Loop {
                 stop_reason,
                 err,
                 begun,
-                aborted: false,
                 ttsr_interrupt: None,
                 ttsr_prose_rules: Vec::new(),
                 ttsr_tool_reminders: Vec::new(),
@@ -2142,7 +2155,6 @@ impl Loop {
                 stop_reason,
                 err: None,
                 begun: true,
-                aborted: false,
                 ttsr_interrupt: Some(out),
                 ttsr_prose_rules: Vec::new(),
                 ttsr_tool_reminders: Vec::new(),
@@ -2150,15 +2162,12 @@ impl Loop {
         }
         let (asst, stop_reason, usage) = acc.finish();
         self.usage += usage;
-        exec.release_mutating();
-        let aborted = exec.finish(&self.co).await;
         Turn {
             asst,
             exec,
             stop_reason,
             err: None,
             begun: true,
-            aborted,
             ttsr_interrupt: None,
             ttsr_prose_rules: prose_rules,
             ttsr_tool_reminders: tool_reminders,
@@ -2259,7 +2268,7 @@ impl Loop {
             Arc::clone(&self.sh),
             attempt_tool_ctx,
             cancel_attempt_tools.clone(),
-            can_interrupt,
+            ttsr_active || !self.sh.input.eager_calls,
         );
         let call = match &self.deps.call_model_sync {
             Some(f) => Arc::clone(f),
@@ -2275,7 +2284,6 @@ impl Loop {
                     stop_reason: String::new(),
                     err: Some(HarnessError::Llm(e)),
                     begun: false,
-                    aborted: false,
                     ttsr_interrupt: None,
                     ttsr_prose_rules: Vec::new(),
                     ttsr_tool_reminders: Vec::new(),
@@ -2315,7 +2323,6 @@ impl Loop {
                                 stop_reason: c.stop_reason,
                                 err: None,
                                 begun: true,
-                                aborted: false,
                                 ttsr_interrupt: Some(out),
                                 ttsr_prose_rules: Vec::new(),
                                 ttsr_tool_reminders: Vec::new(),
@@ -2347,7 +2354,6 @@ impl Loop {
                                 stop_reason: c.stop_reason,
                                 err: None,
                                 begun: true,
-                                aborted: false,
                                 ttsr_interrupt: Some(out),
                                 ttsr_prose_rules: Vec::new(),
                                 ttsr_tool_reminders: Vec::new(),
@@ -2381,7 +2387,6 @@ impl Loop {
                                     stop_reason: c.stop_reason,
                                     err: None,
                                     begun: true,
-                                    aborted: false,
                                     ttsr_interrupt: Some(out),
                                     ttsr_prose_rules: Vec::new(),
                                     ttsr_tool_reminders: Vec::new(),
@@ -2403,15 +2408,12 @@ impl Loop {
                 _ => kept_blocks.push(b.clone()),
             }
         }
-        exec.release_mutating();
-        let aborted = exec.finish(&self.co).await;
         Turn {
             asst: c.message,
             exec,
             stop_reason: c.stop_reason,
             err: None,
             begun: true,
-            aborted,
             ttsr_interrupt: None,
             ttsr_prose_rules: prose_rules,
             ttsr_tool_reminders: tool_reminders,

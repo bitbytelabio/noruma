@@ -86,6 +86,14 @@ pub enum Event {
     ToolUse(ContentBlock),
     /// Completed or synthesized tool result block (`ContentBlock::ToolResult`).
     ToolResult(ContentBlock),
+    /// A script of the call `parent` (`Bash`, `Eval`) called a tool (`ContentBlock::ToolUse`). Its
+    /// id is that of `parent` with a number behind a dot.
+    ScriptToolUse { parent: String, call: ContentBlock },
+    /// The result of such a call (`ContentBlock::ToolResult`), as short as the model would see it.
+    ScriptToolResult {
+        parent: String,
+        result: ContentBlock,
+    },
     /// Incremental progress update from a running tool.
     Progress(String),
     /// Cumulative token usage snapshot for the run.
@@ -110,6 +118,8 @@ impl Event {
             Self::Thinking(_) => "thinking",
             Self::ToolUse(_) => "tool_use",
             Self::ToolResult(_) => "tool_result",
+            Self::ScriptToolUse { .. } => "script_tool_use",
+            Self::ScriptToolResult { .. } => "script_tool_result",
             Self::Progress(_) => "progress",
             Self::Usage(_) => "usage",
             Self::Ttsr(_) => "ttsr",

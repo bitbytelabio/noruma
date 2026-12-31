@@ -24,6 +24,7 @@ use crate::error::{Result, ToolError};
 use crate::helpers::{DEFAULT_MAX_OUTPUT, capture_file, cut_head};
 use crate::process::{self, Leader, ProcessCommand, split_kv};
 use crate::sandbox::{self, SandboxConfig};
+use crate::script::link::{Offer, Pipes};
 use crate::shell_session::Sessions;
 use crate::sys::{self, OsSys, Sys};
 use crate::tool::ToolContext;
@@ -443,6 +444,15 @@ impl Manager {
 
     /// Spawns a detached background process whose stdout and stderr go to a file.
     pub fn spawn(&self, spec: &SpawnSpec) -> Result<Task> {
+        self.spawn_offering(spec, None).map(|(task, _)| task)
+    }
+
+    /// [`Manager::spawn`] of a command that can call the tools of `offer` through the pipes.
+    pub(crate) fn spawn_offering(
+        &self,
+        spec: &SpawnSpec,
+        offer: Option<&Offer>,
+    ) -> Result<(Task, Option<Pipes>)> {
         let (id, out_path, file) = self.new_output()?;
         let kind = if spec.kind.is_empty() {
             KIND_BASH.to_owned()
@@ -450,19 +460,20 @@ impl Manager {
             spec.kind.clone()
         };
         let sys = self.inner.sys.as_ref();
-        let cmd = shell_command(
-            sys,
-            &spec.command,
-            spec.working_dir.as_deref(),
-            &spec.env,
-            true,
-        );
+        let shell = |line: &str| {
+            let dir = spec.working_dir.as_deref();
+            shell_command(sys, line, dir, &spec.env, true)
+        };
+        let cmd = match offer {
+            Some(offer) => offer.supervised(&spec.command, shell),
+            None => shell(&spec.command),
+        };
         let discard = Arc::new(AtomicBool::new(false));
         let (done_tx, done_rx) = watch::channel(false);
         // The reader of the output comes first: once the command runs nothing may fail any more.
         // It waits here for the task it is to read for.
         let (task_tx, task_rx) = mpsc::channel::<(TaskRef, Arc<Leader>)>();
-        let started = (|| -> Result<Arc<Leader>> {
+        let started = (|| -> Result<(Arc<Leader>, Option<Pipes>)> {
             if let Some(e) = self.inner.root.err() {
                 return Err(ToolError::Ctx(e));
             }
@@ -483,9 +494,14 @@ impl Manager {
                 (&file).write_all(warning.as_bytes()).map_err(failed)?;
             }
             let (exited_rx, exited_tx) = std::io::pipe().map_err(failed)?;
-            c.stdin(Stdio::null())
-                .stdout(w.try_clone().map_err(failed)?)
-                .stderr(w);
+            let pipes = if offer.is_some() {
+                Some(Pipes::connect(&mut c, w).map_err(failed)?)
+            } else {
+                c.stdin(Stdio::null())
+                    .stdout(w.try_clone().map_err(failed)?)
+                    .stderr(w);
+                None
+            };
             let (inner, discard) = (Arc::clone(&self.inner), Arc::clone(&discard));
             thread::Builder::new()
                 .spawn(move || {
@@ -498,10 +514,11 @@ impl Manager {
                     });
                 })
                 .map_err(failed)?;
-            Leader::start(c, prepared.cmd.setsid, move || drop(exited_tx)).map_err(failed)
+            let leader = Leader::start(c, prepared.cmd.setsid, move || drop(exited_tx));
+            Ok((leader.map_err(failed)?, pipes))
         })();
-        let leader = match started {
-            Ok(l) => l,
+        let (leader, pipes) = match started {
+            Ok(started) => started,
             Err(e) => {
                 sys::remove(&out_path);
                 return Err(e);
@@ -540,11 +557,12 @@ impl Manager {
             self.forget(&id);
             return Err(ToolError::Ctx(e));
         }
-        Ok(Task {
+        let task = Task {
             id,
             output_path,
             done: done_rx,
-        })
+        };
+        Ok((task, pipes))
     }
 
     /// Marks a task as backgrounded; queues notification immediately if already finished.
@@ -703,37 +721,6 @@ impl Manager {
                 d.output_path.clone()
             };
             sys::remove(Path::new(&path));
-        }
-    }
-
-    /// Starts a task and waits up to `timeout` (zero defaults to 120s).
-    pub async fn run_foreground(
-        &self,
-        ctx: &Ctx,
-        spec: &SpawnSpec,
-        timeout: Duration,
-    ) -> (Option<Task>, bool, String, Option<ToolError>) {
-        let t = match self.spawn(spec) {
-            Ok(t) => t,
-            Err(e) => return (None, false, String::new(), Some(e)),
-        };
-        let timeout = if timeout.is_zero() {
-            Duration::from_secs(120)
-        } else {
-            timeout
-        };
-        tokio::select! {
-            () = t.done() => {
-                let out = self.output(&t.id, None).unwrap_or_default();
-                (Some(t), true, out, None)
-            }
-            () = tokio::time::sleep(timeout) => (Some(t), false, String::new(), None),
-            () = ctx.done() => {
-                self.kill(&t.id);
-                t.done().await;
-                let err = ctx.err().map(ToolError::Ctx);
-                (Some(t), false, String::new(), err)
-            }
         }
     }
 
@@ -1431,15 +1418,10 @@ mod tests {
     #[tokio::test]
     async fn children_left_by_finished_commands_end_on_request() {
         let m = manager("left");
-        let (t, finished, out, err) = m
-            .run_foreground(
-                &Ctx::background(),
-                &sh("sleep 120 >/dev/null 2>&1 & echo $!"),
-                Duration::from_secs(5),
-            )
-            .await;
-        assert!(finished && err.is_none());
-        m.forget(&t.unwrap().id);
+        let t = m.spawn(&sh("sleep 120 >/dev/null 2>&1 & echo $!")).unwrap();
+        t.done().await;
+        let out = m.output(&t.id, None).unwrap();
+        m.forget(&t.id);
         let pid: u32 = out.trim().parse().unwrap();
         m.cleanup();
         assert!(
@@ -1477,17 +1459,14 @@ mod tests {
             env: vec![format!("PID_FILE={}", pid_file.display())],
             ..sh("(head -c 90000000 /dev/zero; sleep 60) & echo $! > \"$PID_FILE\"")
         };
-        let (t, finished, ..) = m
-            .run_foreground(&Ctx::background(), &spec, Duration::from_secs(5))
-            .await;
-        assert!(finished);
+        let t = m.spawn(&spec).unwrap();
+        t.done().await;
         let pid: u32 = fs::read_to_string(&pid_file)
             .unwrap()
             .trim()
             .parse()
             .unwrap();
         fs::remove_file(&pid_file).unwrap();
-        let t = t.unwrap();
         let used = || {
             use std::os::unix::fs::MetadataExt as _;
             fs::metadata(format!("/proc/{pid}/fd/1")).map_or(0, |m| m.blocks() * 512)

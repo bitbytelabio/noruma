@@ -26,14 +26,14 @@ use noruma_permission::pipeline::{Context as PermissionContext, Decision};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::Mutex;
 
 use self::cell::{CellEnd, CellOutcome};
 #[cfg(any(feature = "eval-js", feature = "eval-rhai"))]
 use self::engine::EngineHandle;
-use self::python_port::PythonPort;
+use self::python_port::{KernelLines, PythonPort};
 use crate::error::Result;
 use crate::input::{decode, decode_lenient};
 use crate::process;
@@ -170,7 +170,7 @@ impl EvalOptions {
 struct Kernel {
     child: Child,
     stdin: ChildStdin,
-    stdout: Lines<BufReader<ChildStdout>>,
+    stdout: KernelLines,
     stderr: Arc<std::sync::Mutex<Vec<u8>>>,
     live_pid: Arc<AtomicU32>,
     python: PathBuf,
@@ -250,18 +250,11 @@ fn description(opts: &EvalOptions) -> String {
         one_of(&language_titles()),
         opts.default_language.name()
     );
-    text.push_str(if js { "Python/JS" } else { "Python" });
-    text.push_str(
-        " `await tool.<Name>({...})` or `await tool(\"<Name>\", {...})` (Python also `tool.<Name>(key=value)`)",
-    );
+    text.push_str("`await tool.<Name>({...})` (Python also `key=value`) returns the whole answer as text, `await tool.json(\"<Name>\", {...})` reads it as JSON, `await tool.all([[\"<Name>\", {...}], ...])` makes several calls at once");
     if rhai {
-        text.push_str(", Rhai `tool(\"<Name>\", #{...})` / `tool_all([[name, #{...}], ...])`");
+        text.push_str(" (Rhai: no `await`, `#{...}`)");
     }
-    text.push_str("; a call returns the tool's text and raises `ToolError` on failure, passes the normal permission checks, runs concurrently under `asyncio.gather`");
-    if js {
-        text.push_str(" / `Promise.all`");
-    }
-    text.push_str(", and its time does not count toward `timeout`; Eval cannot call itself.");
+    text.push_str(". A failed call raises `ToolError`. Calls pass the normal permission checks, and their time does not count toward `timeout`; Eval cannot call itself.");
     text.push_str(if opts.system_packages {
         " Python (the shell's `python3` with its packages, in a venv of its own)"
     } else {
@@ -740,7 +733,7 @@ async fn spawn(
     Ok(Kernel {
         child,
         stdin,
-        stdout: BufReader::new(stdout).lines(),
+        stdout: KernelLines::new(stdout),
         stderr: buf,
         live_pid,
         python,
@@ -961,7 +954,8 @@ async fn run_python(
     let id = k.next_id;
     let mut req = serde_json::json!({ "type": "run", "id": id, "code": code }).to_string();
     req.push('\n');
-    let run = if k.stdin.write_all(req.as_bytes()).await.is_ok() {
+    let sent = tokio::time::timeout(cell::REPLY_LIMIT, k.stdin.write_all(req.as_bytes())).await;
+    let run = if matches!(sent, Ok(Ok(()))) {
         let mut port = PythonPort {
             child: &k.child,
             stdin: &mut k.stdin,
@@ -1020,11 +1014,15 @@ fn k_stderr(guard: &Option<Kernel>) -> String {
     guard.as_ref().map(Kernel::take_stderr).unwrap_or_default()
 }
 
-/// Drops a dead kernel and reports its stderr.
+/// Drops a kernel that is dead or does not follow its protocol, and reports its stderr.
 async fn kernel_died(guard: &mut Option<Kernel>) -> ToolResult {
     let stderr = match guard.as_mut() {
         Some(k) => {
-            let _ = k.child.wait().await;
+            // It may well live, and never end by itself.
+            if let Some(pid) = k.child.id() {
+                process::tree_kill(pid);
+            }
+            let _ = tokio::time::timeout(INTERRUPT_GRACE, k.child.wait()).await;
             k.take_stderr()
         }
         None => String::new(),
@@ -1387,6 +1385,45 @@ mod tests {
         )
         .await;
         assert_eq!(out.flatten(), "→ 5", "{out:?}");
+    }
+
+    /// A kernel that lives but does not follow its protocol was waited for, for ever.
+    #[tokio::test]
+    async fn a_silent_python_kernel_is_killed() {
+        let Some(opts) = test_opts() else { return };
+        let d = TestDir::new("eval-py-silent");
+        let tool = eval_tool(opts);
+        let tc = loopback_tc(&d);
+        let run = async |ctx: &Ctx, code: &str| {
+            let cell = call_tc(&tool, &tc, ctx, serde_json::json!({ "code": code }));
+            // The first one may make the environment.
+            tokio::time::timeout(Duration::from_secs(90), cell)
+                .await
+                .expect("the cell ends")
+        };
+        run(&Ctx::background(), "0").await;
+        // The answer is larger than its pipe, and comes when nobody reads any more.
+        let (ctx, cancel) = Ctx::background().with_cancel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(2_500)).await;
+            cancel.cancel();
+        });
+        let stops = "import os, signal, threading\nthreading.Timer(0.3, lambda: os.kill(os.getpid(), signal.SIGSTOP)).start()\nawait tool.Large({})";
+        let out = run(&ctx, stops).await;
+        assert!(
+            out.flatten().contains("kernel restarted, state lost"),
+            "{}",
+            out.flatten()
+        );
+        let endless = "import os, time\nwith os.fdopen(3, 'wb', closefd=False) as f: f.write(b'x' * (65 << 20))\ntime.sleep(60)";
+        let out = run(&Ctx::background(), endless).await;
+        assert!(
+            out.flatten().contains("kernel exited unexpectedly"),
+            "{}",
+            out.flatten()
+        );
+        let out = run(&Ctx::background(), "1 + 1").await;
+        assert_eq!(out.flatten(), "→ 2");
     }
 
     #[tokio::test]

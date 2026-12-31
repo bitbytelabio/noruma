@@ -28,5 +28,6 @@ pub use noruma_skill as skill;
 pub use noruma_subagent as subagent;
 pub use noruma_syntax as syntax;
 pub use noruma_tool as tool;
+pub use noruma_toolcmd as toolcmd;
 pub use noruma_transcript as transcript;
 pub use noruma_ttsr as ttsr;

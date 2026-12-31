@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use noruma_llm::context::{Ctx, CtxError};
+use noruma_llm::context::Ctx;
 use noruma_permission::pipeline::{Context as PermissionContext, Decision};
 use regex::RegexSet;
 use serde::Deserialize;
@@ -21,10 +21,12 @@ use crate::input::{decode, decode_lenient};
 use crate::process::{self, Leader};
 use crate::sandbox::{self, PreparedSandbox, SandboxMode};
 use crate::schema::{Value, any_strings, map, prop, s};
+use crate::script::calls::Clock;
+use crate::script::link::{Offer, Pipes, Served};
 use crate::sys::{OsSys, Sys};
 use crate::task::{
-    KIND_BASH, MAX_TASK_OUTPUT_BYTES, OVERFLOW_NOTE, OVERSIZE_NOTE, SpawnSpec, TASK_FAILED,
-    background_tasks_disabled_with, format_duration, lock, shell_command, short,
+    KIND_BASH, MAX_TASK_OUTPUT_BYTES, Manager, OVERFLOW_NOTE, OVERSIZE_NOTE, SpawnSpec,
+    TASK_FAILED, Task, background_tasks_disabled_with, format_duration, lock, shell_command, short,
 };
 use crate::tool::{
     PermissionsFn, Spec, Tool, ToolContext, ToolResult, build, error_result, run_fn, text,
@@ -75,7 +77,7 @@ fn bash_tool_opts(sys: Arc<dyn Sys>, env: Arc<EditEnv>, allow_apply_patch: bool)
         ),
     ]);
     let mut desc = "Executes a shell command in the working directory and returns combined stdout and stderr. Use for running tests, builds, package managers, and git. Prefer the dedicated file tools for file work.".to_owned();
-    let prompt = "The command runs through the shell, so you are not limited to one command: chain steps with && or ;, use pipes, and pass multi-line scripts or heredocs. For anything beyond a simple one-liner — loops, parsing, string/JSON handling, HTTP logic, computation — prefer writing a short script (Python, Node, shell, etc.) and executing it (e.g. via a heredoc or by writing a file then running it) rather than forcing everything into a single command. A timeout (default 120s, max 600s) applies. Avoid commands needing interactive input.";
+    let prompt = "The command runs through the shell, so you are not limited to one command: chain steps with && or ;, use pipes, and pass multi-line scripts or heredocs. Where your tools are commands, loop over them and pipe their answers here rather than write HTTP code. For parsing or computation beyond a simple one-liner, prefer a short script (Python, Node, shell, etc.), run from a heredoc or a file, to forcing everything into a single command. A timeout (default 120s, max 600s) applies. Avoid commands needing interactive input.";
     if !background_tasks_disabled_with(sys.as_ref()) {
         props.insert(
             "run_in_background".into(),
@@ -215,25 +217,89 @@ async fn run_bash_managed(
             t.id, t.output_path, t.id
         ));
     }
-    let (t, finished, _, err) = tasks.run_foreground(ctx, &spec, timeout).await;
+    let offer = Offer::of(tc);
+    let clock = Arc::new(Clock::new(timeout));
+    let (t, pipes) = match tasks.spawn_offering(&spec, offer.as_ref()) {
+        Ok(started) => started,
+        Err(e) => return error_result(format!("Error: {e}")),
+    };
+    let link = match offer.zip(pipes) {
+        Some((offer, pipes)) => match offer.serve(ctx, &clock, pipes) {
+            Ok(link) => Some(link),
+            Err(e) => {
+                tasks.kill(&t.id);
+                tasks.forget(&t.id);
+                return error_result(format!("Error: serve the tools of the command: {e}"));
+            }
+        },
+        None => None,
+    };
+    let end = wait(ctx, &clock, t.done()).await;
+    if end == Waited::Canceled {
+        tasks.kill(&t.id);
+        t.done().await;
+    }
+    // Before anything is said of the command: what it does from here on it does without tools.
+    let served = match link {
+        Some(link) => link.close().await,
+        None => Served::default(),
+    };
+    let mut result = report(ctx, tc, tasks, &t, command, timeout, end, served.calls > 0).await;
+    result.extra = served.extra;
+    result
+}
+
+/// How the wait for a command ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waited {
+    Done,
+    TimedOut,
+    Canceled,
+}
+
+/// Waits until `done` or until the time of `clock` is up.
+async fn wait(ctx: &Ctx, clock: &Clock, done: impl Future<Output = ()>) -> Waited {
+    tokio::pin!(done);
+    loop {
+        let deadline = clock.deadline();
+        tokio::select! {
+            () = &mut done => return Waited::Done,
+            () = tokio::time::sleep_until(deadline) => {
+                if clock.deadline() <= deadline {
+                    return Waited::TimedOut;
+                }
+            }
+            () = clock.moved.notified() => {}
+            () = ctx.done() => return Waited::Canceled,
+        }
+    }
+}
+
+/// The result of a command that ended, or that is left to the background or killed now.
+#[expect(clippy::too_many_arguments, reason = "the parts of one command")]
+async fn report(
+    ctx: &Ctx,
+    tc: &ToolContext,
+    tasks: &Manager,
+    t: &Task,
+    command: &str,
+    timeout: Duration,
+    end: Waited,
+    has_called: bool,
+) -> ToolResult {
     // The record goes with its output file, so everything the model gets is taken before that.
     let captured = |id: &str| tasks.captured_output(tc, id).unwrap_or_default();
-    if let Some(e) = err {
-        let out = t.map_or_else(String::new, |t| {
-            let out = captured(&t.id);
-            tasks.forget(&t.id);
-            out
-        });
+    if end == Waited::Canceled {
+        let out = captured(&t.id);
+        tasks.forget(&t.id);
+        let e = ctx.err().map_or_else(String::new, |e| e.to_string());
         return error_result(if out.trim().is_empty() {
             format!("Error: {e}")
         } else {
             format!("{out}\n\n[command canceled: {e}]")
         });
     }
-    let Some(t) = t else {
-        return error_result("Error: background tasks are not enabled");
-    };
-    if finished {
+    if end == Waited::Done {
         let info = tasks.get(&t.id);
         let oversize = tasks.oversize(&t.id);
         let mut out = captured(&t.id);
@@ -258,8 +324,13 @@ async fn run_bash_managed(
     let timeout_str = format_duration(timeout);
     if auto_background_allowed(command) {
         tasks.background(&t.id);
+        let without = if has_called {
+            " The tool commands in it fail from now on."
+        } else {
+            ""
+        };
         return text(format!(
-            "Command still running after {timeout_str}; moved to background as {}. Output file: {}\nUse TaskOutput{{task_id:{:?}}} to read its output; you are notified when it completes.",
+            "Command still running after {timeout_str}; moved to background as {}.{without} Output file: {}\nUse TaskOutput{{task_id:{:?}}} to read its output; you are notified when it completes.",
             t.id, t.output_path, t.id
         ));
     }
@@ -284,7 +355,6 @@ async fn run_bash_sync(
     command: &str,
     timeout: Duration,
 ) -> ToolResult {
-    let (cctx, _cancel) = ctx.with_timeout(timeout);
     let (dir, env, sb) = match tc {
         Some(tc) => (
             tc.working_dir.as_deref(),
@@ -293,25 +363,45 @@ async fn run_bash_sync(
         ),
         None => (None, &[][..], None),
     };
-    let cmd = shell_command(sys, command, dir, env, true);
+    let shell = |line: &str| shell_command(sys, line, dir, env, true);
+    let offer = tc.and_then(Offer::of);
+    let cmd = match &offer {
+        Some(offer) => offer.supervised(command, shell),
+        None => shell(command),
+    };
     let prepared = match sandbox::wrap_command(sys, cmd, sb, dir, false) {
         Ok(p) => p,
         Err(e) => return error_result(format!("Error: {e}")),
     };
-    let (end, buf) = run_combined(sys, &prepared, &cctx).await;
-    let buf_text = String::from_utf8_lossy(&buf);
-    let mut out = capture(tc, &buf_text);
-    if cctx.err() == Some(CtxError::DeadlineExceeded) {
-        let _ = write!(
-            out,
-            "\n\n[command timed out after {}]",
-            format_duration(timeout)
-        );
-        return error_result(out);
-    }
-    if let Some(e) = cctx.err() {
-        let _ = write!(out, "\n\n[command canceled: {e}]");
-        return error_result(out);
+    let ran = run_combined(sys, &prepared, ctx, timeout, offer).await;
+    let buf_text = String::from_utf8_lossy(&ran.output);
+    let mut result = report_sync(ctx, capture(tc, &buf_text), timeout, ran.end, ran.waited);
+    result.extra = ran.served.extra;
+    result
+}
+
+fn report_sync(
+    ctx: &Ctx,
+    mut out: String,
+    timeout: Duration,
+    end: SyncEnd,
+    waited: Waited,
+) -> ToolResult {
+    match waited {
+        Waited::Done => {}
+        Waited::TimedOut => {
+            let _ = write!(
+                out,
+                "\n\n[command timed out after {}]",
+                format_duration(timeout)
+            );
+            return error_result(out);
+        }
+        Waited::Canceled => {
+            let e = ctx.err().map_or_else(String::new, |e| e.to_string());
+            let _ = write!(out, "\n\n[command canceled: {e}]");
+            return error_result(out);
+        }
     }
     match end {
         SyncEnd::Exit(code) => {
@@ -352,24 +442,55 @@ impl Drop for KillOnDrop {
     }
 }
 
-async fn run_combined(sys: &dyn Sys, prepared: &PreparedSandbox, ctx: &Ctx) -> (SyncEnd, Vec<u8>) {
-    let failed = |e: String| (SyncEnd::Failed(e), Vec::new());
+/// A command that ran without a task manager.
+struct Ran {
+    end: SyncEnd,
+    waited: Waited,
+    output: Vec<u8>,
+    served: Served,
+}
+
+async fn run_combined(
+    sys: &dyn Sys,
+    prepared: &PreparedSandbox,
+    ctx: &Ctx,
+    timeout: Duration,
+    offer: Option<Offer>,
+) -> Ran {
+    let failed = |e: String| Ran {
+        end: SyncEnd::Failed(e),
+        waited: Waited::Done,
+        output: Vec::new(),
+        served: Served::default(),
+    };
     if let Some(e) = ctx.err() {
-        return failed(e.to_string());
+        return Ran {
+            waited: Waited::Canceled,
+            ..failed(e.to_string())
+        };
     }
     let mut c = match prepared.prepare(sys) {
         Ok(c) => c,
         Err(e) => return failed(e),
     };
     let io_failed = |e: std::io::Error| failed(prepared.cmd.spawn_error(&e));
-    let pipes = process::output_pipe()
-        .and_then(|(r, w)| Ok((r, w.try_clone()?, w)))
-        .and_then(|p| Ok((p, std::io::pipe()?)));
-    let ((pipe, w1, w2), (exited_rx, exited_tx)) = match pipes {
-        Ok(p) => p,
+    let ((pipe, w), (exited_rx, exited_tx)) =
+        match process::output_pipe().and_then(|p| Ok((p, std::io::pipe()?))) {
+            Ok(p) => p,
+            Err(e) => return io_failed(e),
+        };
+    let connected = if offer.is_some() {
+        Pipes::connect(&mut c, w).map(Some)
+    } else {
+        w.try_clone().map(|w1| {
+            c.stdin(Stdio::null()).stdout(w1).stderr(w);
+            None
+        })
+    };
+    let pipes = match connected {
+        Ok(pipes) => pipes,
         Err(e) => return io_failed(e),
     };
-    c.stdin(Stdio::null()).stdout(w1).stderr(w2);
     let collected = Arc::new(Mutex::new(Collected {
         buf: prepared.warning.clone().unwrap_or_default().into_bytes(),
         closed: false,
@@ -400,6 +521,14 @@ async fn run_combined(sys: &dyn Sys, prepared: &PreparedSandbox, ctx: &Ctx) -> (
             });
         })
     };
+    let clock = Arc::new(Clock::new(timeout));
+    let link = match offer.zip(pipes) {
+        Some((offer, pipes)) => match offer.serve(ctx, &clock, pipes) {
+            Ok(link) => Some(link),
+            Err(e) => return io_failed(e),
+        },
+        None => None,
+    };
     let leader =
         match reader.and_then(|_| Leader::start(c, prepared.cmd.setsid, move || drop(exited_tx))) {
             Ok(l) => l,
@@ -407,20 +536,26 @@ async fn run_combined(sys: &dyn Sys, prepared: &PreparedSandbox, ctx: &Ctx) -> (
         };
     let _ = leader_tx.send(Arc::clone(&leader));
     let mut guard = KillOnDrop(Some(leader));
+    let mut status = None;
     let ended = async { status_rx.await.ok() };
     tokio::pin!(ended);
-    let status = tokio::select! {
-        s = &mut ended => {
-            // What it left running (`server &`) is meant to outlive it.
-            guard.0 = None;
-            s
-        }
-        () = ctx.done() => {
-            drop(guard);
-            tokio::time::timeout(Duration::from_millis(500), ended).await.ok().flatten()
-        }
+    let waited = wait(ctx, &clock, async { status = (&mut ended).await }).await;
+    if waited == Waited::Done {
+        // What it left running (`server &`) is meant to outlive it.
+        guard.0 = None;
+    }
+    drop(guard);
+    let served = match link {
+        Some(link) => link.close().await,
+        None => Served::default(),
     };
-    let buf = {
+    if waited != Waited::Done {
+        status = tokio::time::timeout(Duration::from_millis(500), ended)
+            .await
+            .ok()
+            .flatten();
+    }
+    let output = {
         let mut c = lock(&collected);
         c.closed = true;
         std::mem::take(&mut c.buf)
@@ -431,7 +566,12 @@ async fn run_combined(sys: &dyn Sys, prepared: &PreparedSandbox, ctx: &Ctx) -> (
         Some(Err(e)) => SyncEnd::Failed(e.to_string()),
         None => SyncEnd::Failed("wait: no child".to_owned()),
     };
-    (end, buf)
+    Ran {
+        end,
+        waited,
+        output,
+        served,
+    }
 }
 
 fn auto_background_allowed(command: &str) -> bool {

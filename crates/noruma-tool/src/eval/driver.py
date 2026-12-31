@@ -113,6 +113,12 @@ class Tools:
         merged.update(kw)
         return call_tool(name, merged)
 
+    async def json(self, name, args=None, /, **kw):
+        return json.loads(await self(name, args, **kw))
+
+    async def all(self, calls):
+        return await asyncio.gather(*(self(*call) for call in calls))
+
 
 def display_image(data, media_type="image/png"):
     if hasattr(data, "savefig"):
@@ -251,7 +257,8 @@ def main():
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 v = run(req.get("code", ""))
             if v is not None:
-                resp["value"] = cap_text(repr(v))
+                is_text = isinstance(v, str) and "\n" in v
+                resp["value"] = cap_text(v if is_text else repr(v))
         except KeyboardInterrupt:
             resp["error"] = "KeyboardInterrupt"
         except BaseException as e:  # noqa: BLE001 - every cell failure is reported

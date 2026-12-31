@@ -13,7 +13,7 @@ use noruma_harness::{Event, QueryDeps};
 use noruma_llm::context::Ctx;
 use noruma_llm::error::LlmError;
 use noruma_llm::skillmsg::{loaded_skills, skill_invocation_name};
-use noruma_llm::types::{CompletionRequest, ContentBlock, StreamEvent, Usage};
+use noruma_llm::types::{CompletionRequest, ContentBlock, Message, Role, StreamEvent, Usage};
 use noruma_permission::PermissionMode;
 use noruma_skill::skill::{Registry as Skills, Skill};
 use noruma_transcript::Store as TranscriptStore;
@@ -539,6 +539,49 @@ async fn sqlite_transcript_persists_and_resumes() {
         .collect();
     assert_eq!(sent, ["hello", "hi there", "more"]);
 
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Regression: a call that ran when the process was killed was dropped on resume, and the model made
+/// the same change twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_session_tells_of_the_calls_that_were_never_answered() {
+    let root = temp_dir("lost_calls");
+    let store = Arc::new(TranscriptStore::open(&root));
+    let call = |id: &str| ContentBlock::tool_use(id, "Bash", None);
+    let w = store.new_writer("s1", "");
+    for m in [
+        Message::user_text("go"),
+        Message::new(Role::Assistant, vec![call("a"), call("b")]),
+        Message::new(
+            Role::User,
+            vec![ContentBlock::tool_result_text("b", "done", false)],
+        ),
+    ] {
+        w.record_message(&m, Usage::default());
+    }
+    w.flush().await.unwrap();
+
+    let mut s = Session::new(Options {
+        tools: Some(Vec::new()),
+        transcript: Some(store),
+        ..Options::default()
+    });
+    s.resume("s1").await.unwrap();
+    let msgs = s.messages();
+    assert_eq!(msgs[1].blocks().len(), 2, "both calls stay: {msgs:?}");
+    let told = |at: usize| match &msgs[2].blocks()[at] {
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content,
+            ..
+        } => (tool_use_id.as_str(), content[0].as_text().unwrap()),
+        other => panic!("not a result: {other:?}"),
+    };
+    assert_eq!(told(1), ("b", "done"));
+    let (id, text) = told(0);
+    assert_eq!(id, "a");
+    assert!(text.contains("may have taken effect"), "{text}");
     let _ = fs::remove_dir_all(&root);
 }
 

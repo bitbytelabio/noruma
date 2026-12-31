@@ -6,14 +6,16 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use noruma_llm::context::{CancelFn, Ctx};
 use noruma_llm::types::{ContentBlock, Message, RawJson, empty_raw_json};
-use noruma_tool::tool::{EmitFn, ProgressInfo};
 use tokio::sync::Notify;
 
 use crate::event::Event;
 use crate::query::{Co, Shared, registry};
-use crate::tools::exec_one;
+use crate::tools::{EventSink, exec_one};
 
 static EMPTY_RAW: LazyLock<RawJson> = LazyLock::new(empty_raw_json);
+/// The record of a script's call that had no answer when the script ended.
+const SCRIPT_ENDED: &str =
+    "the script ended before this call did: it was interrupted and may have taken effect";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
@@ -27,13 +29,48 @@ struct Tracked {
     block: ContentBlock,
     tool_id: String,
     safe: bool,
-    /// May run while the model still streams and a rule could discard the whole turn: safe next
-    /// to other calls is not enough, a subagent started then would go on unknown to anyone.
+    /// May run while the model still streams, when a rule could discard the whole turn and the call
+    /// is not recorded yet. Safe next to other calls is not enough: a subagent started then would go
+    /// on unknown to anyone.
     early: bool,
     status: Status,
     result: Option<ContentBlock>,
     extra: Vec<Message>,
-    prog: Vec<String>,
+    /// What it said while it ran.
+    prog: Vec<Event>,
+    /// The calls of its scripts without an answer: the call each belongs to, and its own id.
+    open: Vec<(String, String)>,
+}
+
+impl Tracked {
+    fn hear(&mut self, event: Event) {
+        // What it still says after its result has no place in the record.
+        if matches!(self.status, Status::Completed | Status::Yielded) {
+            return;
+        }
+        match &event {
+            Event::ScriptToolUse {
+                parent,
+                call: ContentBlock::ToolUse { id, .. },
+            } => self.open.push((parent.clone(), id.clone())),
+            Event::ScriptToolResult {
+                result: ContentBlock::ToolResult { tool_use_id, .. },
+                ..
+            } => self.open.retain(|(_, id)| id != tool_use_id),
+            _ => {}
+        }
+        self.prog.push(event);
+    }
+
+    /// Answers the calls of its scripts that have no answer, before its own result.
+    fn end_scripts(&mut self) {
+        for (parent, id) in self.open.drain(..) {
+            self.prog.push(Event::ScriptToolResult {
+                parent,
+                result: ContentBlock::tool_result_text(id, SCRIPT_ENDED, true),
+            });
+        }
+    }
 }
 
 pub(crate) struct StreamExec {
@@ -57,6 +94,7 @@ fn lock(m: &Mutex<Vec<Tracked>>) -> MutexGuard<'_, Vec<Tracked>> {
 }
 
 impl StreamExec {
+    /// `defer_mutating`: a call that changes something waits for [`Self::release_mutating`].
     pub(crate) fn new(
         sh: Arc<Shared>,
         tool_ctx: Ctx,
@@ -100,6 +138,7 @@ impl StreamExec {
                 status: Status::Completed,
                 extra: Vec::new(),
                 prog: Vec::new(),
+                open: Vec::new(),
             });
             return;
         }
@@ -112,12 +151,13 @@ impl StreamExec {
             result: None,
             extra: Vec::new(),
             prog: Vec::new(),
+            open: Vec::new(),
         });
         Inner::process_queue(&self.inner);
     }
 
     /// Releases the deferred tools (all but read-only, concurrency-safe ones) once the model
-    /// stream finishes cleanly without a TTSR mid-stream interrupt.
+    /// stream finished cleanly and the turn is recorded.
     pub(crate) fn release_mutating(&self) {
         if !self.inner.mutating_released.swap(true, Ordering::AcqRel) {
             Inner::process_queue(&self.inner);
@@ -144,9 +184,7 @@ impl StreamExec {
             let mut ts = lock(&self.inner.tools);
             let mut evs = Vec::new();
             for t in ts.iter_mut() {
-                for p in t.prog.drain(..) {
-                    evs.push(Event::Progress(p));
-                }
+                evs.append(&mut t.prog);
                 match t.status {
                     Status::Yielded => {}
                     Status::Completed => {
@@ -218,6 +256,7 @@ impl StreamExec {
                     Status::Yielded => continue,
                     Status::Completed => {}
                     Status::Queued | Status::Executing => {
+                        t.end_scripts();
                         let msg = if t.status == Status::Queued {
                             queued
                         } else {
@@ -228,6 +267,7 @@ impl StreamExec {
                     }
                 }
                 t.status = Status::Yielded;
+                evs.append(&mut t.prog);
                 if let Some(res) = &t.result {
                     evs.push(Event::ToolResult(res.clone()));
                 }
@@ -343,15 +383,15 @@ impl Inner {
         }
         let block = lock(&self.tools)[i].block.clone();
         let me = Arc::clone(&self);
-        let emit: EmitFn = Arc::new(move |p: ProgressInfo| {
-            lock(&me.tools)[i].prog.push(p.message);
+        let events: EventSink = Arc::new(move |event: Event| {
+            lock(&me.tools)[i].hear(event);
             me.notify.notify_one();
         });
         let unsettled = SettleOnPanic {
             inner: Arc::clone(&self),
             i,
         };
-        let (result, extra) = exec_one(&self.sh, &self.tool_ctx, &block, Some(emit)).await;
+        let (result, extra) = exec_one(&self.sh, &self.tool_ctx, &block, events).await;
         drop(unsettled);
         self.settle(i, result, extra);
     }
@@ -362,6 +402,7 @@ impl Inner {
             if ts[i].status == Status::Yielded {
                 return;
             }
+            ts[i].end_scripts();
             ts[i].result = Some(result);
             ts[i].extra = extra;
             ts[i].status = Status::Completed;

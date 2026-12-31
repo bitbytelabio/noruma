@@ -128,6 +128,37 @@ session.close_async().await;
 
 Read-only tools (Read, Glob, Grep, AstGrep, Find) never ask for approval.
 
+### Tools in scripts
+
+Scripts of `Eval` call every tool of the agent through the object `tool`. On Linux the tools can also be commands of `Bash`, so that one call loops, pipes and writes files (`Grep --pattern TODO --path src | sort | uniq -c`). A program of the host has to supervise each command; the host's own binary can do it:
+
+```rust,ignore
+fn main() {
+    let mut args = std::env::args_os();
+    let program = args.next().unwrap_or_default();
+    // Started by the name of a tool, inside a command.
+    if noruma::toolcmd::is_client(&program) {
+        std::process::exit(noruma::toolcmd::run_client(&program, args.collect()).into());
+    }
+    let args: Vec<_> = args.collect();
+    if args.first().is_some_and(|arg| arg == "--supervise") {
+        let command = std::process::Command::new(&args[1]);
+        let hello = std::env::var_os(noruma::toolcmd::ENV_LINK).unwrap_or_default();
+        let status = noruma::toolcmd::supervise(command, args[2..].to_vec(), &hello);
+        std::process::exit(status.into());
+    }
+    let this = std::env::current_exe().expect("the path of this program");
+    noruma::tool::script::ScriptTools {
+        launcher: Some(vec![this.to_string_lossy().into_owned(), "--supervise".into()]),
+        ..Default::default()
+    }
+    .install();
+    // … run sessions
+}
+```
+
+A call from a script passes the same permission checks and hooks as one of the model (a hook finds `noruma::tool::script::ScriptCall` in its context) and shows up as `Event::ScriptToolUse` and `Event::ScriptToolResult`. The right to call ends with the `Bash` or `Eval` call. Name tools that wait for a person or end the run in `ScriptTools::direct_only`.
+
 ### Events
 
 `Session::prompt` returns an infallible stream of `noruma::harness::Event`. The variants an interactive client usually renders:

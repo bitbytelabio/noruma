@@ -65,8 +65,13 @@
     return r.text;
   };
   // Both `tool.Name(args)` and `tool("Name", args)`, as in Python.
+  const helpers = {
+    then: undefined,
+    json: async (name, args) => JSON.parse(await callTool(String(name), args)),
+    all: (calls) => Promise.all([...calls].map(([name, args]) => callTool(String(name), args))),
+  };
   g.tool = new Proxy((name, args) => callTool(String(name), args), {
-    get: (_, k) => (typeof k !== "string" || k === "then" ? undefined : (args) => callTool(k, args)),
+    get: (_, k) => (typeof k !== "string" ? undefined : k in helpers ? helpers[k] : (args) => callTool(k, args)),
   });
 
   g.displayImage = (data, mime = "image/png") => {

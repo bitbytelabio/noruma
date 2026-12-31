@@ -10,7 +10,7 @@ use noruma_harness::query::{
     CallModelFn, LastCompaction, RequestPrefix, call_model_sync_fn, query,
 };
 use noruma_harness::{
-    Compactor, Event, QueryDeps, QueryInput, Terminal, TerminalReason, TtsrAction,
+    Compactor, Event, QueryDeps, QueryInput, Recorder, Terminal, TerminalReason, TtsrAction,
     TtsrCheckContext, TtsrMatchOutcome, TtsrRuleInfo, TtsrRunner,
 };
 use noruma_llm::boundary::{BoundaryMeta, boundary_message};
@@ -688,6 +688,108 @@ async fn dropped_stream_leaves_tools_running_and_ends_the_deadline_context() {
     assert_eq!(rx.recv().await, Some("finished"));
 }
 
+/// Regression: a turn was recorded once its tools were done, so a process that was killed while one
+/// ran left no trace of the call, and the resumed model made the same change again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changing_call_is_recorded_before_it_runs() {
+    #[derive(Default)]
+    struct Recorded(std::sync::atomic::AtomicBool);
+    impl Recorder for Recorded {
+        fn record_message(&self, m: &Message, _: Usage) {
+            self.0.fetch_or(m.has_tool_uses(), Ordering::SeqCst);
+        }
+        fn record_compaction(&self, _: &BoundaryMeta, _: &[Message]) {}
+    }
+    let recorded = Arc::new(Recorded::default());
+    let write = {
+        let recorded = Arc::clone(&recorded);
+        tool::build(Spec {
+            name: "Write".into(),
+            description: String::new(),
+            prompt: String::new(),
+            schema: Some(object_schema()),
+            read_only: None,
+            concurrent: None,
+            permissions: Some(allow_all()),
+            run: run_fn(move |_, _, _| {
+                let seen = recorded.0.load(Ordering::SeqCst);
+                Box::pin(async move { Ok(text(seen.to_string())) })
+            }),
+            raw_input: false,
+        })
+    };
+    let calls = AtomicUsize::new(0);
+    // The second call ends the first one, long before the turn ends.
+    let model: CallModelFn = Arc::new(move |_, _| {
+        if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            return futures::stream::iter(text_reply("ok").into_iter().map(Ok)).boxed();
+        }
+        let two = ["w", "x"].map(|id| [tool_start(id, "Write"), tool_input("{}")]);
+        let two = two.concat().into_iter();
+        futures::stream::iter(two.map(Ok))
+            .chain(futures::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Ok(stop("tool_use", 0))
+            }))
+            .boxed()
+    });
+    let input = QueryInput {
+        tools: Some(Arc::new(Registry::new([write]))),
+        recorder: Some(recorded),
+        ..QueryInput::default()
+    };
+    let deps = QueryDeps {
+        call_model: Some(model),
+        ..QueryDeps::default()
+    };
+    let events: Vec<_> = query(&Ctx::background(), input, deps).collect().await;
+    let result = events.iter().find_map(|e| match e {
+        Event::ToolResult(ContentBlock::ToolResult { content, .. }) => content[0].as_text(),
+        _ => None,
+    });
+    assert_eq!(result, Some("true"), "it ran before it was recorded");
+}
+
+/// Only what changes something waits for the end of the stream: reads start at once, side by side.
+#[tokio::test(flavor = "multi_thread")]
+async fn reads_run_in_parallel_while_the_model_still_streams() {
+    let both = Arc::new(tokio::sync::Barrier::new(3));
+    let read = |name: &str| {
+        let both = Arc::clone(&both);
+        read_tool(name, move |_, _| {
+            let both = Arc::clone(&both);
+            Box::pin(async move {
+                both.wait().await;
+                Ok(text("read"))
+            })
+        })
+    };
+    let last = read_tool("C", |_, _| Box::pin(async { Ok(text("read")) }));
+    let tools = vec![read("A"), read("B"), last];
+    let calls = AtomicUsize::new(0);
+    let running = Arc::clone(&both);
+    let model: CallModelFn = Arc::new(move |_, _| {
+        if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+            return futures::stream::iter(text_reply("ok").into_iter().map(Ok)).boxed();
+        }
+        let running = Arc::clone(&running);
+        // The turn goes on until the first two reads run, both at once.
+        let turn = [("a", "A"), ("b", "B"), ("c", "C")];
+        let turn = turn.map(|(id, name)| [tool_start(id, name), tool_input("{}")]);
+        futures::stream::iter(turn.concat().into_iter().map(Ok))
+            .chain(futures::stream::once(async move {
+                running.wait().await;
+                Ok(stop("tool_use", 0))
+            }))
+            .boxed()
+    });
+    let evs = run_bounded(&Ctx::background(), tool_input_query(tools, None), model).await;
+    // Each is shown as soon as it ends.
+    let mut shown = result_ids(&evs);
+    shown.sort_unstable();
+    assert_eq!(shown, ["a", "b", "c"]);
+}
+
 #[test]
 fn query_deps_defaults() {
     let mut deps = QueryDeps::default();
@@ -1105,9 +1207,33 @@ async fn held_stop_ends_with_timeout_at_the_deadline() {
 
 const BOUND: Duration = Duration::from_secs(10);
 
+/// A tool that may run beside others when it is `safe`, and changes something all the same.
 fn exec_tool(
     name: &str,
     safe: bool,
+    run: impl for<'a> Fn(&'a Ctx, Option<&'a ToolContext>) -> BoxFuture<'a, ToolCallResult<ToolResult>>
+    + Send
+    + Sync
+    + 'static,
+) -> tool::Tool {
+    tool_of_kind(name, safe, false, run)
+}
+
+/// A tool that changes nothing.
+fn read_tool(
+    name: &str,
+    run: impl for<'a> Fn(&'a Ctx, Option<&'a ToolContext>) -> BoxFuture<'a, ToolCallResult<ToolResult>>
+    + Send
+    + Sync
+    + 'static,
+) -> tool::Tool {
+    tool_of_kind(name, true, true, run)
+}
+
+fn tool_of_kind(
+    name: &str,
+    safe: bool,
+    read_only: bool,
     run: impl for<'a> Fn(&'a Ctx, Option<&'a ToolContext>) -> BoxFuture<'a, ToolCallResult<ToolResult>>
     + Send
     + Sync
@@ -1118,7 +1244,7 @@ fn exec_tool(
         description: String::new(),
         prompt: String::new(),
         schema: Some(object_schema()),
-        read_only: None,
+        read_only: Some(Arc::new(move |_: &RawValue| read_only)),
         concurrent: Some(Arc::new(move |_: &RawValue| safe)),
         permissions: None,
         run: run_fn(move |ctx, _, tc| run(ctx, tc)),
@@ -1240,7 +1366,7 @@ async fn stream_error_settles_tools_without_dispatching_queued_work() {
     let release = Arc::new(Notify::new());
     let done = Arc::new(Notify::new());
     let ran = Arc::new(AtomicUsize::new(0));
-    let a = exec_tool("A", true, {
+    let a = read_tool("A", {
         let (start, gate, done) = (started.clone(), release.clone(), done.clone());
         move |_, _| {
             let (start, gate, done) = (start.clone(), gate.clone(), done.clone());

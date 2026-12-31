@@ -39,6 +39,7 @@ ignore = "0.4.35"
 libc = "0.2"
 lru = "0.19"
 memchr = "2"
+nix = { version = "0.32", default-features = false }
 oxc_allocator = "0.162"
 oxc_codegen = "0.162"
 oxc_parser = "0.162"
@@ -94,6 +95,7 @@ noruma-permission = { version = "2.5.0", path = "crates/noruma-permission" }
 noruma-noa = { version = "2.5.0", path = "crates/noruma-noa" }
 noruma-shardx = { version = "2.5.0", path = "crates/noruma-shardx", default-features = false }
 noruma-tool = { version = "2.5.0", path = "crates/noruma-tool", default-features = false }
+noruma-toolcmd = { version = "2.5.0", path = "crates/noruma-toolcmd" }
 noruma-syntax = { version = "2.5.0", path = "crates/noruma-syntax" }
 noruma-compaction = { version = "2.5.0", path = "crates/noruma-compaction" }
 noruma-dap = { version = "2.5.0", path = "crates/noruma-dap" }

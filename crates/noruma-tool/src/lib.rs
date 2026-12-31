@@ -23,6 +23,7 @@ pub mod pty;
 pub mod registry;
 pub mod sandbox;
 pub mod schema;
+pub mod script;
 pub mod search;
 pub mod shell_session;
 pub mod shell_tools;

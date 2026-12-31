@@ -74,7 +74,7 @@ use noruma_tool::task_tools::{
 use noruma_tool::todo::TodoStore;
 use noruma_tool::tool::Tool;
 use noruma_tool::webfetch::{WebFetchConfig, redirect_within_rules, web_fetch_tool};
-use noruma_tool::websearch::{WebSearchConfig, web_search_tool};
+use noruma_tool::websearch::{SearchSource, WebSearchConfig, web_search_tool};
 use noruma_transcript::transcript::{
     RewindMode, Store as TranscriptStore, Writer, generate_session_id,
 };
@@ -179,8 +179,10 @@ pub struct Options {
     pub web_fetch_disable_direct_retry: bool,
     /// Enables `web_search`; a misconfigured backend drops the tool.
     pub enable_web_search: bool,
-    /// Search backend name.
+    /// The built-in search backend to ask while `web_search_sources` is empty.
     pub web_search_backend: String,
+    /// The search sources in the order they are asked.
+    pub web_search_sources: Vec<SearchSource>,
     /// Brave Search API key.
     pub brave_search_api_key: String,
     /// Tavily Search API key.
@@ -245,6 +247,8 @@ pub struct Options {
     pub disable_background_tasks: bool,
     /// Use one non-streaming request per model call.
     pub non_streaming: bool,
+    /// See [`QueryInput::eager_calls`]: only for a session that is never resumed.
+    pub eager_calls: bool,
     /// Overrides the loop's side-effect boundaries.
     pub deps: QueryDeps,
     /// Enables subagents: the `Agent`, `SendMessage` and (with background tasks) `Wait` tools.
@@ -896,6 +900,7 @@ impl Session {
             // A misconfigured backend drops the tool rather than failing the session.
             if let Ok(ws) = web_search_tool(&WebSearchConfig {
                 backend: opts.web_search_backend.clone(),
+                sources: opts.web_search_sources.clone(),
                 brave_api_key: opts.brave_search_api_key.clone(),
                 tavily_api_key: opts.tavily_search_api_key.clone(),
                 keenable_api_key: opts.keenable_search_api_key.clone(),
@@ -1796,7 +1801,7 @@ impl Session {
     }
 
     /// Reloads a transcript from its last compaction boundary on, repairs it ([`clean_resumed`])
-    /// and continues it. [`Session::messages`] then holds only that tail; usage and injected TTSR
+    /// and continues it. A call that was never answered gets a result that says so. [`Session::messages`] then holds only that tail; usage and injected TTSR
     /// rules cover the whole chain. The last recorded model is restored when it is still in
     /// `Options.models`; otherwise the current one is kept.
     pub async fn resume(&mut self, session_id: &str) -> Result<()> {
@@ -1835,7 +1840,7 @@ impl Session {
                 c.reset();
             }
         }
-        self.messages = Arc::new(clean_resumed(r.messages));
+        self.messages = Arc::new(clean_resumed(answer_lost_calls(r.messages)));
         self.usage = r.usage;
         self.session_id = session_id.to_owned();
         if let Some(t) = &self.agent_tree {
@@ -2185,6 +2190,7 @@ impl Session {
             max_duration: o.max_duration,
             settlement: o.settlement.clone(),
             max_concurrency: o.max_concurrency,
+            eager_calls: o.eager_calls,
             working_dir: o.working_dir.clone(),
             todos: o.todos.clone(),
             tool_output_dir: o.tool_output_dir.clone(),
@@ -2569,6 +2575,47 @@ impl Drop for CloseOnDrop {
     fn drop(&mut self) {
         self.0.close();
     }
+}
+
+/// The result of a call that a transcript leaves open.
+const LOST_RESULT: &str = "the session ended before this call was answered, and it may have taken effect. Check before you repeat it.";
+
+/// Answers each call that the end of a process left open: without a trace of it the model makes the
+/// same change again.
+fn answer_lost_calls(mut msgs: Vec<Message>) -> Vec<Message> {
+    let lost = |(at, m): (usize, &Message)| {
+        let turn = msgs[at + 1..]
+            .iter()
+            .take_while(|m| m.role != Role::Assistant);
+        let answered: Vec<&str> = turn
+            .flat_map(Message::blocks)
+            .filter_map(|b| match b {
+                ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let results: Vec<_> = m
+            .blocks()
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse { id, .. } if !answered.contains(&id.as_str()) => Some(
+                    ContentBlock::tool_result_text(id.clone(), LOST_RESULT, true),
+                ),
+                _ => None,
+            })
+            .collect();
+        (!results.is_empty()).then(|| (at + 1, Message::new(Role::User, results)))
+    };
+    let lost: Vec<_> = msgs
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == Role::Assistant && m.has_tool_uses())
+        .filter_map(lost)
+        .collect();
+    for (at, results) in lost.into_iter().rev() {
+        msgs.insert(at, results);
+    }
+    msgs
 }
 
 /// Drops assistant thinking blocks whose signature is blank (and assistant messages left empty),

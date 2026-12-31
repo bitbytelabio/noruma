@@ -1,0 +1,23 @@
+[package]
+name = "noruma-toolcmd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tools of a noruma agent as commands inside its shell: the supervisor of a command, the client behind each tool name, and the link both speak"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true, features = ["fs", "poll", "process", "signal", "socket", "user"] }
+
+[lints]
+workspace = true
+
+# It is also the program under test.
+[[test]]
+name = "commands"
+harness = false
