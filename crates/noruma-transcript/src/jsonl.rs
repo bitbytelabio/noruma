@@ -20,7 +20,118 @@ use crate::transcript::{
 };
 
 pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_JOINED_BYTES: usize = 1024 * 1024;
+const MAX_JOINED_LINES: usize = 256;
 const TAIL_CHUNK: usize = 64 * 1024;
+
+/// Replaces raw CR and LF (valid JSON allows them only outside strings) with spaces so an encoded
+/// record always stays on one physical line.
+pub(crate) fn replace_raw_newlines(bytes: &mut [u8]) {
+    for b in bytes {
+        if matches!(*b, b'\r' | b'\n') {
+            *b = b' ';
+        }
+    }
+}
+
+fn encode_records(recs: &[Record]) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    for r in recs {
+        let start = buf.len();
+        serde_json::to_writer(&mut buf, r)?;
+        replace_raw_newlines(&mut buf[start..]);
+        buf.push(b'\n');
+    }
+    Ok(buf)
+}
+
+/// `Record` defaults every field, so ordinary objects in old multiline tool
+/// arguments also deserialize. Require both a marker and actual record content.
+fn is_record_boundary(line: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct ExplicitKind {
+        #[serde(rename = "type")]
+        _kind: RecordKind,
+    }
+
+    let Ok(record) = serde_json::from_slice::<Record>(line) else {
+        return false;
+    };
+    let content = record.message.is_some()
+        || record.usage.is_some()
+        || record.boundary.is_some()
+        || record.checkpoint.is_some()
+        || record.rewind.is_some()
+        || !record.injected_rules.is_empty()
+        || !record.model.is_empty()
+        || !record.parent_session.is_empty();
+    content && (!record.uuid.is_empty() || serde_json::from_slice::<ExplicitKind>(line).is_ok())
+}
+
+/// Rescue old split records, but never join a complete record to a damaged
+/// prefix. Ordinary single-line records are not subject to the rescue cap.
+fn read_record<T>(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    mut parse: impl FnMut(&[u8]) -> serde_json::Result<T>,
+) -> Result<Option<T>> {
+    buf.clear();
+    let mut lines = 0;
+    loop {
+        let start = buf.len();
+        if reader
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', buf)?
+            == 0
+        {
+            if start == 0 {
+                return Ok(None);
+            }
+            return Err(TranscriptError::Message(
+                "transcript: corrupt line: incomplete record".into(),
+            ));
+        }
+        if buf.len() - start > MAX_LINE_BYTES {
+            return Err(TranscriptError::Message("transcript: line too long".into()));
+        }
+        let torn = buf.last() != Some(&b'\n');
+        if !torn {
+            buf.pop();
+        }
+        if start == 0 && buf.iter().all(u8::is_ascii_whitespace) {
+            buf.clear();
+            continue;
+        }
+        lines += 1;
+        if start > 0 && is_record_boundary(&buf[start..]) {
+            tracing::warn!(
+                bytes = start,
+                "transcript: skipping damage before a complete record"
+            );
+            buf.drain(..start);
+            lines = 1;
+        } else if start > 0 && buf.len() > MAX_JOINED_BYTES {
+            return Err(TranscriptError::Message(
+                "transcript: corrupt line: multiline record too long".into(),
+            ));
+        }
+        match parse(buf) {
+            Ok(record) => {
+                if lines > 1 {
+                    replace_raw_newlines(buf);
+                }
+                return Ok(Some(record));
+            }
+            Err(_) if torn => return Ok(None),
+            Err(err) if lines == MAX_JOINED_LINES || buf.len() >= MAX_JOINED_BYTES => {
+                return Err(corrupt_line(err));
+            }
+            // Let JSON reject raw line breaks in strings before normalizing
+            // whitespace between tokens for the one-line scan tail.
+            Err(_) => buf.push(b'\n'),
+        }
+    }
+}
 
 /// Directory of JSONL session transcripts.
 #[derive(Debug)]
@@ -80,32 +191,6 @@ pub(crate) struct Scan {
     pub(crate) tail: Vec<u8>,
 }
 
-/// One line read by [`read_line`]: its bytes without the line ending, and whether it had one.
-enum Line {
-    Eof,
-    Line { torn: bool },
-}
-
-/// Reads the next non-empty line into `buf` (line ending stripped).
-fn read_line(r: &mut impl BufRead, buf: &mut Vec<u8>) -> Result<Line> {
-    loop {
-        buf.clear();
-        if r.read_until(b'\n', buf)? == 0 {
-            return Ok(Line::Eof);
-        }
-        if buf.len() > MAX_LINE_BYTES {
-            return Err(TranscriptError::Message("transcript: line too long".into()));
-        }
-        let torn = buf.last() != Some(&b'\n');
-        while matches!(buf.last(), Some(b'\n' | b'\r')) {
-            buf.pop();
-        }
-        if !buf.is_empty() {
-            return Ok(Line::Line { torn });
-        }
-    }
-}
-
 fn open_read(path: &Path) -> Result<Option<File>> {
     match File::open(path) {
         Ok(f) => Ok(Some(f)),
@@ -161,11 +246,7 @@ impl JsonlStore {
         if recs.is_empty() {
             return Ok(());
         }
-        let mut buf = Vec::new();
-        for r in recs {
-            serde_json::to_writer(&mut buf, r)?;
-            buf.push(b'\n');
-        }
+        let buf = encode_records(recs)?;
         let _g = lock(&self.mu);
         let mut f = self.open_for_append(path)?;
         write_unit(path, &mut f, &buf)
@@ -176,11 +257,7 @@ impl JsonlStore {
         if recs.is_empty() {
             return Ok(false);
         }
-        let mut buf = Vec::new();
-        for r in recs {
-            serde_json::to_writer(&mut buf, r)?;
-            buf.push(b'\n');
-        }
+        let buf = encode_records(recs)?;
         let _g = lock(&self.mu);
         if self.scan(path, false, false)?.records > 0 {
             return Ok(false);
@@ -220,15 +297,13 @@ impl JsonlStore {
         let mut recs = Vec::new();
         let mut buf = Vec::new();
         loop {
-            let torn = match read_line(&mut reader, &mut buf) {
-                Ok(Line::Eof) => break,
-                Ok(Line::Line { torn }) => torn,
-                Err(e) => return Err(e.into_load(recs)),
-            };
-            match serde_json::from_slice::<Record>(&buf) {
-                Ok(r) => recs.push(r),
-                Err(_) if torn => break,
-                Err(e) => return Err(corrupt_line(e).into_load(Vec::new())),
+            match read_record(&mut reader, &mut buf, |line| {
+                serde_json::from_slice::<Record>(line)
+            }) {
+                Ok(Some(rec)) => recs.push(rec),
+                Ok(None) => break,
+                Err(e @ TranscriptError::Io(_)) => return Err(e.into_load(recs)),
+                Err(e) => return Err(e.into_load(Vec::new())),
             }
         }
         Ok(recs)
@@ -253,16 +328,12 @@ impl JsonlStore {
         let mut reader = BufReader::with_capacity(256 * 1024, file);
         let mut tail_offset = 0;
         let mut buf = Vec::new();
-        while let Line::Line { torn } = read_line(&mut reader, &mut buf)? {
-            let p = match serde_json::from_slice::<Probe<'_>>(&buf) {
-                Ok(p) => p,
-                Err(_) if torn => break,
-                Err(e) => return Err(corrupt_line(e)),
-            };
+        while let Some(resets_tail) = read_record(&mut reader, &mut buf, |line| {
+            let p = serde_json::from_slice::<Probe<'_>>(line)?;
             if checkpoints.is_some()
                 && matches!(p.kind, RecordKind::Checkpoint | RecordKind::Rewind)
             {
-                let record = serde_json::from_slice(&buf).map_err(corrupt_line)?;
+                let record = serde_json::from_slice(line)?;
                 crate::transcript::replay_checkpoint(&mut s.checkpoints, &record, checkpoints);
             }
             s.records += 1;
@@ -294,21 +365,20 @@ impl JsonlStore {
                 s.parent_session.clear();
                 s.parent_session.push_str(&p.parent_session);
             }
-            if want_tail {
-                let resets_tail = p.kind == RecordKind::Boundary
-                    || (p.kind == RecordKind::Rewind
-                        && p.rewind.is_some_and(|r| r.mode != RewindMode::FilesOnly));
-                if resets_tail {
-                    tail_offset = reader.stream_position()?;
-                }
-            }
             if want_preview
                 && s.preview.is_empty()
                 && p.kind == RecordKind::Message
-                && let Ok(MsgProbe { message: Some(m) }) = serde_json::from_slice(&buf)
+                && let Ok(MsgProbe { message: Some(m) }) = serde_json::from_slice(line)
                 && m.role.is_user()
             {
                 s.preview = preview_of(&m);
+            }
+            Ok(p.kind == RecordKind::Boundary
+                || (p.kind == RecordKind::Rewind
+                    && p.rewind.is_some_and(|r| r.mode != RewindMode::FilesOnly)))
+        })? {
+            if want_tail && resets_tail {
+                tail_offset = reader.stream_position()?;
             }
         }
         if want_tail {
@@ -316,15 +386,12 @@ impl JsonlStore {
             let end = reader.stream_position()?;
             reader.seek(SeekFrom::Start(tail_offset))?;
             let mut tail = reader.take(end - tail_offset);
-            while let Line::Line { torn } = read_line(&mut tail, &mut buf)? {
-                match serde_json::from_slice::<Probe<'_>>(&buf) {
-                    Ok(p) if p.kind == RecordKind::Message => {
-                        s.tail.extend_from_slice(&buf);
-                        s.tail.push(b'\n');
-                    }
-                    Ok(_) => {}
-                    Err(_) if torn => break,
-                    Err(e) => return Err(corrupt_line(e)),
+            while let Some(kind) = read_record(&mut tail, &mut buf, |line| {
+                serde_json::from_slice::<Probe<'_>>(line).map(|p| p.kind)
+            })? {
+                if kind == RecordKind::Message {
+                    s.tail.extend_from_slice(&buf);
+                    s.tail.push(b'\n');
                 }
             }
         }
@@ -453,32 +520,25 @@ fn repair_tail(path: &Path) -> io::Result<()> {
     if last[0] == b'\n' {
         return Ok(());
     }
-    let mut start = 0;
-    let mut end = len;
-    let mut chunk = vec![0u8; TAIL_CHUNK];
-    while end > 0 {
-        let n = end.min(TAIL_CHUNK as u64);
-        let off = end - n;
-        let c = &mut chunk[..usize::try_from(n).expect("chunk fits usize")];
-        f.seek(SeekFrom::Start(off))?;
-        f.read_exact(c)?;
-        if let Some(i) = c.iter().rposition(|&b| b == b'\n') {
-            start = off + i as u64 + 1;
-            break;
-        }
-        end = off;
+    // Only the rare unterminated file needs a scan. The last physical newline
+    // can be inside an old record, not at the last safe append position.
+    f.rewind()?;
+    let mut reader = BufReader::with_capacity(TAIL_CHUNK, &mut f);
+    let mut buf = Vec::new();
+    let mut good = 0;
+    while read_record(&mut reader, &mut buf, |line| {
+        serde_json::from_slice::<Record>(line).map(|_| ())
+    })
+    .map_err(io::Error::other)?
+    .is_some()
+    {
+        good = reader.stream_position()?;
     }
-    let mut line = Vec::new();
-    f.seek(SeekFrom::Start(start))?;
-    (&mut f).take(len - start).read_to_end(&mut line)?;
-    while line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    if serde_json::from_slice::<Record>(&line).is_ok() {
+    if good == len {
         f.seek(SeekFrom::End(0))?;
         f.write_all(b"\n")
     } else {
-        f.set_len(start)
+        f.set_len(good)
     }
 }
 
@@ -768,5 +828,182 @@ mod tests {
         assert_eq!(texts, ["new"]);
         assert_eq!(r.injected_rules, ["r"]);
         assert_eq!(r.last_uuid, "u4");
+    }
+
+    #[test]
+    fn encode_replaces_raw_newlines_in_raw_json_with_spaces() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = t.0.join("raw.jsonl");
+        let raw =
+            serde_json::value::RawValue::from_string("{\"a\":1,\r\n\"b\":\"x\\ny\"}".to_owned())
+                .unwrap();
+        let msg = Message::new(
+            noruma_llm::types::Role::Assistant,
+            vec![noruma_llm::types::ContentBlock::ToolUse {
+                id: "t1".to_owned(),
+                name: "Bash".to_owned(),
+                input: Some(raw),
+                thought_signature: String::new(),
+            }],
+        );
+        store
+            .append(&path, &[rec("u1", RecordKind::Message, Some(msg))])
+            .unwrap();
+        let content = fs::read_to_string(&path).unwrap();
+        assert_eq!(content.lines().count(), 1, "{content}");
+        let recs = store.load(&path).unwrap();
+        assert_eq!(uuids(&recs), ["u1"]);
+        let raw_out = match &recs[0].message.as_ref().unwrap().content[0] {
+            noruma_llm::types::ContentBlock::ToolUse { input, .. } => input.as_ref().unwrap().get(),
+            other => panic!("unexpected block: {other:?}"),
+        };
+        assert_eq!(raw_out, r#"{"a":1,  "b":"x\ny"}"#);
+    }
+
+    #[test]
+    fn damaged_record_cannot_swallow_a_following_record() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = store.main_path("broken");
+        let next = line(&rec(
+            "u2",
+            RecordKind::Message,
+            Some(Message::user_text("hello")),
+        ));
+        let first = line(&rec("u0", RecordKind::Message, None));
+        let missing_uuid = r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#;
+        write(
+            &path,
+            &format!("{first}\n{{\"uuid\":\"bad\",\"extra\":\n{missing_uuid}\n}}\n{next}"),
+        );
+        assert_eq!(uuids(&store.load(&path).unwrap()), ["u0", "", "u2"]);
+        let resumed = store.resume("broken", None).unwrap();
+        assert_eq!(resumed.messages.len(), 2);
+        assert_eq!(resumed.messages[0].text(), "hi");
+        store
+            .append(&path, &[rec("u3", RecordKind::Message, None)])
+            .unwrap();
+        assert_eq!(uuids(&store.load(&path).unwrap()), ["u0", "", "u2", "u3"]);
+    }
+
+    #[test]
+    fn recovery_limit_does_not_limit_standalone_records() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = store.main_path("large");
+        let large = "x".repeat(MAX_JOINED_BYTES);
+        write(
+            &path,
+            &format!("{{\"uuid\":\"split\",\n\"model\":\"{large}\"}}\n"),
+        );
+        assert!(store.load(&path).is_err());
+        write(
+            &path,
+            &format!("bad\n{{\"uuid\":\"large\",\"model\":\"{large}\"}}\n"),
+        );
+        assert_eq!(uuids(&store.load(&path).unwrap()), ["large"]);
+    }
+
+    #[test]
+    fn tool_input_may_contain_record_shaped_data() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = store.main_path("data");
+        for object in [
+            "{}",
+            r#"{"a":1}"#,
+            r#"{"uuid":"nested","type":"message"}"#,
+            r#"{"uuid":"","model":"data"}"#,
+        ] {
+            let prefix = r#"{"uuid":"outer","type":"message","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"items":["#;
+            write(&path, &format!("{prefix}\n{object}\n]}}}}]}}}}\n"));
+            assert_eq!(uuids(&store.load(&path).unwrap()), ["outer"]);
+            let resumed = store.resume("data", None).unwrap();
+            assert_eq!(resumed.last_uuid, "outer");
+            let messages = serde_json::to_value(&resumed.messages).unwrap();
+            assert_eq!(
+                messages[0]["content"][0]["input"]["items"][0],
+                serde_json::from_str::<serde_json::Value>(object).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn a_newline_in_a_string_is_corruption_not_a_space() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = store.main_path("damaged");
+        write(&path, "{\"uuid\":\"u\n1\",\"type\":\"message\"}\n");
+        assert!(store.load(&path).is_err());
+        assert!(store.resume("damaged", None).is_err());
+    }
+
+    #[test]
+    fn repair_uses_the_last_complete_logical_record() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = store.main_path("torn");
+        let first = line(&rec("u1", RecordKind::Message, None));
+        let last = rec("u3", RecordKind::Message, Some(Message::user_text("after")));
+        for (tail, expected) in [
+            ("{\"uuid\":\"u2\",\n\"type\":\"message\"}", vec!["u1", "u2"]),
+            ("{\"uuid\":\"u2\",\n\"type\":\"mess", vec!["u1"]),
+        ] {
+            write(&path, &format!("{first}\n{tail}"));
+            assert_eq!(uuids(&store.load(&path).unwrap()), expected);
+            store.append(&path, std::slice::from_ref(&last)).unwrap();
+            let mut expected = expected;
+            expected.push("u3");
+            assert_eq!(uuids(&store.load(&path).unwrap()), expected);
+            assert_eq!(store.resume("torn", None).unwrap().last_uuid, "u3");
+        }
+    }
+
+    #[test]
+    fn blank_continuations_also_count_against_the_recovery_bound() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = store.main_path("limit");
+        write(
+            &path,
+            &format!(
+                "{{\"uuid\":\"u1\",{}\"type\":\"message\"}}\n",
+                "\n".repeat(MAX_JOINED_LINES)
+            ),
+        );
+        assert!(store.load(&path).is_err());
+        assert!(store.resume("limit", None).is_err());
+    }
+
+    #[test]
+    fn load_scan_and_resume_join_old_multiline_records_within_bound() {
+        let t = tmp();
+        let store = JsonlStore::new(&t.0);
+        let path = store.main_path("old");
+        let split_msg = "{\"uuid\":\"u1\",\"session_id\":\"s\",\"timestamp\":\"2023-11-14T22:13:20Z\",\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"a\":1,\r\n\r\n\"b\":2}}]}}\n";
+        let tail = line(&rec(
+            "u2",
+            RecordKind::Message,
+            Some(Message::user_text("after")),
+        ));
+        write(&path, &format!("{split_msg}{tail}\n"));
+
+        let recs = store.load(&path).unwrap();
+        assert_eq!(uuids(&recs), ["u1", "u2"]);
+        let resumed = store.resume("old", None).unwrap();
+        assert_eq!(resumed.messages.len(), 2);
+        assert_eq!(resumed.last_uuid, "u2");
+
+        let too_many = format!(
+            "{{\"uuid\":\"u1\",\n{}\n\"type\":\"message\"}}\n",
+            vec![" "; MAX_JOINED_LINES + 1].join("\n")
+        );
+        write(&path, &too_many);
+        let err = store.load(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("transcript: corrupt line:"),
+            "{err}"
+        );
     }
 }

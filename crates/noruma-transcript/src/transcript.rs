@@ -903,6 +903,7 @@ impl Writer {
                 Sink::Jsonl { .. } => {
                     let start = st.buf.len();
                     encoded = serde_json::to_writer(&mut st.buf, &rec);
+                    crate::jsonl::replace_raw_newlines(&mut st.buf[start..]);
                     st.buf.push(b'\n');
                     if st.buf.len() - start > crate::jsonl::MAX_LINE_BYTES {
                         // Only this record is lost.
@@ -1203,5 +1204,36 @@ mod tests {
             serde_json::to_string(&empty).unwrap(),
             serde_json::to_string(&bare).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn streaming_jsonl_writer_keeps_raw_newline_tool_input_on_one_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "noruma-transcript-stream-{}-{}",
+            std::process::id(),
+            generate_session_id()
+        ));
+        let store = Store::open(&dir);
+        let raw =
+            serde_json::value::RawValue::from_string("{\"cmd\":\"a\",\r\n\"x\":1}".to_owned())
+                .unwrap();
+        let msg = Message::new(
+            noruma_llm::types::Role::Assistant,
+            vec![noruma_llm::types::ContentBlock::ToolUse {
+                id: "c1".to_owned(),
+                name: "Bash".to_owned(),
+                input: Some(raw),
+                thought_signature: String::new(),
+            }],
+        );
+        let w = store.new_writer("sid", "");
+        w.record_message(&msg, Usage::default());
+        w.flush().await.unwrap();
+        let path = dir.join("sid.jsonl");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content.lines().count(), 1, "{content}");
+        let loaded = store.load("sid", "").await.unwrap();
+        assert_eq!(loaded.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
