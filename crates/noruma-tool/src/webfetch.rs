@@ -150,9 +150,6 @@ pub(crate) fn new_fetch_client(
     transport: Option<&Transport>,
     force_no_proxy: bool,
 ) -> FetchClient {
-    if let Some(t) = transport {
-        return FetchClient::from_transport(Arc::clone(t));
-    }
     // When a custom DNS resolver enforces egress/SSRF policy, reqwest bypasses it for IP
     // literals; reject IP-literal redirect targets here (and initial URLs in `web_fetch`).
     let check_redirect: Option<CheckRedirect> = if cfg.resolver.is_some() {
@@ -171,8 +168,26 @@ pub(crate) fn new_fetch_client(
     } else {
         cfg.check_redirect.clone()
     };
+    fetch_client(
+        cfg,
+        transport,
+        force_no_proxy,
+        redirect_policy(check_redirect),
+    )
+}
+
+/// [`new_fetch_client`] with a redirect policy of its own instead of the one of `cfg`.
+pub(crate) fn fetch_client(
+    cfg: &WebFetchConfig,
+    transport: Option<&Transport>,
+    force_no_proxy: bool,
+    redirects: reqwest::redirect::Policy,
+) -> FetchClient {
+    if let Some(t) = transport {
+        return FetchClient::from_transport(Arc::clone(t));
+    }
     let mut builder = reqwest::Client::builder()
-        .redirect(redirect_policy(check_redirect))
+        .redirect(redirects)
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(0);
@@ -183,7 +198,8 @@ pub(crate) fn new_fetch_client(
         builder = builder.no_proxy();
         match reqwest::Proxy::all(&cfg.proxy) {
             Ok(p) => builder = builder.proxy(p),
-            Err(e) => return failing_client(format!("invalid proxy URL {:?}: {e}", cfg.proxy)),
+            // Without the URL: it may hold credentials, and the model reads this.
+            Err(e) => return failing_client(format!("invalid proxy URL: {e}")),
         }
     }
 

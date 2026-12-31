@@ -1,4 +1,5 @@
-//! Web search tool supporting DuckDuckGo HTML scrape, Brave, Tavily, Keenable, DeepSeek Search, and Exa.
+//! Web search tool supporting DuckDuckGo HTML scrape, Brave, Tavily, Keenable, DeepSeek Search, Exa,
+//! and search services of the operator's own, asked one after the other.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +22,14 @@ use crate::http::{FetchClient, FetchResponse, Transport};
 use crate::input::{decode, decode_lenient};
 use crate::schema::{any_strings, map, prop, s};
 use crate::tool::{Spec, Tool, ToolResult, build, constant, error_result, run_fn, text};
-use crate::webfetch::{MAX_FETCH_BYTES, WebFetchConfig, attr, new_fetch_client, text_only};
+use crate::webfetch::{MAX_FETCH_BYTES, WebFetchConfig, attr, fetch_client, text_only};
+
+mod custom;
+
+pub use custom::{
+    CustomApi, CustomSource, JsonApi, JsonMethod, SafeSearch, SearxngOptions, TimeRange,
+    source_origin,
+};
 
 /// One normalized search hit across backends.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -32,10 +40,21 @@ pub struct SearchResult {
     pub position: i64,
 }
 
+/// One place to search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchSource {
+    /// A built-in backend, named as in [`WebSearchConfig::backend`].
+    Builtin(String),
+    Custom(Box<CustomSource>),
+}
+
 /// Configuration for the `web_search` tool.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WebSearchConfig {
+    /// The built-in backend to ask while `sources` is empty.
     pub backend: String,
+    /// The sources in the order they are asked: the next one when one fails or finds nothing.
+    pub sources: Vec<SearchSource>,
     pub brave_api_key: String,
     pub tavily_api_key: String,
     pub keenable_api_key: String,
@@ -55,6 +74,12 @@ const KEENABLE_KEYED_ENDPOINT: &str = "https://api.keenable.ai/v1/search";
 const KEENABLE_DEFAULT_TITLE: &str = "Norma";
 const DEEPSEEK_ENDPOINT: &str = "https://api.deepseek.com/v1/tools/search";
 const EXA_ENDPOINT: &str = "https://api.exa.ai/search";
+
+/// Time for one search over all sources.
+const SEARCH_WALL: Duration = Duration::from_secs(30);
+/// Time for a source while others wait behind it.
+const SOURCE_WALL: Duration = Duration::from_secs(12);
+const MAX_OUTPUT_BYTES: usize = 50_000;
 
 /// Search failure error text.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -88,6 +113,7 @@ enum Backend {
     Keenable { api_key: String, title: String },
     DeepSeek { api_key: String },
     Exa { api_key: String },
+    Custom(Box<CustomSource>),
 }
 
 fn set_hdr(req: &mut reqwest::Request, name: HeaderName, val: &str) {
@@ -97,14 +123,15 @@ fn set_hdr(req: &mut reqwest::Request, name: HeaderName, val: &str) {
 }
 
 impl Provider {
-    fn name(&self) -> &'static str {
-        match self.kind {
+    fn name(&self) -> &str {
+        match &self.kind {
             Backend::Ddgs => "ddgs",
             Backend::Brave { .. } => "brave-free",
             Backend::Tavily { .. } => "tavily",
             Backend::Keenable { .. } => "keenable",
             Backend::DeepSeek { .. } => "deepseek",
             Backend::Exa { .. } => "exa",
+            Backend::Custom(source) => source.name(),
         }
     }
 
@@ -123,6 +150,7 @@ impl Provider {
             }
             Backend::DeepSeek { api_key } => self.deepseek(ctx, api_key, query, limit).await,
             Backend::Exa { api_key } => self.exa(ctx, api_key, query, limit).await,
+            Backend::Custom(source) => source.search(&self.client, ctx, query, limit).await,
         }
     }
 
@@ -349,6 +377,7 @@ impl Provider {
             let msg = serde_json::from_slice::<DeepSeekErrorBody>(&raw)
                 .map(|b| b.error.message)
                 .unwrap_or_default();
+            let msg = redact(&msg, [api_key]);
             return Err(http_error("DeepSeek Search", resp.status_code, &msg));
         }
         let (raw, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
@@ -403,6 +432,7 @@ impl Provider {
             let msg = serde_json::from_slice::<ExaErrorBody>(&raw)
                 .map(|b| b.error)
                 .unwrap_or_default();
+            let msg = redact(&msg, [api_key]);
             return Err(http_error("Exa Search", resp.status_code, &msg));
         }
         let (raw, read_err) = resp.read_limited_ctx(ctx, MAX_FETCH_BYTES).await;
@@ -439,6 +469,31 @@ fn http_error(service: &str, code: u16, msg: &str) -> SearchError {
     } else {
         SearchError(format!("{service} returned HTTP {code}: {msg}"))
     }
+}
+
+/// `text` without the secrets in `values`: each whole value, and each long word of it, such as the
+/// token behind `Bearer`. A value of three bytes hides nothing and stands in too many words.
+fn redact<'a>(text: &str, values: impl IntoIterator<Item = &'a str>) -> String {
+    const MIN_VALUE: usize = 4;
+    const MIN_WORD: usize = 8;
+    let is_word = |c: char| c.is_ascii_alphanumeric() || "-._~+/=".contains(c);
+    let mut secrets: Vec<&str> = values
+        .into_iter()
+        .flat_map(|value| {
+            let words = value.split(move |c| !is_word(c));
+            std::iter::once(value.trim()).chain(words.filter(|w| w.len() >= MIN_WORD))
+        })
+        .filter(|secret| secret.len() >= MIN_VALUE)
+        .collect();
+    // The longest first: a shorter one may be a part of it.
+    secrets.sort_unstable_by_key(|secret| std::cmp::Reverse(secret.len()));
+    secrets.iter().fold(text.to_owned(), |text, secret| {
+        if text.contains(secret) {
+            text.replace(secret, "***")
+        } else {
+            text
+        }
+    })
 }
 
 fn collect(
@@ -567,7 +622,7 @@ pub fn web_search_tool(cfg: &WebSearchConfig) -> Result<Tool> {
 
 /// Builds the `web_search` tool with an optional custom [`Transport`] test seam.
 pub fn web_search_tool_with(cfg: &WebSearchConfig, transport: Option<&Transport>) -> Result<Tool> {
-    let prov = new_search_provider(cfg, transport).map_err(ToolError::Search)?;
+    let sources = Sources::new(cfg, transport).map_err(ToolError::Search)?;
     Ok(build(Spec {
         name: "web_search".into(),
         description: "Search the web and return a ranked list of results (title, URL, description) — metadata only, up to 5 by default. Use WebFetch to read the full content of a specific URL. This makes an external network request.".into(),
@@ -598,8 +653,8 @@ pub fn web_search_tool_with(cfg: &WebSearchConfig, transport: Option<&Transport>
             Decision::ask(format!("web search: {}", r#in.query))
         })),
         run: run_fn(move |ctx, input, _| {
-            let prov = prov.clone();
-            Box::pin(async move { web_search(&prov, ctx, input).await })
+            let sources = sources.clone();
+            Box::pin(async move { web_search(&sources, ctx, input).await })
         }),
         raw_input: false,
     }))
@@ -611,15 +666,91 @@ struct QueryIn {
     query: String,
 }
 
-fn new_search_provider(
+/// The usable sources of a configuration, in the order they are asked; never empty.
+#[derive(Clone)]
+struct Sources(Arc<[Provider]>);
+
+/// The results of the first source that found something, or none from the last one that answered.
+struct Found<'a> {
+    source: &'a str,
+    results: Vec<SearchResult>,
+}
+
+impl Sources {
+    /// Leaves out a source that cannot be asked, such as one without its key. An error when none is
+    /// left.
+    fn new(cfg: &WebSearchConfig, transport: Option<&Transport>) -> Result<Self, SearchError> {
+        if cfg.sources.is_empty() {
+            return Ok(Self([new_provider(cfg, &cfg.backend, transport)?].into()));
+        }
+        let mut usable = Vec::with_capacity(cfg.sources.len());
+        let mut unusable = None;
+        for source in &cfg.sources {
+            match source {
+                SearchSource::Builtin(backend) => match new_provider(cfg, backend, transport) {
+                    Ok(provider) => usable.push(provider),
+                    Err(e) => unusable = Some(e),
+                },
+                SearchSource::Custom(source) => match source.check_proxy(&cfg.proxy) {
+                    Ok(()) => usable.push(Provider {
+                        kind: Backend::Custom(source.clone()),
+                        client: client_for(cfg, transport, reqwest::redirect::Policy::none()),
+                        endpoint: String::new(),
+                    }),
+                    Err(e) => unusable = Some(e),
+                },
+            }
+        }
+        match unusable {
+            Some(e) if usable.is_empty() => Err(e),
+            _ => Ok(Self(usable.into())),
+        }
+    }
+
+    async fn search(
+        &self,
+        ctx: &Ctx,
+        query: &str,
+        limit: i64,
+    ) -> Result<Found<'_>, Vec<(&str, SearchError)>> {
+        let mut answered = None;
+        let mut failed = Vec::new();
+        for (i, provider) in self.0.iter().enumerate() {
+            let source = provider.name();
+            let is_last = i + 1 == self.0.len();
+            let (own, _cancel) = ctx.with_timeout(if is_last { SEARCH_WALL } else { SOURCE_WALL });
+            match provider.search(&own, query, limit).await {
+                Ok(results) if results.is_empty() => answered = Some(source),
+                Ok(results) => return Ok(Found { source, results }),
+                Err(e) => {
+                    if !is_last {
+                        tracing::warn!(
+                            "[web_search] source {source:?} failed, asking the next one: {e}"
+                        );
+                    }
+                    failed.push((source, e));
+                }
+            }
+            if ctx.err().is_some() {
+                break;
+            }
+        }
+        match answered {
+            Some(source) => Ok(Found {
+                source,
+                results: Vec::new(),
+            }),
+            None => Err(failed),
+        }
+    }
+}
+
+fn client_for(
     cfg: &WebSearchConfig,
     transport: Option<&Transport>,
-) -> std::result::Result<Provider, SearchError> {
-    let mut backend = cfg.backend.trim().to_lowercase();
-    if backend.is_empty() {
-        backend = "ddgs".to_owned();
-    }
-    let client = new_fetch_client(
+    redirects: reqwest::redirect::Policy,
+) -> FetchClient {
+    fetch_client(
         &WebFetchConfig {
             proxy: cfg.proxy.clone(),
             ca_cert: cfg.ca_cert.clone(),
@@ -628,7 +759,20 @@ fn new_search_provider(
         },
         transport,
         false,
-    );
+        redirects,
+    )
+}
+
+fn new_provider(
+    cfg: &WebSearchConfig,
+    backend: &str,
+    transport: Option<&Transport>,
+) -> std::result::Result<Provider, SearchError> {
+    let mut backend = backend.trim().to_lowercase();
+    if backend.is_empty() {
+        backend = "ddgs".to_owned();
+    }
+    let client = client_for(cfg, transport, reqwest::redirect::Policy::limited(10));
     let (kind, endpoint) = match backend.as_str() {
         "ddgs" => (Backend::Ddgs, DDGS_ENDPOINT.to_owned()),
         "brave-free" => {
@@ -726,9 +870,21 @@ pub async fn web_search_probe_with(
     limit: i64,
     transport: Option<Transport>,
 ) -> std::result::Result<Vec<SearchResult>, SearchError> {
-    let prov = new_search_provider(cfg, transport.as_ref())?;
+    let sources = Sources::new(cfg, transport.as_ref())?;
     let limit = if limit <= 0 { 3 } else { limit };
-    prov.search(ctx, query, limit).await
+    match sources.search(ctx, query, limit).await {
+        Ok(found) => Ok(found.results),
+        Err(mut failed) if failed.len() == 1 => Err(failed.remove(0).1),
+        Err(failed) => Err(SearchError(failures(&failed))),
+    }
+}
+
+fn failures(failed: &[(&str, SearchError)]) -> String {
+    failed
+        .iter()
+        .map(|(source, e)| format!("{source}: {e}"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[derive(Deserialize, Default)]
@@ -745,7 +901,7 @@ struct SearchOut<'a> {
     results: Option<&'a [SearchResult]>,
 }
 
-async fn web_search(prov: &Provider, ctx: &Ctx, input: &RawValue) -> Result<ToolResult> {
+async fn web_search(sources: &Sources, ctx: &Ctx, input: &RawValue) -> Result<ToolResult> {
     let r#in: SearchIn = decode(input)?;
     let query = r#in.query.trim();
     if query.is_empty() {
@@ -756,25 +912,34 @@ async fn web_search(prov: &Provider, ctx: &Ctx, input: &RawValue) -> Result<Tool
     } else {
         r#in.limit.min(20)
     };
-    let wall = Duration::from_secs(30);
-    let (cctx, _cancel) = ctx.with_timeout(wall);
-    let results = match prov.search(&cctx, query, limit).await {
-        Ok(r) => r,
-        Err(e) => {
+    let (cctx, _cancel) = ctx.with_timeout(SEARCH_WALL);
+    let Found {
+        source,
+        mut results,
+    } = match sources.search(&cctx, query, limit).await {
+        Ok(found) => found,
+        Err(failed) => {
             return Ok(error_result(format!(
-                "Error searching web via {}: {}",
-                prov.name(),
-                e.0
+                "Error searching web via {}",
+                failures(&failed)
             )));
         }
     };
-    let out = SearchOut {
-        backend: prov.name(),
-        query,
-        results: (!results.is_empty()).then_some(&results[..]),
+    let render = |results: &[SearchResult]| {
+        let out = SearchOut {
+            backend: source,
+            query,
+            results: (!results.is_empty()).then_some(results),
+        };
+        serde_json::to_string_pretty(&out).unwrap_or_default()
     };
-    let out = serde_json::to_string_pretty(&out).unwrap_or_default();
-    Ok(text(truncate(&out, 50000)))
+    let mut out = render(&results);
+    // The last results go before the JSON is cut.
+    while out.len() > MAX_OUTPUT_BYTES && results.len() > 1 {
+        results.pop();
+        out = render(&results);
+    }
+    Ok(text(truncate(&out, MAX_OUTPUT_BYTES)))
 }
 
 /// Reads each `.result` container's own anchor and snippet, so a hit without a snippet
@@ -1011,6 +1176,20 @@ mod tests {
         assert_eq!(
             res.flatten(),
             "Error searching web via deepseek: DeepSeek Search returned HTTP 401: bad key"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_in_an_error_is_hidden() {
+        let (t, _) = canned(401, r#"{"error":"Invalid key sk-0123456789."}"#);
+        let cfg = WebSearchConfig {
+            backend: "exa".into(),
+            exa_api_key: "sk-0123456789".into(),
+            ..WebSearchConfig::default()
+        };
+        assert_eq!(
+            run(&cfg, t).await.flatten(),
+            "Error searching web via exa: Exa Search returned HTTP 401: Invalid key ***."
         );
     }
 
