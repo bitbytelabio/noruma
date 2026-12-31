@@ -1,7 +1,7 @@
 //! Resolving, validating, permission-checking, running, and capping one tool call.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use noruma_llm::context::Ctx;
 use noruma_llm::types::{ContentBlock, Message, empty_raw_json};
@@ -15,8 +15,8 @@ use noruma_tool::sys::Sys;
 use noruma_tool::tool::{self as tool, DispatchFn, EmitFn, ProgressInfo, ToolContext, ToolResult};
 use serde_json::value::RawValue;
 
-use crate::event::Event;
-use crate::query::{Shared, registry};
+use crate::event::{Event, TtsrRuleInfo};
+use crate::query::{Shared, TtsrCheckContext, TtsrSource, registry};
 use crate::untrusted::{boundary_cap, boundary_reserve, new_boundary_nonce, wrap_untrusted};
 
 /// The tools that run scripts.
@@ -24,6 +24,39 @@ const SCRIPTS: [&str; 2] = ["Bash", "Eval"];
 
 /// Takes what a running call has to say.
 pub(crate) type EventSink = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// Rules matched by tool calls inside one script call, sharing the outer call's stream key so
+/// repeated calls in a loop stay deduplicated.
+struct ScriptTtsr {
+    key: String,
+    rules: Mutex<Vec<TtsrRuleInfo>>,
+}
+
+impl ScriptTtsr {
+    fn record(&self, rules: Vec<TtsrRuleInfo>) {
+        if rules.is_empty() {
+            return;
+        }
+        let mut seen = self
+            .rules
+            .lock()
+            .expect("no code panics while holding the script ttsr lock");
+        for r in rules {
+            if !seen.iter().any(|old| old.name == r.name) {
+                seen.push(r);
+            }
+        }
+    }
+
+    fn take(&self) -> Vec<TtsrRuleInfo> {
+        std::mem::take(
+            &mut *self
+                .rules
+                .lock()
+                .expect("no code panics while holding the script ttsr lock"),
+        )
+    }
+}
 
 /// Where a call comes from.
 #[derive(Clone)]
@@ -33,6 +66,8 @@ struct Origin {
     script: Option<ScriptCall>,
     /// Calls that scripts below the model's call have made so far.
     calls: Arc<AtomicUsize>,
+    /// Rules triggered by nested script calls; `None` when no rule runner is active.
+    script_ttsr: Option<Arc<ScriptTtsr>>,
 }
 
 pub(crate) async fn exec_one(
@@ -40,7 +75,7 @@ pub(crate) async fn exec_one(
     tool_ctx: &Ctx,
     use_: &ContentBlock,
     events: EventSink,
-) -> (ContentBlock, Vec<Message>) {
+) -> (ContentBlock, Vec<Message>, Vec<TtsrRuleInfo>) {
     let ContentBlock::ToolUse {
         id: tool_use_id,
         name: tool_name,
@@ -51,8 +86,15 @@ pub(crate) async fn exec_one(
         return (
             ContentBlock::tool_result_text("", "Error: expected tool_use block", true),
             Vec::new(),
+            Vec::new(),
         );
     };
+    let script_ttsr = sh.input.ttsr.as_ref().filter(|t| t.is_active()).map(|_| {
+        Arc::new(ScriptTtsr {
+            key: tool_use_id.clone(),
+            rules: Mutex::new(Vec::new()),
+        })
+    });
     let res = run_call(
         Arc::clone(sh),
         tool_ctx.clone(),
@@ -63,6 +105,7 @@ pub(crate) async fn exec_one(
             events,
             script: None,
             calls: Arc::default(),
+            script_ttsr: script_ttsr.clone(),
         },
     )
     .await;
@@ -76,7 +119,10 @@ pub(crate) async fn exec_one(
         content,
         is_error: res.is_error,
     };
-    (block, res.extra)
+    let rules = script_ttsr
+        .as_deref()
+        .map_or_else(Vec::new, ScriptTtsr::take);
+    (block, res.extra, rules)
 }
 
 /// Why no script may call `name` here.
@@ -410,6 +456,22 @@ async fn run_checked(
         if tool_ctx.err().is_some() {
             ToolResult::error("tool execution interrupted").into()
         } else {
+            if is_script
+                && let Some(script_ttsr) = &origin.script_ttsr
+                && let Some(ttsr) = sh.input.ttsr.as_ref().filter(|t| t.is_active())
+                && let Some(out) = ttsr.check_final(
+                    input.get(),
+                    &TtsrCheckContext {
+                        source: TtsrSource::Tool,
+                        stream_key: &script_ttsr.key,
+                        tool_name,
+                        is_final: true,
+                        deferred_only: false,
+                    },
+                )
+            {
+                script_ttsr.record(out.rules);
+            }
             let res = match t.call(tool_ctx, &input, Some(&tc)).await {
                 Ok(res) => res,
                 Err(e) => tool::error_result(format!("Error: {e}")),

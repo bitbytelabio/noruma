@@ -94,6 +94,7 @@ pub(crate) fn main() {
         the_description_names_the_commands,
         without_commands_nothing_changes,
         a_wrong_call_of_the_model_is_shown_right,
+        rules_see_script_calls_and_fire_once_per_loop,
     );
     std::process::exit(i32::from(failed > 0));
 }
@@ -571,8 +572,9 @@ async fn wrong_calls_are_explained() {
     let want = format!(
         "item_get: unknown option --field; did you mean --fields?\n{usage}`item_get --help` explains them.\n2\n2\n\
          no tool is named item_gett; did you mean item_get?\n2\n\
-         item_get: The item_get of the test\n{usage}  --fields TEXT (repeat for more)\n  --id INTEGER (required)  Which item\n  --who TEXT\n\
+         item_get: The item_get of the test\n{usage}  --fields TEXT (repeat for more)\n  --id INTEGER (required)  Which item.\n  --who TEXT\n\
          \x20 -j JSON|@FILE|-  all parameters as one JSON object; options given beside it count more\n\
+         \nThe item_get of the test. It has more to say.\n\
          usage: tool <name> [--parameter value ...]\n  item_get  The item_get of the test\n"
     );
     assert_eq!(out.text, want);
@@ -828,7 +830,9 @@ async fn deferred_tools_are_commands_behind_their_gate() {
     assert!(out.text.starts_with(want), "{}", out.text);
     assert!(out.text.ends_with("{\"id\":6"), "{}", out.text);
     assert!(
-        out.bash.ends_with(" and every deferred tool") && !out.bash.contains("item_get"),
+        out.bash
+            .ends_with(" and every tool that ExecuteExtraTool runs")
+            && !out.bash.contains("item_get"),
         "{}",
         out.bash
     );
@@ -1181,4 +1185,208 @@ async fn a_wrong_call_of_the_model_is_shown_right() {
         out.text,
         "Error: unknown tool \"item_gets\" is not available; did you mean item_get?"
     );
+}
+
+async fn rules_see_script_calls_and_fire_once_per_loop() {
+    use noruma_harness::{
+        TtsrAction, TtsrCheckContext, TtsrMatchOutcome, TtsrRuleInfo, TtsrRunner, TtsrSource,
+    };
+    use std::collections::HashSet;
+
+    /// Mimics `TtsrManager`'s `tool:item_get` scope and per-attempt deduplication.
+    struct ItemGetRule {
+        checked: Mutex<Vec<(String, String)>>,
+        notified: Mutex<HashSet<String>>,
+        skill_loads: AtomicUsize,
+        marked: Mutex<Vec<String>>,
+    }
+
+    impl TtsrRunner for ItemGetRule {
+        fn is_active(&self) -> bool {
+            true
+        }
+        fn reset_attempt(&self) {
+            self.notified.lock().expect("lock").clear();
+        }
+        fn check_delta(&self, _: &str, _: &TtsrCheckContext<'_>) -> Option<TtsrMatchOutcome> {
+            None
+        }
+        fn check_final(
+            &self,
+            content: &str,
+            ctx: &TtsrCheckContext<'_>,
+        ) -> Option<TtsrMatchOutcome> {
+            if ctx.source != TtsrSource::Tool || ctx.tool_name != "item_get" {
+                return None;
+            }
+            self.checked
+                .lock()
+                .expect("lock")
+                .push((ctx.tool_name.to_owned(), content.to_owned()));
+            if !self
+                .notified
+                .lock()
+                .expect("lock")
+                .insert(ctx.stream_key.to_owned())
+            {
+                return None;
+            }
+            let info = TtsrRuleInfo {
+                name: "item-rule".into(),
+                content: "Check item ownership.".into(),
+                source: "tool".into(),
+                tool_name: ctx.tool_name.to_owned(),
+                skills: vec!["item-skill".into()],
+                ..TtsrRuleInfo::default()
+            };
+            Some(TtsrMatchOutcome {
+                interrupt: false,
+                rules: vec![info],
+                rendered: "Check item ownership.".into(),
+                rule_names: vec!["item-rule".into()],
+                ..TtsrMatchOutcome::default()
+            })
+        }
+        fn mark_injected(&self, names: &[String], _: bool) {
+            self.marked
+                .lock()
+                .expect("lock")
+                .extend(names.iter().cloned());
+        }
+        fn on_turn_end(&self) {}
+        fn restore_injected(&self, _: &[String]) {}
+        fn reset_session(&self) {}
+        fn render_message(&self, _: TtsrAction, rules: &[TtsrRuleInfo]) -> String {
+            format!(
+                "RULE:{}",
+                rules
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        }
+        fn skill_messages(&self, rules: &[TtsrRuleInfo], loaded: &[String]) -> Vec<Message> {
+            let mut out = Vec::new();
+            for r in rules {
+                for s in &r.skills {
+                    if !loaded.contains(s) {
+                        self.skill_loads.fetch_add(1, Ordering::SeqCst);
+                        out.push(Message::user_text(format!("SKILL:{s}")));
+                    }
+                }
+            }
+            out
+        }
+    }
+
+    let cases = [
+        (
+            "bash",
+            "Bash",
+            json!({"command": "for i in $(seq 1 200); do item_get --id $i --who alice >/dev/null; done; echo done"}),
+        ),
+        (
+            "python",
+            "Eval",
+            json!({
+                "language": "python",
+                "code": "for i in range(1, 201):\n    await tool.item_get(id=i, who='alice')\nprint('done')",
+                "timeout": 60
+            }),
+        ),
+        (
+            "rhai",
+            "Eval",
+            json!({
+                "language": "rhai",
+                "code": "for i in 1..=200 { tool.item_get(#{id: i, who: \"alice\"}); }\nprint(\"done\");",
+                "timeout": 60
+            }),
+        ),
+    ];
+    for (tag, tool_name, input) in cases {
+        let mut case = Case::new(&format!("rule-{tag}"));
+        let rule = Arc::new(ItemGetRule {
+            checked: Mutex::new(Vec::new()),
+            notified: Mutex::new(HashSet::new()),
+            skill_loads: AtomicUsize::new(0),
+            marked: Mutex::new(Vec::new()),
+        });
+        case.input.ttsr = Some(Arc::clone(&rule) as Arc<dyn TtsrRunner>);
+        let turns = Arc::new(AtomicUsize::new(0));
+        let turn2_msgs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_msgs = Arc::clone(&turn2_msgs);
+        let (tool_name, input_str) = (tool_name.to_owned(), input.to_string());
+        let model: CallModelFn = Arc::new(move |_: &Ctx, req: CompletionRequest| {
+            let end = |reason: &str| StreamEvent::MessageDelta {
+                stop_reason: Some(reason.into()),
+                usage: Usage::default(),
+            };
+            let items = match turns.fetch_add(1, Ordering::SeqCst) {
+                0 => vec![
+                    StreamEvent::ToolUseStart {
+                        index: 0,
+                        id: "call".into(),
+                        name: tool_name.clone(),
+                    },
+                    StreamEvent::ToolInputJson {
+                        index: 0,
+                        partial_json: input_str.clone(),
+                    },
+                    end("tool_use"),
+                ],
+                _ => {
+                    seen_msgs
+                        .lock()
+                        .expect("lock")
+                        .extend(req.messages.iter().map(Message::text));
+                    vec![end("end_turn")]
+                }
+            };
+            futures::stream::iter(items.into_iter().map(Ok::<_, LlmError>)).boxed()
+        });
+        let deps = QueryDeps {
+            call_model: Some(model),
+            ..QueryDeps::default()
+        };
+        let events: Vec<Event> = query(&Ctx::background(), case.input, deps).collect().await;
+        case.manager.cleanup();
+        case.manager.kill_left_behind();
+        let _ = std::fs::remove_dir_all(&case.dir);
+
+        let checked = rule.checked.lock().expect("lock");
+        assert_eq!(checked.len(), 200, "{tag}: expected 200 checked calls");
+        assert_eq!(checked[0].0, "item_get", "{tag}");
+        assert!(
+            checked[0].1.contains("\"id\":1") && checked[0].1.contains("\"alice\""),
+            "{tag}: {}",
+            checked[0].1
+        );
+        drop(checked);
+        assert_eq!(
+            rule.skill_loads.load(Ordering::SeqCst),
+            1,
+            "{tag}: skill loaded once"
+        );
+        assert_eq!(
+            rule.marked.lock().expect("lock").as_slice(),
+            ["item-rule"],
+            "{tag}"
+        );
+        let ttsr_events = events
+            .iter()
+            .filter(|e| matches!(e, Event::Ttsr(_)))
+            .count();
+        assert_eq!(ttsr_events, 1, "{tag}: one ttsr event");
+        let msgs = turn2_msgs.lock().expect("lock");
+        assert!(
+            msgs.iter().any(|m| m == "RULE:item-rule"),
+            "{tag}: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m == "SKILL:item-skill"),
+            "{tag}: {msgs:?}"
+        );
+    }
 }

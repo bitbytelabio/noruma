@@ -7,7 +7,7 @@ use noruma_llm::types::ToolSchema;
 
 use super::edit::{EditEnv, EditSettings, edit_tools};
 use super::sys::{OsSys, Sys};
-use super::tool::Tool;
+use super::tool::{Tool, split_details};
 
 /// Tools in registration order, indexed by name.
 #[derive(Default)]
@@ -97,12 +97,20 @@ impl Registry {
             .collect()
     }
 
-    /// Provider-facing tool definitions with each tool's prompt merged into its description.
+    /// Provider-facing tool definitions: the brief of a tool that has one, else its description
+    /// with its prompt behind it.
     pub fn schemas(&self) -> Vec<ToolSchema> {
         self.list()
             .iter()
             .map(|t| {
-                let mut description = t.description().to_owned();
+                if let Some(brief) = t.brief() {
+                    return ToolSchema {
+                        name: t.name().to_owned(),
+                        description: brief.description.clone(),
+                        input_schema: brief.schema.clone(),
+                    };
+                }
+                let mut description = split_details(t.description()).0.to_owned();
                 if !t.prompt().is_empty() {
                     description.push_str("\n\n");
                     description.push_str(t.prompt());

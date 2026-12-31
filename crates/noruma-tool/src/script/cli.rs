@@ -9,6 +9,7 @@ use noruma_toolcmd::Arg;
 use serde_json::{Map, Value};
 
 use crate::schema::Schema;
+use crate::tool::split_details;
 
 /// Longest description of a parameter in the help.
 const DESCRIPTION: usize = 140;
@@ -18,7 +19,8 @@ const SYNOPSIS: usize = 900;
 /// What a command line asks for.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Parsed {
-    Help,
+    /// Of the whole tool, or only what it says about one word.
+    Help(Option<String>),
     Call(Map<String, Value>),
     /// The argument with this number is what a `-j` names, and nobody has read it yet.
     Reads(usize),
@@ -124,6 +126,8 @@ struct Param<'schema> {
     description: &'schema str,
     /// The fields of an object, or of the items of a list of them.
     fields: Vec<&'schema str>,
+    /// What each item of a list has to be.
+    item: Option<&'schema Schema>,
 }
 
 impl Param<'_> {
@@ -269,6 +273,7 @@ fn collect<'schema>(
                 Some(Value::Object(fields)) => fields.keys().map(String::as_str).collect(),
                 _ => Vec::new(),
             },
+            item: is_list.then_some(item),
             path: path.clone(),
         });
         if !is_list && path.len() < 4 {
@@ -326,7 +331,8 @@ pub(crate) fn parse(schema: &Schema, args: &[Arg]) -> Result<Parsed, String> {
             continue;
         }
         if options && matches!(arg, "-h" | "--help") {
-            return Ok(Parsed::Help);
+            let topic = args.next().map(word).filter(|word| !word.starts_with('-'));
+            return Ok(Parsed::Help(topic.map(str::to_owned)));
         }
         if options && arg == "-j" {
             let (origin, text) = match args.next() {
@@ -618,13 +624,42 @@ pub(crate) fn sentence(text: &str) -> String {
     }
 }
 
-/// The help of one tool.
+/// `text` on one line.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Appends the fields of `object`, an item of a list, and what they say.
+fn describe_fields(root: &Schema, object: &Schema, indent: usize, text: &mut String) {
+    // A schema may lead back to itself.
+    if indent > 10 {
+        return;
+    }
+    let mut fields = Vec::new();
+    collect(root, object, &[], true, &mut fields);
+    for field in fields {
+        let _ = write!(text, "{:indent$}.{} {}", "", field.flag(), field.takes());
+        if field.is_list || field.may_repeat {
+            text.push_str(" (list)");
+        }
+        if field.is_required {
+            text.push_str(" (required)");
+        }
+        if !field.description.is_empty() {
+            let _ = write!(text, "  {}", one_line(field.description));
+        }
+        text.push('\n');
+        if let Some(item) = field.item {
+            describe_fields(root, item, indent + 2, text);
+        }
+    }
+}
+
+/// The help of one tool: how it is called, every parameter, then the whole description.
 pub(crate) fn help(name: &str, description: &str, schema: &Schema) -> String {
-    let mut text = format!(
-        "{name}: {}\n{}\n",
-        sentence(description),
-        synopsis(name, schema)
-    );
+    let (description, details) = split_details(description);
+    let first = sentence(description);
+    let mut text = format!("{name}: {first}\n{}\n", synopsis(name, schema));
     for param in params(schema) {
         // The fields of an object are on its own line already.
         if param.path.len() > 1 && !param.is_required && param.description.is_empty() {
@@ -641,14 +676,57 @@ pub(crate) fn help(name: &str, description: &str, schema: &Schema) -> String {
             text.push_str(" (required)");
         }
         if !param.description.is_empty() {
-            let _ = write!(text, "  {}", sentence(param.description));
+            let _ = write!(text, "  {}", one_line(param.description));
         }
         text.push('\n');
+        if let Some(item) = param.item {
+            describe_fields(schema, item, 6, &mut text);
+        }
     }
     text.push_str(
         "  -j JSON|@FILE|-  all parameters as one JSON object; options given beside it count more\n",
     );
+    // The first line has all of a short one.
+    if one_line(description).trim_end_matches('.') != first {
+        let _ = write!(text, "\n{}\n", description.trim());
+    }
+    if !details.is_empty() {
+        let _ = writeln!(
+            text,
+            "\n`{name} --help <word>` shows what there is about one thing, with more details."
+        );
+    }
     text
+}
+
+/// The lines of the help and of the details at the end of `description` that have the word
+/// `topic` (with any more-indented sub-items that follow them before a blank line), below the
+/// first two of the help. All of the help when no line has it.
+pub(crate) fn help_on(topic: &str, name: &str, description: &str, schema: &Schema) -> String {
+    let topic = topic.to_lowercase();
+    let help = help(name, description, schema);
+    let mut lines = help.split_inclusive('\n');
+    let mut text: String = lines.by_ref().take(2).collect();
+    let head = text.len();
+    let details = split_details(description).1.split_inclusive('\n');
+    let mut keep_indent: Option<usize> = None;
+    for line in lines.chain(details) {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            keep_indent = None;
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        if line.to_lowercase().contains(&topic) {
+            text.push_str(line);
+            keep_indent = Some(keep_indent.map_or(indent, |parent| parent.min(indent)));
+        } else if keep_indent.is_some_and(|parent| indent > parent) {
+            text.push_str(line);
+        } else {
+            keep_indent = None;
+        }
+    }
+    if text.len() == head { help } else { text }
 }
 
 #[cfg(test)]
@@ -692,7 +770,9 @@ mod tests {
         let args: Vec<Arg> = args.iter().map(|a| Arg::Text((*a).to_owned())).collect();
         parse(&schema(), &args).map(|parsed| match parsed {
             Parsed::Call(map) => Value::Object(map),
-            Parsed::Help => Value::from("help"),
+            Parsed::Help(topic) => {
+                Value::from(topic.map_or("help".to_owned(), |t| format!("help on {t}")))
+            }
             Parsed::Reads(at) => Value::from(format!("argument {at}")),
         })
     }
@@ -878,8 +958,10 @@ mod tests {
     }
 
     #[test]
-    fn help_is_short_and_comes_from_the_schema() {
+    fn help_has_every_parameter_and_the_whole_description() {
         assert_eq!(call(&["u", "--help"]).expect("help"), "help");
+        assert_eq!(call(&["--help", "ids"]).expect("help"), "help on ids");
+        assert_eq!(call(&["--help", "--ids"]).expect("help"), "help");
         let text = help(
             "replay",
             "<purpose>\nSend a request again. Then more.\n</purpose>",
@@ -890,13 +972,43 @@ mod tests {
             "{text}"
         );
         for line in [
-            "  --url TEXT (required)  Where to send it\n",
-            "  --dry_run  Send nothing\n",
+            "  --url TEXT (required)  Where to send it. More text.\n",
+            "  --dry_run  Send nothing.\n",
             "  --ids TEXT (repeat for more)\n",
-            "  --scope.host TEXT  The host\n",
+            "  --scope.host TEXT  The host.\n",
+            "  --headers '{name,value}' (repeat for more)\n      .name TEXT\n      .value TEXT\n",
+            "count more\n\n<purpose>\nSend a request again. Then more.\n</purpose>\n",
         ] {
             assert!(text.contains(line), "{line:?} in {text}");
         }
+        let about = "Send a request again. Then more.\n<details>\nrace: at once\nhost: its name";
+        let text = help("replay", about, &schema());
+        assert!(
+            text.ends_with("Then more.\n\n`replay --help <word>` shows what there is about one thing, with more details.\n"),
+            "{text}"
+        );
+        let on = |topic| help_on(topic, "replay", about, &schema());
+        let host = on("HOST");
+        assert!(host.starts_with("replay: Send a request again\nusage: "));
+        assert!(
+            host.ends_with("[-j JSON|@FILE|-]\n  --scope '{deep,host}'\n  --scope.host TEXT  The host.\nhost: its name"),
+            "{host}"
+        );
+        assert!(on("race").ends_with("\nrace: at once\n"));
+        let headers = on("headers");
+        assert!(
+            headers.contains("  --headers '{name,value}' (repeat for more)\n      .name TEXT\n      .value TEXT\n"),
+            "{headers}"
+        );
+        let bullets = "Manage personas.\n- upsert replaces cookies.\n  - refresh is a login macro.\n    - steps makes it multi-step.\n    - browser drives Chrome.\n- list shows names.\n";
+        let refresh = help_on("refresh", "persona", bullets, &Schema::new());
+        assert!(
+            refresh.contains("  - refresh is a login macro.\n    - steps makes it multi-step.\n    - browser drives Chrome.\n")
+                && !refresh.contains("upsert")
+                && !refresh.contains("list shows"),
+            "{refresh}"
+        );
+        assert_eq!(on("nowhere"), text);
     }
 
     #[test]

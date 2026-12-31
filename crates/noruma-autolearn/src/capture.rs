@@ -14,9 +14,10 @@ use noruma_llm::context::{BoxFuture, Ctx};
 use noruma_llm::provider::Provider;
 use noruma_llm::types::Message;
 use noruma_permission::{CanUseTool, Context as PermissionContext, Decision, PermissionMode};
+use noruma_tool::deferred::ToolList;
 use noruma_tool::registry::Registry;
 use noruma_tool::schema::Schema;
-use noruma_tool::tool::{CoreTool, Tool, ToolContext, ToolResult, error_result};
+use noruma_tool::tool::{Brief, CoreTool, Tool, ToolContext, ToolResult, error_result};
 use serde_json::value::RawValue;
 
 use crate::config::DEFAULT_MAX_CAPTURE_TURNS;
@@ -87,6 +88,10 @@ impl CoreTool for RefusedCaptureTool {
     fn accepts_raw_input(&self) -> bool {
         self.0.accepts_raw_input()
     }
+
+    fn brief(&self) -> Option<&Brief> {
+        self.0.brief()
+    }
 }
 
 /// Builds a capture-safe tool registry preserving exact registration order and schemas of
@@ -114,6 +119,7 @@ pub struct CaptureSnapshot {
     pub messages: Vec<Message>,
     pub primary_registry: Arc<Registry>,
     pub deferred_tools: Vec<String>,
+    pub tool_list: Arc<ToolList>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
     pub working_dir: Option<PathBuf>,
@@ -153,6 +159,7 @@ pub async fn run_capture_turn(
         system_reminder: snapshot.system_reminder,
         tools: Some(capture_registry),
         deferred_tools: snapshot.deferred_tools,
+        tool_list: snapshot.tool_list,
         max_tokens: snapshot.max_tokens,
         temperature: snapshot.temperature,
         max_turns: Some(capped_turns),

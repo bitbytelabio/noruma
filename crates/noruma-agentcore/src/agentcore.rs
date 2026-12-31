@@ -57,7 +57,7 @@ use noruma_subagent::{
     send_message_tool,
 };
 use noruma_tool::ask::{AskUserFunc, ask_user_question_tool};
-use noruma_tool::deferred::{UnlockSet, execute_extra_tool, search_extra_tools_tool};
+use noruma_tool::deferred::{ToolList, UnlockSet, execute_extra_tool, search_extra_tools_tool};
 use noruma_tool::edit::{EDIT_FAMILY, EditEnv, EditSettings, edit_tools};
 use noruma_tool::eval::{EvalHandle, EvalOptions, eval_tool_with_handle};
 use noruma_tool::find::{FindOptions, find_tool};
@@ -127,6 +127,8 @@ pub struct Options {
     /// Tools whose schemas are withheld; non-empty adds `SearchExtraTools` and
     /// `ExecuteExtraTool`.
     pub deferred_tools: Vec<String>,
+    /// Which of `deferred_tools` the definition of `ExecuteExtraTool` lists, and when to use them.
+    pub tool_list: Arc<ToolList>,
     /// Gates which deferred tools are callable; `None` with deferred tools seeds one holding all
     /// of them.
     pub unlock_set: Option<Arc<UnlockSet>>,
@@ -2184,6 +2186,7 @@ impl Session {
             system_reminder: reminder_snapshot.clone(),
             tools: Some(Arc::clone(&self.registry)),
             deferred_tools: o.deferred_tools.clone(),
+            tool_list: Arc::clone(&o.tool_list),
             max_tokens: o.max_tokens,
             temperature: o.temperature,
             max_turns: o.max_turns,
@@ -2240,6 +2243,7 @@ impl Session {
         let bg_provider = o.provider.clone();
         let bg_dynamic_boundary = boundary;
         let bg_deferred = o.deferred_tools.clone();
+        let bg_tool_list = Arc::clone(&o.tool_list);
         let bg_max_tokens = o.max_tokens;
         let bg_temperature = o.temperature;
         let bg_working_dir = o.working_dir.clone();
@@ -2320,6 +2324,7 @@ impl Session {
                                 messages: t.messages.as_ref().clone(),
                                 primary_registry: Arc::clone(&bg_registry),
                                 deferred_tools: bg_deferred.clone(),
+                                tool_list: Arc::clone(&bg_tool_list),
                                 max_tokens: bg_max_tokens,
                                 temperature: bg_temperature,
                                 working_dir: bg_working_dir.clone(),

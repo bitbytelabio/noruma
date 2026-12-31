@@ -179,6 +179,28 @@ pub trait CoreTool: Send + Sync {
     fn accepts_raw_input(&self) -> bool {
         false
     }
+    /// What the model's tool list says about the tool, where that is less than its description,
+    /// prompt and schema. Its help and a search show all of those.
+    fn brief(&self) -> Option<&Brief> {
+        None
+    }
+}
+
+/// The short definition of a tool.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Brief {
+    pub description: String,
+    /// The parameters of [`CoreTool::input_schema`] with shorter texts, or none.
+    pub schema: Schema,
+}
+
+/// The line of a description below which stand details that only a help on one word looks through:
+/// too many to show them all.
+const DETAILS: &str = "\n<details>\n";
+
+/// `description` without the details at its end, and those.
+pub(crate) fn split_details(description: &str) -> (&str, &str) {
+    description.split_once(DETAILS).unwrap_or((description, ""))
 }
 
 /// Shared tool handle.

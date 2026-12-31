@@ -15,7 +15,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub use self::cli::closest;
 
-use crate::deferred::{EXECUTE_EXTRA_TOOL_NAME, SEARCH_EXTRA_TOOLS_NAME};
+use crate::deferred::{EXECUTE_EXTRA_TOOL_NAME, SEARCH_EXTRA_TOOLS_NAME, ToolList};
 use crate::registry::Registry;
 use crate::tool::ToolResult;
 
@@ -262,9 +262,39 @@ impl ScriptScope {
             note.push('`');
         }
         if !self.deferred.is_empty() {
-            note.push_str(" and every deferred tool");
+            note.push_str(" and every tool that ExecuteExtraTool runs");
         }
         note
+    }
+
+    /// What the description of [`EXECUTE_EXTRA_TOOL_NAME`] says about the tools of `list` that are
+    /// deferred here. Empty when there is none.
+    #[must_use]
+    pub fn list_note(&self, list: &ToolList) -> String {
+        let is_there =
+            |name: &str| self.deferred.contains(name) && self.registry.get(name).is_some();
+        let has_commands = self.has_commands() && self.registry.get("Bash").is_some();
+        let lines = list.render(
+            is_there,
+            |name| self.tools.is_direct_only(name),
+            |name| has_commands && is_taken(name),
+        );
+        if lines.is_empty() {
+            return lines;
+        }
+        let mut ways = String::new();
+        if has_commands {
+            ways.push_str(
+                " as Bash commands (`<name> --help` prints usage, arguments and examples),",
+            );
+        }
+        if self.registry.get("Eval").is_some() {
+            ways.push_str(" in Eval as `await tool.<name>(key=value)`,");
+        }
+        let here = if ways.is_empty() { " here" } else { " or here" };
+        format!(
+            "\n\nThese work at once, without a search:{ways}{here}. A wrong call is answered with the right one. A tool built for the job beats rebuilding it in a shell.{lines}"
+        )
     }
 }
 

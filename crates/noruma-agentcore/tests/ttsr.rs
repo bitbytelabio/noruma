@@ -750,3 +750,87 @@ async fn a_prompt_that_names_every_class_loads_the_four_it_names_best() {
     let reqs = reqs.lock().unwrap();
     assert_eq!(loaded_skills(&reqs[0].messages), ["c", "b", "a", "f"]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_scoped_rules_fire_once_for_deferred_eval_loops() {
+    use noruma_tool::eval::{EvalOptions, eval_tool};
+    use noruma_tool::tool::{Spec, build, run_fn, text};
+
+    for (language, code) in [
+        (
+            "python",
+            "for i in range(1, 201):\n    await tool.graphql(query='{ me }', n=i)\nprint('done')",
+        ),
+        (
+            "rhai",
+            "for i in 1..=200 { tool.graphql(#{query: \"{ me }\", n: i}); }\nprint(\"done\");",
+        ),
+    ] {
+        let graphql = build(Spec {
+            name: "graphql".into(),
+            description: "Send a GraphQL query.".into(),
+            prompt: String::new(),
+            schema: None,
+            read_only: None,
+            concurrent: None,
+            permissions: None,
+            run: run_fn(|_, _, _| Box::pin(async { Ok(text("{}")) })),
+            raw_input: false,
+        });
+        let input = serde_json::json!({
+            "language": language,
+            "code": code,
+            "timeout": 60,
+        })
+        .to_string();
+        let (model, reqs) = recording_script(vec![
+            tool_turn("call_eval", "Eval", &input),
+            text_turn("Done."),
+        ]);
+        let skills = Skills::new([Skill {
+            name: "api-security".into(),
+            instructions: "API CHECKLIST".into(),
+            ..Skill::default()
+        }]);
+        let mut s = Session::new(Options {
+            tools: Some(vec![eval_tool(EvalOptions::default())]),
+            extra_tools: vec![graphql],
+            deferred_tools: vec!["graphql".into()],
+            disable_background_tasks: true,
+            permission_mode: PermissionMode::BypassPermissions,
+            skills: Some(Arc::new(skills)),
+            ttsr: Some(TtsrOptions {
+                rules: Some(vec![skill_rule(
+                    "skill-api-security",
+                    "me",
+                    "tool:graphql",
+                    "api-security",
+                )]),
+                ..TtsrOptions::default()
+            }),
+            deps: QueryDeps {
+                call_model: Some(model),
+                ..QueryDeps::default()
+            },
+            ..Options::default()
+        });
+        let (kinds, final_text) = run_prompt(&mut s, "Run it.").await;
+        assert_eq!(final_text, "Done.", "{language}");
+        assert_eq!(
+            kinds.iter().filter(|&&k| k == "ttsr").count(),
+            1,
+            "{language}: {kinds:?}"
+        );
+        let reqs = reqs.lock().unwrap();
+        let msgs = &reqs[1].messages;
+        assert_eq!(loaded_skills(msgs), ["api-security"], "{language}");
+        assert_eq!(
+            msgs.iter()
+                .filter(|m| m.text().contains("Follow api-security."))
+                .count(),
+            1,
+            "{language}"
+        );
+        s.close_async().await;
+    }
+}

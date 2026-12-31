@@ -1,6 +1,7 @@
 //! The host of the tool commands of one shell command: it reads the calls from the link, runs them
 //! through the dispatcher of the agent and sends the answers.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher as _, RandomState};
 use std::io::{self, PipeReader, PipeWriter};
@@ -624,7 +625,10 @@ impl Run {
         let empty = Schema::new();
         let schema = tool.input_schema().unwrap_or(&empty);
         let mut input = match cli::parse(schema, args) {
-            Ok(Parsed::Help) => return Said::printed(help(&tool, schema)),
+            Ok(Parsed::Help(None)) => return Said::printed(help(None, &tool, schema)),
+            Ok(Parsed::Help(Some(topic))) => {
+                return Said::printed(help(Some(&topic), &tool, schema));
+            }
             Ok(Parsed::Call(input)) => input,
             Ok(Parsed::Reads(at)) => {
                 let at = request.args.len() - args.len() + at;
@@ -733,8 +737,16 @@ impl Run {
     }
 }
 
-fn help(tool: &Tool, schema: &Schema) -> String {
-    cli::help(tool.name(), tool.description(), schema)
+fn help(topic: Option<&str>, tool: &Tool, schema: &Schema) -> String {
+    let (name, prompt) = (tool.name(), tool.prompt());
+    let mut description = Cow::Borrowed(tool.description());
+    if !prompt.is_empty() {
+        description.to_mut().push_str(&format!("\n\n{prompt}"));
+    }
+    match topic {
+        Some(topic) => cli::help_on(topic, name, &description, schema),
+        None => cli::help(name, &description, schema),
+    }
 }
 
 #[cfg(test)]

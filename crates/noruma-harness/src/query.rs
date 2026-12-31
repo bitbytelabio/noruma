@@ -30,6 +30,7 @@ use noruma_llm::types::{
 };
 use noruma_permission::PermissionMode;
 use noruma_permission::pipeline::CanUseTool;
+use noruma_tool::deferred::{EXECUTE_EXTRA_TOOL_NAME, ToolList, called_tool};
 use noruma_tool::registry::Registry;
 use noruma_tool::sandbox::SandboxConfig;
 use noruma_tool::script::{ScriptScope, ScriptTools};
@@ -72,6 +73,8 @@ pub struct QueryInput {
     pub tools: Option<Arc<Registry>>,
     /// Tools whose schemas are withheld from the model but stay callable.
     pub deferred_tools: Vec<String>,
+    /// Which of `deferred_tools` the definition of `ExecuteExtraTool` lists, and when to use them.
+    pub tool_list: Arc<ToolList>,
     /// Output token limit (`None` defaults to 32768).
     pub max_tokens: Option<u32>,
     /// Optional sampling temperature.
@@ -1037,6 +1040,13 @@ impl Loop {
             {
                 bash.description.push_str(&scope.note());
             }
+            if let Some(scope) = &sh.scripts
+                && let Some(runner) = schemas
+                    .iter_mut()
+                    .find(|s| s.name == EXECUTE_EXTRA_TOOL_NAME)
+            {
+                runner.description.push_str(&scope.list_note(&i.tool_list));
+            }
         }
         self.turn_count = 1;
         self.boundary_count = count_boundaries(&self.messages);
@@ -1584,6 +1594,8 @@ impl Loop {
                 && !aborted
                 && let Some(ttsr) = &i.ttsr
             {
+                turn.ttsr_tool_reminders
+                    .extend(turn.exec.ttsr_tool_reminders());
                 if !turn.ttsr_tool_reminders.is_empty() {
                     let (rules, names) = dedup_rules(turn.ttsr_tool_reminders);
                     let rendered = ttsr.render_message(TtsrAction::ToolReminder, &rules);
@@ -2624,9 +2636,10 @@ pub(crate) fn todo_reminder_turn_counts(msgs: &[Message]) -> (usize, usize) {
 }
 
 fn message_has_tool_use(m: &Message, name: &str) -> bool {
-    m.content
-        .iter()
-        .any(|b| matches!(b, ContentBlock::ToolUse { name: n, .. } if n == name))
+    m.content.iter().any(|b| {
+        matches!(b, ContentBlock::ToolUse { name: tool, input, .. }
+                if called_tool(tool, input.as_deref().map_or("", RawValue::get)) == name)
+    })
 }
 
 pub(crate) fn json_valid(s: &str) -> bool {
@@ -2761,6 +2774,12 @@ mod tests {
             asst("still working"),
         ];
         assert_eq!(todo_reminder_turn_counts(&msgs), (2, 3));
+        let mut deferred = msgs.clone();
+        let call = r#"{"tool_name":"TodoWrite","params":{"todos":[]}}"#;
+        let call = RawValue::from_string(call.to_owned()).ok();
+        let call = ContentBlock::tool_use("t1", EXECUTE_EXTRA_TOOL_NAME, call);
+        deferred[1] = Message::new(Role::Assistant, vec![call]);
+        assert_eq!(todo_reminder_turn_counts(&deferred), (2, 3));
         let mut with_reminder = msgs.clone();
         with_reminder.push(todo_reminder_message("1. [pending] x"));
         with_reminder.push(asst("after reminder"));

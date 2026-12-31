@@ -8,7 +8,7 @@ use noruma_llm::context::{CancelFn, Ctx};
 use noruma_llm::types::{ContentBlock, Message, RawJson, empty_raw_json};
 use tokio::sync::Notify;
 
-use crate::event::Event;
+use crate::event::{Event, TtsrRuleInfo};
 use crate::query::{Co, Shared, registry};
 use crate::tools::{EventSink, exec_one};
 
@@ -36,6 +36,8 @@ struct Tracked {
     status: Status,
     result: Option<ContentBlock>,
     extra: Vec<Message>,
+    /// Rules matched by tool calls inside a script call.
+    ttsr_rules: Vec<TtsrRuleInfo>,
     /// What it said while it ran.
     prog: Vec<Event>,
     /// The calls of its scripts without an answer: the call each belongs to, and its own id.
@@ -137,6 +139,7 @@ impl StreamExec {
                 early,
                 status: Status::Completed,
                 extra: Vec::new(),
+                ttsr_rules: Vec::new(),
                 prog: Vec::new(),
                 open: Vec::new(),
             });
@@ -150,6 +153,7 @@ impl StreamExec {
             status: Status::Queued,
             result: None,
             extra: Vec::new(),
+            ttsr_rules: Vec::new(),
             prog: Vec::new(),
             open: Vec::new(),
         });
@@ -307,6 +311,17 @@ impl StreamExec {
         }
         out
     }
+
+    pub(crate) fn ttsr_tool_reminders(&self) -> Vec<TtsrRuleInfo> {
+        let ts = lock(&self.inner.tools);
+        let mut out = Vec::new();
+        for t in ts.iter() {
+            if matches!(t.status, Status::Completed | Status::Yielded) {
+                out.extend(t.ttsr_rules.iter().cloned());
+            }
+        }
+        out
+    }
 }
 
 impl Drop for StreamExec {
@@ -337,7 +352,7 @@ impl Drop for SettleOnPanic {
         };
         let msg = format!("Error: {name} crashed on this input. Try it another way.");
         let result = ContentBlock::tool_result_text(id, msg, true);
-        self.inner.settle(self.i, result, Vec::new());
+        self.inner.settle(self.i, result, Vec::new(), Vec::new());
     }
 }
 
@@ -391,12 +406,18 @@ impl Inner {
             inner: Arc::clone(&self),
             i,
         };
-        let (result, extra) = exec_one(&self.sh, &self.tool_ctx, &block, events).await;
+        let (result, extra, ttsr_rules) = exec_one(&self.sh, &self.tool_ctx, &block, events).await;
         drop(unsettled);
-        self.settle(i, result, extra);
+        self.settle(i, result, extra, ttsr_rules);
     }
 
-    fn settle(self: &Arc<Self>, i: usize, result: ContentBlock, extra: Vec<Message>) {
+    fn settle(
+        self: &Arc<Self>,
+        i: usize,
+        result: ContentBlock,
+        extra: Vec<Message>,
+        ttsr_rules: Vec<TtsrRuleInfo>,
+    ) {
         {
             let mut ts = lock(&self.tools);
             if ts[i].status == Status::Yielded {
@@ -405,6 +426,7 @@ impl Inner {
             ts[i].end_scripts();
             ts[i].result = Some(result);
             ts[i].extra = extra;
+            ts[i].ttsr_rules = ttsr_rules;
             ts[i].status = Status::Completed;
         }
         self.notify.notify_one();

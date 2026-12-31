@@ -2,6 +2,7 @@
 //! Discovery happens via `SearchExtraTools` and invocation via `ExecuteExtraTool`, gated by an
 //! [`UnlockSet`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, RwLock, Weak};
@@ -15,7 +16,10 @@ use serde_json::value::RawValue;
 use crate::input::decode_lenient;
 use crate::registry::Registry;
 use crate::schema::{Value, any_strings, correct_input, fit_input, map, prop, s, validate_input};
-use crate::tool::{Spec, Tool, ToolResult, build, constant, error_result, run_fn, text};
+use crate::script::closest;
+use crate::tool::{
+    Spec, Tool, ToolResult, build, constant, error_result, run_fn, split_details, text,
+};
 
 pub const SEARCH_EXTRA_TOOLS_NAME: &str = "SearchExtraTools";
 pub const EXECUTE_EXTRA_TOOL_NAME: &str = "ExecuteExtraTool";
@@ -61,6 +65,76 @@ impl UnlockSet {
     }
 }
 
+/// The deferred tools that the model is told about, in groups. The list stands in the definition of
+/// [`EXECUTE_EXTRA_TOOL_NAME`] and is the same for the whole session, whatever gets unlocked.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolList {
+    pub groups: Vec<ToolGroup>,
+}
+
+/// Tools for one kind of work.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolGroup {
+    pub title: String,
+    pub tools: Vec<ListedTool>,
+}
+
+/// A line of the list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListedTool {
+    /// Several where one is of no use without the others.
+    pub names: Vec<String>,
+    /// When to use it.
+    pub when: String,
+}
+
+impl ToolList {
+    /// Renders the lines of the tools that `is_there` accepts, the groups without any left out.
+    /// A name for which `is_direct` holds is marked as one that scripts cannot call; a taken
+    /// command name stands as `` `tool <name>` ``.
+    pub(crate) fn render(
+        &self,
+        is_there: impl Fn(&str) -> bool,
+        is_direct: impl Fn(&str) -> bool,
+        is_taken: impl Fn(&str) -> bool,
+    ) -> String {
+        let mut b = String::new();
+        for group in &self.groups {
+            let mut has_title = false;
+            for tool in &group.tools {
+                let names: Vec<&str> = tool
+                    .names
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| is_there(name))
+                    .collect();
+                if names.is_empty() {
+                    continue;
+                }
+                if !has_title {
+                    let _ = write!(b, "\n{}", group.title);
+                    has_title = true;
+                }
+                let shown: Vec<Cow<'_, str>> = names
+                    .iter()
+                    .map(|&name| {
+                        if !is_direct(name) && is_taken(name) {
+                            Cow::Owned(format!("`tool {name}`"))
+                        } else {
+                            Cow::Borrowed(name)
+                        }
+                    })
+                    .collect();
+                let _ = write!(b, "\n- {}: {}", shown.join(", "), tool.when);
+                if names.iter().any(|name| is_direct(name)) {
+                    b.push_str(" (only here, never from a script)");
+                }
+            }
+        }
+        b
+    }
+}
+
 /// Renders the `<available-deferred-tools>` system prompt block.
 pub fn render_deferred_tools_block<S: AsRef<str>>(names: &[S]) -> String {
     if names.is_empty() {
@@ -99,7 +173,7 @@ pub fn search_extra_tools_tool(reg: Weak<Registry>, deferred: &[String]) -> Tool
     build(Spec {
         name: SEARCH_EXTRA_TOOLS_NAME.into(),
         description: format!(
-            "Discover deferred tools (not in your tool list) and get their schemas, then invoke via {EXECUTE_EXTRA_TOOL_NAME}. Query forms: \"select:Name\" exact, \"select:A,B\" multiple, or free keywords to match name/description."
+            "Shows the documentation and parameters of tools that are not in your tool list; {EXECUTE_EXTRA_TOOL_NAME} runs them. Query forms: \"select:Name\" exact, \"select:A,B\" multiple, or free keywords to match name/description. Not needed before a tool that {EXECUTE_EXTRA_TOOL_NAME} lists."
         ),
         prompt: String::new(),
         schema: Some(map([
@@ -170,6 +244,8 @@ struct Found {
     close: Vec<Tool>,
     /// Tools of the model's own list that it seems to look for.
     direct: Vec<String>,
+    /// Those of them asked for by name whose definition there is only a brief one.
+    brief: Vec<Tool>,
     /// Names no tool has.
     unknown: Vec<String>,
 }
@@ -218,6 +294,9 @@ impl Found {
                 self.direct.join(", ")
             );
         }
+        for t in &self.brief {
+            b.push_str(&document(t));
+        }
         if !self.unknown.is_empty() {
             let _ = writeln!(b, "\nNo tool here is named: {}", self.unknown.join(", "));
         }
@@ -226,15 +305,19 @@ impl Found {
     }
 }
 
-/// All the model needs to know to call `t`.
+/// All the model needs to know to call `t`. The parameters come first: a long text is cut at its
+/// end.
 fn document(t: &Tool) -> String {
-    let mut b = format!("\n## {}\n{}\n", t.name(), t.description());
+    let schema = serde_json::to_string(&t.input_schema()).unwrap_or_default();
+    let description = split_details(t.description()).0;
+    let mut b = format!(
+        "\n## {}\nparams schema: {schema}\n{description}\n",
+        t.name()
+    );
     // A tool in the model's list carries its prompt in the description.
     if !t.prompt().is_empty() {
         let _ = writeln!(b, "{}", t.prompt());
     }
-    let schema = serde_json::to_string(&t.input_schema()).unwrap_or_default();
-    let _ = writeln!(b, "params schema: {schema}");
     b
 }
 
@@ -266,9 +349,14 @@ fn by_name(reg: &Registry, deferred: &HashSet<String>, ordered: &[String], names
         };
         let tools: Vec<Tool> = wanted.iter().filter_map(|n| reg.get(n)).collect();
         if tools.is_empty() {
-            let direct = reg.get(name).map(|t| t.name().to_owned());
-            match direct.or_else(|| reg.respelled(name)) {
-                Some(direct) => found.direct.push(direct),
+            let direct = reg.get(name).or_else(|| reg.get(&reg.respelled(name)?));
+            match direct {
+                Some(direct) => {
+                    found.direct.push(direct.name().to_owned());
+                    found
+                        .brief
+                        .extend(Some(direct).filter(|t| t.brief().is_some()));
+                }
                 None => found.unknown.push(name.to_owned()),
             }
         }
@@ -330,6 +418,7 @@ fn by_keywords(reg: &Registry, deferred: &HashSet<String>, ordered: &[String], q
             .take(MAX_SEARCH_DIRECT)
             .map(|t| t.name().to_owned())
             .collect(),
+        brief: Vec::new(),
         unknown: Vec::new(),
     }
 }
@@ -382,6 +471,30 @@ pub fn called_tool(tool: &str, input: &str) -> String {
         .unwrap_or_else(|| tool.to_owned())
 }
 
+/// The name and the parameters of the deferred tool that a call of `tool` with `input` runs, for a
+/// record that shows it like any other call. `None` for a call that names none.
+#[must_use]
+pub fn called(tool: &str, input: &str) -> Option<(String, String)> {
+    if tool != EXECUTE_EXTRA_TOOL_NAME {
+        return None;
+    }
+    let once = fit_input(None, input).ok().flatten();
+    let call: ExecuteIn = serde_json::from_str(once.as_deref().unwrap_or(input)).ok()?;
+    let params = call.params.unwrap_or_else(empty_raw_json);
+    (!call.tool_name.is_empty()).then(|| (call.tool_name, params.get().to_owned()))
+}
+
+/// Why no tool is called `name`, with the one that is probably meant.
+fn unknown_tool(reg: &Registry, name: &str) -> String {
+    let tools = reg.list();
+    let meant = closest(name, tools.iter().map(|t| t.name()));
+    let hint = meant.map_or_else(
+        || format!("call {SEARCH_EXTRA_TOOLS_NAME} to find the exact name"),
+        |meant| format!("did you mean {meant}?"),
+    );
+    format!("Error: unknown tool {name}; {hint}")
+}
+
 /// Always-loaded invoker of deferred tools. `unlock` gates only names in `deferred`; other
 /// registered tools run directly.
 #[must_use]
@@ -402,9 +515,7 @@ pub fn execute_extra_tool(
     let gated_perm = Arc::clone(&gated);
     build(Spec {
         name: EXECUTE_EXTRA_TOOL_NAME.into(),
-        description: format!(
-            "Invoke a deferred tool discovered via {SEARCH_EXTRA_TOOLS_NAME}. tool_name is the deferred tool's exact name; params must match its schema."
-        ),
+        description: "Runs a tool that is not in your tool list: its exact name, and params as its documentation says.".into(),
         prompt: String::new(),
         schema: Some(map([
             ("type", s("object")),
@@ -413,12 +524,7 @@ pub fn execute_extra_tool(
                 Value::Object(map([
                     (
                         "tool_name",
-                        prop(
-                            "string",
-                            &format!(
-                                "Exact name of the deferred tool (from {SEARCH_EXTRA_TOOLS_NAME} / <available-deferred-tools>)."
-                            ),
-                        ),
+                        prop("string", "Exact name of the tool."),
                     ),
                     (
                         "params",
@@ -484,7 +590,7 @@ pub fn execute_extra_tool(
                     return Decision::deny("Error: tool registry is no longer available");
                 };
                 let Some(t) = reg.get(&args.tool_name) else {
-                    return Decision::deny(format!("Error: unknown tool {}", args.tool_name));
+                    return Decision::deny(unknown_tool(&reg, &args.tool_name));
                 };
                 if let Some(u) = &unlock_perm
                     && gated_perm.contains(&args.tool_name)
@@ -531,10 +637,7 @@ pub fn execute_extra_tool(
                     return Ok(error_result(NESTED_RUNNER));
                 }
                 let Some(t) = reg.get(&args.tool_name) else {
-                    return Ok(error_result(format!(
-                        "Error: unknown tool {}; call SearchExtraTools to find the exact name",
-                        args.tool_name
-                    )));
+                    return Ok(error_result(unknown_tool(&reg, &args.tool_name)));
                 };
                 if let Some(u) = &unlock
                     && gated.contains(&args.tool_name)
@@ -577,6 +680,7 @@ mod tests {
     use noruma_permission::Behavior;
 
     use super::*;
+    use crate::script::{ScriptScope, ScriptTools};
 
     fn raw(s: &str) -> Box<RawValue> {
         RawValue::from_string(s.to_owned()).unwrap()
@@ -778,6 +882,87 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_record_shows_the_tool_that_ran() {
+        let runner = EXECUTE_EXTRA_TOOL_NAME;
+        let ran = |name: &str, params: &str| Some((name.to_owned(), params.to_owned()));
+        for (tool, input, want) in [
+            (
+                runner,
+                r#"{"tool_name":"a","params":{"x":"1"}}"#,
+                ran("a", r#"{"x":"1"}"#),
+            ),
+            (runner, r#"{"tool_name":"a"}"#, ran("a", "{}")),
+            (runner, r#"{"params":{}}"#, None),
+            (runner, "[]", None),
+            ("Read", r#"{"tool_name":"a"}"#, None),
+        ] {
+            assert_eq!(called(tool, input), want, "{input}");
+        }
+    }
+
+    /// The list is part of the cached prefix of a session: it names what is there, and does not
+    /// change when a skill unlocks something.
+    #[test]
+    fn the_list_names_the_deferred_tools_that_are_there() {
+        let line = |names: &[&str], when: &str| ListedTool {
+            names: names.iter().map(|&n| n.to_owned()).collect(),
+            when: when.to_owned(),
+        };
+        let list = ToolList {
+            groups: vec![
+                ToolGroup {
+                    title: "Server".into(),
+                    tools: vec![
+                        line(&["mcp__srv__echo", "gone"], "say it again"),
+                        line(&["mcp__srv__ping"], "is it up"),
+                        line(&["compare", "sleep"], "taken shell names"),
+                    ],
+                },
+                ToolGroup {
+                    title: "Nothing here".into(),
+                    tools: vec![line(&["Other"], "in the tool list already")],
+                },
+            ],
+        };
+        let reg = Arc::new(Registry::new(
+            registry()
+                .list()
+                .into_iter()
+                .chain([
+                    tool("Bash", "Shell", None),
+                    tool("compare", "Compare", None),
+                    tool("sleep", "Sleep", None),
+                ])
+                .collect::<Vec<_>>(),
+        ));
+        let all_deferred = || {
+            let mut names = deferred();
+            names.extend(["compare".into(), "sleep".into()]);
+            names
+        };
+        let scope = |deferred: Vec<String>, launcher: Option<Vec<String>>| {
+            let tools = ScriptTools {
+                launcher,
+                direct_only: vec!["mcp__srv__ping".into()],
+                ..ScriptTools::default()
+            };
+            let deferred = deferred.into_iter().collect();
+            ScriptScope::new(Arc::new(tools), Arc::clone(&reg), deferred)
+        };
+        assert_eq!(
+            scope(all_deferred(), None).list_note(&list),
+            "\n\nThese work at once, without a search: here. A wrong call is answered with the right one. A tool built for the job beats rebuilding it in a shell.\nServer\n- mcp__srv__echo: say it again\n- mcp__srv__ping: is it up (only here, never from a script)\n- compare, sleep: taken shell names"
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                scope(all_deferred(), Some(Vec::new())).list_note(&list),
+                "\n\nThese work at once, without a search: as Bash commands (`<name> --help` prints usage, arguments and examples), or here. A wrong call is answered with the right one. A tool built for the job beats rebuilding it in a shell.\nServer\n- mcp__srv__echo: say it again\n- mcp__srv__ping: is it up (only here, never from a script)\n- `tool compare`, `tool sleep`: taken shell names"
+            );
+        }
+        assert_eq!(scope(Vec::new(), None).list_note(&list), "");
+    }
+
     #[tokio::test]
     async fn execute_never_runs_itself() {
         let reg = registry();
@@ -833,6 +1018,10 @@ mod tests {
             (
                 r#"{"tool_name":"nope"}"#,
                 "Error: unknown tool nope; call SearchExtraTools to find the exact name",
+            ),
+            (
+                r#"{"tool_name":"Othr"}"#,
+                "Error: unknown tool Othr; did you mean Other?",
             ),
             (
                 r#"{"tool_name":"mcp__srv__ping"}"#,
