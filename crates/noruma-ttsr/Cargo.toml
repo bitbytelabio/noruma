@@ -19,12 +19,12 @@ serde.workspace = true
 serde_json.workspace = true
 serde_norway.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
 futures.workspace = true
-tokio.workspace = true
 
 [[bench]]
 name = "ttsr_hotpaths"

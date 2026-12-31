@@ -2,9 +2,11 @@
 //! scope/glob filtering, incremental stream buffering, per-file tool isolation, repeat/cooldown
 //! tracking, and live settings updates.
 
+use std::borrow::Borrow;
 use std::cell::OnceCell;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use noruma_harness::{
     TtsrAction, TtsrCheckContext, TtsrMatchOutcome, TtsrRuleInfo, TtsrRunner, TtsrSource,
@@ -13,6 +15,7 @@ use noruma_llm::types::Message;
 use noruma_tool::deferred::EXECUTE_EXTRA_TOOL_NAME;
 use regex::{Regex, RegexSet};
 use rustc_hash::{FxHashMap, FxHashSet};
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tracing::warn;
 
 use crate::glob::{CompiledGlob, looks_like_file_glob};
@@ -26,6 +29,52 @@ pub type SkillResolver = Arc<dyn Fn(&str) -> Vec<Message> + Send + Sync>;
 
 /// Streamed tool arguments up to this many bytes are checked on every delta.
 const EAGER_TOOL_BYTES: usize = 4 * 1024;
+
+/// Runs starting together compile each expression once. Only the immutable matcher is shared:
+/// labels, scopes, pattern-to-rule indices and run history belong to the manager.
+type CompileSlot<T> = Arc<OnceLock<Result<Arc<T>, regex::Error>>>;
+type MatcherCache<K, T> = LazyLock<Mutex<FxHashMap<K, CompileSlot<T>>>>;
+
+fn cached_matcher<K, Q, T>(
+    cache: &MatcherCache<K, T>,
+    limit: usize,
+    key: &Q,
+    compile: impl FnOnce() -> Result<T, regex::Error>,
+) -> Result<Arc<T>, regex::Error>
+where
+    K: Eq + Hash + Borrow<Q>,
+    Q: Eq + Hash + ToOwned<Owned = K> + ?Sized,
+{
+    let slot = {
+        let mut entries = cache.lock().expect("matcher cache lock");
+        if let Some(slot) = entries.get(key) {
+            Arc::clone(slot)
+        } else {
+            // Bound retention across edits; running sessions keep their compiled programs.
+            if entries.len() >= limit {
+                entries.clear();
+            }
+            let slot = Arc::new(OnceLock::new());
+            entries.insert(key.to_owned(), Arc::clone(&slot));
+            slot
+        }
+    };
+    if let Some(result) = slot.get() {
+        return result.clone();
+    }
+    // Both compilation and waiting on another run's compilation can starve the I/O driver.
+    let load = || slot.get_or_init(|| compile().map(Arc::new)).clone();
+    if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+        tokio::task::block_in_place(load)
+    } else {
+        load()
+    }
+}
+
+fn compile_regex(pattern: &str) -> Result<Arc<Regex>, regex::Error> {
+    static CACHE: MatcherCache<String, Regex> = LazyLock::new(Mutex::default);
+    cached_matcher(&CACHE, 512, pattern, || Regex::new(pattern))
+}
 
 #[derive(Clone, Debug)]
 struct ToolScopeFilter {
@@ -119,9 +168,9 @@ struct Found {
 #[derive(Clone, Debug)]
 struct CompiledRule {
     rule: Rule,
-    regexes: Vec<Regex>,
+    regexes: Vec<Arc<Regex>>,
     /// Tried on the prompt only.
-    prompt_regexes: Vec<Regex>,
+    prompt_regexes: Vec<Arc<Regex>>,
     scope: ParsedScope,
     globs: Vec<CompiledGlob>,
 }
@@ -170,7 +219,7 @@ impl CompiledRule {
     /// The earliest match for `source`; on the prompt a `condition` goes before a
     /// `promptCondition`.
     fn first_match(&self, source: TtsrSource, text: &str) -> Option<Found> {
-        let earliest = |regexes: &[Regex]| {
+        let earliest = |regexes: &[Arc<Regex>]| {
             regexes
                 .iter()
                 .filter_map(|re| re.find(text).map(|m| m.range()))
@@ -193,7 +242,7 @@ impl CompiledRule {
 
 /// One pass over the patterns that watch a stream, to leave out the rules that cannot match.
 struct StreamSet {
-    set: RegexSet,
+    set: Arc<RegexSet>,
     /// The rule of each pattern in `set`.
     pattern_to_rule: Vec<usize>,
     /// Rules with the pattern `.*`, which is not in `set`.
@@ -203,7 +252,9 @@ struct StreamSet {
 impl StreamSet {
     /// `None` when the patterns are too large for one set.
     fn new(rules: &[CompiledRule]) -> Option<StreamSet> {
-        let mut patterns: Vec<&str> = Vec::new();
+        // Pattern order matters: the set returns indices, not the expressions themselves.
+        static SETS: MatcherCache<Vec<String>, RegexSet> = LazyLock::new(Mutex::default);
+        let mut patterns = Vec::new();
         let mut pattern_to_rule = Vec::new();
         let mut catch_all_rules = Vec::new();
         for (idx, c) in rules.iter().enumerate() {
@@ -214,13 +265,14 @@ impl StreamSet {
                 if re.as_str() == ".*" {
                     catch_all_rules.push(idx);
                 } else {
-                    patterns.push(re.as_str());
+                    patterns.push(re.as_str().to_owned());
                     pattern_to_rule.push(idx);
                 }
             }
         }
+        let set = cached_matcher(&SETS, 16, patterns.as_slice(), || RegexSet::new(&patterns));
         Some(StreamSet {
-            set: RegexSet::new(&patterns).ok()?,
+            set: set.ok()?,
             pattern_to_rule,
             catch_all_rules,
         })
@@ -321,7 +373,7 @@ impl CoreState {
                     });
                 }
             } else {
-                match Regex::new(pat) {
+                match compile_regex(pat) {
                     Ok(re) => regexes.push(re),
                     Err(e) => warnings.push(invalid_regex(&rule.name, pat, &e)),
                 }
@@ -333,7 +385,7 @@ impl CoreState {
             if pat.is_empty() {
                 continue;
             }
-            match Regex::new(pat) {
+            match compile_regex(pat) {
                 Ok(re) => prompt_regexes.push(re),
                 Err(e) => warnings.push(invalid_regex(&rule.name, pat, &e)),
             }
@@ -341,7 +393,7 @@ impl CoreState {
 
         if has_glob_shorthand
             && !regexes.iter().any(|r| r.as_str() == ".*")
-            && let Ok(re) = Regex::new(".*")
+            && let Ok(re) = compile_regex(".*")
         {
             regexes.push(re);
         }
@@ -1069,6 +1121,34 @@ mod tests {
             is_final: final_,
             deferred_only: false,
         }
+    }
+
+    #[test]
+    fn shared_matchers_follow_edits_without_sharing_session_state() {
+        let first = TtsrManager::default();
+        let second = TtsrManager::default();
+        let a = Rule::ttsr("a", "^alpha$", "First run");
+        let b = Rule::ttsr("b", "^beta$", "Second rule");
+        first.replace_rules(vec![a.clone(), b.clone()]);
+        let hit = first.check_final("alpha", &ctx_text()).expect("first run");
+        first.mark_injected(&hit.rule_names, false);
+
+        let mut changed = a;
+        changed.content = "Other run".into();
+        second.replace_rules(vec![changed, b.clone()]);
+        let hit = second.check_final("alpha", &ctx_text()).expect("other run");
+        assert_eq!(hit.rule_names, ["a"]);
+        assert!(hit.rendered.contains("Other run"), "{}", hit.rendered);
+        assert!(first.check_final("alpha", &ctx_text()).is_none());
+
+        second.replace_rules(vec![b, Rule::ttsr("a", "^gamma$", "Edited")]);
+        assert!(second.check_final("alpha", &ctx_text()).is_none());
+        let hit = second
+            .check_final("gamma", &ctx_text())
+            .expect("new pattern");
+        assert_eq!(hit.rule_names, ["a"]);
+        let hit = second.check_final("beta", &ctx_text()).expect("moved rule");
+        assert_eq!(hit.rule_names, ["b"]);
     }
 
     #[test]
