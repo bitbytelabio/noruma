@@ -732,7 +732,7 @@ mod tests {
         let (started_tx, started) = std::sync::mpsc::channel();
         reg.set_rediscover(Some(Arc::new(move || {
             started_tx.send(()).expect("test receiver");
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(10));
             vec![Skill {
                 name: "fresh".into(),
                 ..Skill::default()

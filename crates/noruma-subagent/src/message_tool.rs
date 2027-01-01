@@ -350,22 +350,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_resumable_statuses() {
-        for status in [AgentStatus::Failed, AgentStatus::Done] {
-            let (tree, tool) = setup("main", false);
-            running(&tree);
-            tree.registry()
-                .finish("w", status, &ChildOutcome::default(), None);
-            let r = send(&tool, r#"{"to":"w","message":"m"}"#).await;
-            assert!(r.is_error);
-            assert_eq!(
-                r.flatten(),
-                format!("Error: agent \"w\" is {status} and cannot be resumed")
-            );
-        }
-    }
-
-    #[tokio::test]
     async fn run_in_background_requires_background_tasks() {
         let (_tree, tool) = setup("main", false);
         let r = send(

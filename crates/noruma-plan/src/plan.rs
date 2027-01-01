@@ -314,31 +314,6 @@ mod tests {
     }
 
     #[test]
-    fn controller_transitions() {
-        let c = Controller::new(PermissionMode::Default, PermissionMode::AcceptEdits);
-        assert!(!c.in_plan(), "should not start in plan");
-        c.enter();
-        assert_eq!(c.mode(), PermissionMode::Plan);
-        c.approve();
-        assert_eq!(c.mode(), PermissionMode::AcceptEdits);
-    }
-
-    #[test]
-    fn exit_tool_approve() {
-        let c = Arc::new(Controller::new(
-            PermissionMode::Plan,
-            PermissionMode::AcceptEdits,
-        ));
-        let exit = exit_tool(&c, Some(fixed(true, "")));
-        let res = call(&exit, r#"{"plan":"step 1"}"#);
-        assert!(
-            !res.is_error && res.flatten().contains("approved"),
-            "approve result: {res:?}"
-        );
-        assert_eq!(c.mode(), PermissionMode::AcceptEdits);
-    }
-
-    #[test]
     fn exit_tool_reject() {
         let c = Arc::new(Controller::new(
             PermissionMode::Plan,
@@ -356,9 +331,12 @@ mod tests {
     #[test]
     fn controller_is_shared_across_threads() {
         let c = Arc::new(Controller::new(
-            PermissionMode::Plan,
+            PermissionMode::Default,
             PermissionMode::AcceptEdits,
         ));
+        assert!(!c.in_plan());
+        c.enter();
+        assert_eq!(c.mode(), PermissionMode::Plan);
         let (enter, exit) = (enter_tool(&c), exit_tool(&c, None));
         thread::scope(|s| {
             for i in 0..8 {
@@ -406,6 +384,7 @@ mod tests {
         );
         let res = call(&exit, r#"{"plan":"p"}"#);
         assert!(!res.is_error, "approver saw the plan mode: {res:?}");
+        assert!(res.flatten().contains("approved"));
         assert_eq!(c.mode(), PermissionMode::AcceptEdits);
     }
 

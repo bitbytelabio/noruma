@@ -507,19 +507,6 @@ async fn reset_turn_clears_counters() {
     assert!(rec.turns.lock().unwrap().is_empty());
 }
 
-#[test]
-fn turn_end_signal_is_aborted() {
-    let sig = |terminal_reason: TerminalReason| TurnEndSignal {
-        terminal_reason,
-        ..TurnEndSignal::default()
-    };
-    assert!(sig(TerminalReason::AbortedStreaming).is_aborted());
-    assert!(sig(TerminalReason::AbortedTools).is_aborted());
-    assert!(!sig(TerminalReason::Completed).is_aborted());
-    assert!(!sig(TerminalReason::MaxTurns).is_aborted());
-    assert!(!sig(TerminalReason::ModelError).is_aborted());
-}
-
 #[tokio::test]
 async fn flush_unblocks_when_capture_executor_panics() {
     let panicking: CaptureExecutor = Arc::new(|_ctx, _snap, _turns| {

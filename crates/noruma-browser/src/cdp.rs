@@ -351,7 +351,12 @@ impl CdpClient {
         let reader_pending = Arc::clone(&pending);
         let reader_events = Arc::clone(&events);
         let reader_task = tokio::spawn(async move {
-            let limit = MAX_MESSAGE_BYTES as u64 + 1;
+            let (max_bytes, too_large) = if cfg!(test) {
+                (64 << 10, "CDP reply exceeds 64 KiB")
+            } else {
+                (MAX_MESSAGE_BYTES, "CDP reply exceeds 64 MiB")
+            };
+            let limit = max_bytes as u64 + 1;
             let mut buf = Vec::new();
             let reason = loop {
                 buf.clear();
@@ -367,15 +372,14 @@ impl CdpClient {
                             );
                         }
                     }
-                    Ok(_) if buf.len() > MAX_MESSAGE_BYTES => {
+                    Ok(_) if buf.len() > max_bytes => {
                         // A page decides how large a reply gets: only the call that asked for it
                         // fails.
                         if let Some(id) = reply_id(&buf)
                             && let Some(call) = lock(&reader_pending).remove(&id)
                         {
-                            let _ = call.reply.send(Err(BrowserError::Transport(
-                                "CDP reply exceeds 64 MiB".into(),
-                            )));
+                            let err = BrowserError::Transport(too_large.into());
+                            let _ = call.reply.send(Err(err));
                         }
                         while buf.last().is_some_and(|&b| b != 0) {
                             buf.clear();
@@ -683,30 +687,6 @@ mod pipe_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_call_gets_its_reply() {
-        let (client, mut requests, mut replies) = wired();
-        let browser = std::thread::spawn(move || {
-            let req = read_request(&mut requests);
-            assert_eq!(req["method"], "Browser.getVersion");
-            let reply = json!({ "id": req["id"], "result": { "product": "x" } });
-            replies.write_all(format!("{reply}\0").as_bytes()).unwrap();
-            (requests, replies)
-        });
-        let got = client
-            .call(
-                &Ctx::background(),
-                None,
-                "Browser.getVersion",
-                json!({}),
-                Duration::from_secs(5),
-            )
-            .await
-            .unwrap();
-        assert_eq!(got, json!({ "product": "x" }));
-        let _ = browser.join().unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
     async fn events_reach_subscribers() {
         let (client, _requests, mut replies) = wired();
         let mut events = client.subscribe();
@@ -789,6 +769,7 @@ mod pipe_tests {
             std::thread::spawn(move || {
                 let ids = [(); 2].map(|()| read_request(&mut requests));
                 let other = ids.iter().find(|r| r["sessionId"] == "S2").unwrap();
+                assert_eq!(other["method"], "Runtime.evaluate");
                 let reply = json!({ "id": other["id"], "result": { "ok": true } });
                 replies
                     .write_all(format!("{event}\0{reply}\0").as_bytes())
@@ -812,8 +793,9 @@ mod pipe_tests {
         std::thread::spawn(move || {
             let id = read_request(&mut requests)["id"].clone();
             write!(replies, r#"{{"id":{id},"result":{{"value":""#).unwrap();
-            let part = vec![b'a'; 1 << 20];
-            for _ in 0..66 {
+            // Leave more than one drain chunk after the first oversized read.
+            let part = vec![b'a'; 64 << 10];
+            for _ in 0..18 {
                 replies.write_all(&part).unwrap();
             }
             replies.write_all(b"\"}}\0").unwrap();
@@ -830,7 +812,7 @@ mod pipe_tests {
         let long = Duration::from_secs(60);
         let big = client.call(&ctx, None, "Runtime.evaluate", json!({}), long);
         let err = big.await.unwrap_err().to_string();
-        assert!(err.contains("exceeds 64 MiB"), "{err}");
+        assert!(err.contains("exceeds 64 KiB"), "{err}");
         let next = client.call(&ctx, None, "Runtime.evaluate", json!({}), long);
         assert_eq!(next.await.unwrap(), json!({ "ok": true }));
     }

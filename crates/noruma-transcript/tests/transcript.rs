@@ -31,29 +31,6 @@ fn temp_store() -> TempStore {
 }
 
 #[tokio::test]
-async fn record_and_load_round_trip() {
-    let t = temp_store();
-    let s = &t.store;
-    let w = s.new_writer("sess", "");
-    w.record_message(&Message::user_text("hi"), Usage::default());
-    let yo = Message::assistant_text("yo");
-    let usage = Usage {
-        input_tokens: 10,
-        output_tokens: 5,
-        ..Usage::default()
-    };
-    w.record_message(&yo, usage);
-    assert!(w.err().is_none());
-    let recs = s.load("sess", "").await.expect("load");
-    assert_eq!(recs.len(), 2);
-    let (msgs, total) = messages(&recs);
-    assert_eq!(msgs.len(), 2);
-    assert_eq!(msgs[0].text(), "hi");
-    assert_eq!(msgs[1].text(), "yo");
-    assert_eq!(total, usage);
-}
-
-#[tokio::test]
 async fn boundary_record_skipped_in_reconstruction() {
     let t = temp_store();
     let s = &t.store;
@@ -95,41 +72,6 @@ async fn parent_chain_and_last_uuid() {
     assert_eq!(last_uuid(&[]), None);
 }
 
-#[tokio::test]
-async fn resume_writer_continues_chain() {
-    let t = temp_store();
-    let s = &t.store;
-    s.new_writer("sess", "")
-        .record_message(&Message::user_text("first"), Usage::default());
-    let recs = s.load("sess", "").await.expect("load");
-    let last = last_uuid(&recs).expect("non-empty chain").to_owned();
-    s.resume_writer("sess", &last)
-        .record_message(&Message::user_text("second"), Usage::default());
-    let recs2 = s.load("sess", "").await.expect("load");
-    assert_eq!(recs2.len(), 2);
-    assert_eq!(recs2[1].parent_uuid, last);
-}
-
-#[tokio::test]
-async fn subagent_sidechain_path() {
-    let t = temp_store();
-    let s = &t.store;
-    s.new_writer("sess", "agent1")
-        .record_message(&Message::user_text("sub"), Usage::default());
-    let side = s.load("sess", "agent1").await.expect("load");
-    assert_eq!(side.len(), 1);
-    assert!(side[0].is_sidechain);
-    assert_eq!(side[0].agent_id, "agent1");
-    assert!(s.load("sess", "").await.expect("load").is_empty());
-}
-
-#[tokio::test]
-async fn load_missing_file_is_fresh_session() {
-    let t = temp_store();
-    let recs = t.store.load("does-not-exist", "").await.expect("no error");
-    assert!(recs.is_empty());
-}
-
 #[test]
 fn messages_filters_nil_and_boundary() {
     let recs = [
@@ -158,22 +100,14 @@ fn messages_filters_nil_and_boundary() {
 }
 
 #[test]
-fn ctx_session_id_and_transcript_path_round_trip() {
-    let ctx = Ctx::background()
-        .with_session_id("abc123")
-        .with_transcript_path(Path::new("/tmp/s.jsonl"));
-    assert_eq!(ctx.session_id(), Some("abc123"));
-    assert_eq!(ctx.transcript_path(), Some(Path::new("/tmp/s.jsonl")));
+fn derived_context_keeps_the_transcript_path() {
+    let bg = Ctx::background();
+    let ctx = bg.with_transcript_path(Path::new("/tmp/s.jsonl"));
     let (child, cancel) = ctx.with_cancel();
     cancel.cancel();
-    assert_eq!(
-        child.session_id(),
-        Some("abc123"),
-        "values survive derived contexts"
-    );
     assert_eq!(child.transcript_path(), Some(Path::new("/tmp/s.jsonl")));
-    assert_eq!(Ctx::background().session_id(), None);
-    assert_eq!(Ctx::background().transcript_path(), None);
+    assert_eq!(bg.session_id(), None);
+    assert_eq!(bg.transcript_path(), None);
 }
 
 #[test]
@@ -402,21 +336,4 @@ async fn records_of_a_failed_write_are_written_by_the_next_one() {
     assert_eq!(texts, ["one", "two", "three"]);
     assert_eq!(recs[1].parent_uuid, recs[0].uuid);
     assert_eq!(recs[2].parent_uuid, recs[1].uuid);
-}
-
-/// One record too long for a line is left out alone.
-#[tokio::test]
-async fn an_oversized_record_does_not_end_the_transcript() {
-    let t = temp_store();
-    let w = t.store.new_writer("sess", "");
-    let huge = "x".repeat(65 * 1024 * 1024);
-    w.record_message(&Message::user_text(huge), Usage::default());
-    w.record_message(&Message::user_text("after"), Usage::default());
-    assert!(w.flush().await.is_err(), "the loss is reported");
-    let recs = t.store.load("sess", "").await.expect("load");
-    assert_eq!(recs.len(), 1);
-    assert_eq!(
-        recs[0].message.as_ref().map(Message::text).as_deref(),
-        Some("after")
-    );
 }

@@ -298,8 +298,6 @@ pub fn debug_tool(manager: Arc<DebugManager>) -> Tool {
 mod tests {
     use std::collections::BTreeSet;
 
-    use noruma_tool::schema::validate_input;
-
     use super::*;
 
     fn input(js: &str) -> DebugIn {
@@ -405,22 +403,5 @@ mod tests {
                 "schema property {key} does not map to a DebugIn field: {dbg}"
             );
         }
-    }
-
-    #[test]
-    fn schema_validation() {
-        let sc = schema();
-        assert_eq!(
-            validate_input(Some(&sc), r#"{"action":"launch","line":"x"}"#),
-            Err("line: expected integer".into())
-        );
-        assert_eq!(
-            validate_input(Some(&sc), "{}"),
-            Err("input: missing required property \"action\"".into())
-        );
-        assert_eq!(
-            sc["properties"]["access_type"]["enum"],
-            serde_json::json!(["read", "write", "readWrite"])
-        );
     }
 }

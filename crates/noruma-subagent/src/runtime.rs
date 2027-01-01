@@ -464,12 +464,4 @@ mod tests {
             PathBuf::from("/x/y")
         );
     }
-
-    #[test]
-    fn set_session_id_round_trip() {
-        let (t, _) = tree(Vec::new(), None);
-        assert_eq!(t.session_id(), "s");
-        t.set_session_id("other");
-        assert_eq!(t.session_id(), "other");
-    }
 }

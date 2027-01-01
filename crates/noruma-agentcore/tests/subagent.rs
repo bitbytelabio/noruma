@@ -20,7 +20,7 @@ use noruma_llm::provider::Completion;
 use noruma_llm::types::{CompletionRequest, ContentBlock, Message, StreamEvent, Usage};
 use noruma_permission::PermissionMode;
 use noruma_transcript::Store as TranscriptStore;
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, Notify};
 
 fn tool_turn(id: &str, name: &str, input: &str) -> Vec<StreamEvent> {
     vec![
@@ -61,8 +61,10 @@ struct Route {
     reqs: Mutex<Vec<CompletionRequest>>,
     /// Awaited before the first answer.
     gate: Option<Arc<Barrier>>,
-    /// Slept before every answer.
-    delay: Option<Duration>,
+    /// Signals a waiting route once the second request arrives.
+    on_second: Option<Arc<Notify>>,
+    /// Holds the first answer until another route signals it.
+    wait_for: Option<Arc<Notify>>,
 }
 
 fn route(marker: &'static str, turns: Vec<Vec<StreamEvent>>) -> Route {
@@ -72,7 +74,8 @@ fn route(marker: &'static str, turns: Vec<Vec<StreamEvent>>) -> Route {
         calls: AtomicUsize::new(0),
         reqs: Mutex::default(),
         gate: None,
-        delay: None,
+        on_second: None,
+        wait_for: None,
     }
 }
 
@@ -140,15 +143,22 @@ fn routed(routes: &Arc<Vec<Route>>) -> CallModelFn {
             .collect();
         r.reqs.lock().expect("requests lock").push(req);
         let gate = if i == 0 { r.gate.clone() } else { None };
-        let delay = r.delay;
+        if i == 1
+            && let Some(signal) = &r.on_second
+        {
+            signal.notify_one();
+        }
+        let wait_for = if i == 0 { r.wait_for.clone() } else { None };
         futures::stream::once(async move {
             if let Some(g) = gate {
                 tokio::time::timeout(Duration::from_secs(5), g.wait())
                     .await
                     .expect("both children must run concurrently");
             }
-            if let Some(d) = delay {
-                tokio::time::sleep(d).await;
+            if let Some(signal) = wait_for {
+                tokio::time::timeout(Duration::from_secs(5), signal.notified())
+                    .await
+                    .expect("the main session requests a second turn");
             }
             futures::stream::iter(items)
         })
@@ -280,21 +290,24 @@ async fn child_tools_follow_allowlist_and_depth() {
 
 #[tokio::test]
 async fn background_agent_holds_the_stop() {
+    let second = Arc::new(Notify::new());
+    let mut main = route(
+        "",
+        vec![
+            tool_turn(
+                "c1",
+                "Agent",
+                r#"{"tasks":[{"agent":"scout","task":"slow work"}],"run_in_background":true}"#,
+            ),
+            text_turn("waiting"),
+            text_turn("final"),
+        ],
+    );
+    main.on_second = Some(Arc::clone(&second));
     let routes = Arc::new(vec![
-        route(
-            "",
-            vec![
-                tool_turn(
-                    "c1",
-                    "Agent",
-                    r#"{"tasks":[{"agent":"scout","task":"slow work"}],"run_in_background":true}"#,
-                ),
-                text_turn("waiting"),
-                text_turn("final"),
-            ],
-        ),
+        main,
         Route {
-            delay: Some(Duration::from_millis(300)),
+            wait_for: Some(second),
             ..route("ROLE-SCOUT", vec![text_turn("bg result")])
         },
     ]);
@@ -605,37 +618,6 @@ impl Provider for Rec {
     }
 }
 
-#[tokio::test]
-async fn model_override_uses_the_named_provider() {
-    let routes = Arc::new(vec![
-        route(
-            "",
-            vec![
-                tool_turn(
-                    "c1",
-                    "Agent",
-                    r#"{"tasks":[{"agent":"scout","task":"t","model":"fast"}]}"#,
-                ),
-                text_turn("done"),
-            ],
-        ),
-        route("ROLE-SCOUT", vec![text_turn("default model")]),
-    ]);
-    let fast = Arc::new(Rec::default());
-    let mut o = opts(&routes, vec![def("scout", "ROLE-SCOUT")], "model");
-    o.models = HashMap::from([(
-        "fast".to_owned(),
-        ModelEntry {
-            provider: Arc::clone(&fast) as Arc<dyn Provider>,
-            prompt: Vec::new(),
-        },
-    )]);
-    go(o).await;
-    assert_eq!(fast.calls(), 1);
-    assert_eq!((routes[0].calls(), routes[1].calls()), (2, 0));
-    assert!(routes[0].text(1).contains("from fast"));
-}
-
 fn fast_entry(provider: Arc<dyn Provider>) -> HashMap<String, ModelEntry> {
     HashMap::from([(
         "fast".to_owned(),
@@ -661,6 +643,8 @@ async fn explicit_child_model_gets_its_prompt_after_the_role() {
     o.models = fast_entry(Arc::clone(&fast) as Arc<dyn Provider>);
     go(o).await;
     assert_eq!(fast.calls(), 1);
+    assert_eq!((routes[0].calls(), routes[1].calls()), (2, 0));
+    assert!(routes[0].text(1).contains("from fast"));
     let sys = fast.system(0);
     let role = sys.iter().position(|s| s.contains("ROLE-SCOUT"));
     let profile = sys.iter().position(|s| s == "PROFILE-FAST");

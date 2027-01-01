@@ -518,6 +518,12 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         r.ask = Some(flag_callback(&flag, Decision::ask("x")));
         assert_eq!(evaluate(&r), Decision::ask("x"));
+
+        r.tool_decision = Some(Decision::ask("?"));
+        flag.store(false, Ordering::SeqCst);
+        r.ask = Some(flag_callback(&flag, Decision::allow()));
+        assert_eq!(evaluate(&r), Decision::allow());
+        assert!(flag.load(Ordering::SeqCst));
     }
 
     #[test]

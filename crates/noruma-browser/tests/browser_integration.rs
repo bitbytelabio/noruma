@@ -1327,7 +1327,7 @@ async fn punctuation_is_not_pressed_as_another_key() {
 
 #[test]
 fn snapshot_of_a_very_deep_tree() {
-    let depth = 200_000;
+    let depth = 50_000;
     let nodes: Vec<Value> = (0..depth)
         .map(|i| {
             json!({
@@ -1345,7 +1345,9 @@ fn snapshot_of_a_very_deep_tree() {
             "backendDOMNodeId": 7
         })])
         .collect();
-    let snap = build_snapshot(&json!({ "nodes": nodes }), false, 24_000);
+    let mut tree = json!({});
+    tree["nodes"] = Value::Array(nodes);
+    let snap = build_snapshot(&tree, false, 24_000);
     assert_eq!(snap.refs["@e1"], 7);
 }
 

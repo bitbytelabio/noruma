@@ -19,7 +19,7 @@ use crate::transcript::{
     Record, RecordKind, Resumed, RewindMode, SessionInfo, lock, preview_of, push_rules,
 };
 
-pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_LINE_BYTES: usize = if cfg!(test) { 2 << 20 } else { 64 << 20 };
 const MAX_JOINED_BYTES: usize = 1024 * 1024;
 const MAX_JOINED_LINES: usize = 256;
 const TAIL_CHUNK: usize = 64 * 1024;

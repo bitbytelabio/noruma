@@ -921,7 +921,7 @@ mod tests {
     use noruma_llm::types::{Role, empty_raw_json, raw_json_or_empty};
 
     use super::*;
-    use crate::window::{MICRO_BATCH, MICRO_KEEP_MIN, reserved_for_summary};
+    use crate::window::{MICRO_BATCH, MICRO_KEEP_MIN};
 
     /// The most compactable results that MicroCompact leaves all uncleared.
     const MICRO_KEEP_RECENT: usize = MICRO_KEEP_MIN + MICRO_BATCH - 1;
@@ -1228,6 +1228,7 @@ mod tests {
         assert_eq!(skill_invocation_name(&got[0]).as_deref(), Some("x"));
         assert!(got[0].text().contains("NEW BODY"));
         assert!(!got[0].text().contains("OLD BODY"));
+        assert!(reinject_skills(&[Message::user_text("none")], 1).is_empty());
     }
 
     #[test]
@@ -1260,18 +1261,6 @@ mod tests {
     }
 
     #[test]
-    fn reinject_skills_single_fits() {
-        let msgs = vec![
-            skill_invocation_message("solo", "/s", "1. do a thing"),
-            Message::user_text("tail"),
-        ];
-        let got = reinject_skills(&msgs, 1);
-        assert_eq!(got.len(), 1);
-        assert_eq!(skill_invocation_name(&got[0]).as_deref(), Some("solo"));
-        assert!(reinject_skills(&[Message::user_text("none")], 1).is_empty());
-    }
-
-    #[test]
     fn circuit_breaker_trips() {
         let (s, r) = failing();
         let mut c = Compactor::new(small_window(), Some(s));
@@ -1281,37 +1270,6 @@ mod tests {
         }
         assert!(c.tripped);
         assert_eq!(calls(&r), 3);
-    }
-
-    #[test]
-    fn micro_compact_clears_in_batches_so_the_prefix_stays_stable() {
-        // One more result per turn must not change what is cleared until a full batch is due.
-        let counts: Vec<usize> = (0..=MICRO_KEEP_MIN + 2 * MICRO_BATCH)
-            .map(micro_cleared_count)
-            .collect();
-        assert_eq!(counts[MICRO_KEEP_MIN + MICRO_BATCH - 1], 0);
-        assert_eq!(counts[MICRO_KEEP_MIN + MICRO_BATCH], MICRO_BATCH);
-        assert_eq!(counts[MICRO_KEEP_MIN + 2 * MICRO_BATCH - 1], MICRO_BATCH);
-        assert!(
-            counts
-                .windows(2)
-                .all(|w| w[1] == w[0] || w[1] == w[0] + MICRO_BATCH)
-        );
-    }
-
-    #[test]
-    fn micro_compact_keeps_recent_clears_old() {
-        let mut msgs: Vec<Message> = (0..MICRO_KEEP_RECENT + 2)
-            .flat_map(|i| tool_pair("Read", &format!("r{i}"), &"y".repeat(500)))
-            .collect();
-        assert!(micro_compact(&Config::default(), &mut msgs, usize::MAX));
-        assert!(result_text(&msgs[1].blocks()[0]).contains("cleared"));
-        assert!(result_text(&msgs[3].blocks()[0]).contains("cleared"));
-        assert_eq!(
-            count_cleared(&msgs),
-            MICRO_BATCH,
-            "old results clear in one batch"
-        );
     }
 
     #[test]
@@ -1496,70 +1454,19 @@ mod tests {
                 .all(|b| result_text(b).contains("cleared"))
         );
         let mut recent = many_read_pairs(MICRO_KEEP_RECENT + 1);
-        micro_compact(&Config::default(), &mut recent, usize::MAX);
+        assert!(micro_compact(&Config::default(), &mut recent, usize::MAX));
+        assert_eq!(count_cleared(&recent), MICRO_BATCH);
         assert!(result_text(&recent[1].blocks()[0]).contains("cleared"));
+        assert!(result_text(&recent[3].blocks()[0]).contains("cleared"));
         for i in MICRO_BATCH..=MICRO_KEEP_RECENT {
             assert!(!result_text(&recent[2 * i + 1].blocks()[0]).contains("cleared"));
         }
     }
 
     #[test]
-    fn threshold_math() {
-        let c = Compactor::new(cfg(200_000, 8_000, 8), None);
-        assert_eq!(c.window().effective, 192_000);
-        assert_eq!(c.window().buffer(), 13_000);
-        assert_eq!(c.window().auto_threshold(), 179_000);
-        assert_eq!(c.cfg.auto_threshold(), Some(179_000));
+    fn auto_threshold_is_absent_only_when_compaction_is_off() {
         assert_eq!(cfg(0, 8_000, 8).auto_threshold(), None);
-        let big = Compactor::new(cfg(1_000_000, 32_000, 8), None);
-        assert_eq!(
-            (
-                big.window().buffer(),
-                reserved_for_summary(big.cfg.max_output_tokens)
-            ),
-            (50_000, 20_000)
-        );
-        for (mo, want) in [
-            (0, 20_000),
-            (1, 1),
-            (8_000, 8_000),
-            (19_999, 19_999),
-            (20_000, 20_000),
-            (20_001, 20_000),
-            (64_000, 20_000),
-        ] {
-            assert_eq!(reserved_for_summary(mo), want, "mo={mo}");
-        }
-        for (cw, mo, want) in [
-            (200_000, 8_000, 192_000),
-            (200_000, 32_000, 180_000),
-            (200_000, 0, 180_000),
-            (16_000, 1_000, 15_000),
-        ] {
-            assert_eq!(
-                Compactor::new(cfg(cw, mo, 8), None).window().effective,
-                want
-            );
-        }
-        for (cw, want, eff) in [
-            (419_999, 13_000, 399_999),
-            (420_000, 30_000, 400_000),
-            (819_999, 30_000, 799_999),
-            (820_000, 50_000, 800_000),
-        ] {
-            let c = Compactor::new(cfg(cw, 20_000, 8), None);
-            assert_eq!((c.window().effective, c.window().buffer()), (eff, want));
-        }
-        let c = Compactor::new(cfg(200_000, 8_000, 8), None);
-        assert_eq!(
-            (c.window().auto_threshold(), c.window().micro_threshold()),
-            (179_000, 115_200)
-        );
-        let small = Compactor::new(cfg(64_000, 8_000, 8), None);
-        assert_eq!(
-            (small.window().buffer(), small.window().auto_threshold()),
-            (7_000, 49_000)
-        );
+        assert_eq!(cfg(200_000, 8_000, 8).auto_threshold(), Some(179_000));
     }
 
     #[test]

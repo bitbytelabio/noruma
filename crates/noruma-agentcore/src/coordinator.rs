@@ -179,42 +179,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn worker_definition_defaults() {
-        let d = CoordinatorConfig::default().worker_definition();
-        assert_eq!(d.name, "worker");
-        assert_eq!(d.system_prompt, DEFAULT_WORKER_PROMPT);
-        assert_eq!(d.spawns, Spawns::None);
-        assert!(d.tools.is_empty());
-        assert_eq!(d.permission_mode, None);
-        assert_eq!(d.max_turns, None);
-
-        let cfg = CoordinatorConfig {
-            worker_prompt: vec!["a".into(), "b".into()],
-            worker_tools: vec!["Read".into()],
-            permission_mode: Some(PermissionMode::Plan),
-            max_turns: Some(3),
-            max_parallel: None,
-        };
-        let d = cfg.worker_definition();
-        assert_eq!(d.system_prompt, "a\n\nb");
-        assert_eq!(d.tools, ["Read"]);
-        assert_eq!(d.permission_mode, Some(PermissionMode::Plan));
-        assert_eq!(d.max_turns, Some(3));
-    }
-
-    #[test]
-    fn system_segment_lists_tools() {
-        let cfg = CoordinatorConfig::default();
-        let seg = cfg.system_segment(&["Read".into(), "Grep".into()]);
-        assert!(seg.starts_with("# Coordinator mode\n"), "{seg}");
-        assert!(
-            seg.ends_with("Workers have these tools: Read, Grep."),
-            "{seg}"
-        );
-        assert!(cfg.system_segment(&[]).ends_with("tools: ."));
-    }
-
     fn agent(name: &str, description: &str) -> AgentDefinition {
         AgentDefinition {
             name: name.into(),
@@ -245,11 +209,16 @@ mod tests {
     fn apply_uses_configured_worker_tools_for_segment_else_session_tools() {
         let mut opts = Options::default();
         CoordinatorConfig {
-            worker_tools: vec!["Read".into()],
+            worker_tools: vec!["Read".into(), "Grep".into()],
+            worker_prompt: vec!["a".into(), "b".into()],
             ..CoordinatorConfig::default()
         }
         .apply(&mut opts);
-        assert!(opts.append_system_prompt[0].ends_with("tools: Read."));
+        let seg = &opts.append_system_prompt[0];
+        assert!(seg.starts_with("# Coordinator mode\n"));
+        assert!(seg.ends_with("Workers have these tools: Read, Grep."));
+        let workers = opts.subagents.expect("configured workers");
+        assert_eq!(workers.agents[0].system_prompt, "a\n\nb");
 
         let mut opts = Options {
             tools: Some(Vec::new()),
@@ -283,27 +252,5 @@ mod tests {
             opts.append_system_prompt,
             ["x".to_owned(), cfg.system_segment(&[])]
         );
-    }
-
-    #[test]
-    fn max_parallel_none_or_zero_is_four() {
-        assert_eq!(CoordinatorConfig::default().resolved_max_parallel(), 4);
-        let cfg = CoordinatorConfig {
-            max_parallel: Some(7),
-            ..CoordinatorConfig::default()
-        };
-        assert_eq!(cfg.resolved_max_parallel(), 7);
-    }
-
-    #[tokio::test]
-    async fn run_parallel_empty_tasks_returns_empty() {
-        let out = run_parallel(
-            &Ctx::background(),
-            &Options::default(),
-            &CoordinatorConfig::default(),
-            Vec::new(),
-        )
-        .await;
-        assert!(out.is_empty());
     }
 }

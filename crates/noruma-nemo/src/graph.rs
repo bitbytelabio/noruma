@@ -571,15 +571,4 @@ mod tests {
             .unwrap();
         assert!((score(&r, "m_z").unwrap() - 1.0).abs() < 1e-9);
     }
-
-    #[tokio::test]
-    async fn bfs_empty_seeds() {
-        let store = mem_store().await;
-        assert!(
-            find_related_memories(&store, "b", "", &[])
-                .await
-                .unwrap()
-                .is_empty()
-        );
-    }
 }

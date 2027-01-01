@@ -580,7 +580,16 @@ impl QueryDeps {
 ///
 /// Panics when the model calls a tool and `input.tools` is `None`, or on a model call with
 /// neither `input.provider` nor the matching [`QueryDeps`] function.
-pub fn query(ctx: &Ctx, mut input: QueryInput, mut deps: QueryDeps) -> EventStream {
+pub fn query(ctx: &Ctx, input: QueryInput, deps: QueryDeps) -> EventStream {
+    query_with_limit(ctx, input, deps, MAX_LOOP_ITERATIONS)
+}
+
+fn query_with_limit(
+    ctx: &Ctx,
+    mut input: QueryInput,
+    mut deps: QueryDeps,
+    max_iterations: usize,
+) -> EventStream {
     deps.with_defaults(&input);
     if input.untrusted_output_boundary {
         input.system = with_untrusted_note(mem::take(&mut input.system));
@@ -645,7 +654,7 @@ pub fn query(ctx: &Ctx, mut input: QueryInput, mut deps: QueryDeps) -> EventStre
         last_continue: ContinueReason::NextTurn,
     };
     Box::pin(Gen {
-        fut: Some(Box::pin(l.run())),
+        fut: Some(Box::pin(l.run(max_iterations))),
         slot,
     })
 }
@@ -1026,7 +1035,7 @@ impl Loop {
         self.ctx.err().map(HarnessError::Ctx)
     }
 
-    async fn run(mut self) {
+    async fn run(mut self, max_iterations: usize) {
         let sh = Arc::clone(&self.sh);
         let i = &sh.input;
         let mut schemas: Vec<ToolSchema> = Vec::new();
@@ -1114,7 +1123,7 @@ impl Loop {
                 }
             }
             iterations += 1;
-            if iterations > MAX_LOOP_ITERATIONS {
+            if iterations > max_iterations {
                 return self
                     .finish(TerminalReason::MaxTurns, None, String::new())
                     .await;
@@ -2672,7 +2681,50 @@ pub(crate) fn json_valid(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use futures::StreamExt as _;
+
     use super::*;
+
+    #[tokio::test]
+    async fn iteration_backstop_ends_with_max_turns() {
+        const LIMIT: usize = 10;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        let model: CallModelFn = Arc::new(move |_, _| {
+            assert!(count.fetch_add(1, Ordering::Relaxed) < LIMIT);
+            futures::stream::iter([
+                Ok(StreamEvent::TextDelta("x".into())),
+                Ok(StreamEvent::MessageDelta {
+                    stop_reason: Some("end_turn".into()),
+                    usage: Usage {
+                        output_tokens: 1000,
+                        ..Usage::default()
+                    },
+                }),
+            ])
+            .boxed()
+        });
+        let input = QueryInput {
+            token_budget: Some(u64::MAX),
+            ..QueryInput::default()
+        };
+        let deps = QueryDeps {
+            call_model: Some(model),
+            ..QueryDeps::default()
+        };
+        let mut stream = query_with_limit(&Ctx::background(), input, deps, LIMIT);
+        let mut last = None;
+        while let Some(ev) = stream.next().await {
+            last = Some(ev);
+        }
+        let t = last.and_then(Event::into_terminal).expect("terminal event");
+        assert_eq!(t.reason, TerminalReason::MaxTurns);
+        assert_eq!(calls.load(Ordering::Relaxed), LIMIT);
+        assert_eq!(t.turns, 1);
+        assert_eq!(t.messages.len(), LIMIT * 2);
+    }
 
     #[test]
     fn json_valid_is_a_balance_check() {

@@ -232,18 +232,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn build_capture_registry_keeps_order_and_names() {
-        let primary = Registry::new([
-            stub("Bash", false, false, None),
-            stub("manage_skill", false, false, None),
-            stub("Read", true, false, None),
-        ]);
-        let capture = build_capture_registry(&primary);
-        let names: Vec<String> = capture.list().iter().map(|t| t.name().to_owned()).collect();
-        assert_eq!(names, ["Bash", "manage_skill", "Read"]);
-    }
-
     #[tokio::test]
     async fn refused_wrapper_forwards_metadata() {
         let ran = Arc::new(AtomicBool::new(false));

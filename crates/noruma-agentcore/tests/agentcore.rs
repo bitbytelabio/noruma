@@ -31,6 +31,7 @@ use noruma_tool::sys::Sys;
 use noruma_tool::tool::{self as tool, Spec, run_fn, text};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Deserialize;
+use tokio::sync::Notify;
 
 fn tool_turn(id: &str, name: &str, input: &str) -> Vec<StreamEvent> {
     vec![
@@ -818,7 +819,7 @@ impl Scratch {
     }
 
     /// The pid the background command wrote to `pid`, waiting up to 5 s for the shell to start.
-    fn pid(&self) -> String {
+    async fn pid(&self) -> String {
         let end = Instant::now() + Duration::from_secs(5);
         loop {
             let pid = std::fs::read_to_string(self.0.join("pid")).unwrap_or_default();
@@ -829,7 +830,7 @@ impl Scratch {
                 Instant::now() < end,
                 "the background command never wrote its pid"
             );
-            thread::sleep(Duration::from_millis(20));
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }
@@ -925,18 +926,23 @@ fn task_dir(output: &Mutex<String>) -> PathBuf {
 async fn dropped_run_closes_its_session() {
     let scratch = Scratch::new("dropped-run");
     let output: Arc<Mutex<String>> = Arc::default();
-    let hang: CallModelFn = Arc::new(|_ctx, _req| futures::stream::pending().boxed());
+    let called = Arc::new(Notify::new());
+    let second = Arc::clone(&called);
+    let hang: CallModelFn = Arc::new(move |_, _| {
+        second.notify_one();
+        futures::stream::pending().boxed()
+    });
     let opts = with_tasks(&scratch.0, background_sleep(Arc::clone(&output), hang));
-    let res = tokio::time::timeout(
-        Duration::from_secs(2),
-        run(&Ctx::background(), opts, "start"),
-    )
-    .await;
-    assert!(
-        res.is_err(),
-        "the model never answers the second call, so the timeout drops run"
-    );
-    let pid = scratch.pid();
+    let ctx = Ctx::background();
+    let pid = tokio::select! {
+        _ = run(&ctx, opts, "start") => panic!("the second model call should hang"),
+        pid = async {
+            tokio::time::timeout(Duration::from_secs(5), called.notified())
+                .await
+                .expect("the model receives the task output");
+            scratch.pid().await
+        } => pid,
+    };
     let tasks = task_dir(&output);
     assert!(gone(&pid), "the background sleep {pid} outlived run");
     assert!(
@@ -957,7 +963,7 @@ async fn dropped_session_keeps_its_background_tasks() {
     let kinds = drain(&mut s, "start").await;
     assert_eq!(kinds.last().copied(), Some("result"));
     drop(s);
-    let pid = scratch.pid();
+    let pid = scratch.pid().await;
     let tasks = task_dir(&output);
     thread::sleep(Duration::from_millis(200));
     assert!(

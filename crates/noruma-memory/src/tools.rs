@@ -189,20 +189,6 @@ mod tests {
     }
 
     #[test]
-    fn record_success_message_quotes_name_with_debug_escaping() {
-        let dir = tmp("quote");
-        let s = Arc::new(Store::new(&dir));
-        let rec = record_tool(Arc::clone(&s));
-        let r = call(&rec, r#"{"name":"He said \"hi\"","content":"body"}"#).expect("call");
-        assert!(!r.is_error);
-        assert_eq!(r.flatten(), r#"Saved memory "He said \"hi\""."#);
-        let m = s.read("He said \"hi\"").expect("persisted");
-        assert_eq!(m.content.trim(), "body");
-        assert_eq!(m.kind, None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn record_maps_and_validates_type_field() {
         let dir = tmp("type");
         let s = Arc::new(Store::new(&dir));
@@ -237,9 +223,16 @@ mod tests {
         let dir = tmp("recall");
         let s = Arc::new(Store::new(&dir));
         let (rec, recall) = (record_tool(Arc::clone(&s)), recall_tool(Arc::clone(&s)));
-        let r = call(&rec, r#"{"name":"deploy","content":"use blue/green"}"#).expect("rec");
+        let r = call(
+            &rec,
+            r#"{"name":"Deploy \"blue\"","content":"use blue/green"}"#,
+        )
+        .expect("rec");
         assert!(!r.is_error);
-        let out = call(&recall, r#"{"query":"deploy"}"#)
+        let saved = s.read("Deploy \"blue\"").expect("persisted");
+        assert_eq!(saved.kind, None);
+        assert_eq!(saved.content.trim(), "use blue/green");
+        let out = call(&recall, r#"{"query":"how do I deploy"}"#)
             .expect("recall")
             .flatten();
         assert!(

@@ -42,7 +42,11 @@ use crate::hook::{DeferredCall, Event, Func, HookDecision, HookEventKind, HookRe
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 /// How long a finished hook's pipes may stay open, held by a process it left running.
-const PIPE_GRACE: Duration = Duration::from_secs(1);
+const PIPE_GRACE: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(1)
+};
 
 /// How a shell command hook reacts to spawn errors, timeouts, or non-0/non-2 exit codes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -614,4 +618,31 @@ fn convert_json_output(out: CommandHookOutput) -> HookResult {
         }
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use noruma_llm::types::empty_raw_json;
+
+    use super::*;
+    use crate::hook::Registry;
+
+    #[tokio::test]
+    async fn background_child_holding_the_pipes_does_not_hang_the_hook() {
+        let mut r = Registry::new();
+        r.on_command(
+            HookEventKind::PreToolUse,
+            CommandHookConfig::new("sleep 2 & echo 'not today' >&2; exit 2"),
+        )
+        .expect("valid command hook");
+        let start = Instant::now();
+        let res = r
+            .pre_tool_use(&Ctx::background(), "Bash", &empty_raw_json())
+            .await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(res.block);
+        assert_eq!(res.message, "not today");
+    }
 }

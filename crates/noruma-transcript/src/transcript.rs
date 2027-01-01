@@ -1094,6 +1094,24 @@ mod tests {
         (Store::open(&dir), dir)
     }
 
+    /// One record too long for a line is left out alone.
+    #[tokio::test]
+    async fn an_oversized_record_does_not_end_the_transcript() {
+        let (store, dir) = temp_store("oversize");
+        let w = store.new_writer("sess", "");
+        let huge = "x".repeat(crate::jsonl::MAX_LINE_BYTES + 1);
+        w.record_message(&Message::user_text(huge), Usage::default());
+        w.record_message(&Message::user_text("after"), Usage::default());
+        assert!(w.flush().await.is_err(), "the loss is reported");
+        let recs = store.load("sess", "").await.expect("load");
+        assert_eq!(recs.len(), 1);
+        assert_eq!(
+            recs[0].message.as_ref().map(Message::text).as_deref(),
+            Some("after")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn timestamps_are_utc_rfc3339() {
         let (s, dir) = temp_store("ts");

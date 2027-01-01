@@ -21,59 +21,6 @@ fn answer(r: HookResult) -> Func {
 }
 
 #[test]
-fn hook_event_kind_display_and_result_constructors() {
-    let cases = [
-        (HookEventKind::PreToolUse, "PreToolUse"),
-        (HookEventKind::PostToolUse, "PostToolUse"),
-        (HookEventKind::PostToolUseFailure, "PostToolUseFailure"),
-        (HookEventKind::UserPromptSubmit, "UserPromptSubmit"),
-        (HookEventKind::SessionStart, "SessionStart"),
-        (HookEventKind::SessionEnd, "SessionEnd"),
-        (HookEventKind::Stop, "Stop"),
-        (HookEventKind::SubagentStart, "SubagentStart"),
-    ];
-    for (kind, name) in cases {
-        assert_eq!(kind.as_str(), name);
-        assert_eq!(kind.to_string(), name);
-    }
-
-    let allow = HookResult::allow();
-    assert_eq!(allow.decision, HookDecision::Continue);
-    assert!(!allow.is_blocked());
-
-    let block = HookResult::block("nope");
-    assert_eq!(block.decision, HookDecision::Block);
-    assert!(block.is_blocked());
-    assert_eq!(block.message, "nope");
-}
-
-#[test]
-fn pre_tool_use_block_and_rewrite() {
-    let mut r = Registry::new();
-    r.on(
-        HookEventKind::PreToolUse,
-        func(|_, ev| {
-            Box::pin(async move {
-                if ev.tool_name == "Bash" {
-                    HookResult::block("no bash")
-                } else {
-                    HookResult {
-                        updated_input: Some(raw_json_or_empty(r#"{"x":1}"#)),
-                        ..HookResult::allow()
-                    }
-                }
-            })
-        }),
-    );
-    let ctx = Ctx::background();
-    let empty = empty_raw_json();
-    let p = block_on(r.pre_tool_use(&ctx, "Bash", &empty));
-    assert!(p.block && p.message == "no bash");
-    let p = block_on(r.pre_tool_use(&ctx, "Read", &empty));
-    assert!(!p.block && p.updated.as_deref().map(RawValue::get) == Some(r#"{"x":1}"#));
-}
-
-#[test]
 fn stop_hook_blocking_continues() {
     let calls = Arc::new(AtomicUsize::new(0));
     let mut r = Registry::new();
@@ -103,21 +50,6 @@ fn stop_hook_blocking_continues() {
 }
 
 #[test]
-fn stop_hook_prevent_terminates() {
-    let mut r = Registry::new();
-    r.on(
-        HookEventKind::Stop,
-        answer(HookResult {
-            prevent_continuation: true,
-            message: "halt".into(),
-            ..HookResult::allow()
-        }),
-    );
-    let o = block_on(r.stop(&Ctx::background(), &[]));
-    assert!(o.prevent && o.message == "halt");
-}
-
-#[test]
 fn every_hook_runs_before_the_first_block_is_read() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut r = Registry::new();
@@ -135,6 +67,7 @@ fn every_hook_runs_before_the_first_block_is_read() {
         r.on(
             HookEventKind::PreToolUse,
             func(move |_, ev| {
+                assert_eq!(ev.tool_name, "T");
                 seen.lock().expect("test lock").push((i, ev.kind));
                 let res = res.clone();
                 Box::pin(async move { res })

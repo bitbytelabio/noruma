@@ -3129,17 +3129,23 @@ mod tests {
         assert!(!tool_names(&s).iter().any(|n| n == "MultiEdit"));
     }
 
-    // Background tasks: the manager and its four tools come with the session and go with close.
     #[test]
-    fn task_tools_follow_the_manager() {
+    fn session_tools_follow_their_managers() {
         let mut s = Session::new(Options {
             tools: Some(Vec::new()),
+            #[cfg(feature = "browser")]
+            browser: Some(BrowserOptions::default()),
             ..Options::default()
         });
         for name in ["TaskOutput", "TaskStop", "TaskList", "Monitor"] {
             assert!(s.registry.get(name).is_some(), "{name} is registered");
         }
         assert!(s.tasks.is_some());
+        #[cfg(feature = "browser")]
+        {
+            assert!(s.registry.get("Browser").is_some());
+            assert!(s.browser().is_some());
+        }
         s.close();
         s.close();
         assert!(s.tasks.is_none());
@@ -3212,21 +3218,5 @@ mod tests {
                 "<system-reminder>\n# currentDate\nToday's date is {date}.\nextra\n</system-reminder>"
             )
         );
-    }
-
-    #[cfg(feature = "browser")]
-    #[test]
-    fn browser_option_registers_tool_and_thinking_level_updates() {
-        let mut sess = Session::new(Options {
-            browser: Some(BrowserOptions::default()),
-            thinking_level: Some(ThinkingLevel::Medium),
-            ..quiet()
-        });
-        assert!(sess.registry.get("Browser").is_some());
-        assert!(sess.browser().is_some());
-        assert_eq!(sess.thinking_level(), Some(ThinkingLevel::Medium));
-        sess.set_thinking_level(Some(ThinkingLevel::XHigh));
-        assert_eq!(sess.thinking_level(), Some(ThinkingLevel::XHigh));
-        sess.close();
     }
 }

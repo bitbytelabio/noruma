@@ -247,15 +247,8 @@ mod tests {
     }
 
     #[test]
-    fn block_at_python_def() {
-        let src = "def greet(name):\n    msg = 'hi'\n    return msg\n\nx = 1\n";
-        let b = block_at(p("a.py"), src, 1).unwrap();
-        assert_eq!((b.start_line, b.end_line), (1, 3));
-    }
-
-    #[test]
     fn block_at_decorated_python() {
-        let src = "@cache\ndef f():\n    return 1\n";
+        let src = "@cache\ndef f():\n    return 1\n\nx = 1\n";
         let b = block_at(p("a.py"), src, 1).unwrap();
         assert_eq!((b.start_line, b.end_line), (1, 3));
         assert_eq!(b.kind, "decorated_definition");

@@ -2203,7 +2203,7 @@ mod swap_tests {
         fs::write(root.join(".install.lock"), body.to_string()).unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_lock_another_live_process_holds_is_waited_for() {
         let r = root();
         write_lock(&r.0, u64::from(std::process::id()), &host(), "other");
@@ -2681,7 +2681,7 @@ mod swap_tests {
         };
         installed(&r.0, &a.spec, "156.0.0.1");
         let key = a.spec.browser.key.clone();
-        let files = entries(&a.spec, "157.0.0.1", 3000);
+        let files = entries(&a.spec, "157.0.0.1", 50);
         cdn.manifest(&key, "157.0.0.1", serde_json::json!({}));
         cdn.serve(&key, "e157.0.0.1", zip_of(&files));
         let (ra, rb) = tokio::join!(a.install(false), b.install(false));
@@ -2819,8 +2819,9 @@ pub(crate) mod profile_dir_tests {
     fn a_folder_that_stays_held_fails_instead_of_passing_for_deleted() {
         let t = tmp();
         let d = profile(&t.0);
-        let (rm, _) = held_for(u32::MAX, HELD);
-        let e = remove_profile_dir(&d, Duration::from_millis(300), rm).unwrap_err();
+        let (rm, calls) = held_for(u32::MAX, HELD);
+        let e = remove_profile_dir(&d, Duration::ZERO, rm).unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(format!("{e:#}").contains(&d.display().to_string()));
         assert!(d.join("profile.json").exists());
     }
@@ -2893,10 +2894,15 @@ pub(crate) mod profile_dir_tests {
         let t = tmp();
         let d = profile(&t.0);
         assert!(!profile_in_use(&d));
-        let pid = sleeper(0.5);
-        lock(&d, &host(), pid);
-        assert!(profile_in_use(&d));
-        assert!(wait_profile_released(&d, Duration::from_secs(5)));
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("start profile holder");
+        lock(&d, &host(), child.id());
+        let in_use = profile_in_use(&d);
+        child.kill().expect("stop profile holder");
+        child.wait().expect("reap profile holder");
+        assert!(in_use);
         assert!(!profile_in_use(&d));
     }
 
@@ -2914,11 +2920,11 @@ pub(crate) mod profile_dir_tests {
     fn a_browser_still_closing_is_waited_for() {
         let t = tmp();
         let d = profile(&t.0);
-        lock(&d, &host(), sleeper(0.6));
+        lock(&d, &host(), sleeper(0.2));
         let at = std::time::Instant::now();
         remove_profile_dir(&d, Duration::from_secs(5), |p| fs::remove_dir_all(p)).unwrap();
         assert!(!d.exists());
-        assert!(at.elapsed() > Duration::from_millis(300));
+        assert!(at.elapsed() > Duration::from_millis(100));
     }
 
     #[cfg(unix)]

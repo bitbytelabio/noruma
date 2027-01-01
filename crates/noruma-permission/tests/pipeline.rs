@@ -1,9 +1,6 @@
 //! Permission pipeline unit tests.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use noruma_permission::pipeline::{Behavior, Context, Decision, PermissionMode, Request, evaluate};
+use noruma_permission::pipeline::{Behavior, Context, PermissionMode, Request, evaluate};
 use serde_json::value::RawValue;
 
 fn req(tool: &str, read_only: bool, mode: PermissionMode) -> Request {
@@ -70,18 +67,4 @@ fn permission_rules_and_modes() {
         Behavior::Deny,
         "parameterized deny beats read-only and bypass even with selector"
     );
-}
-
-#[test]
-fn ask_reaches_callback() {
-    let called = Arc::new(AtomicBool::new(false));
-    let seen = Arc::clone(&called);
-    let mut r = req("Bash", false, PermissionMode::Default);
-    r.tool_decision = Some(Decision::ask("?"));
-    r.ask = Some(Arc::new(move |_: &str, _: &RawValue, _: &Context| {
-        seen.store(true, Ordering::Relaxed);
-        Decision::allow()
-    }));
-    assert_eq!(evaluate(&r).behavior, Behavior::Allow);
-    assert!(called.load(Ordering::Relaxed), "callback was not called");
 }

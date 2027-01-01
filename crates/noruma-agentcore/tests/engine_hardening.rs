@@ -9,8 +9,6 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use std::time::{Duration, Instant};
-
 use futures::StreamExt as _;
 use noruma_agentcore::{
     AgentDefinition, AutoLearnOptions, CacheRetention, GoalOptions, GoalSpec, GoalStatus,
@@ -700,8 +698,15 @@ async fn goal_mode_suppresses_autolearn_capture() {
     session.close();
 }
 
-const SLOW_MCP_STDIO: &str = r#"sleep 0.25
-IFS= read -r _
+// Neither server answers initialize until the other has also received it.
+const PAIRED_MCP_STDIO: &str = r#"IFS= read -r _
+: > "$1"
+i=0
+while [ ! -f "$2" ]; do
+  i=$((i+1))
+  [ "$i" -lt 500 ] || exit 1
+  sleep 0.01
+done
 printf '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"instructions":"INST_TAG","ttlMs":0,"cacheScope":"private"}}\n'
 while IFS= read -r line; do
   case "$line" in
@@ -719,8 +724,22 @@ done
 
 #[tokio::test]
 async fn mcp_connects_concurrently_in_order_and_supports_defer_tools() {
-    let s1 = SLOW_MCP_STDIO.replace("INST_TAG", "first-server-inst");
-    let s2 = SLOW_MCP_STDIO.replace("INST_TAG", "second-server-inst");
+    let dir = std::env::temp_dir().join(noruma_transcript::generate_session_id());
+    std::fs::create_dir(&dir).expect("create server rendezvous");
+    let server = |name: &str, peer: &str, tag: &str| {
+        McpServer::Stdio(StdioConfig {
+            server: name.into(),
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                PAIRED_MCP_STDIO.replace("INST_TAG", tag),
+                name.into(),
+                dir.join(name).display().to_string(),
+                dir.join(peer).display().to_string(),
+            ],
+            ..Default::default()
+        })
+    };
     let (provider, seen) = ScriptedProvider::new(vec![
         vec![tool_call(
             "d1",
@@ -739,18 +758,8 @@ async fn mcp_connects_concurrently_in_order_and_supports_defer_tools() {
         permission_mode: PermissionMode::BypassPermissions,
         mcp: Some(McpOptions {
             servers: vec![
-                McpServer::Stdio(StdioConfig {
-                    server: "alpha".into(),
-                    command: "/bin/sh".into(),
-                    args: vec!["-c".into(), s1],
-                    ..Default::default()
-                }),
-                McpServer::Stdio(StdioConfig {
-                    server: "beta".into(),
-                    command: "/bin/sh".into(),
-                    args: vec!["-c".into(), s2],
-                    ..Default::default()
-                }),
+                server("alpha", "beta", "first-server-inst"),
+                server("beta", "alpha", "second-server-inst"),
             ],
             defer_tools: true,
             ..Default::default()
@@ -758,13 +767,9 @@ async fn mcp_connects_concurrently_in_order_and_supports_defer_tools() {
         ..Default::default()
     });
 
-    let t0 = Instant::now();
-    session.connect_mcp(&Ctx::background()).await.unwrap();
-    let elapsed = t0.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(480),
-        "expected concurrent connect of two 250ms servers, took {elapsed:?}"
-    );
+    let result = session.connect_mcp(&Ctx::background()).await;
+    let _ = std::fs::remove_dir_all(dir);
+    result.expect("both servers complete the handshake");
     assert_eq!(session.mcp_clients().len(), 2);
 
     let mut tool_results: Vec<String> = Vec::new();

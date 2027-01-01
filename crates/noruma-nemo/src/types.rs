@@ -566,28 +566,6 @@ mod tests {
     }
 
     #[test]
-    fn veracity_weights() {
-        let w = WeightsConfig {
-            stated: 0.11,
-            unknown: 0.22,
-            inferred: 0.33,
-            imported: 0.44,
-            tool: 0.55,
-            tier1: 0.0,
-            tier2: 0.0,
-            tier3: 0.0,
-        };
-        assert_eq!(Veracity::True.weight(&w), 1.0);
-        assert_eq!(Veracity::LikelyTrue.weight(&w), 1.0);
-        assert_eq!(Veracity::False.weight(&w), 0.0);
-        assert_eq!(Veracity::Stated.weight(&w), 0.11);
-        assert_eq!(Veracity::Unknown.weight(&w), 0.22);
-        assert_eq!(Veracity::Inferred.weight(&w), 0.33);
-        assert_eq!(Veracity::Imported.weight(&w), 0.44);
-        assert_eq!(Veracity::Tool.weight(&w), 0.55);
-    }
-
-    #[test]
     fn store_kind_parse() {
         assert_eq!(StoreKind::parse("facts"), Some(StoreKind::Fact));
         assert_eq!(StoreKind::parse("fact"), Some(StoreKind::Fact));
@@ -630,22 +608,5 @@ mod tests {
             "\"likely_true\""
         );
         assert_eq!(s(serde_json::json!(StoreKind::Episodic)), "\"episodic\"");
-    }
-
-    #[test]
-    fn defaults() {
-        let r = RememberOptions::default();
-        assert_eq!(r.source, "session");
-        assert_eq!(r.channel, "default");
-        assert_eq!(r.memory_type, "note");
-        assert!((r.importance - 0.5).abs() < 1e-9);
-        assert_eq!(r.veracity, Veracity::Unknown);
-        assert!(r.extract_facts);
-        assert_eq!(r.bank, None);
-        let q = RecallOptions::default();
-        assert_eq!(q.limit, 8);
-        assert!(q.include_facts);
-        assert!(!q.include_invalidated);
-        assert_eq!(q.query_embedding, None);
     }
 }

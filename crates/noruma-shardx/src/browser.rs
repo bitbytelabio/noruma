@@ -879,12 +879,12 @@ mod stop_tests {
         let t = tmp();
         let d = profile(&t.0);
         let ours = Command::new("sleep").arg("30").spawn().unwrap();
-        lock(&d, &this_host(), sleeper(0.8));
+        lock(&d, &this_host(), sleeper(0.2));
         let mut sess = session(ours, d.clone());
         let at = std::time::Instant::now();
         sess.stop().await.unwrap();
         assert!(!profile_in_use(&d));
-        assert!(at.elapsed() > Duration::from_millis(400));
+        assert!(at.elapsed() > Duration::from_millis(100));
     }
 }
 

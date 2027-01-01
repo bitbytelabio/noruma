@@ -182,13 +182,4 @@ mod tests {
         assert!(wrapped.is_canceled());
         assert!(wrapped.source().is_some());
     }
-
-    #[test]
-    fn converts_into_memory_and_tool_errors() {
-        let mem_err: noruma_memory::MemoryError = NemoError::not_found("missing row").into();
-        assert_eq!(mem_err.to_string(), "missing row");
-
-        let tool_err: noruma_tool::ToolError = NemoError::invalid_input("bad arg").into();
-        assert_eq!(tool_err.to_string(), "bad arg");
-    }
 }

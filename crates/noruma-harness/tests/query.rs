@@ -543,57 +543,6 @@ async fn a_call_knows_the_compaction_its_history_starts_after() {
     }
 }
 
-struct EmptyView;
-
-impl Compactor for EmptyView {
-    fn pre<'a>(&'a self, _: &'a Ctx, msgs: Vec<Message>, _: u64) -> BoxFuture<'a, Vec<Message>> {
-        Box::pin(async move { msgs })
-    }
-    fn reactive<'a>(&'a self, _: &'a Ctx, _: &[Message]) -> BoxFuture<'a, Option<Vec<Message>>> {
-        Box::pin(async move { None })
-    }
-    fn is_overflow(&self, _: &(dyn std::error::Error + 'static)) -> bool {
-        false
-    }
-    fn view(&self, _: &Ctx, _: &[Message]) -> Option<Vec<Message>> {
-        Some(Vec::new())
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn iteration_backstop_ends_with_max_turns() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let model = scripted(
-        vec![vec![
-            StreamEvent::TextDelta("x".into()),
-            stop("end_turn", 1000),
-        ]],
-        Arc::clone(&calls),
-    );
-    let input = QueryInput {
-        token_budget: Some(u64::MAX),
-        compactor: Some(Arc::new(EmptyView)),
-        ..QueryInput::default()
-    };
-    let mut stream = query(
-        &Ctx::background(),
-        input,
-        QueryDeps {
-            call_model: Some(model),
-            ..QueryDeps::default()
-        },
-    );
-    let mut last = None;
-    while let Some(ev) = stream.next().await {
-        last = Some(ev);
-    }
-    let t = last.and_then(Event::into_terminal).unwrap_or_default();
-    assert_eq!(t.reason, TerminalReason::MaxTurns);
-    assert_eq!(calls.load(Ordering::SeqCst), 10000);
-    assert_eq!(t.turns, 1);
-    assert_eq!(t.messages.len(), 20000);
-}
-
 #[tokio::test(flavor = "multi_thread")]
 #[should_panic(expected = "QueryInput.tools is None")]
 async fn tool_call_without_registry_panics() {
@@ -788,17 +737,6 @@ async fn reads_run_in_parallel_while_the_model_still_streams() {
     let mut shown = result_ids(&evs);
     shown.sort_unstable();
     assert_eq!(shown, ["a", "b", "c"]);
-}
-
-#[test]
-fn query_deps_defaults() {
-    let mut deps = QueryDeps::default();
-    deps.with_defaults(&QueryInput::default());
-    let Some(new_id) = deps.new_id.clone() else {
-        panic!("with_defaults installs NewID");
-    };
-    assert_eq!((new_id(), new_id()), ("id_1".to_owned(), "id_2".to_owned()));
-    assert!(deps.call_model.is_none() && deps.call_model_sync.is_none());
 }
 
 struct InW;

@@ -219,27 +219,6 @@ fn with_command(kind: HookEventKind, cfg: CommandHookConfig) -> Registry {
     r
 }
 
-/// A process the hook leaves in the background keeps the pipes open; the hook is over anyway.
-#[tokio::test]
-async fn background_child_holding_the_pipes_does_not_hang_the_hook() {
-    let r = with_command(
-        HookEventKind::PreToolUse,
-        CommandHookConfig::new("sleep 20 & echo 'not today' >&2; exit 2")
-            .with_timeout(Duration::from_secs(10)),
-    );
-    let start = Instant::now();
-    let res = r
-        .pre_tool_use(&Ctx::background(), "Bash", &empty_raw_json())
-        .await;
-    assert!(
-        start.elapsed() < Duration::from_secs(8),
-        "{:?}",
-        start.elapsed()
-    );
-    assert!(res.block);
-    assert_eq!(res.message, "not today");
-}
-
 #[tokio::test]
 async fn verdicts_that_do_not_allow_block_the_tool() {
     let ctx = Ctx::background();

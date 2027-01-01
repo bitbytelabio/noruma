@@ -481,6 +481,16 @@ mod tests {
             err.to_string()
                 .starts_with("unknown agent \"nope\"; known: scout-1")
         );
+
+        let failed = reserve(&r, None, "scout");
+        r.finish(&failed, AgentStatus::Failed, &out, None);
+        assert!(matches!(
+            r.begin_resume(&failed),
+            Err(SubagentError::AgentNotResumable {
+                status: AgentStatus::Failed,
+                ..
+            })
+        ));
     }
 
     #[test]
