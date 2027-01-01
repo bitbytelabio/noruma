@@ -23,33 +23,33 @@ It is a port of [Norma](https://github.com/Autumn-27/norma) from Go; *noruma* (�
 
 ## Installation
 
-The crates are not on crates.io yet; depend on the Git repository:
-
 ```toml
 [dependencies]
-noruma = { git = "https://github.com/bitbytelabio/noruma" }
+noruma = "2.6"
 futures = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Façade feature flags (all on by default):
+Features of the `noruma` crate, all on by default except `nemo-local-embeddings`:
 
 | Feature | Enables |
 |---|---|
-| `auth` | `noruma::auth` (OAuth pool, no storage backend on its own) |
-| `auth-sqlite` | `auth` with the SQLite store |
-| `auth-postgres` | `auth` with the PostgreSQL store |
-| `noa-adapter` | `noruma::noa_adapter` (NOA compression as a session `Compactor`) |
-| `browser` | `noruma::browser` (CDP browser tools in agentcore sessions) |
-| `dap` | `noruma::dap` (debugger tools via DAP) |
-| `doc-readers` | PDF/DOCX/… readers in the `read` tool (`noruma-tool/doc-readers`) |
+| `auth-sqlite`, `auth-postgres` | `noruma::auth`, the OAuth account pool, with that store; `auth` is short for `auth-sqlite` |
+| `transcript-sqlite`, `transcript-postgres` | Transcripts in that database, besides JSONL files |
+| `nemo-sqlite`, `nemo-postgres` | `noruma::nemo`, long-term memory with search, in that database; `nemo` is short for `nemo-sqlite` |
+| `nemo-local-embeddings` | Embeddings for `nemo` computed on this machine |
+| `noa-adapter` | `noruma::noa_adapter`, NOA compression as the `Compactor` of a session |
+| `eval-js`, `eval-rhai` | The JavaScript/TypeScript and Rhai kernels of `Eval`; Python is always there |
+| `browser` | `noruma::browser` and the `Browser` tool |
+| `dap` | `noruma::dap` and the `Debug` tool |
+| `doc-readers` | PDF, DOCX, archives and SQLite files in `Read` |
 
-Use `default-features = false` for a lean harness SDK without SQLx, browser, DAP, or document readers; re-enable what you need.
+With `default-features = false` you get the agent loop, the tools, and little else. Add what you need.
 
-Install the gateway binary from source, or download a prebuilt archive from [Releases](https://github.com/bitbytelabio/noruma/releases):
+The gateway is a program of its own. Install it with Cargo, or take a build for Linux (x86-64, ARM64) or macOS (ARM64) from [Releases](https://github.com/bitbytelabio/noruma/releases):
 
 ```sh
-cargo install --git https://github.com/bitbytelabio/noruma noruma-auth-gateway
+cargo install noruma-auth-gateway
 ```
 
 ## Quick Start
@@ -93,7 +93,7 @@ To use the OAuth accounts in `~/.noruma` directly (Claude and Codex), see [docs/
 
 ## Crates
 
-Depend on the `noruma` façade; it re-exports every crate below under a short name (`noruma::llm`, `noruma::agentcore`, …).
+Depend on `noruma`. It re-exports the crates below under short names (`noruma::llm`, `noruma::agentcore`, …), except `noruma-shardx` and `noruma-auth-gateway`. Each has a README with an example.
 
 **Core**
 
@@ -101,9 +101,9 @@ Depend on the `noruma` façade; it re-exports every crate below under a short na
 |---|---|
 | `noruma-agentcore` | Stateful `Session` (`prompt`, `resume`) and one-shot `run` that wire all crates together. |
 | `noruma-harness` | Streaming query loop: parallel read-only tools, serial mutating tools, a `tool_result` for every `tool_use`, turn and time bounds, `Ctx` cancellation. |
-| `noruma-llm` | Vendor-neutral `Message` / `ContentBlock` / `StreamEvent` model, the `Provider` trait, and the Anthropic, OpenAI Chat, OpenAI Responses, and Codex adapters. |
-| `noruma-tool` | Fail-closed `Tool` contract, `Registry`, JSON Schema validation, file, search and shell tools (`Read`, `Write`, per-model `Edit` / `MultiEdit` / `apply_patch` variants with syntax auto-repair, `Glob`, `Grep`, `AstGrep`, `AstEdit`, `Find`, `Eval`, `Bash`), `WebFetch`, `WebSearch`, `TodoWrite`, `AskUserQuestion`, background tasks, deferred tools. |
-| `noruma-toolcmd` | Tools as commands of the agent's shell: the supervisor of a command (`traffic_get --id 7 \| jq .status` in `Bash`), the client behind each tool name, `import tool` for Python. Linux only. |
+| `noruma-llm` | Vendor-neutral `Message` / `ContentBlock` / `StreamEvent` model, the `Provider` trait, and the Anthropic, Gemini, OpenAI Chat, OpenAI Responses, and Codex adapters. |
+| `noruma-tool` | Fail-closed `Tool` contract, `Registry`, JSON Schema validation, file, search and shell tools (`Read`, `Write`, per-model `Edit` / `MultiEdit` / `apply_patch` variants with syntax auto-repair, `Glob`, `Grep`, `AstGrep`, `AstEdit`, `Find`, `Eval`, `Bash`), `WebFetch`, `web_search`, `TodoWrite`, `AskUserQuestion`, background tasks, deferred tools. |
+| `noruma-toolcmd` | Tools as commands of the agent's shell: the supervisor of a command (`traffic_get --id 7 \| jq .status` in `Bash`), the client behind each tool name, `import tool` for Python. The supervisor runs on Linux only. |
 | `noruma-syntax` | Tree-sitter structure probes (block spans, parse checks) and ast-grep search/rewrite used by the edit and AST tools. |
 | `noruma-permission` | `allow` / `deny` / `ask` decisions, six permission modes, deny-first rule matching, four-stage `evaluate` pipeline. |
 
@@ -117,6 +117,11 @@ Depend on the `noruma` façade; it re-exports every crate below under a short na
 | `noruma-memory` | File-backed long-term memory with YAML frontmatter, a `MEMORY.md` index, relevance recall, and `RecallMemory` / `RecordMemory` tools. |
 | `noruma-skill` | `SKILL.md` instruction packages loaded through the `Skill` tool; they survive compaction. |
 | `noruma-ttsr` | Time-Traveling Stream Rules that watch the model's stream and interrupt on a match, plus the always-apply / rulebook / TTSR rule pipeline with discovery. |
+| `noruma-subagent` | Subagents: agent definitions, the `Agent` and `SendMessage` tools. |
+| `noruma-autolearn` | Turns what a session learned into memories and managed skills, in the background. |
+| `noruma-browser` | Chrome DevTools Protocol client and the `Browser` tool. |
+| `noruma-shardx` | Downloads and starts ShardBrowser with profiles of its own; `noruma-browser` can drive it. |
+| `noruma-dap` | Debug Adapter Protocol client and the `Debug` tool. |
 
 **Context and persistence**
 
@@ -125,7 +130,8 @@ Depend on the `noruma` façade; it re-exports every crate below under a short na
 | `noruma-compaction` | Automatic context compaction, micro-compact, circuit breaker, overflow recovery, `compact_boundary` summaries. |
 | `noruma-noa` | NOA, a model-driven compression engine: boundary resolution, pruning, archival, nudging. |
 | `noruma-noa-adapter` | Plugs NOA into `agentcore` sessions as a `Compactor` with file and reuse archival. |
-| `noruma-transcript` | Append-only JSONL transcripts for session persistence and resume. |
+| `noruma-transcript` | Append-only transcripts to store and resume sessions, in JSONL files, SQLite or PostgreSQL. |
+| `noruma-nemo` | Long-term memory with full-text and embedding search, in SQLite or PostgreSQL. |
 
 **Gateway**
 

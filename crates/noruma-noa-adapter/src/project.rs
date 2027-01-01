@@ -8,7 +8,7 @@ use noruma_noa::types::{NUDGE_MESSAGE_ID, SUMMARY_ID_PREFIX, TRUNCATION_MARKER};
 use noruma_noa::{CompressionState, CoreMessage, NoaContentType, NoaRole};
 use serde_json::value::RawValue;
 
-use crate::identity::{message_id_bytes, strip_ref_tag, tagged};
+use crate::identity::{message_id_bytes, tagged, without_ref_tag};
 use sha2::{Digest as _, Sha256};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,7 +126,7 @@ fn project_block(
             core(
                 NoaRole::User,
                 NoaContentType::Text,
-                strip_ref_tag(text).to_owned(),
+                without_ref_tag(text).to_owned(),
             )
         } else {
             core(NoaRole::Assistant, NoaContentType::Text, text.clone())
@@ -203,7 +203,7 @@ fn tool_result_text(blocks: &[ContentBlock]) -> String {
         .filter(|t| !t.is_empty())
         .collect();
     let mut text = parts.join("\n");
-    text.truncate(strip_ref_tag(&text).len());
+    text.truncate(without_ref_tag(&text).len());
     text
 }
 

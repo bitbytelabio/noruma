@@ -89,9 +89,14 @@ static ANY_REF_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<noa-ref\s+id="(m\d{5})"[^>]*/>"#).expect("fixed regex compiles")
 });
 
-/// `s` without a trailing `<noa-ref .../>` tag (and one preceding newline).
+/// Removes a trailing `<noa-ref .../>` tag (and one preceding newline).
 #[must_use]
-pub fn strip_ref_tag(s: &str) -> &str {
+pub fn strip_ref_tag(s: &str) -> String {
+    without_ref_tag(s).to_owned()
+}
+
+/// [`strip_ref_tag`] without a copy.
+pub(crate) fn without_ref_tag(s: &str) -> &str {
     // The pattern is slow to rule out on a long text.
     if !s.trim_end().ends_with("/>") {
         return s;
