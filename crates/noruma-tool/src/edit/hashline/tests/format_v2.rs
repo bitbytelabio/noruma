@@ -33,24 +33,6 @@ fn assert_parse_err(diff: &str, re: &str) {
 }
 
 #[test]
-fn v4_replaces_concrete_range_with_body_rows_in_order() {
-    let text = "a\nb\nc";
-    let diff = ["PUT 2.=2:", "+before", "+after"].join("\n");
-
-    assert_eq!(apply_patch(text, &diff), "a\nbefore\nafter\nc");
-}
-
-#[test]
-fn v4_deletes_single_source_line() {
-    assert_eq!(apply_patch("a\nb\nc", "CUT 2.=2"), "a\nc");
-}
-
-#[test]
-fn v4_deletes_concrete_range() {
-    assert_eq!(apply_patch("a\nb\nc\nd", "CUT 2.=3"), "a\nd");
-}
-
-#[test]
 fn v4_leniently_accepts_common_range_separator_variants() {
     let text = "a\nb\nc\nd";
     for separator in ["-", ".", "=", "..", "…", " "] {
@@ -60,19 +42,6 @@ fn v4_leniently_accepts_common_range_separator_variants() {
             "a\nmiddle\nd"
         );
     }
-}
-
-#[test]
-fn v4_inserts_before_and_after_concrete_anchors() {
-    let diff = ["PUT <2:", "+before", "PUT >2:", "+after"].join("\n");
-    assert_eq!(apply_patch("a\nb\nc", &diff), "a\nbefore\nb\nafter\nc");
-}
-
-#[test]
-fn v4_inserts_at_head_and_tail() {
-    let text = "a\nb";
-    assert_eq!(apply_patch(text, "PUT <1:\n+HEAD"), "HEAD\na\nb");
-    assert_eq!(apply_patch(text, "PUT >$:\n+TAIL"), "a\nb\nTAIL");
 }
 
 #[test]
@@ -90,12 +59,9 @@ fn v4_treats_empty_replace_as_deletion_and_rejects_empty_insert() {
         "{:?}",
         result.warnings
     );
+    assert_eq!(apply_patch("a\nb\nc", "PUT 2-2:"), "a\nc");
     assert_parse_err("PUT <1:", "promises body rows");
-}
-
-#[test]
-fn v4_rejects_body_rows_under_cut() {
-    assert_parse_err("CUT 2\n+replacement", "takes no body rows");
+    assert_parse_err("PUT >$:", "promises body rows");
 }
 
 #[test]
@@ -103,18 +69,6 @@ fn v4_does_not_recognize_removed_del_or_copy_headers() {
     for header in ["DEL 2", "DEL.BLK 2", "COPY 2", "COPY.BLK 2"] {
         assert_parse_err(header, "payload line has no preceding hunk header");
     }
-}
-
-#[test]
-fn v4_auto_pipes_bare_body_rows_as_literal_text() {
-    assert_eq!(apply_patch("a\nb\nc", "PUT 2-2:\nraw"), "a\nraw\nc");
-    let warnings = parse_patch("PUT 2-2:\nraw").expect("diff parses").warnings;
-    assert!(
-        warnings
-            .iter()
-            .any(|w| is_match("Auto-prefixed bare body row", w)),
-        "{warnings:?}"
-    );
 }
 
 #[test]

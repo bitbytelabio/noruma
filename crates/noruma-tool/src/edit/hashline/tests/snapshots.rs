@@ -171,8 +171,8 @@ fn find_by_hash_returns_every_retained_version_across_paths() {
 // ---- hash collisions ----
 
 /// Both hash to `1D84` under `compute_file_hash`.
-const COLLIDE_A: &str = "line one 263\nline two 4471\n";
-const COLLIDE_B: &str = "line one 410\nline two 6970\n";
+pub(super) const COLLIDE_A: &str = "line one 263\nline two 4471\n";
+pub(super) const COLLIDE_B: &str = "line one 410\nline two 6970\n";
 
 #[test]
 fn hash_collisions_keep_colliding_texts_as_separate_versions() {

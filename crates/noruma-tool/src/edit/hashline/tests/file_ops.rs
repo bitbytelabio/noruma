@@ -46,21 +46,6 @@ fn parses_rem_and_rejects_line_ops_in_same_section() {
 }
 
 #[test]
-fn parses_mv_with_normalized_destination_path() {
-    let section = Patch::parse_single(
-        &format!("[{PATH}#AB12]\nMV {DEST}"),
-        &SplitOptions::default(),
-    )
-    .expect("section parses");
-    assert_eq!(
-        section.file_op().expect("section parses"),
-        Some(FileOp::Move {
-            dest: DEST.to_owned()
-        })
-    );
-}
-
-#[test]
 fn deletes_tagged_file_with_rem() {
     let fs = InMemoryFilesystem::new([(PATH, CONTENT)]);
     let snapshots = InMemorySnapshotStore::default();

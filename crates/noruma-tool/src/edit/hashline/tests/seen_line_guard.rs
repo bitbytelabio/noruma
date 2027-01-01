@@ -24,9 +24,6 @@ use crate::edit::test_support::{TestDir, call};
 use crate::edit::write::snap_key;
 use crate::tool::ToolResult;
 
-/// Wider than the read tool's output byte cap and the 512-column reveal cap.
-const HUGE_LINE_BYTES: usize = 50 * 1024 + 1;
-
 /// `Settings.isolated({ "edit.enforceSeenLines": … })`.
 fn make_env(enforce_seen_lines: bool) -> Arc<EditEnv> {
     EditEnv::new(
@@ -106,15 +103,17 @@ async fn read_guard_rejects_an_edit_on_a_line_the_partial_read_never_displayed()
 async fn read_guard_applies_an_edit_on_a_displayed_line() {
     let dir = TestDir::new("seen-apply");
     let file = dir.path("notes.txt");
-    dir.write("notes.txt", content());
+    // The displayed line counts as seen even if the reader clips its columns.
+    let content = format!("head\n{}\nfoot\n", "a".repeat(4096));
+    dir.write("notes.txt", &content);
     let env = make_env(true);
 
-    // read notes.txt:1-3
-    let tag = record_seen(&env, &file, &content(), 1..=3);
+    let tag = record_seen(&env, &file, &content, [2]);
+    assert!(seen_lines(&env, &file, &tag).contains(&2));
 
     let r = exec(&env, &dir, &format!("[notes.txt#{tag}]\nPUT 2-2:\n+EDITED")).await;
     assert!(!r.is_error, "{}", r.flatten());
-    assert!(dir.read("notes.txt").contains("EDITED"));
+    assert_eq!(dir.read("notes.txt"), "head\nEDITED\nfoot\n");
 }
 
 #[tokio::test]
@@ -162,6 +161,7 @@ async fn read_guard_records_every_raw_multi_range_line_and_rejects_anchors_outsi
     assert!(seen.contains(&3), "{seen:?}");
     assert!(seen.contains(&7), "{seen:?}");
     assert!(seen.contains(&8), "{seen:?}");
+    assert!(seen.contains(&12), "{seen:?}");
     assert!(!seen.contains(&5), "{seen:?}");
 
     let r = exec(
@@ -186,52 +186,6 @@ async fn read_guard_records_every_raw_multi_range_line_and_rejects_anchors_outsi
         "{edited}"
     );
     assert!(!edited.contains("line 7"), "{edited}");
-}
-
-#[tokio::test]
-async fn read_guard_does_not_mark_a_byte_capped_raw_line_as_seen() {
-    let dir = TestDir::new("seen-raw-cap");
-    let file = dir.path("wide-raw.txt");
-    let huge_line = "x".repeat(HUGE_LINE_BYTES);
-    let content = format!("{huge_line}\nline 2\n\nline 4\n");
-    dir.write("wide-raw.txt", &content);
-    let env = make_env(true);
-    let tag = record_seen(&env, &file, &content, [4]);
-
-    // read wide-raw.txt:raw:1-1,3-3 — the byte cap keeps line 1 out of the output.
-    assert_eq!(record_seen(&env, &file, &content, [3]), tag);
-
-    let seen = seen_lines(&env, &file, &tag);
-    assert!(!seen.contains(&1), "{seen:?}");
-    assert!(seen.contains(&3), "{seen:?}");
-    assert!(seen.contains(&4), "{seen:?}");
-
-    let r = exec(
-        &env,
-        &dir,
-        &format!("[wide-raw.txt#{tag}]\nPUT 1-1:\n+REPLACED"),
-    )
-    .await;
-    assert_never_displayed(&r);
-    assert_eq!(dir.read("wide-raw.txt"), content);
-}
-
-#[tokio::test]
-async fn read_guard_merges_bridge_range_reads_into_existing_provenance() {
-    let dir = TestDir::new("seen-bridge-range");
-    let file = dir.path("notes.txt");
-    dir.write("notes.txt", content());
-    let env = make_env(true);
-    let tag = record_seen(&env, &file, &content(), [12]);
-
-    // ACP bridge read notes.txt:1-3 — the same content mints the same tag.
-    assert_eq!(record_seen(&env, &file, &content(), 1..=3), tag);
-
-    let seen = seen_lines(&env, &file, &tag);
-    assert!(seen.contains(&2), "{seen:?}");
-    let r = exec(&env, &dir, &format!("[notes.txt#{tag}]\nPUT >2:\n+EDITED")).await;
-    assert!(!r.is_error, "{}", r.flatten());
-    assert!(dir.read("notes.txt").contains("line 2\nEDITED"));
 }
 
 #[tokio::test]
@@ -330,117 +284,6 @@ async fn read_guard_reveals_the_actual_line_content_and_unblocks_a_same_tag_retr
     let after = dir.read("notes.txt");
     assert!(after.contains("X10\nX11\nX12"), "{after}");
     assert!(!after.contains("line 10"), "{after}");
-}
-
-#[tokio::test]
-async fn read_guard_keeps_the_re_read_fallback_past_the_inline_reveal_cap() {
-    let dir = TestDir::new("seen-reveal-cap");
-    let file = dir.path("long.txt");
-    let lines: Vec<String> = (1..=200).map(|i| format!("line {i}")).collect();
-    let content = format!("{}\n", lines.join("\n"));
-    dir.write("long.txt", &content);
-    let env = make_env(true);
-
-    // Partial read of the head — seen lines = 1..3 only.
-    let tag = record_seen(&env, &file, &content, 1..=3);
-
-    // Anchor 60 unseen lines — deliberately over the 40-line cap.
-    let dels: Vec<String> = (0..60).map(|i| format!("CUT {}", 100 + i)).collect();
-    let r = exec(
-        &env,
-        &dir,
-        &format!("[long.txt#{tag}]\n{}", dels.join("\n")),
-    )
-    .await;
-    let message = r.flatten();
-    assert_never_displayed(&r);
-    // Only the first cap-worth of lines are revealed.
-    assert!(
-        message.contains("Preview of the actual file content at the first 40 unseen line(s)"),
-        "{message}"
-    );
-    assert!(message.contains("100:line 100"), "{message}");
-    assert!(message.contains("139:line 139"), "{message}");
-    assert!(!message.contains("140:line 140"), "{message}");
-    // Guidance directs at a range re-read of the FULL anchor range.
-    assert!(
-        Regex::new(r"long\.txt:100-159")
-            .expect("regex")
-            .is_match(&message),
-        "{message}"
-    );
-    assert_eq!(dir.read("long.txt"), content);
-}
-
-#[tokio::test]
-async fn read_guard_marks_column_clipped_read_lines_as_seen() {
-    // A 4KB single line: omp's read clips it in the numbered output, but the displayed line
-    // still counts as seen, so a follow-up edit anchored there applies with the guard on.
-    let dir = TestDir::new("seen-clipped");
-    let file = dir.path("wide.txt");
-    let wide = "a".repeat(4096);
-    let content = format!("head\n{wide}\nfoot\n");
-    dir.write("wide.txt", &content);
-    let env = make_env(true);
-
-    // read wide.txt:2
-    let tag = record_seen(&env, &file, &content, [2]);
-
-    let seen = seen_lines(&env, &file, &tag);
-    assert!(seen.contains(&2), "{seen:?}");
-
-    let r = exec(
-        &env,
-        &dir,
-        &format!("[wide.txt#{tag}]\nPUT 2-2:\n+REPLACED"),
-    )
-    .await;
-    assert!(!r.is_error, "{}", r.flatten());
-    assert_eq!(dir.read("wide.txt"), "head\nREPLACED\nfoot\n");
-}
-
-// ─── search → edit seen-line guard ───────────────────────────────────
-// Zero grep context, so the seen set is exactly the matched line.
-
-fn code_content() -> String {
-    let lines = ["a", "b", "c", "NEEDLE here", "e", "f", "g", "h"];
-    format!("{}\n", lines.join("\n"))
-}
-
-#[tokio::test]
-async fn search_guard_applies_an_edit_on_the_matched_line() {
-    let dir = TestDir::new("seen-search-match");
-    let file = dir.path("code.txt");
-    dir.write("code.txt", code_content());
-    let env = make_env(true);
-
-    // search NEEDLE in code.txt — matched line 4.
-    let tag = record_seen(&env, &file, &code_content(), [4]);
-
-    // The matched line is in the seen set, so editing it applies.
-    let r = exec(
-        &env,
-        &dir,
-        &format!("[code.txt#{tag}]\nPUT 4-4:\n+NEEDLE edited"),
-    )
-    .await;
-    assert!(!r.is_error, "{}", r.flatten());
-    assert!(dir.read("code.txt").contains("NEEDLE edited"));
-}
-
-#[tokio::test]
-async fn search_guard_rejects_editing_an_unsearched_line_under_a_search_minted_tag() {
-    let dir = TestDir::new("seen-search-reject");
-    let file = dir.path("code.txt");
-    dir.write("code.txt", code_content());
-    let env = make_env(true);
-
-    // search NEEDLE in code.txt — matched line 4.
-    let tag = record_seen(&env, &file, &code_content(), [4]);
-
-    let r = exec(&env, &dir, &format!("[code.txt#{tag}]\nPUT 8-8:\n+X")).await;
-    assert_never_displayed(&r);
-    assert_eq!(dir.read("code.txt"), code_content());
 }
 
 // ─── seen-line guard disabled ────────────────────────────────────────

@@ -1014,20 +1014,4 @@ mod tests {
         assert_eq!(out.warnings, [REPLACE_PAIR_COALESCED_WARNING]);
         assert!(matches!(&out.edits[0], Edit::Insert(i) if i.text == "b"));
     }
-
-    #[test]
-    fn overlapping_ranges_rejected() {
-        let err = parse_patch("PUT 2.=3:\n+a\nPUT 3.=4:\n+b").expect_err("overlap");
-        assert!(
-            err.to_string()
-                .contains("anchor line 3 is already targeted by another hunk on line 1")
-        );
-    }
-
-    #[test]
-    fn markdown_minus_rows_kept() {
-        let out = parse_patch("PUT >2:\n- a\n- b").expect("parses");
-        assert_eq!(out.warnings, [MINUS_BULLET_AUTO_PIPED_WARNING]);
-        assert_eq!(out.edits.len(), 2);
-    }
 }

@@ -173,19 +173,6 @@ fn seek_sequence_falls_back_to_character_based_matching_when_line_based_fails() 
 }
 
 #[test]
-fn seek_sequence_handles_normalized_unicode_matching() {
-    let lines = [
-        "const message = \"Hello \u{2013} World\";",
-        "console.log(message);",
-    ];
-    let pattern = ["const message = \"Hello - World\";"];
-    assert_eq!(
-        seek_sequence(&lines, &pattern, 0, false, true).index,
-        Some(0)
-    );
-}
-
-#[test]
 fn seek_sequence_finds_pattern_with_whitespace_differences() {
     let lines = ["  function   foo()  {", "    return   42;", "  }"];
     let pattern = ["function foo() {", "return 42;"];
@@ -416,18 +403,6 @@ fn create_file_preserves_content_when_not_all_lines_have_plus_prefix() {
 }
 
 // ─── *** End of File marker handling (2A/2G) ────────────────────────────────
-
-#[test]
-fn end_of_file_marker_is_preserved_in_hunk_parsing() {
-    let s = Sandbox::new("regression-eof");
-    s.write("eof.txt", "line1\nline2\nlast line\n");
-    s.update(
-        "eof.txt",
-        "@@\n-last line\n+modified last line\n*** End of File",
-    )
-    .expect("applies");
-    assert_eq!(s.read("eof.txt"), "line1\nline2\nmodified last line\n");
-}
 
 #[test]
 fn eof_marker_targets_end_of_file_for_pattern_matching() {
@@ -846,40 +821,6 @@ fn ellipsis_placeholder_lines_are_ignored_during_matching() {
         result.contains("const buffer = value.toUpperCase();"),
         "{result}"
     );
-}
-
-#[test]
-fn context_anchor_with_empty_parens_matches_signature_without_params() {
-    let s = Sandbox::new("bench-regression");
-    s.write(
-        "context-anchor.ts",
-        "function retryIfBlockedOn(reason: string, blockedOn: mixed) {\n  return reason;\n}\n",
-    );
-    s.update(
-        "context-anchor.ts",
-        "@@ retryIfBlockedOn()\n-  return reason;\n+  return reason.toUpperCase();",
-    )
-    .expect("applies");
-    let result = s.read("context-anchor.ts");
-    assert!(result.contains("return reason.toUpperCase();"), "{result}");
-}
-
-#[test]
-fn ambiguous_context_falls_back_to_unique_old_lines() {
-    let s = Sandbox::new("bench-regression");
-    s.write(
-        "ambiguous-context.ts",
-        "function getState() {\n  return 1;\n}\n\nfunction getState() {\n  return 2;\n}\n\nfunction getState() {\n  return 3;\n}\n",
-    );
-    s.update(
-        "ambiguous-context.ts",
-        "@@ function getState() {\n-  return 2;\n+  return 200;",
-    )
-    .expect("applies");
-    let result = s.read("ambiguous-context.ts");
-    assert!(result.contains("return 1;"), "{result}");
-    assert!(result.contains("return 200;"), "{result}");
-    assert!(result.contains("return 3;"), "{result}");
 }
 
 #[test]

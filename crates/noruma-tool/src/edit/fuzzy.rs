@@ -6,6 +6,13 @@ use similar::{Algorithm, DiffOp, TextDiff};
 
 use super::normalize::fuzzy_norm;
 
+// Exercise expiry on the same large inputs without waiting seconds for each fallback pass.
+const PASS_BUDGET: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(2)
+};
+
 /// Time one similarity pass over a file may take. A file of tens of thousands of lines has as many
 /// windows to compare; unless all of them were, no match is known to be the only one, so a pass
 /// that ran out of time accepts none.
@@ -13,7 +20,7 @@ pub(crate) struct Budget(Instant);
 
 impl Budget {
     pub(crate) fn start() -> Budget {
-        Budget(Instant::now() + Duration::from_secs(2))
+        Budget(Instant::now() + PASS_BUDGET)
     }
 
     pub(crate) fn is_spent(&self) -> bool {

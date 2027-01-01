@@ -571,13 +571,4 @@ mod tests {
         assert_eq!(p.sections[0].path, "src/a.rs");
         assert_eq!(p.sections[0].file_hash.as_deref(), Some("1A2B"));
     }
-
-    #[test]
-    fn rejects_missing_header() {
-        let err = Patch::parse("PUT 1.=1:\n+x", &SplitOptions::default()).expect_err("no header");
-        assert!(
-            err.to_string()
-                .starts_with("input must begin with \"[PATH#HASH]\"")
-        );
-    }
 }

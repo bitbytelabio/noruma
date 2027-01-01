@@ -4,9 +4,7 @@
 //! replaying a stale-hash edit onto a line a prior in-session edit rewrote must refuse, while
 //! unchanged anchors replay and anchors shifted by prior insertions/deletions remap.
 
-use std::collections::HashMap;
-
-use crate::edit::hashline::format::compute_file_hash;
+use super::snapshots::{COLLIDE_A, COLLIDE_B};
 use crate::edit::hashline::messages::{
     RECOVERY_LINE_REMAP_WARNING, RECOVERY_SESSION_CHAIN_WARNING,
 };
@@ -200,68 +198,18 @@ fn session_chain_recovers_duplicate_line_anchors_shifted_when_context_matches() 
 
 // ---- Recovery — colliding snapshot tags ----
 
-/// Brute-forces two distinct texts sharing one 4-hex tag (birthday bound: a few hundred
-/// candidates). The varying middle line makes anchors against one collider plausible but
-/// wrong against the other.
-fn find_colliding_texts() -> (String, String) {
-    let text_for =
-        |n: usize| lines(&["shared head", &format!("unique payload {n}"), "shared tail"]);
-    let mut by_tag: HashMap<String, usize> = HashMap::new();
-    let mut n = 0;
-    loop {
-        let text = text_for(n);
-        let tag = compute_file_hash(&text);
-        if let Some(&prior) = by_tag.get(&tag) {
-            return (text_for(prior), text);
-        }
-        by_tag.insert(tag, n);
-        n += 1;
-    }
-}
-
 #[test]
 fn colliding_tags_recover_against_most_recently_retained_text() {
-    let (older, newer) = find_colliding_texts();
-    let tag = compute_file_hash(&older);
-    assert_eq!(compute_file_hash(&newer), tag);
-    assert_ne!(newer, older);
-
     let store = InMemorySnapshotStore::default();
-    store.record(PATH, &older, None);
-    store.record(PATH, &newer, None);
+    let tag = store.record(PATH, COLLIDE_A, None);
+    assert_eq!(store.record(PATH, COLLIDE_B, None), tag);
 
-    let current_text = format!("{newer}drifted trailer\n");
-    let recovered = recover(&store, &current_text, &tag, "PUT 2-2:\n+model payload");
-
-    assert_eq!(
-        recovered.map(|r| r.text),
-        Some(lines(&[
-            "shared head",
-            "model payload",
-            "shared tail",
-            "drifted trailer"
-        ]))
-    );
-}
-
-#[test]
-fn colliding_tags_still_recover_with_one_retained_text() {
-    let (older, _) = find_colliding_texts();
-    let store = InMemorySnapshotStore::default();
-    let tag = store.record(PATH, &older, None);
-
-    let current_text = format!("{older}drifted trailer\n");
-    let recovered =
-        recover(&store, &current_text, &tag, "PUT 2-2:\n+model payload").expect("recovers");
-
+    let current_text = format!("{COLLIDE_B}drifted trailer\n");
+    let recovered = recover(&store, &current_text, &tag, "PUT 2-2:\n+model payload")
+        .expect("recovers against the newer text");
     assert_eq!(
         recovered.text,
-        lines(&[
-            "shared head",
-            "model payload",
-            "shared tail",
-            "drifted trailer"
-        ])
+        lines(&["line one 410", "model payload", "drifted trailer"])
     );
 }
 

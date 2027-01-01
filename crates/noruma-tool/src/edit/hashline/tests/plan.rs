@@ -111,6 +111,7 @@ fn prompt_example_cross_file_move_via_named_register() {
         fs.get("other.py").as_deref(),
         Some("def greet(name):\n    msg = \"Hello, \" + name\n    print(msg)\nx = 1\n")
     );
+    assert_eq!(out.sections[0].op, SectionOp::Update);
     assert_eq!(
         out.sections[0].block_resolutions,
         [BlockResolution {
@@ -229,6 +230,7 @@ fn markdown_heading_block_replaces_whole_section() {
         fs.get("doc.md").as_deref(),
         Some("# T\n\n## A\n\nreplaced\n\n## B\n\ntext b\n")
     );
+    assert_eq!(out.sections[0].op, SectionOp::Update);
     assert_eq!(
         out.sections[0].block_resolutions,
         [BlockResolution {

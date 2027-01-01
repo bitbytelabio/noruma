@@ -12,8 +12,8 @@ use crate::edit::hashline::parser::{parse_patch, parse_patch_streaming};
 use crate::edit::hashline::patcher::{Patcher, PatcherOptions};
 use crate::edit::hashline::snapshots::InMemorySnapshotStore;
 use crate::edit::hashline::types::{
-    Anchor, BlockOp, BlockResolution, BlockResolver, BlockResolverRequest, BlockSpan, Clipboard,
-    Cursor, Edit, HlResult, ParsedRange, PasteTarget, SplitOptions,
+    Anchor, BlockResolver, BlockResolverRequest, BlockSpan, Clipboard, Cursor, Edit, HlResult,
+    ParsedRange, PasteTarget, SplitOptions,
 };
 
 const PATH: &str = "x.ts";
@@ -115,11 +115,6 @@ fn parsing_rejects_colon_on_register_put() {
 }
 
 #[test]
-fn parsing_rejects_body_rows_under_cut() {
-    assert_match(&parse_err("CUT 1-2\n+x"), r"`CUT` deletes");
-}
-
-#[test]
 fn parsing_rejects_cut_overlapping_another_hunk() {
     assert_match(
         &parse_err("CUT 2-4\nPUT 3:\n+x"),
@@ -200,14 +195,6 @@ fn apply_drops_empty_register_put_on_streaming_path() {
 }
 
 #[test]
-fn apply_allows_cut_without_following_put() {
-    let result = section("CUT 2")
-        .apply_to("l1\nl2\nl3\n", None, None)
-        .expect("applies");
-    assert_eq!(result.text, "l1\nl3\n");
-}
-
-#[test]
 fn apply_rejects_multiple_unlabeled_cuts_before_unlabeled_paste() {
     assert_match(
         &apply_err("CUT 1\nCUT 3\nPUT >$", "l1\nl2\nl3\n"),
@@ -231,10 +218,10 @@ fn apply_rejects_out_of_range_capture() {
 #[test]
 fn apply_threads_host_owned_named_registers_across_calls() {
     let mut clipboard = Clipboard::default();
-    let cut = edits("CUT 1 @r");
+    let cut = edits("CUT 1-2 @r");
     let paste = edits("PUT >$ @r");
     let first = apply_edits(
-        "a\nb",
+        "a\nb\nc",
         &cut,
         ApplyEditsOptions {
             clipboard: Some(&mut clipboard),
@@ -242,7 +229,7 @@ fn apply_threads_host_owned_named_registers_across_calls() {
         },
     )
     .expect("cut applies");
-    assert_eq!(first.text, "b");
+    assert_eq!(first.text, "c");
     let second = apply_edits(
         "x\ny",
         &paste,
@@ -252,7 +239,8 @@ fn apply_threads_host_owned_named_registers_across_calls() {
         },
     )
     .expect("paste applies");
-    assert_eq!(second.text, "x\ny\na");
+    assert_eq!(second.text, "x\ny\na\nb");
+    assert_eq!(clipboard.named["r"], ["a", "b"]);
 }
 
 // ── clipboard block ops ──
@@ -268,6 +256,8 @@ fn block_ops_expand_cut_block_to_span_capture_plus_deletes() {
     .expect("resolves");
     assert_eq!(kinds(&resolved), vec!["cut", "delete", "delete", "paste"]);
     assert_matches!(&resolved[0], Edit::Cut(c) if c.range == ParsedRange::new(2, 3));
+    assert_matches!(&resolved[1], Edit::Delete(d) if d.anchor.line == 2);
+    assert_matches!(&resolved[2], Edit::Delete(d) if d.anchor.line == 3);
 }
 
 #[test]
@@ -277,23 +267,6 @@ fn block_ops_move_block_after_another_block() {
         .apply_to("a1\na2\nb1\nb2\nrest", Some(STUB), None)
         .expect("applies");
     assert_eq!(result.text, "b1\nb2\na1\na2\nrest");
-}
-
-#[test]
-fn block_ops_echo_clipboard_resolutions_with_op() {
-    let mut seen: Vec<BlockResolution> = Vec::new();
-    resolve(
-        &edits("CUT 2*\nPUT >$"),
-        "l1\nl2\nl3",
-        STUB,
-        ResolveBlockEditsOptions {
-            resolutions: Some(&mut seen),
-            ..Default::default()
-        },
-    )
-    .expect("resolves");
-    let ops: Vec<_> = seen.iter().map(|r| r.op).collect();
-    assert_eq!(ops, vec![BlockOp::Cut]);
 }
 
 #[test]

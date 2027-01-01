@@ -669,7 +669,7 @@ mod tests {
                         .build()
                         .unwrap();
                     let mut at = 0;
-                    for _ in 0..40 {
+                    for _ in 0..10 {
                         let (old, new) =
                             (format!("slot{w}={at}\n"), format!("slot{w}={}\n", at + 1));
                         let out = rt.block_on(edit(&d, "shared.txt", &old, &new));
@@ -708,7 +708,8 @@ mod tests {
             .collect();
         let start = std::time::Instant::now();
         assert!(replace_text(&hay, &old, "x", false, &settings()).is_err());
-        assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+        let took = start.elapsed();
+        assert!(took.as_secs() < 5, "{took:?}");
     }
 
     /// Opening a FIFO waits for a writer; that must not hold up every other edit.

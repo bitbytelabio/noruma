@@ -100,31 +100,6 @@ async fn hashline_executor_rejects_file_creation_and_directs_to_the_write_tool()
 }
 
 #[tokio::test]
-async fn hashline_executor_applies_duplicate_pure_insert_payload_literally() {
-    let dir = TestDir::new("hl-exec-dup-insert");
-    let file_path = dir.path("a.ts");
-    let source = ["aaa", "bbb", "ccc"].join("\n");
-    let env = make_env();
-
-    dir.write("a.ts", &source);
-    let source_tag = record_full_snapshot(&env, &file_path, &source);
-    let input = format!(
-        "{}\nPUT >$:\n{}\n{}\n{}\n",
-        header("a.ts", &source_tag),
-        repl("bbb"),
-        repl("ccc"),
-        repl("NEW")
-    );
-    let r = exec(&env, &dir, &input).await;
-    let text = r.flatten();
-
-    assert!(!r.is_error, "{text}");
-    assert_eq!(dir.read("a.ts"), "aaa\nbbb\nccc\nbbb\nccc\nNEW");
-    assert!(!text.contains("Auto-dropped"), "{text}");
-    assert!(!text.contains("Auto-absorbed"), "{text}");
-}
-
-#[tokio::test]
 async fn hashline_executor_preserves_utf8_bom_bytes_when_editing_decoded_text() {
     let dir = TestDir::new("hl-exec-bom");
     let file_path = dir.path("Program.cs");
@@ -289,21 +264,6 @@ async fn hashline_executor_applies_multiple_same_file_sections_against_the_origi
 // schema with `schema::validate_input` before calling it.
 
 #[test]
-fn edit_params_schema_declares_only_input_as_the_model_facing_field() {
-    let env = make_env();
-    let tool = hashline_edit_tool(&env);
-    let schema = tool.input_schema().expect("Edit declares a schema");
-
-    let props: Vec<&String> = schema
-        .get("properties")
-        .and_then(serde_json::Value::as_object)
-        .map(|p| p.keys().collect())
-        .unwrap_or_default();
-    assert_eq!(props, ["input"]);
-    assert_eq!(schema.get("required"), Some(&json!(["input"])));
-}
-
-#[test]
 fn edit_params_schema_tolerates_provider_extra_fields_without_declaring_path() {
     let env = make_env();
     let tool = hashline_edit_tool(&env);
@@ -312,18 +272,10 @@ fn edit_params_schema_tolerates_provider_extra_fields_without_declaring_path() {
 }
 
 #[test]
-fn edit_params_schema_rejects_underscore_input_as_an_alias_for_input() {
-    let env = make_env();
-    let tool = hashline_edit_tool(&env);
-    let data = json!({ "_input": format!("[x.ts]\nPUT <1:\n{}", repl("x")) });
-    assert!(validate_input(tool.input_schema(), &data.to_string()).is_err());
-}
-
-#[test]
 fn edit_params_schema_still_requires_input() {
     let env = make_env();
     let tool = hashline_edit_tool(&env);
-    let data = json!({ "path": "x.ts" });
+    let data = json!({ "path": "x.ts", "_input": "[x.ts]\nPUT <1:\n+x" });
     assert!(validate_input(tool.input_schema(), &data.to_string()).is_err());
 }
 

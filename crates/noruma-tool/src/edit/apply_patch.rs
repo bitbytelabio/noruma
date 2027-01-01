@@ -504,6 +504,7 @@ mod tests {
         let tool = &crate::edit::tools::apply_patch_tools(&env)[0];
         let patch = "*** Begin Patch\n*** Add File: hello.txt\n+Hello world\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@ def greet():\n-print(\"Hi\")\n+print(\"Hello, world!\")\n*** Delete File: obsolete.txt\n*** Update File: crlf.txt\n-b\n+B\n*** End Patch";
         let out = call(tool, &d, serde_json::json!({ "input": patch })).await;
+        assert!(!out.is_error, "{}", out.flatten());
         assert_eq!(
             out.flatten(),
             "Success. Updated the following files:\nA hello.txt\nM src/app.py\nM crlf.txt\nD obsolete.txt"
@@ -630,8 +631,7 @@ mod tests {
             let start = std::time::Instant::now();
             apply_patch(&update("x.rs", &diff), &options, &mut fs).expect_err("no such lines");
             let took = start.elapsed();
-            eprintln!("took {took:?}");
-            assert!(took.as_secs() < 20, "{took:?} for {}", &diff[..20]);
+            assert!(took.as_secs() < 5, "{took:?} for {}", &diff[..20]);
         }
     }
 }

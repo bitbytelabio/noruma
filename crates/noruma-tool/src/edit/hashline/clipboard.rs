@@ -299,36 +299,6 @@ pub fn validate_clipboard_sequence(edits: &[Edit], clipboard: &Clipboard) -> HlR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::edit::hashline::types::ParsedRange;
-
-    #[test]
-    fn cut_then_paste_moves_lines() {
-        let edits = vec![
-            Edit::Cut(CutEdit {
-                range: ParsedRange::new(1, 2),
-                register: Some("r".into()),
-                line_num: 1,
-                index: 0,
-            }),
-            Edit::Paste(crate::edit::hashline::types::PasteEdit {
-                at: PasteTarget::Gap(Cursor::Eof),
-                register: Some("r".into()),
-                line_num: 2,
-                index: 1,
-                block_start: None,
-            }),
-        ];
-        let mut clip = Clipboard::default();
-        let out = resolve_clipboard_edits(
-            &edits,
-            &["a", "b", "c"],
-            &mut clip,
-            ResolveClipboardEditsOptions::default(),
-        )
-        .expect("resolves");
-        assert_eq!(out.len(), 2);
-        assert_eq!(clip.named["r"], ["a", "b"]);
-    }
 
     #[test]
     fn anonymous_paste_without_cut_rejected() {

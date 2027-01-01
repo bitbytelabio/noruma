@@ -110,19 +110,6 @@ fn has_kind(edits: &[Edit], pred: impl Fn(&Edit) -> bool) -> bool {
     edits.iter().any(pred)
 }
 
-fn kinds(edits: &[Edit]) -> Vec<&'static str> {
-    edits
-        .iter()
-        .map(|e| match e {
-            Edit::Insert(_) => "insert",
-            Edit::Delete(_) => "delete",
-            Edit::Cut(_) => "cut",
-            Edit::Paste(_) => "paste",
-            Edit::Block(_) => "block",
-        })
-        .collect()
-}
-
 fn expect_block(edits: &[Edit]) -> &BlockEdit {
     assert_eq!(edits.len(), 1);
     match &edits[0] {
@@ -155,13 +142,6 @@ fn put_block_parsing_parses_into_single_deferred_block_edit() {
     let edit = expect_block(&edits);
     assert_eq!(edit.anchor.line, 2);
     assert_eq!(edit.payloads, vec!["A".to_owned(), "B".to_owned()]);
-}
-
-#[test]
-fn put_block_parsing_still_parses_literal_range() {
-    let edits = edits("PUT 2-3:\n+A");
-    assert!(!has_kind(&edits, |e| matches!(e, Edit::Block(_))));
-    assert!(has_kind(&edits, |e| matches!(e, Edit::Delete(_))));
 }
 
 #[test]
@@ -215,13 +195,6 @@ fn resolve_block_edits_fast_path_returns_input_untouched() {
 }
 
 #[test]
-fn resolve_block_edits_throws_when_no_resolver_wired() {
-    let edits = edits("PUT 2*:\n+X");
-    let err = resolve_err(&edits, "ignored", None);
-    assert!(err.contains("not available here"), "{err}");
-}
-
-#[test]
 fn resolve_block_edits_drops_unresolvable_in_drop_mode() {
     let edits = edits("PUT 2*:\n+X");
     let resolved = resolve_block_edits(
@@ -236,16 +209,6 @@ fn resolve_block_edits_drops_unresolvable_in_drop_mode() {
     )
     .expect("resolves");
     assert_eq!(resolved.len(), 0);
-}
-
-#[test]
-fn resolve_block_edits_throws_unresolved_when_resolver_returns_null() {
-    let edits = edits("PUT 7*:\n+X");
-    let err = resolve_err(&edits, "ignored", Some(NULL));
-    assert!(
-        err.contains("could not resolve a syntactic block beginning on line 7"),
-        "{err}"
-    );
 }
 
 #[test]
@@ -288,6 +251,11 @@ fn resolve_block_edits_suggests_statement_range_and_enclosing_block() {
         _ => None,
     };
     let edits = edits("PUT 2*:\n+  stop();");
+    let err = resolve_err(&edits, text, Some(SINGLE));
+    assert!(
+        err.contains("For only this statement use `PUT 2:`."),
+        "{err}"
+    );
     let err = resolve_err(&edits, text, Some(resolver));
     assert!(
         err.contains(
@@ -311,7 +279,7 @@ fn resolve_block_edits_omits_preview_when_anchor_out_of_range() {
 #[test]
 fn resolve_block_edits_reports_resolved_span_for_replace_and_cut() {
     let mut seen: Vec<BlockResolution> = Vec::new();
-    for diff in ["PUT 2*:\n+A\n+B", "CUT 5*"] {
+    for diff in ["PUT 2*:\n+A\n+B", "CUT 5*\nPUT >$"] {
         resolve_block_edits(
             &edits(diff),
             "ignored",
@@ -359,16 +327,6 @@ fn resolve_block_edits_no_resolution_for_dropped_block() {
     )
     .expect("resolves");
     assert_eq!(seen.len(), 0);
-}
-
-#[test]
-fn resolve_block_edits_rejects_put_resolving_to_single_line() {
-    let edits = edits("PUT 2*:\n+X");
-    let err = resolve_err(&edits, "a\nb\nc", Some(SINGLE));
-    assert!(
-        err.contains("For only this statement use `PUT 2:`."),
-        "{err}"
-    );
 }
 
 #[test]
@@ -425,6 +383,7 @@ fn section_apply_to_throws_without_resolver() {
         .apply_to(FN_TEXT, None, None)
         .expect_err("rejects")
         .to_string();
+    assert!(err.contains("not available here"), "{err}");
     assert!(err.contains("no block resolver configured"), "{err}");
 }
 
@@ -439,50 +398,6 @@ fn section_apply_partial_to_drops_unresolvable_block() {
 }
 
 // ── Patcher with a block resolver ──
-
-#[test]
-fn patcher_applies_block_edit_on_hash_match_path() {
-    let fs = InMemoryFilesystem::new([(PATH, FN_TEXT)]);
-    let snapshots = InMemorySnapshotStore::default();
-    let tag = snapshots.record(PATH, FN_TEXT, None);
-    let mut patcher = patcher(&fs, &snapshots, STUB);
-
-    let result = patcher
-        .apply(&patch(&format!(
-            "[{PATH}#{tag}]\nPUT 2*:\n+  if (y || z) {{\n+  }}"
-        )))
-        .expect("applies");
-
-    assert_eq!(result.sections[0].op, SectionOp::Update);
-    assert_eq!(
-        fs.get(PATH).as_deref(),
-        Some("function x() {\n  if (y || z) {\n  }\n}\n")
-    );
-}
-
-#[test]
-fn patcher_surfaces_resolved_span_on_hash_match_path() {
-    let fs = InMemoryFilesystem::new([(PATH, FN_TEXT)]);
-    let snapshots = InMemorySnapshotStore::default();
-    let tag = snapshots.record(PATH, FN_TEXT, None);
-    let mut patcher = patcher(&fs, &snapshots, STUB);
-
-    let result = patcher
-        .apply(&patch(&format!(
-            "[{PATH}#{tag}]\nPUT 2*:\n+  if (y || z) {{\n+  }}"
-        )))
-        .expect("applies");
-
-    assert_eq!(
-        result.sections[0].block_resolutions,
-        vec![BlockResolution {
-            anchor_line: 2,
-            start: 2,
-            end: 3,
-            op: BlockOp::Replace
-        }]
-    );
-}
 
 #[test]
 fn patcher_enriches_reversed_absolute_range_with_block_endpoint() {
@@ -597,21 +512,6 @@ fn cut_block_rejects_body_rows() {
 }
 
 #[test]
-fn cut_block_resolve_expands_into_capture_and_deletes() {
-    let resolved = resolve(&edits("CUT 2*"), "ignored", Some(STUB)).expect("resolves");
-
-    assert_eq!(kinds(&resolved), vec!["cut", "delete", "delete"]);
-    let deleted: Vec<usize> = resolved
-        .iter()
-        .filter_map(|e| match e {
-            Edit::Delete(d) => Some(d.anchor.line),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(deleted, vec![2, 3]);
-}
-
-#[test]
 fn cut_block_apply_to_deletes_resolved_span() {
     let section = section(&format!("[{PATH}#1A2B]\nCUT 2*"));
     // stub span [2,3] → drop "  if (y) {" and "  }".
@@ -619,30 +519,6 @@ fn cut_block_apply_to_deletes_resolved_span() {
         .apply_to(FN_TEXT, Some(STUB), None)
         .expect("applies");
     assert_eq!(result.text, "function x() {\n}\n");
-}
-
-#[test]
-fn cut_block_apply_partial_to_drops_unresolvable() {
-    let section = section(&format!("[{PATH}#1A2B]\nCUT 2*"));
-    let result = section
-        .apply_partial_to(FN_TEXT, None, None)
-        .expect("applies");
-    assert_eq!(result.text, FN_TEXT);
-}
-
-#[test]
-fn cut_block_patcher_applies_on_hash_match_path() {
-    let fs = InMemoryFilesystem::new([(PATH, FN_TEXT)]);
-    let snapshots = InMemorySnapshotStore::default();
-    let tag = snapshots.record(PATH, FN_TEXT, None);
-    let mut patcher = patcher(&fs, &snapshots, STUB);
-
-    let result = patcher
-        .apply(&patch(&format!("[{PATH}#{tag}]\nCUT 2*")))
-        .expect("applies");
-
-    assert_eq!(result.sections[0].op, SectionOp::Update);
-    assert_eq!(fs.get(PATH).as_deref(), Some("function x() {\n}\n"));
 }
 
 // ── PUT >N*: ──
@@ -654,12 +530,6 @@ fn put_after_block_parses_into_insert_mode_block_edit() {
     assert_eq!(edit.anchor.line, 2);
     assert_eq!(edit.payloads, vec!["A".to_owned(), "B".to_owned()]);
     assert_eq!(edit.mode, Some(BlockMode::InsertAfter));
-}
-
-#[test]
-fn put_after_block_still_parses_literal_after_anchor() {
-    let edits = edits("PUT >2:\n+A");
-    assert!(!has_kind(&edits, |e| matches!(e, Edit::Block(_))));
 }
 
 #[test]
@@ -677,31 +547,6 @@ fn put_after_block_resolve_expands_to_insert_after_end() {
 
     assert!(!has_kind(&resolved, |e| matches!(e, Edit::Block(_))));
     assert_eq!(normalize_edits(&resolved), normalize_edits(&insert_edits));
-}
-
-#[test]
-fn put_after_block_reports_resolution_with_insert_after_op() {
-    let mut seen: Vec<BlockResolution> = Vec::new();
-    resolve_block_edits(
-        &edits("PUT >2*:\n+A"),
-        "ignored",
-        PATH,
-        Some(STUB),
-        ResolveBlockEditsOptions {
-            resolutions: Some(&mut seen),
-            ..Default::default()
-        },
-    )
-    .expect("resolves");
-    assert_eq!(
-        seen,
-        vec![BlockResolution {
-            anchor_line: 2,
-            start: 2,
-            end: 3,
-            op: BlockOp::InsertAfter
-        }]
-    );
 }
 
 #[test]
@@ -824,19 +669,6 @@ fn put_after_block_patcher_surfaces_closer_lowering_warning() {
             .any(|w| w.contains("applied as plain `PUT >3:`")),
         "{:?}",
         result.sections[0].warnings
-    );
-}
-
-#[test]
-fn put_after_block_apply_to_inserts_after_resolved_last_line() {
-    let section = section(&format!("[{PATH}#1A2B]\nPUT >2*:\n+  done();"));
-    // stub span [2,3] → body lands after "  }" (line 3), before the final "}".
-    let result = section
-        .apply_to(FN_TEXT, Some(STUB), None)
-        .expect("applies");
-    assert_eq!(
-        result.text,
-        "function x() {\n  if (y) {\n  }\n  done();\n}\n"
     );
 }
 

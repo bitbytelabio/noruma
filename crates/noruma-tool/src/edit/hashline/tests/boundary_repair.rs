@@ -325,7 +325,9 @@ mod boundary_balance_repair {
                 "};",
             ])
         );
-        assert_eq!(boundary_repair_warnings(&warnings).len(), 1, "{warnings:?}");
+        let repairs = boundary_repair_warnings(&warnings);
+        assert_eq!(repairs.len(), 1, "{warnings:?}");
+        assert!(repairs[0].starts_with("Auto-repaired replacement boundaries at line 5"));
     }
 
     // If the selected range is already imbalanced internally, a payload that restates the

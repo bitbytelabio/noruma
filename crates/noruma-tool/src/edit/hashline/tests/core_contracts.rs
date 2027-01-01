@@ -8,7 +8,6 @@ use crate::edit::hashline::apply::{ApplyEditsOptions, apply_edits};
 use crate::edit::hashline::format::format_hashline_header;
 use crate::edit::hashline::fs::{Filesystem, InMemoryFilesystem, WriteResult};
 use crate::edit::hashline::input::{Patch, PatchSection};
-use crate::edit::hashline::normalize::detect_line_ending;
 use crate::edit::hashline::parser::parse_patch;
 use crate::edit::hashline::patcher::{Patcher, PatcherOptions};
 use crate::edit::hashline::recovery::{Recovery, RecoveryArgs, RecoveryResult};
@@ -130,14 +129,6 @@ impl Filesystem for BlockingFilesystem {
 }
 
 const CONTENT: &str = "aaa\nbbb\nccc";
-
-// describe("hashline normalization")
-
-#[test]
-fn normalization_preserves_first_newline_style_for_mixed_endings() {
-    assert_eq!(detect_line_ending("a\r\nb\nc"), "\r\n");
-    assert_eq!(detect_line_ending("a\nb\r\nc"), "\n");
-}
 
 // describe("hashline parser — range-anchor contracts")
 
@@ -268,14 +259,14 @@ fn range_anchor_rejects_overlapping_replacement_ranges() {
         tag(5),
         repl("NEW2")
     );
-    let err = parse_patch(&diff).expect_err("overlap rejects");
-    assert!(
-        is_match(
-            "anchor line 3 is already targeted by another hunk on line 1",
-            &err.to_string()
-        ),
-        "{err}"
-    );
+    for input in [diff.as_str(), "PUT 2.=3:\n+a\nPUT 3.=4:\n+b"] {
+        let err = parse_patch(input).expect_err("overlap rejects");
+        assert!(
+            err.to_string()
+                .contains("anchor line 3 is already targeted by another hunk on line 1"),
+            "{err}"
+        );
+    }
 }
 
 #[test]
@@ -295,24 +286,6 @@ fn range_anchor_rejects_obsolete_line_hash_anchors() {
 }
 
 // describe("hashline input splitter")
-
-#[test]
-fn splitter_extracts_path_tag_and_diff_from_bracket_headers() {
-    let input = [
-        "[src/foo.ts#1A2B]".to_owned(),
-        same_line_range(&tag(2)),
-        repl("BBB"),
-    ]
-    .join("\n");
-    assert_eq!(
-        split_hashline_input(&input, &SplitOptions::default()).expect("splits"),
-        view(
-            "src/foo.ts",
-            Some("1A2B"),
-            &format!("{}\n{}", same_line_range(&tag(2)), repl("BBB"))
-        )
-    );
-}
 
 #[test]
 fn splitter_normalizes_leading_blanks_cwd_paths_and_fallback_paths() {

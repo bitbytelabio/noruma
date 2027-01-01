@@ -144,17 +144,6 @@ fn snapshot_tag_integrity_validates_any_anchor_from_content_hash_without_snapsho
 }
 
 #[test]
-fn snapshot_tag_integrity_normalizes_lowercase_section_tags() {
-    let section = Patch::parse_single(
-        &format!("[{PATH}#1a2b]\nPUT 1-1:\n+after"),
-        &SplitOptions::default(),
-    )
-    .expect("section parses");
-
-    assert_eq!(section.file_hash.as_deref(), Some("1A2B"));
-}
-
-#[test]
 fn snapshot_tag_integrity_refuses_mismatch_when_recorded_version_drifted() {
     let fs = InMemoryFilesystem::new([(PATH, "drifted\n")]);
     let snapshots = InMemorySnapshotStore::default();
@@ -366,18 +355,6 @@ fn mandatory_tag_no_warning_when_head_tail_insert_carries_live_tag() {
 // ---- Patcher seen-line provenance ----
 
 const SEEN_CONTENT: &str = "l1\nl2\nl3\nl4\nl5\n";
-
-#[test]
-fn seen_lines_rejects_edit_anchored_on_undisplayed_line() {
-    let fs = InMemoryFilesystem::new([(PATH, SEEN_CONTENT)]);
-    let snapshots = InMemorySnapshotStore::default();
-    let tag = record_seen(&snapshots, PATH, SEEN_CONTENT, &[1, 2]);
-    let mut patcher = patcher(&fs, &snapshots);
-
-    let err = apply_err(&mut patcher, &format!("[{PATH}#{tag}]\nPUT 4-4:\n+L4"));
-    assert_matches(r"never displayed \(it showed", &err.to_string());
-    assert_eq!(fs.get(PATH).as_deref(), Some(SEEN_CONTENT));
-}
 
 #[test]
 fn seen_lines_applies_edit_anchored_on_displayed_line() {

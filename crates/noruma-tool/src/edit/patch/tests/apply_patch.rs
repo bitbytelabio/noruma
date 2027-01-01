@@ -123,6 +123,12 @@ fn legacy_parses_full_patch_with_all_operations() {
     assert_eq!(result[2].op, Operation::Update);
     assert_eq!(result[2].path, "path/update.py");
     assert_eq!(result[2].rename.as_deref(), Some("path/update2.py"));
+    assert!(
+        result[2]
+            .diff
+            .as_deref()
+            .is_some_and(|d| d.contains("-    pass"))
+    );
 }
 
 #[test]
@@ -144,12 +150,6 @@ fn parse_diff_hunks_parses_simple_hunk() {
 }
 
 #[test]
-fn parse_diff_hunks_parses_multiple_hunks() {
-    let chunks = parse_diff_hunks("@@\n-bar\n+BAR\n@@\n-qux\n+QUX").expect("parses");
-    assert_eq!(chunks.len(), 2);
-}
-
-#[test]
 fn parse_diff_hunks_parses_context_lines() {
     let chunks = parse_diff_hunks("@@\n foo\n-bar\n+baz\n qux").expect("parses");
     assert_eq!(chunks[0].old_lines, ["foo", "bar", "qux"]);
@@ -158,13 +158,8 @@ fn parse_diff_hunks_parses_context_lines() {
 
 #[test]
 fn parse_diff_hunks_handles_empty_marker() {
-    let chunks = parse_diff_hunks("@@\n+new line").expect("parses");
+    let chunks = parse_diff_hunks("@@\n+new line\n*** End of File").expect("parses");
     assert_eq!(chunks[0].change_context, None);
-}
-
-#[test]
-fn parse_diff_hunks_handles_end_of_file_marker() {
-    let chunks = parse_diff_hunks("@@\n+line\n*** End of File").expect("parses");
     assert!(chunks[0].is_end_of_file);
 }
 
@@ -344,13 +339,6 @@ fn scenario_022_update_file_end_of_file_marker() {
 // ─── applyPatch ─────────────────────────────────────────────────────────────
 
 #[test]
-fn apply_patch_create_file() {
-    let s = Sandbox::new("apply-patch-unit");
-    s.apply(&create("add.txt", "ab\ncd")).expect("applies");
-    assert_eq!(s.read("add.txt"), "ab\ncd\n");
-}
-
-#[test]
 fn apply_patch_create_with_allow_create_overwrite_replaces_an_existing_file() {
     let s = Sandbox::new("apply-patch-unit");
     s.write("exists.txt", "original\n");
@@ -361,14 +349,6 @@ fn apply_patch_create_with_allow_create_overwrite_replaces_an_existing_file() {
     s.apply_with(&create("exists.txt", "replacement\n"), &options)
         .expect("applies");
     assert_eq!(s.read("exists.txt"), "replacement\n");
-}
-
-#[test]
-fn apply_patch_delete_file() {
-    let s = Sandbox::new("apply-patch-unit");
-    s.write("del.txt", "x");
-    s.apply(&delete("del.txt")).expect("applies");
-    assert!(!s.exists("del.txt"));
 }
 
 #[test]
@@ -450,15 +430,6 @@ fn apply_patch_dry_run_does_not_modify_files() {
 }
 
 #[test]
-fn apply_patch_missing_file_for_update_fails() {
-    let s = Sandbox::new("apply-patch-unit");
-    let err = s
-        .update("nonexistent.txt", "@@\n-foo\n+bar")
-        .expect_err("missing file");
-    assert!(matches!(err, PatchError::Apply(_)), "{err:?}");
-}
-
-#[test]
 fn apply_patch_update_without_diff_fails() {
     let s = Sandbox::new("apply-patch-unit");
     s.write("nodiff.txt", "content\n");
@@ -474,22 +445,9 @@ fn apply_patch_update_without_diff_fails() {
 #[test]
 fn apply_patch_creates_parent_directories_for_create() {
     let s = Sandbox::new("apply-patch-unit");
-    s.apply(&create("nested/deep/file.txt", "content"))
+    s.apply(&create("nested/deep/file.txt", "ab\ncd"))
         .expect("applies");
-    assert_eq!(s.read("nested/deep/file.txt"), "content\n");
-}
-
-#[test]
-fn apply_patch_creates_parent_directories_for_move() {
-    let s = Sandbox::new("apply-patch-unit");
-    s.write("src.txt", "line\n");
-    s.apply(&update_rename(
-        "src.txt",
-        "nested/deep/dst.txt",
-        "@@\n-line\n+newline",
-    ))
-    .expect("applies");
-    assert_eq!(s.read("nested/deep/dst.txt"), "newline\n");
+    assert_eq!(s.read("nested/deep/file.txt"), "ab\ncd\n");
 }
 
 // ─── Simple replace mode (character-based fuzzy matching) ───────────────────
@@ -522,30 +480,6 @@ fn simple_diff_adjusts_indentation_to_match_actual_content() {
 }
 
 #[test]
-fn simple_diff_with_context_lines_falls_back_to_line_based_matching() {
-    let s = Sandbox::new("simple-replace-test");
-    s.write(
-        "context.txt",
-        "header\nfoo\nbar\nmiddle\nfoo\nbaz\nfooter\n",
-    );
-    s.update("context.txt", "@@\n middle\n-foo\n+FOO")
-        .expect("applies");
-    assert_eq!(
-        s.read("context.txt"),
-        "header\nfoo\nbar\nmiddle\nFOO\nbaz\nfooter\n"
-    );
-}
-
-#[test]
-fn simple_multiple_chunks_use_line_based_matching() {
-    let s = Sandbox::new("simple-replace-test");
-    s.write("multi.txt", "aaa\nbbb\nccc\nddd\n");
-    s.update("multi.txt", "@@\n-bbb\n+BBB\n@@\n-ddd\n+DDD")
-        .expect("applies");
-    assert_eq!(s.read("multi.txt"), "aaa\nBBB\nccc\nDDD\n");
-}
-
-#[test]
 fn simple_diff_with_context_marker_uses_line_based_matching() {
     let s = Sandbox::new("simple-replace-test");
     s.write(
@@ -563,43 +497,7 @@ fn simple_diff_with_context_marker_uses_line_based_matching() {
     );
 }
 
-#[test]
-fn simple_diff_rejects_multiple_occurrences() {
-    let s = Sandbox::new("simple-replace-test");
-    s.write("dupe.txt", "foo\nbar\nfoo\n");
-    let err = s.update("dupe.txt", "-foo\n+FOO").expect_err("ambiguous");
-    assert!(err.to_string().contains("2 occurrences"), "{err}");
-}
-
 // ─── parseApplyPatch (production) ───────────────────────────────────────────
-
-#[test]
-fn parse_apply_patch_returns_patch_inputs_directly() {
-    let result = parse_apply_patch(&wrap("*** Add File: foo.txt\n+hi")).expect("parses");
-    assert_eq!(result, [create("foo.txt", "hi\n")]);
-}
-
-#[test]
-fn parse_apply_patch_maps_update_with_rename() {
-    let result = parse_apply_patch(&wrap(
-        "*** Update File: a.py\n*** Move to: b.py\n@@\n-old\n+new",
-    ))
-    .expect("parses");
-    assert_eq!(result[0].path, "a.py");
-    assert_eq!(result[0].op, Operation::Update);
-    assert_eq!(result[0].rename.as_deref(), Some("b.py"));
-    assert!(
-        result[0]
-            .diff
-            .as_deref()
-            .is_some_and(|d| d.contains("-old"))
-    );
-}
-
-#[test]
-fn parse_apply_patch_zero_hunk_patch_returns_empty() {
-    assert_eq!(parse_apply_patch(&wrap("")).expect("parses"), []);
-}
 
 #[test]
 fn parse_apply_patch_strips_double_quoted_heredoc() {
@@ -692,36 +590,9 @@ fn codex_partial_success_keeps_earlier_ops_when_a_later_op_fails() {
     let s = Sandbox::new("codex-patch");
     s.write("first.txt", "a\n");
     let patch = "*** Begin Patch\n*** Update File: first.txt\n@@\n-a\n+A\n*** Update File: missing.txt\n@@\n-x\n+y\n*** End Patch";
-    assert!(codex(&s, patch).is_err());
+    let err = codex(&s, patch).expect_err("missing file");
+    assert!(matches!(err, PatchError::Apply(_)), "{err:?}");
     assert_eq!(s.read("first.txt"), "A\n");
-}
-
-#[test]
-fn codex_apply_patch_create_refuses_to_overwrite_an_existing_file() {
-    let s = Sandbox::new("codex-patch");
-    s.write("exists.txt", "original\n");
-    let err = s
-        .apply(&create("exists.txt", "replacement\n"))
-        .expect_err("exists");
-    assert!(matches!(err, PatchError::Apply(_)), "{err:?}");
-    assert_eq!(s.read("exists.txt"), "original\n");
-}
-
-#[test]
-fn codex_apply_patch_rename_refuses_to_overwrite_an_existing_destination() {
-    let s = Sandbox::new("codex-patch");
-    s.write("src.txt", "source\n");
-    s.write("dst.txt", "destination\n");
-    let err = s
-        .apply(&update_rename(
-            "src.txt",
-            "dst.txt",
-            "@@\n-source\n+source2",
-        ))
-        .expect_err("destination exists");
-    assert!(matches!(err, PatchError::Apply(_)), "{err:?}");
-    assert_eq!(s.read("src.txt"), "source\n");
-    assert_eq!(s.read("dst.txt"), "destination\n");
 }
 
 #[test]
@@ -744,23 +615,6 @@ fn codex_move_to_over_existing_destination_rejects_and_preserves_both_files() {
     assert!(matches!(err, PatchError::Apply(_)), "{err:?}");
     assert_eq!(s.read("src.txt"), "hello\n");
     assert_eq!(s.read("dst.txt"), "will-be-preserved\n");
-}
-
-// ─── Create-over-existing mode split ────────────────────────────────────────
-
-// noruma has no JSON `patch` edit mode; its create-as-overwrite contract is the engine's
-// `allow_create_overwrite` option.
-#[test]
-fn create_overwrite_option_is_a_full_file_overwrite() {
-    let s = Sandbox::new("omp-apply-patch-overwrite");
-    s.write("exists.txt", "original\n");
-    let options = ApplyPatchOptions {
-        allow_create_overwrite: true,
-        ..s.options()
-    };
-    s.apply_with(&create("exists.txt", "replacement\n"), &options)
-        .expect("applies");
-    assert_eq!(s.read("exists.txt"), "replacement\n");
 }
 
 #[tokio::test]

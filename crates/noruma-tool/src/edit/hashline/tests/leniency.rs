@@ -122,7 +122,7 @@ fn section_headers_report_bracket_syntax_with_4_hex_example_when_missing() {
         .expect_err("expected missing-header error")
         .to_string();
     assert!(
-        message.contains("input must begin with \"[PATH#HASH]\""),
+        message.starts_with("input must begin with \"[PATH#HASH]\""),
         "{message}"
     );
     assert!(
@@ -147,6 +147,7 @@ fn verb_headers_reject_bare_numeric_range() {
 #[test]
 fn verb_headers_accept_canonical_dot_equals_and_gap_forms() {
     assert_eq!(apply_patch(FILE, "PUT 2.=3:\n+X"), "a\nX\nd\ne");
+    assert_eq!(apply_patch(FILE, "CUT 2.=2"), "a\nc\nd\ne");
     assert_eq!(apply_patch(FILE, "CUT 2.=3"), "a\nd\ne");
     assert_eq!(apply_patch(FILE, "PUT <2:\n+X"), "a\nX\nb\nc\nd\ne");
     assert_eq!(apply_patch(FILE, "PUT >2:\n+X"), "a\nb\nX\nc\nd\ne");
@@ -364,7 +365,7 @@ fn body_leaves_numeric_keyed_literal_bodies_untouched() {
 fn body_rejects_ambiguous_standalone_dash_rows_with_bullet_guidance() {
     assert_parse_err(
         "PUT 2-2:\n-old",
-        r"Markdown bullets or other literal `-` lines.*`\+- item`",
+        r"`-` rows are not valid.*Markdown bullets or other literal `-` lines.*`\+- item`",
     );
 }
 
@@ -386,11 +387,6 @@ fn body_auto_pipes_bare_bullet_next_to_explicit_plus_bullets() {
 }
 
 #[test]
-fn body_still_rejects_non_bullet_bare_dash_rows() {
-    assert_parse_err("PUT 2-2:\n-old()", "`-` rows are not valid");
-}
-
-#[test]
 fn body_still_rejects_bullet_dash_rows_beside_plus_row() {
     assert_parse_err("PUT 2-2:\n- x\n+new()", "`-` rows are not valid");
 }
@@ -404,14 +400,8 @@ fn body_allows_literal_bullets_and_plus_text_when_plus_prefixed() {
 }
 
 #[test]
-fn body_treats_empty_replace_as_deletion_and_rejects_empty_insert() {
-    assert_eq!(apply_patch(FILE, "PUT 2-2:"), "a\nc\nd\ne");
-    assert_parse_err("PUT >$:", "promises body rows");
-}
-
-#[test]
 fn body_rejects_cut_with_body() {
-    assert_parse_err("CUT 2\n+X", "takes no body rows");
+    assert_parse_err("CUT 2\n+X", "`CUT` deletes.*takes no body rows");
 }
 
 // describe("hashline — apply_patch / unified-diff contamination")
@@ -465,5 +455,15 @@ fn duplicate_boundary_keeps_replacement_echoes_literal() {
 fn duplicate_boundary_keeps_pure_insert_context_echoes_literal() {
     let text = ["aaa", "bbb", "ccc"].join("\n");
     let diff = "PUT >$:\n+bbb\n+ccc\n+NEW";
-    assert_eq!(apply_patch(&text, diff), "aaa\nbbb\nccc\nbbb\nccc\nNEW");
+    let result = apply_edits(
+        &text,
+        &parsed(diff).edits,
+        ApplyEditsOptions {
+            path: Some("a.ts"),
+            ..Default::default()
+        },
+    )
+    .expect("edits apply");
+    assert_eq!(result.text, "aaa\nbbb\nccc\nbbb\nccc\nNEW");
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
 }

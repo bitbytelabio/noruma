@@ -1511,25 +1511,6 @@ mod tests {
     }
 
     #[test]
-    fn closer_slide_for_shallow_after_insert() {
-        let text = "fn a() {\n    if x {\n        y();\n    }\n}\n";
-        let r = apply(text, "PUT >3:\n+    z();", Some("a.rs")).expect("applies");
-        assert_eq!(
-            r.text,
-            "fn a() {\n    if x {\n        y();\n    }\n    z();\n}\n"
-        );
-        assert_eq!(r.warnings, [after_insert_landing_shift_warning(3, 4, 1)]);
-    }
-
-    #[test]
-    fn syntax_essential_closer_retained() {
-        let text = "fn a() {\n    one();\n}\n";
-        let r = apply(text, "PUT 3.=3:\n+    two();", Some("a.rs")).expect("applies");
-        assert_eq!(r.text, "fn a() {\n    one();\n    two();\n}\n");
-        assert!(r.warnings[0].starts_with("Auto-repaired replacement boundaries at line 3"));
-    }
-
-    #[test]
     fn broken_result_flagged() {
         let text = "fn a() {\n    one();\n}\n";
         let r = apply(text, "PUT 2.=2:\n+    one(;", Some("a.rs")).expect("applies");
