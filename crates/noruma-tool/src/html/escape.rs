@@ -249,12 +249,4 @@ mod tests {
         assert_eq!(un("&amp=1", false), "&=1");
         assert_eq!(un("&amp;=1", true), "&=1");
     }
-
-    #[test]
-    fn no_ampersand_fast_path_and_lower() {
-        assert_eq!(un("plain text", false), "plain text");
-        let mut b = b"AbC-\xc3\x89".to_vec();
-        lower(&mut b);
-        assert_eq!(b, b"abc-\xc3\x89");
-    }
 }

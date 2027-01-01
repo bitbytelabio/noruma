@@ -499,6 +499,11 @@ mod tests {
             (0, 5, Duration::from_nanos(7))
         );
         assert_eq!(c.empty_retry_delay(1), Duration::from_secs(1));
+        let c = ProviderConfig {
+            retries: RetryPolicy::Count(7),
+            ..c
+        };
+        assert_eq!(c.resolved_retries(), 7);
     }
 
     #[test]
@@ -531,14 +536,5 @@ mod tests {
         };
         assert_eq!(c.retry_delay(2), Duration::from_secs(2));
         assert_eq!(c.empty_retry_delay(2), Duration::from_secs(2));
-    }
-
-    #[test]
-    fn retries_positive_passthrough() {
-        let c = ProviderConfig {
-            retries: RetryPolicy::Count(7),
-            ..Default::default()
-        };
-        assert_eq!(c.resolved_retries(), 7);
     }
 }

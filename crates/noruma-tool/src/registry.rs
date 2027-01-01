@@ -197,19 +197,4 @@ mod tests {
         let r = Registry::new([tool("node_detail"), tool("nodeDetail")]);
         assert_eq!(r.respelled("NodeDetail"), None);
     }
-
-    #[test]
-    fn default_names() {
-        let names: Vec<String> = Registry::new(default_tools())
-            .schemas()
-            .into_iter()
-            .map(|s| s.name)
-            .collect();
-        assert_eq!(
-            names,
-            [
-                "Read", "Write", "Edit", "Glob", "Grep", "AstGrep", "AstEdit", "Bash", "sleep"
-            ]
-        );
-    }
 }

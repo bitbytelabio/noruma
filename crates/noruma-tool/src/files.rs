@@ -1114,8 +1114,16 @@ mod tests {
             out.flatten(),
             "     2\ttwo\n     3\tthree\n     4\tfour\n     5\tfive\n     6\tsix\n\n[2 more lines in file. Use :7 to continue]\n"
         );
-        let out = call(&read, &d, serde_json::json!({"file_path":"f.txt:raw:8"})).await;
-        assert_eq!(out.flatten(), "eight\n");
+        for (selector, want) in [
+            ("8", "eight\n"),
+            ("3-3", "three\n"),
+            ("1-2", "one\ntwo\n"),
+            ("7-", "seven\neight\n"),
+        ] {
+            let path = format!("f.txt:raw:{selector}");
+            let out = call(&read, &d, serde_json::json!({"file_path":path})).await;
+            assert_eq!(out.flatten(), want, "{selector}");
+        }
         let out = call(&read, &d, serde_json::json!({"file_path":"f.txt:99"})).await;
         assert_eq!(
             out.flatten(),
@@ -1150,38 +1158,6 @@ mod tests {
             .expect("recorded");
         // Raw read (:raw:2-3) and hashline read (:7-) both merge into seen_lines.
         assert_eq!(snap.seen_lines, Some([2, 3, 6, 7, 8].into()));
-    }
-
-    // Ported from omp v18.0.5 `test/tools/read-raw-range.test.ts`.
-    #[tokio::test]
-    async fn raw_range_exactness() {
-        let d = TestDir::new("read-raw-range");
-        let lines: Vec<String> = (1..=60).map(|i| format!("L{i:02}")).collect();
-        d.write("data.txt", lines.join("\n"));
-        let read = read_tool(&replace_env());
-        let get = |sel: &'static str| {
-            let read = &read;
-            let d = &d;
-            async move {
-                call(
-                    read,
-                    d,
-                    serde_json::json!({ "file_path": format!("data.txt:{sel}") }),
-                )
-                .await
-                .flatten()
-            }
-        };
-        assert_eq!(get("raw:31-31").await.trim_end(), "L31");
-        assert_eq!(get("raw:1-2").await.trim_end(), "L01\nL02");
-        assert!(get("raw:31-").await.trim_end().ends_with("L60"));
-        let numbered = get("31-31").await;
-        for want in ["L30", "L31", "L32"] {
-            assert!(
-                numbered.contains(want),
-                "numbered range keeps context padding: {numbered}"
-            );
-        }
     }
 
     // Ported from omp v18.0.5 `test/tools/read-directory-range.test.ts`.

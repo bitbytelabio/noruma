@@ -937,8 +937,9 @@ mod tests {
     async fn long_lines_do_not_use_up_the_text_limit() {
         let d = TestDir::new("grep-minified");
         let blob = "é".repeat(2 << 20);
-        for i in 0..9 {
-            d.write(&format!("a{i}.js"), format!("{blob}needle{blob}\n"));
+        let line = format!("{blob}needle{blob}\n");
+        for i in 0..=MAX_GREP_TEXT / line.len() {
+            d.write(&format!("a{i}.js"), &line);
         }
         d.write("z.rs", "needle here\n");
         for env in [replace_env(), EditEnv::new(EditSettings::default(), None)] {

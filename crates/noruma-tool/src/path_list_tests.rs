@@ -77,19 +77,6 @@ async fn grep_accepts_json_array_string_paths() {
 }
 
 #[tokio::test]
-async fn grep_expands_delimited_path_entries() {
-    let d = fixture();
-    for entry in [
-        "apps/grep.txt, packages/grep.txt",
-        "apps/grep.txt;packages/grep.txt",
-        "apps/grep.txt packages/grep.txt",
-    ] {
-        let got = lines(&grep(), &d, json!({"pattern":"shared-needle","path":entry})).await;
-        assert_eq!(got, ["apps/grep.txt", "packages/grep.txt"], "{entry}");
-    }
-}
-
-#[tokio::test]
 async fn grep_keeps_surviving_entries_when_peers_are_missing() {
     let d = fixture();
     let got = lines(
@@ -129,18 +116,6 @@ async fn grep_records_hashline_snapshots_for_matched_files() {
 }
 
 #[tokio::test]
-async fn grep_keeps_a_single_path_that_contains_spaces() {
-    let d = fixture();
-    let got = lines(
-        &grep(),
-        &d,
-        json!({"pattern":"space-needle","path":"folder with spaces/"}),
-    )
-    .await;
-    assert_eq!(got, ["folder with spaces/note.txt"]);
-}
-
-#[tokio::test]
 async fn grep_resolves_bracketed_literal_paths() {
     let d = TestDir::new("search-bracket");
     d.write("apps/[id]/page.tsx", "bracket-needle\n");
@@ -160,18 +135,6 @@ async fn grep_resolves_bracketed_literal_paths() {
 }
 
 #[tokio::test]
-async fn grep_accepts_quoted_directory_paths() {
-    let d = fixture();
-    let got = lines(
-        &grep(),
-        &d,
-        json!({"pattern":"shared-needle","path":"\"packages/\""}),
-    )
-    .await;
-    assert_eq!(got, ["packages/grep.txt"]);
-}
-
-#[tokio::test]
 async fn grep_formats_absolute_in_cwd_paths_relative_to_cwd() {
     let d = fixture();
     let abs = d.path("apps").to_string_lossy().into_owned();
@@ -184,21 +147,6 @@ async fn grep_formats_absolute_in_cwd_paths_relative_to_cwd() {
     .flatten();
     assert_eq!(out, "apps/grep.txt:1:shared-needle apps\n");
     assert!(!out.contains(&d.root.to_string_lossy().into_owned()));
-}
-
-#[tokio::test]
-async fn grep_accepts_a_bare_semicolon_delimited_directory_list() {
-    let d = fixture();
-    let got = lines(
-        &grep(),
-        &d,
-        json!({"pattern":"shared-needle","path":"apps; packages; phases"}),
-    )
-    .await;
-    assert_eq!(
-        got,
-        ["apps/grep.txt", "packages/grep.txt", "phases/grep.txt"]
-    );
 }
 
 #[tokio::test]

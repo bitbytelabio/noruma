@@ -316,6 +316,7 @@ pub(crate) struct State {
 pub(crate) struct Inner {
     pub(crate) sys: Arc<dyn Sys>,
     pub(crate) mu: Mutex<State>,
+    output_limit: usize,
     dir: PathBuf,
     /// The session directory, share-locked for as long as the manager lives: how
     /// [`clean_stale_sessions`] tells an idle session from a dead one.
@@ -360,6 +361,14 @@ impl Manager {
 
     /// [`Manager::new`] using `sys` for environment reads.
     pub fn new_with(sys: Arc<dyn Sys>, session_id: &str) -> Result<Manager> {
+        Self::with_output_limit(sys, session_id, MAX_TASK_OUTPUT_BYTES)
+    }
+
+    pub(crate) fn with_output_limit(
+        sys: Arc<dyn Sys>,
+        session_id: &str,
+        output_limit: usize,
+    ) -> Result<Manager> {
         let session_id = if session_id.is_empty() {
             "default"
         } else {
@@ -385,6 +394,7 @@ impl Manager {
             inner: Arc::new(Inner {
                 sys,
                 mu: Mutex::new(State::default()),
+                output_limit,
                 dir,
                 _dir_lock: dir_lock,
                 root,
@@ -871,7 +881,9 @@ fn save_output(
         return;
     }
     let room = file.stream_position().map_or(0, |at| {
-        MAX_TASK_OUTPUT_BYTES.saturating_sub(usize::try_from(at).unwrap_or(usize::MAX))
+        inner
+            .output_limit
+            .saturating_sub(usize::try_from(at).unwrap_or(usize::MAX))
     });
     let written = file.write_all(&p[..p.len().min(room)]);
     if p.len() > room || written.is_err() {
@@ -1612,9 +1624,9 @@ mod tests {
 
     #[test]
     fn nothing_started_during_cleanup_survives_it() {
-        for round in 0..30 {
-            let m = manager(&format!("race{round}"));
-            let secs = 7000 + round;
+        const SLEEPS: std::ops::Range<u32> = 7000..7030;
+        for secs in SLEEPS {
+            let m = manager(&format!("race{secs}"));
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let spawner = {
                 let (m, stop) = (m.clone(), Arc::clone(&stop));
@@ -1628,23 +1640,25 @@ mod tests {
             m.cleanup();
             thread::sleep(Duration::from_millis(5));
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            spawner.join().unwrap();
-            thread::sleep(Duration::from_millis(50));
-            let want = format!("sleep {secs}");
-            let ps = std::process::Command::new("ps")
-                .args(["-Ao", "pid=,args="])
-                .output()
-                .expect("ps runs");
-            let left: Vec<u32> = String::from_utf8_lossy(&ps.stdout)
-                .lines()
-                .filter_map(|l| l.trim().split_once(' '))
-                .filter(|(_, args)| args.trim() == want)
-                .filter_map(|(pid, _)| pid.parse().ok())
-                .collect();
-            for p in &left {
-                process::tree_kill(*p);
-            }
-            assert!(left.is_empty(), "round {round}: {left:?} outlived cleanup");
+            spawner.join().expect("spawner stopped");
         }
+        thread::sleep(Duration::from_millis(50));
+        let ps = std::process::Command::new("ps")
+            .args(["-Ao", "pid=,args="])
+            .output()
+            .expect("ps runs");
+        assert!(ps.status.success());
+        let left: Vec<(u32, u32)> = String::from_utf8_lossy(&ps.stdout)
+            .lines()
+            .filter_map(|l| l.trim().split_once(' '))
+            .filter_map(|(pid, args)| {
+                let secs = args.trim().strip_prefix("sleep ")?.parse().ok()?;
+                SLEEPS.contains(&secs).then_some((pid.parse().ok()?, secs))
+            })
+            .collect();
+        for (pid, _) in &left {
+            process::tree_kill(*pid);
+        }
+        assert!(left.is_empty(), "sleep processes outlived cleanup: {left:?}");
     }
 }

@@ -240,9 +240,13 @@ mod imp {
     /// Text of a PDF. Extraction runs on its own thread with a hard timeout, which also contains
     /// a panic from malformed input to that thread.
     pub(crate) async fn pdf_text(data: Vec<u8>) -> Result<String> {
+        pdf_text_with_object_limit(data, MAX_PDF_CONTENT_BYTES).await
+    }
+
+    pub(super) async fn pdf_text_with_object_limit(data: Vec<u8>, limit: u64) -> Result<String> {
         match tokio::time::timeout(
             DOC_TIMEOUT,
-            big_stack::run(PDF_STACK_BYTES, move || extract_pdf(&data)),
+            big_stack::run(PDF_STACK_BYTES, move || extract_pdf(&data, limit)),
         )
         .await
         {
@@ -286,8 +290,8 @@ mod imp {
         }
     }
 
-    fn extract_pdf(data: &[u8]) -> Result<String> {
-        check_pdf_object_streams(data)?;
+    fn extract_pdf(data: &[u8], object_limit: u64) -> Result<String> {
+        check_pdf_object_streams(data, object_limit)?;
         let mut doc = pdf_extract::Document::load_mem(data).map_err(|e| pdf_error(&e))?;
         if doc.is_encrypted() {
             doc.decrypt("").map_err(|e| pdf_error(&e))?;
@@ -364,9 +368,9 @@ mod imp {
         open == 0
     }
 
-    /// Refuses object streams that inflate beyond [`MAX_PDF_CONTENT_BYTES`] together: loading the
+    /// Refuses object streams that inflate beyond the limit together: loading the
     /// document inflates all of them.
-    fn check_pdf_object_streams(data: &[u8]) -> Result<()> {
+    fn check_pdf_object_streams(data: &[u8], mut left: u64) -> Result<()> {
         static STREAM: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"stream\r?\n").expect("fixed pattern compiles"));
         // Any letter of the name may be written as a hex escape.
@@ -378,7 +382,6 @@ mod imp {
                 .expect("fixed pattern compiles")
         });
 
-        let mut left = MAX_PDF_CONTENT_BYTES;
         for keyword in STREAM.find_iter(data) {
             let at = keyword.start();
             let before = &data[at.saturating_sub(1024)..at];
@@ -805,26 +808,27 @@ mod tests {
     #[tokio::test]
     async fn only_an_object_streams_own_dictionary_counts() {
         let show = b"BT /F 12 Tf 10 100 Td (scan) Tj ET";
-        // Together beyond the limit, were they object streams.
-        let noise = vec![b"#"[0]; 200];
-        let mut images = vec![stream("/Type /ObjStm /N 0 /First 0", b"")];
-        for _ in 0..5 {
-            let mut data = deflated_zeros(60);
-            data.extend_from_slice(&noise);
-            images.push(stream(
+        let mut data = deflated_zeros(2);
+        let compressed = data.len();
+        data.extend_from_slice(&[b'#'; 200]);
+        // The image alone would exceed the limit if it inherited the preceding /ObjStm.
+        let images = vec![
+            stream("/Type /ObjStm /N 0 /First 0", b""),
+            stream(
                 "/Type /XObject /Subtype /Image /Filter /FlateDecode",
                 &data,
-            ));
-        }
-        let text = pdf_text(page_pdf(MEDIA_BOX, "", show, images)).await;
+            ),
+        ];
+        let file = page_pdf(MEDIA_BOX, "", show, images);
+        let text = imp::pdf_text_with_object_limit(file, 1 << 20).await;
         assert_eq!(text.expect("a scanned PDF").trim(), "scan");
 
         for dict in [
             "/Type /Obj#53tm /N 1 /First 4 /Filter /FlateDecode",
             "/Type /ObjStm /X (>> \\) stream\n) /Y << /Z <3e3e> >> /Filter /FlateDecode",
         ] {
-            let bomb = vec![stream(dict, &deflated_zeros(300))];
-            let err = pdf_text(page_pdf(MEDIA_BOX, "", show, bomb)).await;
+            let file = page_pdf(MEDIA_BOX, "", show, vec![stream(dict, &data[..compressed])]);
+            let err = imp::pdf_text_with_object_limit(file, 1 << 20).await;
             let err = err.expect_err(dict).to_string();
             assert!(err.contains("object streams inflate"), "{dict}: {err}");
         }
@@ -834,6 +838,7 @@ mod tests {
     #[tokio::test]
     async fn hostile_pdfs_are_refused() {
         let form = |body: &str| stream("/Type /XObject /Subtype /Form", body.as_bytes());
+        let data = deflated_zeros(33);
         // Form k draws form k + 1 ten times: 10^20 drawings of the last one.
         let fan_out: String = (6..26).map(|n| format!("/X{n} {n} 0 R ")).collect();
         let fan = (7..27)
@@ -859,7 +864,7 @@ mod tests {
                     b"",
                     vec![stream(
                         "/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
-                        &deflated_zeros(300),
+                        &data,
                     )],
                 ),
                 "object streams inflate",
@@ -871,13 +876,16 @@ mod tests {
                     b"/A Do",
                     vec![stream(
                         "/Type /XObject /Subtype /Form /Filter /FlateDecode",
-                        &deflated_zeros(40),
+                        &data,
                     )],
                 ),
                 "inflates beyond 32 MiB",
             ),
         ] {
-            let err = pdf_text(file).await.expect_err(why).to_string();
+            let err = imp::pdf_text_with_object_limit(file, 1 << 20)
+                .await
+                .expect_err(why)
+                .to_string();
             assert!(err.contains(why), "{why}: {err}");
         }
     }

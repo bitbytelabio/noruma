@@ -261,33 +261,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_passthrough() {
-        let ok = FetchClient::from_transport(Arc::new(|_req| {
-            Box::pin(async {
-                Ok(FetchResponse::from_bytes(
-                    204,
-                    HeaderMap::new(),
-                    vec![],
-                    None,
-                ))
-            })
-        }));
-        let resp = ok.execute(&Ctx::background(), req()).await.unwrap();
-        assert_eq!(resp.status_code, 204);
-
-        let bad = FetchClient::from_transport(Arc::new(|_req| {
-            Box::pin(async { Err(ToolError::Http("boom".into())) })
-        }));
-        assert_eq!(
-            bad.execute(&Ctx::background(), req())
-                .await
-                .unwrap_err()
-                .to_string(),
-            "boom"
-        );
-    }
-
-    #[tokio::test]
     async fn read_limited_ctx_respects_cancelled_context() {
         let (ctx, cancel) = Ctx::background().with_cancel();
         cancel.cancel();

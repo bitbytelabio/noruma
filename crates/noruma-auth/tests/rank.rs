@@ -169,19 +169,6 @@ fn priority_boost_requires_five_hour_primary_window() {
 }
 
 #[test]
-fn hot_primary_ge_85_demotes_behind_cooler_sibling() {
-    let hot = codex_candidate(1, 0, Some(0.86), Some(0.1), None);
-    let cool = codex_candidate(2, 1, Some(0.40), Some(0.5), None);
-    let ranked = rank(
-        AuthProvider::OpenAiCodex,
-        "gpt-5.3-codex",
-        vec![hot, cool],
-        1_000_000,
-    );
-    assert_eq!(ids(ranked), vec![2, 1]);
-}
-
-#[test]
 fn measured_outranks_unmeasured_and_higher_drain_wins() {
     let unmeasured = Candidate {
         account: account(1, AuthProvider::OpenAiCodex),

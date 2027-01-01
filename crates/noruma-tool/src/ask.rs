@@ -197,6 +197,10 @@ mod tests {
             assert!(r.is_error);
             assert_eq!(r.flatten(), "Error: no questions provided");
         }
+        let err = call(None, r#"{"questions":"x"}"#)
+            .await
+            .expect_err("a malformed list is not an empty list");
+        assert!(matches!(err, crate::error::ToolError::Json(_)));
     }
 
     #[tokio::test]
@@ -259,12 +263,6 @@ mod tests {
             }
         );
         assert!(!seen[1].multi_select);
-    }
-
-    #[tokio::test]
-    async fn bad_shape_is_err() {
-        let err = call(None, r#"{"questions":"x"}"#).await.err().unwrap();
-        assert!(!err.to_string().is_empty());
     }
 
     #[test]

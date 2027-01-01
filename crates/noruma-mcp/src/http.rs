@@ -918,10 +918,11 @@ impl Transport for HttpTransport {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use noruma_llm::context::RoundTripper;
     use noruma_tool::tool::{ProgressInfo, ToolContext};
+    use tokio::sync::Notify;
 
     use super::*;
     use crate::mcp::elicit_handler;
@@ -1449,7 +1450,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_dual_stack_legacy_fallback_tracks_session_id_and_deletes_on_close() {
-        let saw_delete = Arc::new(AtomicBool::new(false));
+        let saw_delete = Arc::new(Notify::new());
         let saw_delete_s = Arc::clone(&saw_delete);
 
         let rt = Arc::new(MockRoundTripper {
@@ -1461,7 +1462,7 @@ mod tests {
                             .and_then(|v| v.to_str().ok()),
                         Some("sess-legacy-99")
                     );
-                    saw_delete_s.store(true, Ordering::SeqCst);
+                    saw_delete_s.notify_one();
                     return Response {
                         status: 200,
                         header: HeaderMap::new(),
@@ -1563,8 +1564,9 @@ mod tests {
         let tools = client.tools(&Ctx::background()).await.expect("tools");
         assert_eq!(tools[0].name(), "mcp__legacy__ping_tool");
         client.close().expect("close");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(saw_delete.load(Ordering::SeqCst));
+        tokio::time::timeout(Duration::from_secs(5), saw_delete.notified())
+            .await
+            .expect("closing the client deletes its legacy session");
     }
 
     /// Serves `app` on `127.0.0.1:0`; returns the port.

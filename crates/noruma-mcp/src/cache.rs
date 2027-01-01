@@ -287,8 +287,6 @@ fn record_header_params_locked(
 
 #[cfg(test)]
 mod tests {
-    use std::thread;
-
     use super::*;
 
     #[test]
@@ -304,16 +302,25 @@ mod tests {
         );
         assert!(cache.get_tools().is_none(), "ttlMs == 0 must not cache");
 
+        let before = Instant::now();
         cache.put_tools(
             vec![ToolDef {
                 name: "t1".into(),
                 ..Default::default()
             }],
-            40,
+            60_000,
             CacheScope::Private,
         );
         assert_eq!(cache.get_tools().unwrap()[0].name, "t1");
-        thread::sleep(Duration::from_millis(55));
+        {
+            let mut state = cache.lock();
+            let entry = state.tools.as_mut().expect("positive TTL was cached");
+            let ttl = Duration::from_secs(60);
+            assert!((before + ttl..=Instant::now() + ttl).contains(&entry.expires_at));
+            assert!(entry.is_fresh(entry.expires_at - Duration::from_nanos(1)));
+            assert!(!entry.is_fresh(entry.expires_at));
+            entry.expires_at = Instant::now();
+        }
         assert!(cache.get_tools().is_none(), "entry must expire after ttlMs");
     }
 

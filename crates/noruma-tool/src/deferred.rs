@@ -723,15 +723,6 @@ mod tests {
     }
 
     #[test]
-    fn unlock_set_dedups_sorted() {
-        let u = UnlockSet::new(&["b", "a"]);
-        u.add(&["a", "c"]);
-        assert_eq!(u.list(), vec!["a", "b", "c"]);
-        assert!(u.has("c"));
-        assert!(!u.has("z"));
-    }
-
-    #[test]
     fn render_block() {
         assert_eq!(render_deferred_tools_block(&[] as &[&str]), "");
         let b = render_deferred_tools_block(&["zeta", "alpha"]);

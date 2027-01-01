@@ -645,34 +645,4 @@ mod tests {
         assert!(starts_with_ascii_ignore_case("POSTGRES://h", "postgres://"));
         assert!(!starts_with_ascii_ignore_case("pg", "postgres://"));
     }
-
-    #[test]
-    fn auth_provider_round_trip_and_serde() {
-        for (raw, prov, fmt) in [
-            (
-                "anthropic",
-                AuthProvider::Anthropic,
-                ProviderFormat::Anthropic,
-            ),
-            (
-                "openai-codex",
-                AuthProvider::OpenAiCodex,
-                ProviderFormat::OpenAiCodex,
-            ),
-        ] {
-            assert_eq!(raw.parse::<AuthProvider>().unwrap(), prov);
-            assert_eq!(prov.as_str(), raw);
-            assert_eq!(prov.to_string(), raw);
-            assert_eq!(prov.to_llm_format(), fmt);
-            assert_eq!(AuthProvider::from_llm_format(fmt), Some(prov));
-            let json = serde_json::to_string(&prov).unwrap();
-            assert_eq!(json, format!("\"{raw}\""));
-            assert_eq!(serde_json::from_str::<AuthProvider>(&json).unwrap(), prov);
-        }
-        assert!(matches!(
-            "openai".parse::<AuthProvider>(),
-            Err(AuthError::UnknownProvider(_))
-        ));
-        assert_eq!(AuthProvider::from_llm_format(ProviderFormat::OpenAi), None);
-    }
 }

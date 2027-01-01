@@ -15,7 +15,7 @@ const REMEMBERED: usize = 1 << 16;
 /// is refused whole, so later requests of the session leave them out. Another session may hold
 /// the same thinking behind the history it was made for, where it is still good.
 #[derive(Default)]
-pub(crate) struct RejectedSignatures(Mutex<HashSet<u64>>);
+pub(crate) struct RejectedSignatures<const LIMIT: usize = REMEMBERED>(Mutex<HashSet<u64>>);
 
 /// The signatures one request leaves out. A request without a session is judged on its own:
 /// nothing tells which conversation it belongs to, so its refusals are not remembered.
@@ -25,7 +25,7 @@ pub(crate) struct LeftOut<'a> {
     refused: HashSet<u64>,
 }
 
-impl RejectedSignatures {
+impl<const LIMIT: usize> RejectedSignatures<LIMIT> {
     /// What a request of `session` with the history `msgs` leaves out from the start.
     pub(crate) fn known<'a>(&self, session: Option<&'a str>, msgs: &[Message]) -> LeftOut<'a> {
         let session = session.filter(|s| !s.is_empty());
@@ -52,7 +52,7 @@ impl RejectedSignatures {
         }
         if left_out.session.is_some() {
             let mut known = self.lock();
-            if known.len() + left_out.refused.len() > REMEMBERED {
+            if known.len() + left_out.refused.len() > LIMIT {
                 known.clear();
             }
             known.extend(&left_out.refused);
@@ -106,14 +106,15 @@ mod tests {
 
     #[test]
     fn the_store_stays_bounded_and_keeps_the_latest_refusals() {
-        let store = RejectedSignatures::default();
+        const LIMIT: usize = 8;
+        let store = RejectedSignatures::<LIMIT>::default();
         for turn in 0..5 {
-            let blocks = (0..REMEMBERED / 2)
+            let blocks = (0..LIMIT / 2)
                 .map(|i| ContentBlock::thinking("", format!("{turn}-{i}")))
                 .collect();
             let msgs = [Message::new(Role::Assistant, blocks)];
             assert!(store.reject_all(&mut store.known(Some("s"), &msgs), &msgs));
-            assert!(store.lock().len() <= REMEMBERED);
+            assert!(store.lock().len() <= LIMIT);
             assert!(!store.reject_all(&mut store.known(Some("s"), &msgs), &msgs));
         }
     }

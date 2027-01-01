@@ -192,19 +192,6 @@ fn pool_window_tracks_extended_mode_and_member_limit() {
     );
 }
 
-#[test]
-fn failover_on_no_credit() {
-    let (a, b) = (fail_prov(402), ok_prov("hello"));
-    let p = pool(
-        vec![member("1", "a", 10, &a), member("2", "b", 5, &b)],
-        &Arc::default(),
-    );
-    let (got, err) = drain(&p, &bg(), req());
-    assert!(err.is_none(), "expected failover to succeed, got {err:?}");
-    assert_eq!(got, "hello");
-    assert_eq!((a.calls(), b.calls()), (1, 1));
-}
-
 /// A 402 is deterministic: one failure opens the breaker, so the next request skips it.
 #[test]
 fn hard_failure_trips_breaker_immediately() {
@@ -214,7 +201,10 @@ fn hard_failure_trips_breaker_immediately() {
         vec![member("1", "a", 10, &a), member("2", "b", 5, &b)],
         &reg,
     );
-    drain(&p, &bg(), req());
+    let (got, err) = drain(&p, &bg(), req());
+    assert!(err.is_none(), "expected failover to succeed, got {err:?}");
+    assert_eq!(got, "x");
+    assert_eq!((a.calls(), b.calls()), (1, 1));
     assert!(
         reg.is_open("1"),
         "402 should have tripped the breaker on the first failure"
@@ -222,30 +212,6 @@ fn hard_failure_trips_breaker_immediately() {
     drain(&p, &bg(), req());
     assert_eq!(a.calls(), 1, "tripped member was called again");
     assert_eq!(b.calls(), 2);
-}
-
-#[test]
-fn soft_failure_needs_repeats() {
-    let reg = Registry::default();
-    assert!(
-        !soft(&reg, "1") && !soft(&reg, "1"),
-        "tripped before the 3rd transient failure"
-    );
-    assert!(soft(&reg, "1"), "should trip on failure #3");
-    assert!(reg.is_open("1"));
-}
-
-#[test]
-fn pass_resets_counters() {
-    let reg = Registry::default();
-    soft(&reg, "1");
-    soft(&reg, "1");
-    reg.pass("1");
-    assert_eq!(reg.get("1").fails, 0);
-    assert!(
-        !soft(&reg, "1"),
-        "tripped right after a success: counters were not reset"
-    );
 }
 
 #[test]
@@ -677,10 +643,15 @@ fn estimate_counts_prompt_and_response_budget() {
         let mut ms = member("1", "small", 10, &small);
         ms.window_tokens = window;
         let p = pool(vec![ms, member("2", "big", 5, &big)], &Arc::default());
-        drain(&p, &bg(), r).0
+        let got = drain(&p, &bg(), r).0;
+        if got == "b" {
+            assert_eq!(small.calls(), 0, "sent a request too large for the window");
+        }
+        got
     };
     let r = || CompletionRequest {
-        system: vec!["x".repeat(3500)],
+        system: vec!["x".repeat(1750)],
+        messages: vec![Message::user_text("x".repeat(1750))],
         max_tokens: Some(100),
         ..req()
     };
@@ -766,7 +737,9 @@ fn head_always_first() {
         &Arc::default(),
     );
     for _ in 0..5 {
-        assert_eq!(drain(&p, &bg(), req()).0, "H", "head was not tried first");
+        let (got, err) = drain(&p, &bg(), req());
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(got, "H", "head was not tried first");
     }
     assert_eq!(p.head().id, "1");
     assert_eq!(
@@ -776,15 +749,6 @@ fn head_always_first() {
             .collect::<Vec<_>>(),
         ["1", "2", "3"]
     );
-}
-
-#[test]
-fn single_member_passthrough() {
-    let a = ok_prov("solo");
-    let p = pool(vec![member("1", "a", RANK_HEAD, &a)], &Arc::default());
-    let (got, err) = drain(&p, &bg(), req());
-    assert!(err.is_none());
-    assert_eq!(got, "solo");
 }
 
 #[test]
@@ -807,28 +771,6 @@ fn expired_window_is_closed() {
         },
     );
     assert!(!reg.is_open("1"), "expired window should read as closed");
-}
-
-/// The window filter charges the response budget as well as the prompt.
-#[test]
-fn window_filter_charges_max_tokens() {
-    let (small, big) = (ok_prov("s"), ok_prov("b"));
-    let mut ms = member("1", "small", 10, &small);
-    ms.window_tokens = 20_000;
-    let mut mb = member("2", "big", 5, &big);
-    mb.window_tokens = 1_000_000;
-    let p = pool(vec![ms, mb], &Arc::default());
-    let r = CompletionRequest {
-        messages: vec![Message::user_text("x".repeat(56_000))],
-        max_tokens: Some(8192),
-        ..req()
-    };
-    assert_eq!(drain(&p, &bg(), r).0, "b");
-    assert_eq!(
-        small.calls(),
-        0,
-        "sent a request whose prompt+max_tokens cannot fit the window"
-    );
 }
 
 #[test]
@@ -869,6 +811,7 @@ fn zero_policy_keeps_defaults() {
     reg.set_policy(0, StdDuration::ZERO);
     assert!(!soft(&reg, "1") && !soft(&reg, "1"));
     assert!(soft(&reg, "1"));
+    assert!(reg.is_open("1"));
     assert!((50 * SECOND..=60 * SECOND).contains(&until(reg.get("1").open_until)));
 }
 
@@ -891,8 +834,10 @@ fn record_call_policy() {
     let counts = |reg: &Registry| (reg.get("7").fails, reg.get("7").trips);
 
     let reg = seed();
+    assert!(!soft(&reg, "7"));
     reg.record_call(&ctx, "7", false, false, None);
     assert_eq!(reg.get("7"), State::default(), "success clears");
+    assert!(!soft(&reg, "7"), "tripped right after a success");
 
     let reg = seed();
     reg.record_call(&ctx, "7", false, false, Some(&bad));

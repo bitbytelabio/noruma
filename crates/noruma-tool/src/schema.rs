@@ -529,7 +529,12 @@ mod tests {
             Ok(Some(r#"{"a":2}"#.to_owned()))
         );
         // Input that is no JSON, or too deep to be read, is left to the check.
-        let deep = format!("{}{}", "[".repeat(200_000), "]".repeat(200_000));
+        // A duplicate below the depth limit must not be rewritten.
+        let deep = format!(
+            r#"{}{{"id":1,"id":2}}{}"#,
+            "[".repeat(MAX_DEPTH + 1),
+            "]".repeat(MAX_DEPTH + 1)
+        );
         for raw in ["", "{", r#"{"id":1,"id":}"#, &deep] {
             assert_eq!(fit_input(None, raw), Ok(None));
         }

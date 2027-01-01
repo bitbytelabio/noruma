@@ -955,32 +955,49 @@ mod tests {
         .await;
     }
 
+    // Block the current-thread runtime so the watcher cannot scan a partial burst.
+    fn wait_for_output(session: &crate::shell_session::PtySession, bytes: i64) {
+        for _ in 0..1000 {
+            if session.total() >= bytes {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("only {} of {bytes} bytes arrived", session.total());
+    }
+
+    async fn monitor_note(m: &Manager) -> String {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let changed = m.inner.changed.notified();
+                let mut notes = m.drain_notifications();
+                if let Some(note) = notes.pop() {
+                    assert!(notes.is_empty(), "extra notifications: {notes:?}");
+                    return note.summary;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("monitor notification")
+    }
+
     /// Output printed before the watcher runs counts, however quiet the program is afterwards.
     #[tokio::test]
     async fn monitor_reports_a_match_printed_at_once() {
         with_manager("monitor", async |tools, tc| {
             let m = tc.tasks.clone().unwrap();
             for i in 0..10 {
-                json(
+                let opened = json(
                     &tools[0],
                     json!({"command": format!("echo LISTENING{i}; sleep 60"), "mode": "monitor", "watch": [format!("LISTENING{i}")]}),
                     tc,
                 )
                 .await;
-                // The shell prints before the watcher task gets to run.
-                std::thread::sleep(Duration::from_millis(100));
-                let mut seen = false;
-                for _ in 0..40 {
-                    seen |= m
-                        .drain_notifications()
-                        .iter()
-                        .any(|n| n.summary.contains(&format!("matched /LISTENING{i}/")));
-                    if seen {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                assert!(seen, "round {i}: no notification");
+                let s = m.session(opened["session_id"].as_str().unwrap()).unwrap();
+                wait_for_output(&s, 10);
+                let note = monitor_note(&m).await;
+                assert!(note.contains(&format!("matched /LISTENING{i}/")), "{note}");
             }
         })
         .await;
@@ -991,17 +1008,21 @@ mod tests {
     async fn monitor_finds_a_match_inside_a_burst() {
         with_manager("burst", async |tools, tc| {
             let m = tc.tasks.clone().unwrap();
-            json(
+            let opened = json(
                 &tools[0],
-                json!({"command": "sleep 0.3; echo NEEDLE; seq 1 20000; sleep 60", "mode": "monitor", "watch": ["NEEDLE"]}),
+                json!({"command": "read -r line; echo NEEDLE; seq 1 20000; sleep 60", "mode": "monitor", "watch": ["NEEDLE"]}),
                 tc,
             )
             .await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            std::thread::sleep(Duration::from_millis(900));
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let n = m.drain_notifications();
-            assert!(n.len() == 1 && n[0].summary.contains("NEEDLE\r\n1\r\n"), "{n:?}");
+            let s = m.session(opened["session_id"].as_str().unwrap()).unwrap();
+            tokio::task::yield_now().await;
+            s.write_input(&Ctx::background(), b"\n", Duration::from_secs(2))
+                .await
+                .expect("release burst");
+            // 88,894 digits and 20,000 CRLFs, plus the match.
+            wait_for_output(&s, 128_902);
+            let note = monitor_note(&m).await;
+            assert!(note.contains("NEEDLE\r\n1\r\n"), "{note}");
         })
         .await;
     }

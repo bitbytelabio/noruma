@@ -183,7 +183,7 @@ async fn run_bash(
     {
         return Ok(run_bash_managed(ctx, tc, &r#in.command, timeout, r#in.run_in_background).await);
     }
-    Ok(run_bash_sync(sys, ctx, tc, &r#in.command, timeout).await)
+    Ok(run_bash_sync(sys, ctx, tc, &r#in.command, timeout, MAX_TASK_OUTPUT_BYTES).await)
 }
 
 async fn run_bash_managed(
@@ -354,6 +354,7 @@ async fn run_bash_sync(
     tc: Option<&ToolContext>,
     command: &str,
     timeout: Duration,
+    output_limit: usize,
 ) -> ToolResult {
     let (dir, env, sb) = match tc {
         Some(tc) => (
@@ -373,7 +374,7 @@ async fn run_bash_sync(
         Ok(p) => p,
         Err(e) => return error_result(format!("Error: {e}")),
     };
-    let ran = run_combined(sys, &prepared, ctx, timeout, offer).await;
+    let ran = run_combined(sys, &prepared, ctx, timeout, offer, output_limit).await;
     let buf_text = String::from_utf8_lossy(&ran.output);
     let mut result = report_sync(ctx, capture(tc, &buf_text), timeout, ran.end, ran.waited);
     result.extra = ran.served.extra;
@@ -456,6 +457,7 @@ async fn run_combined(
     ctx: &Ctx,
     timeout: Duration,
     offer: Option<Offer>,
+    output_limit: usize,
 ) -> Ran {
     let failed = |e: String| Ran {
         end: SyncEnd::Failed(e),
@@ -505,7 +507,7 @@ async fn run_combined(
             if c.closed {
                 return;
             }
-            let room = MAX_TASK_OUTPUT_BYTES.saturating_sub(c.buf.len());
+            let room = output_limit.saturating_sub(c.buf.len());
             c.buf.extend_from_slice(&p[..p.len().min(room)]);
             if p.len() > room {
                 c.buf.extend_from_slice(OVERFLOW_NOTE.as_bytes());
@@ -651,7 +653,12 @@ mod tests {
 
     /// A context with a task manager and an output directory, both under `d`.
     fn managed(d: &TestDir) -> (ToolContext, Arc<Manager>) {
-        let m = Arc::new(Manager::new_with(Arc::new(TmpSys(d.path("tmp"))), "s").unwrap());
+        managed_with_limit(d, MAX_TASK_OUTPUT_BYTES)
+    }
+
+    fn managed_with_limit(d: &TestDir, limit: usize) -> (ToolContext, Arc<Manager>) {
+        let sys = Arc::new(TmpSys(d.path("tmp")));
+        let m = Arc::new(Manager::with_output_limit(sys, "s", limit).expect("task manager"));
         let tc = ToolContext {
             tasks: Some(Arc::clone(&m)),
             output_dir: Some(d.path("spill")),
@@ -738,12 +745,12 @@ mod tests {
     #[tokio::test]
     async fn output_over_the_limit_is_reported() {
         let d = TestDir::new("bash-oversize");
-        let (tc, m) = managed(&d);
+        let (tc, m) = managed_with_limit(&d, 64 << 10);
         let start = Instant::now();
         let out = bash(
             &Ctx::background(),
             &tc,
-            serde_json::json!({"command": "head -c 60000000 /dev/zero | tr '\\0' a; sleep 20"}),
+            serde_json::json!({"command": "head -c 100000 /dev/zero | tr '\\0' a; sleep 20"}),
         )
         .await;
         let msg = out.flatten();
@@ -812,17 +819,21 @@ mod tests {
             output_dir: Some(d.path("spill")),
             ..d.tc()
         };
-        let out = bash(
+        let limit = 64 << 10;
+        let out = run_bash_sync(
+            &OsSys,
             &Ctx::background(),
-            &tc,
-            serde_json::json!({"command": "head -c 150000000 /dev/zero | tr '\\0' a; touch ended", "timeout_ms": 60000}),
+            Some(&tc),
+            "head -c 200000 /dev/zero | tr '\\0' a; touch ended",
+            Duration::from_secs(60),
+            limit,
         )
         .await;
         assert!(
             !out.is_error && d.exists("ended"),
             "the command runs to its end"
         );
-        assert!(spilled(&d).len() < 60_000_000, "{}", spilled(&d).len());
+        assert_eq!(spilled(&d).len(), limit + OVERFLOW_NOTE.len());
         assert!(out.flatten().ends_with(OVERFLOW_NOTE));
     }
 
@@ -914,11 +925,11 @@ mod tests {
     #[tokio::test]
     async fn a_short_burst_over_the_limit_is_cut_not_killed() {
         let d = TestDir::new("bash-burst");
-        let (tc, m) = managed(&d);
+        let (tc, m) = managed_with_limit(&d, 64 << 10);
         let out = bash(
             &Ctx::background(),
             &tc,
-            serde_json::json!({"command": "head -c 60000000 /dev/zero | tr '\\0' a; touch ended"}),
+            serde_json::json!({"command": "head -c 100000 /dev/zero | tr '\\0' a; touch ended"}),
         )
         .await;
         assert!(!out.is_error && d.exists("ended"));
@@ -945,7 +956,7 @@ mod tests {
                 bash(
                     &Ctx::background(),
                     &tc,
-                    serde_json::json!({"command": "sleep 2; echo done"}),
+                    serde_json::json!({"command": "sleep 1; echo done"}),
                 )
                 .await
                 .flatten()

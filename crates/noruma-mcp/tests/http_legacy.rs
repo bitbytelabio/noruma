@@ -163,6 +163,10 @@ async fn an_expired_legacy_session_is_renewed_once_for_all_calls() {
 async fn a_dropped_legacy_call_is_cancelled_on_the_server() {
     let cancelled = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&cancelled);
+    let started = Arc::new(Notify::new());
+    let received = Arc::clone(&started);
+    let done = Arc::new(Notify::new());
+    let notified = Arc::clone(&done);
     let sessions = AtomicUsize::new(0);
     let client = connect(move |_, message, _| {
         if let Some(resp) = legacy_handshake(&message, &sessions) {
@@ -171,20 +175,25 @@ async fn a_dropped_legacy_call_is_cancelled_on_the_server() {
         if message["method"] == "notifications/cancelled" {
             let id = message["params"]["requestId"].clone();
             seen.lock().unwrap().push(id);
+            notified.notify_one();
             return Box::pin(async { response(202, "", stream::empty().boxed()) });
+        }
+        if message["method"] == "tools/call" {
+            received.notify_one();
         }
         Box::pin(std::future::pending())
     })
     .await
     .expect("connect");
     let ctx = Ctx::background();
-    let call = client.call_tool(&ctx, "scan", json!({}));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), call)
-            .await
-            .is_err()
-    );
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::select! {
+        () = started.notified() => {}
+        _ = client.call_tool(&ctx, "scan", json!({})) => panic!("call ended before it was dropped"),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("server never got the call"),
+    }
+    tokio::time::timeout(Duration::from_secs(5), done.notified())
+        .await
+        .expect("dropping the call sends a cancellation");
     assert_eq!(*cancelled.lock().unwrap(), [json!(3)]);
 }
 

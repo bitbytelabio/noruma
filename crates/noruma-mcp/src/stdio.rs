@@ -530,6 +530,7 @@ pub(crate) enum Line<'a> {
 
 pub(crate) struct Scanner {
     buf: Vec<u8>,
+    limit: usize,
     start: usize,
     end: usize,
     /// How many of the bytes from `start` are known to hold no newline.
@@ -539,8 +540,13 @@ pub(crate) struct Scanner {
 
 impl Scanner {
     pub(crate) fn new() -> Scanner {
+        Self::with_limit(MAX_LINE)
+    }
+
+    fn with_limit(limit: usize) -> Scanner {
         Scanner {
-            buf: vec![0; START_BUF],
+            buf: vec![0; START_BUF.min(limit)],
+            limit,
             start: 0,
             end: 0,
             searched: 0,
@@ -574,10 +580,10 @@ impl Scanner {
                 self.start = 0;
             }
             if self.end == len {
-                if len >= MAX_LINE {
+                if len >= self.limit {
                     return Some(Line::TooLong(self.skip_line(r)));
                 }
-                self.buf.resize((len * 2).min(MAX_LINE), 0);
+                self.buf.resize((len * 2).min(self.limit), 0);
             }
             self.fill(r);
         }
@@ -875,8 +881,8 @@ mod tests {
     };
 
     /// The lines of `input`; one over the limit as `too long: <response id>`.
-    fn lines(mut input: impl Read) -> Vec<Vec<u8>> {
-        let mut sc = Scanner::new();
+    fn lines(mut input: impl Read, limit: usize) -> Vec<Vec<u8>> {
+        let mut sc = Scanner::with_limit(limit);
         let mut out = Vec::new();
         while let Some(l) = sc.scan(&mut input) {
             out.push(match l {
@@ -890,32 +896,36 @@ mod tests {
     #[test]
     fn scanner_splits_lines() {
         assert_eq!(
-            lines(&b"a\r\nb\r\r\n\nc"[..]),
+            lines(&b"a\r\nb\r\r\n\nc"[..], MAX_LINE),
             [&b"a"[..], b"b\r", b"", b"c"]
         );
-        assert_eq!(lines(&b"x\r"[..]), [b"x"]);
-        assert!(lines(&b""[..]).is_empty());
+        assert_eq!(lines(&b"x\r"[..], MAX_LINE), [b"x"]);
+        assert!(lines(&b""[..], MAX_LINE).is_empty());
     }
 
     #[test]
     fn scanner_line_limit() {
-        let ok = [vec![b'a'; MAX_LINE - 1], b"\nz".to_vec()].concat();
-        assert_eq!(lines(&ok[..]).len(), 2);
-        assert_eq!(lines(&vec![b'a'; MAX_LINE - 1][..]).len(), 1);
-        let garbage = [vec![b'a'; MAX_LINE], b"\nz".to_vec()].concat();
-        assert_eq!(lines(&garbage[..]), [&b"too long: None"[..], b"z"]);
+        // Grow the buffer at least once before reaching the limit.
+        let limit = START_BUF + 1024;
+        let mut input = vec![b'a'; limit - 1];
+        assert_eq!(lines(&input[..], limit).len(), 1);
+        input.extend_from_slice(b"\nz");
+        assert_eq!(lines(&input[..], limit).len(), 2);
+        input.insert(limit - 1, b'a');
+        assert_eq!(lines(&input[..], limit), [&b"too long: None"[..], b"z"]);
     }
 
     #[test]
     fn scanner_reads_on_after_an_oversized_line() {
-        let text = "x".repeat(MAX_LINE + 100_000);
+        let limit = 4096;
+        let text = "x".repeat(limit + 1024);
         // The id comes first or last, depending on the server.
         let first = format!(r#"{{"jsonrpc":"2.0","id":7,"result":{{"id":1,"text":"{text}"}}}}"#);
         let last = format!(r#"{{"result":{{"id":1,"text":"{text}"}},"jsonrpc":"2.0","id":"b"}}"#);
         let request = format!(r#"{{"id":9,"method":"x","params":"{text}"}}"#);
         let input = format!("one\n{first}\n\n{last}\ntwo\n{request}\nthree");
         assert_eq!(
-            lines(input.as_bytes()),
+            lines(input.as_bytes(), limit),
             [
                 &b"one"[..],
                 b"too long: Some(Int(7))",

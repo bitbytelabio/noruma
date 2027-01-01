@@ -109,11 +109,14 @@ max_connections = 12
 [models]
 anthropic = ["claude-sonnet-4-6", "claude-custom"]
 "openai-codex" = [
-  'gpt-6-luna',
+  'gpt-6-luna', # cheapest
   "gpt-5.3-codex",
 ]
+[other]
+anthropic = ["ignored"]
 "#;
         let cfg = GatewayConfig::parse(raw).expect("valid gateway.toml");
+        assert_eq!(crate::models::parse_gateway_toml_models(raw), cfg.models);
         assert_eq!(cfg.database.backend, Some(DbBackend::Postgres));
         assert_eq!(cfg.database.schema.as_deref(), Some("noruma_auth"));
         assert_eq!(cfg.database.max_connections, Some(12));

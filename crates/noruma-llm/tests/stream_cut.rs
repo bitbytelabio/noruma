@@ -2,7 +2,6 @@
 //! look complete, and how the bytes are split into chunks must not change what is read.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
@@ -139,17 +138,17 @@ async fn answer_and_close(mut conn: TcpStream, body: &[u8]) {
     conn.shutdown().await.expect("closes");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_stream_cut_at_any_byte_is_an_error_or_the_whole_answer() {
     for (format, sse) in STREAMS {
-        let cut = Arc::new(AtomicUsize::new(sse.len()));
+        let bytes = Bytes::from_static(sse.as_bytes());
+        let cut = sse.find('𝄞').expect("multibyte text in every format") + 1;
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("binds");
         let base = format!("http://{}", listener.local_addr().expect("an address"));
-        let at = Arc::clone(&cut);
         let server = tokio::spawn(async move {
-            loop {
+            for end in [sse.len(), cut] {
                 let (conn, _) = listener.accept().await.expect("accepts");
-                answer_and_close(conn, &sse.as_bytes()[..at.load(Ordering::SeqCst)]).await;
+                answer_and_close(conn, &sse.as_bytes()[..end]).await;
             }
         });
         let http = reqwest::Client::builder()
@@ -165,10 +164,12 @@ async fn a_stream_cut_at_any_byte_is_an_error_or_the_whole_answer() {
         let whole = answer(events);
         assert_eq!(whole.0.text(), "đọc 𝄞", "{format}");
         assert_eq!(whole.1, "tool_use", "{format}");
+        let (_, err) = read(&p).await;
+        assert!(err.is_some(), "{format} accepted a TCP cut inside a character");
+        server.await.expect("both connections closed");
 
         for end in 0..sse.len() {
-            cut.store(end, Ordering::SeqCst);
-            let (events, err) = read(&p).await;
+            let (events, err) = read(&through(format, vec![bytes.slice(..end)])).await;
             if err.is_none() {
                 assert_eq!(
                     answer(events),
@@ -177,12 +178,16 @@ async fn a_stream_cut_at_any_byte_is_an_error_or_the_whole_answer() {
                 );
             }
         }
-        server.abort();
     }
 }
 
 /// Answers with `chunks`, one body chunk each.
 struct Chunks(Vec<Bytes>);
+
+fn through(format: ProviderFormat, chunks: Vec<Bytes>) -> Arc<dyn Provider> {
+    let client = HttpClient::new(Arc::new(Chunks(chunks)));
+    provider(format, "http://127.0.0.1", client)
+}
 
 impl RoundTripper for Chunks {
     fn round_trip<'a>(
@@ -204,17 +209,14 @@ impl RoundTripper for Chunks {
 #[tokio::test]
 async fn chunk_borders_and_line_ends_do_not_change_what_is_read() {
     for (format, sse) in STREAMS {
-        let through = |chunks: Vec<Bytes>| {
-            let client = HttpClient::new(Arc::new(Chunks(chunks)));
-            provider(format, "http://127.0.0.1", client)
-        };
-        let (whole, err) = read(&through(vec![Bytes::from_static(sse.as_bytes())])).await;
+        let bytes = Bytes::from_static(sse.as_bytes());
+        let (whole, err) = read(&through(format, vec![bytes])).await;
         assert!(err.is_none(), "{format}: {err:?}");
         for text in [sse.to_owned(), sse.replace('\n', "\r\n")] {
             let bytes = Bytes::from(text);
             for at in 0..=bytes.len() {
                 let chunks = vec![bytes.slice(..at), bytes.slice(at..)];
-                let (events, err) = read(&through(chunks)).await;
+                let (events, err) = read(&through(format, chunks)).await;
                 assert!(err.is_none(), "{format} split at byte {at}: {err:?}");
                 assert_eq!(events, whole, "{format} split at byte {at}");
             }

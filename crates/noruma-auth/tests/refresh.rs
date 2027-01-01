@@ -19,6 +19,7 @@ use noruma_auth::{AuthProvider, OAuthCredential, Pool, PoolOptions};
 use serde_json::{Value, json};
 use sqlx::Connection as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use tokio::sync::Notify;
 
 enum TokenMode {
     Ok,
@@ -298,12 +299,23 @@ async fn resolve(pool: &Pool) -> Option<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_canceled_during_the_exchange_does_not_lose_the_new_refresh_token() {
+    let spent = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
     let (pool, id) = rotating_pool("canceled", |_, _| {
-        Box::new(|| tokio::time::sleep(Duration::from_millis(200)).boxed())
+        let spent = Arc::clone(&spent);
+        let release = Arc::clone(&release);
+        Box::new(move || {
+            spent.notify_one();
+            Arc::clone(&release).notified_owned().boxed()
+        })
     })
     .await;
-    let canceled = tokio::time::timeout(Duration::from_millis(100), resolve(&pool)).await;
-    assert!(canceled.is_err(), "the caller left in the middle");
+    tokio::select! {
+        () = spent.notified() => {}
+        result = resolve(&pool) => panic!("caller returned before the issuer replied: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("issuer never got the token"),
+    }
+    release.notify_one();
 
     assert_eq!(resolve(&pool).await.as_deref(), Some("tok-1"));
     let row = pool.store().get(id).await.unwrap().unwrap();

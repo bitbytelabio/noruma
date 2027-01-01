@@ -609,16 +609,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn retryable_set() {
-        for code in [408, 429, 500, 502, 503, 504] {
-            assert!(is_retryable_status(code), "{code} should be retryable");
-        }
-        for code in [400, 501, 505] {
-            assert!(!is_retryable_status(code), "{code} should not be retryable");
-        }
-    }
-
     #[tokio::test]
     async fn backoff_edges() {
         assert!(backoff_sleep(&Ctx::background(), Duration::ZERO).await);

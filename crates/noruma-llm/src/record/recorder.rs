@@ -922,7 +922,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn records_of_one_session_are_stored_in_the_order_of_their_calls() {
         /// Reports the request's `max_tokens` as its output, to tell the calls apart.
         struct Echo;

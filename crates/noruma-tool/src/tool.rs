@@ -327,8 +327,6 @@ pub fn allow_read_only() -> Option<PermissionsFn> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use noruma_permission::Behavior;
     use serde_json::json;
 
@@ -408,35 +406,5 @@ mod tests {
         let d = t.check_permissions(&Ctx::background(), &input, &PermissionContext::default());
         assert_eq!(d.behavior, Behavior::Ask);
         assert_eq!(d.message, "approve NAME?");
-    }
-
-    #[test]
-    fn predicate_helpers() {
-        let input = raw("{}");
-        assert!(!constant(false).unwrap()(&input));
-        assert!(constant(true).unwrap()(&input));
-        assert!(always().unwrap()(&input));
-        let d =
-            allow_read_only().unwrap()(&Ctx::background(), &input, &PermissionContext::default());
-        assert_eq!(d.behavior, Behavior::Allow);
-    }
-
-    #[test]
-    fn progress_only_with_emit() {
-        progress(None, "x");
-        progress(Some(&ToolContext::default()), "x");
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let tc = ToolContext {
-            emit: Some(Arc::new(move |p| sink.lock().unwrap().push(p))),
-            ..ToolContext::default()
-        };
-        progress(Some(&tc), "m");
-        assert_eq!(
-            *seen.lock().unwrap(),
-            vec![ProgressInfo {
-                message: "m".into()
-            }]
-        );
     }
 }

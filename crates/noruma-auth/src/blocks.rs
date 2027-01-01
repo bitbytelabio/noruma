@@ -433,7 +433,7 @@ mod tests {
         let header_only = report(
             AuthProvider::Anthropic,
             claude_gates(),
-            &serde_json::json!({"source": "ratelimit-headers"}),
+            &Value::Object(codex::header_report_metadata()),
         );
         assert!(!scope_proven_healthy(
             AuthProvider::Anthropic,
@@ -469,17 +469,6 @@ mod tests {
             "",
             NOW
         ));
-    }
-
-    #[test]
-    fn header_only_report_not_trusted_for_healing() {
-        let r = UsageReport {
-            provider: AuthProvider::Anthropic.as_str().to_owned(),
-            fetched_at_ms: NOW,
-            limits: claude_gates(),
-            metadata: codex::header_report_metadata(),
-        };
-        assert!(!scope_proven_healthy(AuthProvider::Anthropic, &r, "", NOW));
     }
 
     #[test]

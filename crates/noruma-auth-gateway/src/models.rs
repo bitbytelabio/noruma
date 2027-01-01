@@ -405,28 +405,4 @@ mod tests {
                 .is_none()
         );
     }
-
-    #[test]
-    fn parses_gateway_toml_models_section() {
-        let toml = r#"
-# gateway config
-[models]
-anthropic = ["claude-sonnet-4-6", "claude-custom"]
-"openai-codex" = [
-  'gpt-6-luna', # cheapest
-  "gpt-5.3-codex",
-]
-[other]
-anthropic = ["ignored"]
-"#;
-        let parsed = parse_gateway_toml_models(toml);
-        assert_eq!(
-            parsed.get("anthropic").unwrap(),
-            &vec!["claude-sonnet-4-6".to_owned(), "claude-custom".to_owned()]
-        );
-        assert_eq!(
-            parsed.get("openai-codex").unwrap(),
-            &vec!["gpt-6-luna".to_owned(), "gpt-5.3-codex".to_owned()]
-        );
-    }
 }
