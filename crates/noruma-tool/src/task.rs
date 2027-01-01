@@ -1624,8 +1624,10 @@ mod tests {
 
     #[test]
     fn nothing_started_during_cleanup_survives_it() {
-        const SLEEPS: std::ops::Range<u32> = 7000..7030;
-        for secs in SLEEPS {
+        // Of this process alone: what is found in the end is killed.
+        let first = 1_000_000 + std::process::id() * 100;
+        let sleeps = first..first + 30;
+        for secs in sleeps.clone() {
             let m = manager(&format!("race{secs}"));
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let spawner = {
@@ -1653,7 +1655,7 @@ mod tests {
             .filter_map(|l| l.trim().split_once(' '))
             .filter_map(|(pid, args)| {
                 let secs = args.trim().strip_prefix("sleep ")?.parse().ok()?;
-                SLEEPS.contains(&secs).then_some((pid.parse().ok()?, secs))
+                sleeps.contains(&secs).then_some((pid.parse().ok()?, secs))
             })
             .collect();
         for (pid, _) in &left {

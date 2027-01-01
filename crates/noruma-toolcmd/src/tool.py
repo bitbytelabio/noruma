@@ -43,15 +43,19 @@ def _call(name, args=None, /, **kw):
             sock.connect(_os.path.join(_os.environ.get("NORUMA_TOOLS", ""), "sock"))
         except OSError:
             raise ToolError(_LOST) from None
-        # A supervisor that refuses the call does not read it, but says why.
-        with _suppress(ConnectionError):
-            for at in range(0, len(request), _MAX_CHUNK):
-                _send(sock, _INPUT, request[at : at + _MAX_CHUNK])
-            _send(sock, _RUN)
         try:
+            # A supervisor that refuses the call does not read it, but says why.
+            with _suppress(ConnectionError):
+                for at in range(0, len(request), _MAX_CHUNK):
+                    _send(sock, _INPUT, request[at : at + _MAX_CHUNK])
+                _send(sock, _RUN)
             status, out, err = _answer(sock, name)
         except ConnectionError:
             raise ToolError(_LOST) from None
+        finally:
+            # A forked child has a copy of the socket, and a close here would not end the call.
+            with _suppress(OSError):
+                sock.shutdown(_socket.SHUT_RDWR)
     if status:
         raise ToolError(err.decode("utf-8", "replace").strip() or f"{name} failed")
     return out.decode("utf-8", "replace")

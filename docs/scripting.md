@@ -43,7 +43,7 @@ Every tool is exposed via `tool.<Name>(...)` or `tool("<Name>", ...)`. A tool ca
 
 `tool.json` parses the tool's text response as JSON (`json.loads`, `JSON.parse`, or `serde_json::from_str`). `tool.all` starts all listed calls before waiting for results (`asyncio.gather`, `Promise.all`, or sending all requests before calling `blocking_recv`).
 
-The last expression statement of a cell is its returned value, formatted after `→ `. In Python and JS, if that last expression evaluates to a tool call (coroutine or promise) — even without `await` — it is awaited before returning.
+The last expression statement of a cell is its returned value, formatted after `→ `. In Python and JS, if that last expression is a tool call without `await` (a coroutine or a promise), it is awaited before returning. A Python `Task` or `Future` is shown as it is.
 
 ### Errors
 
@@ -132,7 +132,7 @@ many = tool.all([["Read", {"file_path": "a.rs"}], ["Read", {"file_path": "b.rs"}
 
 The host binary can serve both as client and supervisor. Call `ScriptTools::install()` early in `main` (first call wins via `OnceLock`). Per-run overrides go in `noruma_harness::query::QueryInput::script_tools`.
 
-```rust,ignore
+```rust,no_run
 fn main() {
     let mut args = std::env::args_os();
     let program = args.next().unwrap_or_default();
@@ -176,12 +176,12 @@ If `launcher` is `Some(vec![])`, the `bash` found on `PATH` must supervise itsel
 | `MAX_CALLS` | `1_000` | `noruma_tool::script` | Total tool calls made by a script and its nested scripts (`harness/tools.rs`) |
 | `MAX_DEPTH` | `3` | `noruma_tool::script` | Nesting depth of `Bash`/`Eval` calls inside scripts |
 | `MAX_ANSWER` | `32 MiB` | `noruma_tool::script` | Largest single answer returned to a script (text + image base64); also caps nested images attached to one `Eval` result |
-| `MAX_WAITING` | `64 MiB` | `noruma_tool::script` (private) | Total bytes of large answers (`> WINDOW`) waiting across all scripts of a run |
+| `MAX_WAITING` | `64 MiB` | `noruma_tool::script` (private) | Bytes of large answers (`> WINDOW`) handed to the scripts of a run at a time; finished answers that do not fit wait in memory for their turn |
 | `MAX_RUN` | `600 s` | `noruma_tool::script` | Wall-clock cap for a supervised `Bash` command, including paused tool-call time |
 | `MAX_INPUT` | `16 MiB` | `noruma_toolcmd` | Input bytes of one command call (arguments, `@file`, stdin) |
 | `MAX_PENDING_INPUT` | `64 MiB` | `noruma_toolcmd` | Total input bytes held by unfinished calls of one command |
 | `WINDOW` | `1 MiB` | `noruma_toolcmd` | Per-call answer bytes in flight before the client sends `Body::Ack` |
-| `MAX_CHUNK` | `64 KiB` | `noruma_toolcmd` | Largest payload per `Input`/`Out`/`Err`/`Image` frame |
+| `MAX_CHUNK` | `64 KiB` | `noruma_toolcmd` | Size of the parts that inputs and answers are sent in; a receiver accepts up to `MAX_PAYLOAD` |
 | `MAX_PAYLOAD` | `4 MiB` | `noruma_toolcmd` (private) | Largest payload accepted for any frame on the wire |
 | `MAX_CLIENTS` | `128` | `noruma_toolcmd` (private) | Connected Unix socket clients served at once per supervisor |
 | `MAX_QUEUED` | `1 MiB` | `noruma_toolcmd` (private) | Outgoing bytes buffered toward the host before the supervisor stops reading clients |

@@ -1002,4 +1002,22 @@ mod tests {
         assert_eq!(req.thinking.as_deref(), Some("adaptive"));
         assert_eq!(req.stop, vec!["END"]);
     }
+
+    #[test]
+    fn provider_format_round_trip() {
+        for (raw, expected) in [
+            ("anthropic", ProviderFormat::Anthropic),
+            ("openai", ProviderFormat::OpenAi),
+            ("openai-responses", ProviderFormat::OpenAiResponses),
+            ("openai-codex", ProviderFormat::OpenAiCodex),
+            ("gemini", ProviderFormat::Gemini),
+        ] {
+            assert_eq!(raw.parse::<ProviderFormat>().unwrap(), expected);
+            assert_eq!(expected.to_string(), raw);
+        }
+        assert!(matches!(
+            "bogus".parse::<ProviderFormat>(),
+            Err(LlmError::UnknownFormat(_))
+        ));
+    }
 }

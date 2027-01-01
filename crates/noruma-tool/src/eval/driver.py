@@ -41,8 +41,10 @@ current_id = None
 call_seq = 0
 
 
-def send(frame):
-    data = (json.dumps(frame, separators=(",", ":")) + "\n").encode("utf-8")
+def send(frame, errors="replace"):
+    # Not escaped: rules and hooks match the arguments of a call as they are written here. A half
+    # of a surrogate pair, as in the name of a file that is no UTF-8, has no place in a frame.
+    data = (json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8", errors)
     view = memoryview(data)
     with send_lock:
         written = 0
@@ -96,7 +98,8 @@ async def call_tool(name, args):
     fut = asyncio.get_running_loop().create_future()
     pending[call] = fut
     try:
-        send({"type": "tool_call", "id": current_id, "call": call, "name": name, "args": args})
+        frame = {"type": "tool_call", "id": current_id, "call": call, "name": name, "args": args}
+        send(frame, errors="strict")
         return await fut
     finally:
         pending.pop(call, None)
@@ -230,7 +233,8 @@ def run(code):
     if tail is None:
         return None
     v = run_code(compile(tail, CELL, "eval", flags=FLAGS))
-    return run_awaitable(v) if inspect.isawaitable(v) else v
+    # A call nobody awaited. A task is state of the cell: showing it must not wait for it.
+    return run_awaitable(v) if inspect.iscoroutine(v) else v
 
 
 def format_error(e):

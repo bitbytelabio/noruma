@@ -128,7 +128,8 @@ acquire_timeout_secs = 10
 auto_migrate = true
 
 [models]
-# Optional per-provider allowlists replacing bundled/discovered models.
+# Optional, per provider: the models to list instead of the bundled and discovered ones.
+# Other models still work; to restrict a client, use `models` in clients.json.
 anthropic = ["claude-sonnet-4-6"]
 "openai-codex" = ["gpt-6-luna"]
 ```

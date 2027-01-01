@@ -39,6 +39,7 @@ mod guides {
     struct Crate;
     #[doc = include_str!("../../../README.md")]
     struct Workspace;
+    #[cfg(feature = "auth-sqlite")]
     #[doc = include_str!("../../../docs/usage.md")]
     struct Usage;
     #[doc = include_str!("../../../docs/scripting.md")]

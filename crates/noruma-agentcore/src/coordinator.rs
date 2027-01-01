@@ -253,4 +253,28 @@ mod tests {
             ["x".to_owned(), cfg.system_segment(&[])]
         );
     }
+
+    #[test]
+    fn worker_definition_defaults() {
+        let d = CoordinatorConfig::default().worker_definition();
+        assert_eq!(d.name, "worker");
+        assert_eq!(d.system_prompt, DEFAULT_WORKER_PROMPT);
+        assert_eq!(d.spawns, Spawns::None);
+        assert!(d.tools.is_empty());
+        assert_eq!(d.permission_mode, None);
+        assert_eq!(d.max_turns, None);
+
+        let cfg = CoordinatorConfig {
+            worker_prompt: vec!["a".into(), "b".into()],
+            worker_tools: vec!["Read".into()],
+            permission_mode: Some(PermissionMode::Plan),
+            max_turns: Some(3),
+            max_parallel: None,
+        };
+        let d = cfg.worker_definition();
+        assert_eq!(d.system_prompt, "a\n\nb");
+        assert_eq!(d.tools, ["Read"]);
+        assert_eq!(d.permission_mode, Some(PermissionMode::Plan));
+        assert_eq!(d.max_turns, Some(3));
+    }
 }

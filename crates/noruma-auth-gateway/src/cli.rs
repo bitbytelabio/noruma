@@ -687,4 +687,88 @@ mod tests {
 
         assert!(parse(&["--db-backend", "mysql", "accounts"]).is_err());
     }
+
+    #[test]
+    fn provider_arg_value_names() {
+        let Command::Login(l) = parse(&["login", "openai-codex", "--device"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected login");
+        };
+        assert!(matches!(l.provider, ProviderArg::OpenaiCodex));
+        assert!(l.device);
+
+        let Command::Login(l) = parse(&["login", "anthropic"]).unwrap().command else {
+            panic!("expected login");
+        };
+        assert!(matches!(l.provider, ProviderArg::Anthropic));
+        assert!(!l.device);
+
+        assert_eq!(
+            err_kind(&["login", "openai_codex"]),
+            ErrorKind::InvalidValue
+        );
+        assert_eq!(err_kind(&["login", "foo"]), ErrorKind::InvalidValue);
+        assert_eq!(err_kind(&["login"]), ErrorKind::MissingRequiredArgument);
+
+        assert_eq!(
+            ProviderArg::Anthropic.to_provider(),
+            AuthProvider::Anthropic
+        );
+        assert_eq!(
+            ProviderArg::OpenaiCodex.to_provider(),
+            AuthProvider::OpenAiCodex
+        );
+        assert_eq!(ProviderArg::Anthropic.to_provider().as_str(), "anthropic");
+        assert_eq!(
+            ProviderArg::OpenaiCodex.to_provider().as_str(),
+            "openai-codex"
+        );
+    }
+
+    #[test]
+    fn subcommand_flags() {
+        let Command::Usage(u) = parse(&["usage", "--refresh", "--json", "--provider", "anthropic"])
+            .unwrap()
+            .command
+        else {
+            panic!("expected usage");
+        };
+        assert!(u.refresh && u.json);
+        assert!(matches!(u.provider, Some(ProviderArg::Anthropic)));
+
+        let Command::Check(c) = parse(&["check", "--strict"]).unwrap().command else {
+            panic!("expected check");
+        };
+        assert!(c.strict && !c.json);
+
+        let Command::Token(t) = parse(&["token", "--regenerate", "--json"]).unwrap().command else {
+            panic!("expected token");
+        };
+        assert!(t.regenerate && t.json);
+
+        let Command::Clients(c) = parse(&["clients", "hash", "tok"]).unwrap().command else {
+            panic!("expected clients");
+        };
+        let ClientsCommand::Hash { token } = c.command;
+        assert_eq!(token, "tok");
+
+        let Command::Logout(l) = parse(&["logout", "anthropic", "a@b.c"]).unwrap().command else {
+            panic!("expected logout");
+        };
+        assert!(matches!(l.provider, ProviderArg::Anthropic));
+        assert_eq!(l.target, "a@b.c");
+
+        let Command::ImportOmp(i) = parse(&["import-omp", "--db", "/x"]).unwrap().command else {
+            panic!("expected import-omp");
+        };
+        assert_eq!(i.db.as_deref(), Some(Path::new("/x")));
+
+        assert!(matches!(
+            parse(&["status", "--json"]).unwrap().command,
+            Command::Status(StatusArgs { json: true })
+        ));
+        assert_eq!(err_kind(&["bogus"]), ErrorKind::InvalidSubcommand);
+    }
 }

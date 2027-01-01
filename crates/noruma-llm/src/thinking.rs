@@ -1750,4 +1750,41 @@ mod tests {
             "pre answer with `<think>literal</think>`\n```xml\n<think>in fence</think>\n```\ndone"
         );
     }
+
+    #[test]
+    fn thinking_level_parse_order_and_serde() {
+        for (raw, expected) in [
+            ("off", ThinkingLevel::Off),
+            ("NONE", ThinkingLevel::Off),
+            ("disabled", ThinkingLevel::Off),
+            ("min", ThinkingLevel::Minimal),
+            ("minimal", ThinkingLevel::Minimal),
+            ("lo", ThinkingLevel::Low),
+            ("low", ThinkingLevel::Low),
+            ("med", ThinkingLevel::Medium),
+            ("medium", ThinkingLevel::Medium),
+            ("hi", ThinkingLevel::High),
+            ("high", ThinkingLevel::High),
+            ("xhigh", ThinkingLevel::XHigh),
+            ("x-high", ThinkingLevel::XHigh),
+            ("max", ThinkingLevel::Max),
+            ("maximum", ThinkingLevel::Max),
+            ("persistent", ThinkingLevel::Persistent),
+        ] {
+            assert_eq!(raw.parse::<ThinkingLevel>().unwrap(), expected);
+        }
+        assert!("bogus".parse::<ThinkingLevel>().is_err());
+        assert!(ThinkingLevel::Off < ThinkingLevel::Minimal);
+        assert!(ThinkingLevel::Minimal < ThinkingLevel::Low);
+        assert!(ThinkingLevel::Low < ThinkingLevel::Medium);
+        assert!(ThinkingLevel::Medium < ThinkingLevel::High);
+        assert!(ThinkingLevel::High < ThinkingLevel::XHigh);
+        assert!(ThinkingLevel::XHigh < ThinkingLevel::Max);
+        let j = serde_json::to_string(&ThinkingLevel::XHigh).unwrap();
+        assert_eq!(j, "\"xhigh\"");
+        assert_eq!(
+            serde_json::from_str::<ThinkingLevel>(&j).unwrap(),
+            ThinkingLevel::XHigh
+        );
+    }
 }

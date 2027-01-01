@@ -42,6 +42,9 @@ jobs:
             cargo check -p noruma --no-default-features --features "$feature" --locked
           done
           cargo check -p noruma-shardx --features control --locked
+      - name: Crates build from their packages
+        if: github.event_name != 'pull_request'
+        run: cargo publish --workspace --dry-run --locked
 
   proofs:
     name: proofs

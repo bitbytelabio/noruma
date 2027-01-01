@@ -76,17 +76,20 @@ async fn controller_enforces_six_gates_counter_reset_and_coalescing() {
     };
 
     // Gate 1: Aborted turn skipped & counter reset
-    ctrl.on_turn_start(false);
-    for _ in 0..5 {
-        ctrl.on_tool_result();
-    }
-    assert!(!ctrl.on_turn_end(
-        TurnEndSignal {
-            terminal_reason: TerminalReason::AbortedStreaming,
+    for terminal_reason in [
+        TerminalReason::AbortedStreaming,
+        TerminalReason::AbortedTools,
+    ] {
+        ctrl.on_turn_start(false);
+        for _ in 0..5 {
+            ctrl.on_tool_result();
+        }
+        let aborted = TurnEndSignal {
+            terminal_reason,
             ..ok_sig
-        },
-        empty_snapshot
-    ));
+        };
+        assert!(!ctrl.on_turn_end(aborted, empty_snapshot));
+    }
 
     // Counter was reset: 2 tool calls now must NOT accumulate with previous 5
     ctrl.on_turn_start(false);

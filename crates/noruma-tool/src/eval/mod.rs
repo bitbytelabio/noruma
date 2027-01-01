@@ -1267,6 +1267,33 @@ mod tests {
         )
         .await;
         assert_eq!(out.flatten(), "→ 'echo:{\"file_path\":\"a\"}'", "{out:?}");
+        let task = "import asyncio\nt = asyncio.ensure_future(asyncio.sleep(60))\nt";
+        let input = serde_json::json!({"code": task, "timeout": 20});
+        let out = call_tc(&tool, &loopback_tc(&d), &Ctx::background(), input).await;
+        assert!(out.flatten().contains("<Task pending"), "{out:?}");
+    }
+
+    /// Rules and hooks match the text of the arguments.
+    #[tokio::test]
+    async fn python_arguments_are_not_escaped() {
+        let Some(opts) = test_opts() else { return };
+        let d = TestDir::new("eval-py-unicode");
+        let tool = eval_tool(opts);
+        for (code, want) in [
+            (
+                "await tool.Echo(q='đăng 😀')",
+                "→ 'echo:{\"q\":\"đăng 😀\"}'",
+            ),
+            ("print('\\udcff')", "?\n"),
+            (
+                "try:\n    await tool.Echo(q='\\udcff')\nexcept UnicodeEncodeError:\n    print('refused')",
+                "refused\n",
+            ),
+        ] {
+            let input = serde_json::json!({"code": code, "timeout": 20});
+            let out = call_tc(&tool, &loopback_tc(&d), &Ctx::background(), input).await;
+            assert_eq!(out.flatten(), want, "{code}");
+        }
     }
 
     #[tokio::test]
