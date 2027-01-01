@@ -2,13 +2,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use noruma_llm::boundary::{last_boundary_index, pair_tool_blocks};
+use noruma_llm::boundary::{last_boundary_index, pair_tool_blocks, tool_blocks_paired};
 use noruma_llm::types::{ContentBlock, Message, Role};
 use noruma_noa::types::{NUDGE_MESSAGE_ID, SUMMARY_ID_PREFIX, TRUNCATION_MARKER};
 use noruma_noa::{CompressionState, CoreMessage, NoaContentType, NoaRole};
 use serde_json::value::RawValue;
 
-use crate::identity::{derive_message_id, strip_ref_tag, tagged};
+use crate::identity::{message_id_bytes, strip_ref_tag, tagged};
 use sha2::{Digest as _, Sha256};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,7 +53,7 @@ pub fn project(msgs: &[Message]) -> (Vec<CoreMessage>, Sidecar) {
             let Some(mut core) = project_block(&m.role, b, &tool_names) else {
                 continue;
             };
-            prefix.update(derive_message_id(
+            prefix.update(message_id_bytes(
                 core.role,
                 core.content_type,
                 &core.text,
@@ -123,7 +123,11 @@ fn project_block(
 ) -> Option<CoreMessage> {
     match b {
         ContentBlock::Text { text } => Some(if *role == Role::User {
-            core(NoaRole::User, NoaContentType::Text, strip_ref_tag(text))
+            core(
+                NoaRole::User,
+                NoaContentType::Text,
+                strip_ref_tag(text).to_owned(),
+            )
         } else {
             core(NoaRole::Assistant, NoaContentType::Text, text.clone())
         }),
@@ -172,7 +176,7 @@ fn project_block(
             ..core(
                 NoaRole::Tool,
                 NoaContentType::ToolResult,
-                strip_ref_tag(&flatten_tool_result(content)),
+                tool_result_text(content),
             )
         }),
         _ => None,
@@ -187,17 +191,20 @@ pub(crate) fn restore_tool_results(view: &mut [CoreMessage], msgs: &[Message], s
             && let ContentBlock::ToolResult { content, .. } =
                 &msgs[origin.msg_idx].blocks()[origin.blk_idx]
         {
-            m.text = strip_ref_tag(&flatten_tool_result(content));
+            m.text = tool_result_text(content);
         }
     }
 }
-fn flatten_tool_result(blocks: &[ContentBlock]) -> String {
+
+fn tool_result_text(blocks: &[ContentBlock]) -> String {
     let parts: Vec<&str> = blocks
         .iter()
         .filter_map(ContentBlock::as_text)
         .filter(|t| !t.is_empty())
         .collect();
-    parts.join("\n")
+    let mut text = parts.join("\n");
+    text.truncate(strip_ref_tag(&text).len());
+    text
 }
 
 #[derive(Debug, Default)]
@@ -253,7 +260,29 @@ pub fn reassemble(
             out.push(m);
         }
     }
-    drop_empty(pair_tool_blocks(&out))
+    drop_empty(if pairing_changes_nothing(&out) {
+        out
+    } else {
+        pair_tool_blocks(&out)
+    })
+}
+
+/// Whether [`pair_tool_blocks`] would only copy `msgs`. [`tool_blocks_paired`] accepts results in
+/// any order, pairing puts them in the order of the calls.
+fn pairing_changes_nothing(msgs: &[Message]) -> bool {
+    tool_blocks_paired(msgs)
+        && msgs.array_windows().all(|[call, answer]| {
+            !call.role.is_assistant()
+                || call.tool_uses().zip(answer.blocks()).all(|pair| {
+                    matches!(
+                        pair,
+                        (
+                            ContentBlock::ToolUse { id, .. },
+                            ContentBlock::ToolResult { tool_use_id, .. },
+                        ) if id == tool_use_id
+                    )
+                })
+        })
 }
 
 fn rebuild_message(
@@ -268,60 +297,74 @@ fn rebuild_message(
         .filter_map(|c| {
             let o = sc.origins.get(&c.id)?;
             let b = blocks.get(o.blk_idx)?;
-            Some(rebuild_block(b.clone(), c, sc, opts))
+            Some(rebuild_block(b, c, sc, opts))
         })
         .collect();
     (!content.is_empty()).then(|| Message::new(orig.role.clone(), content))
 }
 
 fn rebuild_block(
-    mut b: ContentBlock,
+    b: &ContentBlock,
     c: &CoreMessage,
     sc: &Sidecar,
     opts: &mut ReassembleOptions<'_>,
 ) -> ContentBlock {
-    match &mut b {
-        ContentBlock::Text { text } => {
-            *text = if opts.tag && c.role == NoaRole::User {
+    match b {
+        ContentBlock::Text { .. } => {
+            let text = if opts.tag && c.role == NoaRole::User {
                 tagged(&c.text, c, opts.state.as_deref_mut())
             } else {
                 c.text.clone()
             };
+            ContentBlock::Text { text }
         }
         ContentBlock::Thinking {
             thinking,
             signature,
-        } => {
-            if signature.is_empty() {
-                thinking.clone_from(&c.text);
-            }
-            *signature = sc.signatures.get(&c.id).cloned().unwrap_or_default();
-        }
+        } => ContentBlock::Thinking {
+            thinking: if signature.is_empty() {
+                c.text.clone()
+            } else {
+                thinking.clone()
+            },
+            signature: sc.signatures.get(&c.id).cloned().unwrap_or_default(),
+        },
         ContentBlock::ToolUse {
+            id,
+            name,
             input,
             thought_signature,
-            ..
         } => {
             let orig_raw = input.as_deref().map_or("", RawValue::get);
-            if c.text != orig_raw
-                && let Ok(raw) = RawValue::from_string(c.text.clone())
-            {
-                *input = Some(raw);
-                thought_signature.clear();
+            let edited = if c.text == orig_raw {
+                None
+            } else {
+                RawValue::from_string(c.text.clone()).ok()
+            };
+            let (input, thought_signature) = match edited {
+                Some(raw) => (Some(raw), String::new()),
+                None => (input.clone(), thought_signature.clone()),
+            };
+            ContentBlock::ToolUse {
+                id: id.clone(),
+                name: name.clone(),
+                input,
+                thought_signature,
             }
         }
         ContentBlock::ToolResult {
-            content, is_error, ..
+            tool_use_id,
+            content,
+            ..
         } => {
-            let non_text: Vec<ContentBlock> = if !c.text.contains(TRUNCATION_MARKER) {
-                content
-                    .iter()
-                    .filter(|cb| !matches!(cb, ContentBlock::Text { .. }))
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            let mut non_text: Vec<ContentBlock> = content
+                .iter()
+                .filter(|cb| !matches!(cb, ContentBlock::Text { .. }))
+                .cloned()
+                .collect();
+            if !non_text.is_empty() && c.text.contains(TRUNCATION_MARKER) {
+                non_text.clear();
+            }
             let body = if opts.tag {
                 tagged(&c.text, c, opts.state.as_deref_mut())
             } else {
@@ -332,12 +375,14 @@ fn rebuild_block(
                 new_content.push(ContentBlock::text(body));
             }
             new_content.extend(non_text);
-            *content = new_content;
-            *is_error = sc.tool_result_is_error.get(&c.id).copied().unwrap_or(false);
+            ContentBlock::ToolResult {
+                tool_use_id: tool_use_id.clone(),
+                content: new_content,
+                is_error: sc.tool_result_is_error.get(&c.id).copied().unwrap_or(false),
+            }
         }
-        _ => {}
+        _ => b.clone(),
     }
-    b
 }
 
 fn is_synthetic(c: &CoreMessage) -> bool {
@@ -357,7 +402,8 @@ fn drop_empty(msgs: Vec<Message>) -> Vec<Message> {
             if m.blocks().is_empty() {
                 return false;
             }
-            if m.role == Role::Assistant && m.text().is_empty() && !m.has_tool_uses() {
+            let mut texts = m.blocks().iter().filter_map(ContentBlock::as_text);
+            if m.role == Role::Assistant && texts.all(str::is_empty) && !m.has_tool_uses() {
                 return m.blocks().iter().any(|b| {
                     matches!(
                         b,

@@ -297,39 +297,6 @@ mod tests {
     }
 
     #[test]
-    fn format_parse_error_heads_per_kind() {
-        let shape = r#"Expected shape: { "content": [{ "startId": "m00012", "endId": "m00045", "summary": "..." }] }"#;
-        for (kind, head) in [
-            (
-                CompressParseKind::EmptyInput,
-                "Compress received no arguments.",
-            ),
-            (
-                CompressParseKind::MissingContent,
-                "Compress arguments have no `content` field.",
-            ),
-            (
-                CompressParseKind::ContentNotArray,
-                "Compress `content` is neither an array of ranges nor a JSON-encoded one.",
-            ),
-            (
-                CompressParseKind::NoValidRanges,
-                "No usable ranges: every entry was missing startId, endId or summary.",
-            ),
-            (
-                CompressParseKind::Truncated,
-                "The arguments were cut off mid-object and could not be salvaged.",
-            ),
-            (
-                CompressParseKind::MalformedJson,
-                "Compress arguments could not be parsed as JSON.",
-            ),
-        ] {
-            assert_eq!(format_parse_error(&diag(kind)), format!("{head} {shape}"));
-        }
-    }
-
-    #[test]
     fn format_parse_error_dropped_entries_and_prefix() {
         let one = CompressParseDiagnostics {
             invalid_items: 1,

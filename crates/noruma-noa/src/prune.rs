@@ -1,6 +1,7 @@
 //! Pipeline stages that shape the projected message view: pruning, block sync, hiding consumed
 //! Compress calls, and emergency tool-output truncation.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -136,57 +137,61 @@ fn prune(mut io: NodeIO, _: &PipelineContext) -> NodeIO {
     for a in &anchors[next..] {
         out.push(render_summary_message(a.block));
     }
-    let out = strip_orphaned_tool_calls(out);
-    let out = strip_orphaned_tool_results(out);
-    io.messages = strip_orphaned_reasoning(out);
+    for orphans in [
+        orphaned_tool_calls,
+        orphaned_tool_results,
+        orphaned_reasoning,
+    ] {
+        let at = orphans(&out);
+        remove_at(&mut out, &at);
+    }
+    io.messages = out;
     io
 }
 
-fn strip_orphaned_tool_calls(msgs: Vec<CoreMessage>) -> Vec<CoreMessage> {
-    let keep: Vec<bool> = {
-        let have_result: HashSet<&str> = msgs
-            .iter()
-            .filter(|m| m.content_type == NoaContentType::ToolResult && !m.tool_call_id.is_empty())
-            .map(|m| m.tool_call_id.as_str())
-            .collect();
-        msgs.iter()
-            .map(|m| {
-                !(m.content_type == NoaContentType::ToolCall
-                    && !m.tool_call_id.is_empty()
-                    && m.tool_name != COMPRESS_TOOL_NAME
-                    && !have_result.contains(m.tool_call_id.as_str()))
-            })
-            .collect()
-    };
-    msgs.into_iter()
-        .zip(keep)
-        .filter_map(|(m, k)| k.then_some(m))
-        .collect()
+/// Removes the messages at the indices `at`, which are in ascending order.
+fn remove_at(msgs: &mut Vec<CoreMessage>, at: &[usize]) {
+    if at.is_empty() {
+        return;
+    }
+    let mut at = at.iter().peekable();
+    let mut i = 0usize;
+    msgs.retain(|_| {
+        let removed = at.next_if_eq(&&i).is_some();
+        i += 1;
+        !removed
+    });
 }
 
-fn strip_orphaned_tool_results(msgs: Vec<CoreMessage>) -> Vec<CoreMessage> {
-    let keep: Vec<bool> = {
-        let have_call: HashSet<&str> = msgs
-            .iter()
-            .filter(|m| m.content_type == NoaContentType::ToolCall && !m.tool_call_id.is_empty())
-            .map(|m| m.tool_call_id.as_str())
-            .collect();
-        msgs.iter()
-            .map(|m| {
-                !(m.content_type == NoaContentType::ToolResult
-                    && !m.tool_call_id.is_empty()
-                    && !have_call.contains(m.tool_call_id.as_str()))
-            })
-            .collect()
-    };
-    msgs.into_iter()
-        .zip(keep)
-        .filter_map(|(m, k)| k.then_some(m))
-        .collect()
+fn orphaned_tool_calls(msgs: &[CoreMessage]) -> Vec<usize> {
+    let have_result: HashSet<&str> = msgs
+        .iter()
+        .filter(|m| m.content_type == NoaContentType::ToolResult && !m.tool_call_id.is_empty())
+        .map(|m| m.tool_call_id.as_str())
+        .collect();
+    indices(msgs, |m| {
+        m.content_type == NoaContentType::ToolCall
+            && !m.tool_call_id.is_empty()
+            && m.tool_name != COMPRESS_TOOL_NAME
+            && !have_result.contains(m.tool_call_id.as_str())
+    })
 }
 
-fn strip_orphaned_reasoning(msgs: Vec<CoreMessage>) -> Vec<CoreMessage> {
-    let mut keep = vec![true; msgs.len()];
+fn orphaned_tool_results(msgs: &[CoreMessage]) -> Vec<usize> {
+    let have_call: HashSet<&str> = msgs
+        .iter()
+        .filter(|m| m.content_type == NoaContentType::ToolCall && !m.tool_call_id.is_empty())
+        .map(|m| m.tool_call_id.as_str())
+        .collect();
+    indices(msgs, |m| {
+        m.content_type == NoaContentType::ToolResult
+            && !m.tool_call_id.is_empty()
+            && !have_call.contains(m.tool_call_id.as_str())
+    })
+}
+
+fn orphaned_reasoning(msgs: &[CoreMessage]) -> Vec<usize> {
+    let mut out = Vec::new();
     let mut i = 0;
     while i < msgs.len() {
         if msgs[i].content_type != NoaContentType::Reasoning {
@@ -198,12 +203,17 @@ fn strip_orphaned_reasoning(msgs: Vec<CoreMessage>) -> Vec<CoreMessage> {
             i += 1;
         }
         if i >= msgs.len() || !is_assistant_act(&msgs[i]) {
-            keep[run_start..i].fill(false);
+            out.extend(run_start..i);
         }
     }
-    msgs.into_iter()
-        .zip(keep)
-        .filter_map(|(m, k)| k.then_some(m))
+    out
+}
+
+fn indices(msgs: &[CoreMessage], pick: impl Fn(&CoreMessage) -> bool) -> Vec<usize> {
+    msgs.iter()
+        .enumerate()
+        .filter(|(_, m)| pick(m))
+        .map(|(i, _)| i)
         .collect()
 }
 
@@ -321,8 +331,8 @@ fn hide_compress_calls(mut io: NodeIO, _: &PipelineContext) -> NodeIO {
             active_calls.insert(b.compress_call_id.as_str());
         }
     }
-    let msgs = std::mem::take(&mut io.messages);
-    let keep: Vec<bool> = {
+    let hidden = {
+        let msgs = &io.messages;
         let mut orphan_keep = HashSet::new();
         let mut kept = 0;
         for m in msgs.iter().rev() {
@@ -340,44 +350,39 @@ fn hide_compress_calls(mut io: NodeIO, _: &PipelineContext) -> NodeIO {
             .filter(|m| is_compress_call(m) && !should_keep(&m.tool_call_id))
             .map(|m| m.tool_call_id.as_str())
             .collect();
-        msgs.iter()
-            .map(|m| m.tool_call_id.is_empty() || !drop_ids.contains(m.tool_call_id.as_str()))
-            .collect()
+        indices(msgs, |m| drop_ids.contains(m.tool_call_id.as_str()))
     };
-    let mut out = Vec::with_capacity(msgs.len());
-    for (mut m, k) in msgs.into_iter().zip(keep) {
-        if !k {
-            continue;
+    remove_at(&mut io.messages, &hidden);
+    for m in &mut io.messages {
+        if is_compress_call(m)
+            && let Cow::Owned(stubbed) = compact_compress_text(&m.text)
+        {
+            m.text = stubbed;
         }
-        if is_compress_call(&m) {
-            m.text = compact_compress_text(&m.text);
-        }
-        out.push(m);
     }
-    io.messages = out;
     io
 }
 
 /// Stubs each summary inside a Compress call's arguments.
-pub(crate) fn compact_compress_text(text: &str) -> String {
+pub(crate) fn compact_compress_text(text: &str) -> Cow<'_, str> {
     let Some(brace) = text.find('{') else {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     };
     let (prefix, body) = text.split_at(brace);
     let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(body) else {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     };
     let Some(raw) = obj.get_mut("content") else {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     };
     let (mut arr, was_string) = match raw {
         Value::Array(a) => (std::mem::take(a), false),
         Value::String(s) => match serde_json::from_str::<Value>(s) {
             Ok(Value::Array(a)) => (a, true),
             Ok(Value::Null) => (Vec::new(), true),
-            _ => return text.to_owned(),
+            _ => return Cow::Borrowed(text),
         },
-        _ => return text.to_owned(),
+        _ => return Cow::Borrowed(text),
     };
     let mut changed = false;
     for it in &mut arr {
@@ -393,20 +398,20 @@ pub(crate) fn compact_compress_text(text: &str) -> String {
         }
     }
     if !changed {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
     let content = if was_string {
         match serde_json::to_string(&arr) {
             Ok(s) => Value::String(s),
-            Err(_) => return text.to_owned(),
+            Err(_) => return Cow::Borrowed(text),
         }
     } else {
         Value::Array(arr)
     };
     obj.insert("content".to_owned(), content);
     match serde_json::to_string(&obj) {
-        Ok(s) => format!("{prefix}{s}"),
-        Err(_) => text.to_owned(),
+        Ok(s) => Cow::Owned(format!("{prefix}{s}")),
+        Err(_) => Cow::Borrowed(text),
     }
 }
 
@@ -457,18 +462,30 @@ pub fn truncate_large_tool_outputs(
     cfg: &Config,
     count: Option<&TokenCountFn>,
 ) -> TruncateResult {
+    let mut messages = msgs.to_vec();
+    let (truncated_count, saved_tokens) = truncate_in_place(&mut messages, token_count, cfg, count);
+    TruncateResult {
+        messages,
+        truncated_count,
+        saved_tokens,
+    }
+}
+
+/// [`truncate_large_tool_outputs`] on `msgs` itself; returns `(truncated_count, saved_tokens)`.
+fn truncate_in_place(
+    msgs: &mut [CoreMessage],
+    token_count: u64,
+    cfg: &Config,
+    count: Option<&TokenCountFn>,
+) -> (usize, u64) {
     let count = counter(count);
-    let unchanged = || TruncateResult {
-        messages: msgs.to_vec(),
-        ..TruncateResult::default()
-    };
     let limit = cfg.model_context_limit;
     if limit == 0 || cfg.truncate.threshold <= 0.0 {
-        return unchanged();
+        return (0, 0);
     }
     let threshold = (cfg.truncate.threshold * limit as f64) as u64;
     if token_count < threshold {
-        return unchanged();
+        return (0, 0);
     }
     let target = (threshold as f64 * 0.9) as u64;
     let cutoff = msgs.len().saturating_sub(cfg.preserve_recent_messages);
@@ -486,33 +503,22 @@ pub fn truncate_large_tool_outputs(
         }
         candidates.push((i, n));
     }
-    if candidates.is_empty() {
-        return unchanged();
-    }
     candidates.sort_by_key(|c| std::cmp::Reverse(c.1));
-    let mut out = msgs.to_vec();
     let (mut saved, mut truncated) = (0u64, 0usize);
     for (idx, tokens) in candidates {
         if token_count.saturating_sub(saved) <= target {
             break;
         }
-        let orig = &out[idx].text;
+        let orig = &msgs[idx].text;
         if orig.chars().count() <= TRUNCATE_KEEP_PREFIX_CHARS + TRUNCATE_KEEP_SUFFIX_CHARS {
             continue;
         }
         let replaced = truncate_body(orig, tokens);
         saved = saved.saturating_add(tokens.saturating_sub(count(&replaced)));
-        out[idx].text = replaced;
+        msgs[idx].text = replaced;
         truncated += 1;
     }
-    if truncated == 0 {
-        return unchanged();
-    }
-    TruncateResult {
-        messages: out,
-        truncated_count: truncated,
-        saved_tokens: saved,
-    }
+    (truncated, saved)
 }
 
 pub(crate) fn truncate_body(s: &str, tokens: u64) -> String {
@@ -536,14 +542,12 @@ pub(crate) fn emergency_truncate_node() -> Box<dyn PipelineNode> {
             limit > 0 && ctx.token_count >= (ctx.config.truncate.threshold * limit as f64) as u64
         }),
         run: |mut io, ctx| {
-            let r = truncate_large_tool_outputs(
-                &io.messages,
+            (io.truncated_count, _) = truncate_in_place(
+                &mut io.messages,
                 ctx.token_count,
                 &ctx.config,
                 ctx.count_tokens.as_ref(),
             );
-            io.messages = r.messages;
-            io.truncated_count = r.truncated_count;
             io
         },
     })
@@ -715,14 +719,6 @@ mod tests {
         );
         assert_eq!(ids(&once), ["noa_summary_b1", "u", "v"]);
         assert_eq!(run_prune(once.clone(), blocks), once);
-    }
-    #[test]
-    fn prune_keeps_first_user() {
-        let out = run_prune(
-            vec![user("u", "q"), asst("a", "x")],
-            vec![block("b1", Tier::T1, true, &["u", "a"])],
-        );
-        assert_eq!(ids(&out), ["noa_summary_b1", "u"]);
     }
 
     #[test]

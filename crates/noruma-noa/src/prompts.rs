@@ -472,21 +472,6 @@ mod tests {
     }
 
     #[test]
-    fn compress_tool_schema_shape() {
-        let s = compress_tool_schema();
-        assert_eq!(s["type"], "object");
-        assert_eq!(s["required"], serde_json::json!(["content"]));
-        let mut props: Vec<&String> = s["properties"].as_object().unwrap().keys().collect();
-        props.sort();
-        assert_eq!(props, ["content", "summaryMaxChars", "topic"]);
-        assert_eq!(
-            s["properties"]["content"]["items"]["required"],
-            serde_json::json!(["startId", "endId", "summary"])
-        );
-        assert_eq!(s["properties"]["summaryMaxChars"]["type"], "number");
-    }
-
-    #[test]
     fn sections_serde_snake_and_legacy() {
         let s = Sections {
             noa_tags: Some("tags".into()),

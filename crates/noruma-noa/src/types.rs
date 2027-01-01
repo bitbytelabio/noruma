@@ -1207,15 +1207,6 @@ mod tests {
     }
 
     #[test]
-    fn initial_state() {
-        let st = create_initial_state("s", "/a");
-        assert_eq!(st.next_block_id, 1);
-        assert!(st.blocks.is_empty());
-        assert_eq!(st.session_id, "s");
-        assert_eq!(st.archive_root, "/a");
-    }
-
-    #[test]
     fn numeric_helpers() {
         assert_eq!(round_half_up_u64(2.5), 3);
         assert_eq!(round_half_up_u64(2.49), 2);

@@ -244,10 +244,11 @@ impl Session {
         if s.emergency_floor > 0 {
             cfg.model_context_limit = s.emergency_floor;
         }
+        let limit = cfg.model_context_limit;
         let (res, tokens) = noruma_noa::pipeline::process_turn_sized(ProcessTurnInput {
             messages: cores,
             state: mem::take(&mut s.state),
-            config: cfg.clone(),
+            config: cfg,
             token_count: anchor,
             count_tokens: None,
         });
@@ -275,7 +276,6 @@ impl Session {
             s.nudged_last_turn = true;
         }
         let mut out = reassemble(&view, msgs, &sc, tagging(&mut s.state));
-        let limit = cfg.model_context_limit;
         let target = limit.saturating_mul(7) / 10;
         let mut size = estimate_messages(&out);
         if limit > 0 && size > target {

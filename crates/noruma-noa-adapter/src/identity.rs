@@ -12,15 +12,15 @@ use noruma_noa::{
 use regex::Regex;
 use sha2::{Digest as _, Sha256};
 
-/// Derives `h_<16 hex>` from `role|ct|toolCallID|toolName|text`.
-#[must_use]
-pub fn derive_message_id(
+/// The bytes of [`derive_message_id`], for hashing without a `String`.
+pub(crate) fn message_id_bytes(
     role: NoaRole,
     ct: NoaContentType,
     text: &str,
     tool_call_id: &str,
     tool_name: &str,
-) -> String {
+) -> [u8; 18] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut h = Sha256::new();
     for part in [
         role.as_str(),
@@ -35,12 +35,27 @@ pub fn derive_message_id(
     ] {
         h.update(part.as_bytes());
     }
-    let mut out = String::with_capacity(18);
-    out.push_str("h_");
-    for b in &h.finalize()[..8] {
-        let _ = write!(out, "{b:02x}");
+    let mut out = *b"h_0000000000000000";
+    for (i, b) in h.finalize()[..8].iter().enumerate() {
+        out[2 + 2 * i] = HEX[usize::from(b >> 4)];
+        out[3 + 2 * i] = HEX[usize::from(b & 0xf)];
     }
     out
+}
+
+/// Derives `h_<16 hex>` from `role|ct|toolCallID|toolName|text`.
+#[must_use]
+pub fn derive_message_id(
+    role: NoaRole,
+    ct: NoaContentType,
+    text: &str,
+    tool_call_id: &str,
+    tool_name: &str,
+) -> String {
+    message_id_bytes(role, ct, text, tool_call_id, tool_name)
+        .map(char::from)
+        .iter()
+        .collect()
 }
 
 /// Disambiguates messages that hash identically within one projection pass.
@@ -74,10 +89,14 @@ static ANY_REF_TAG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<noa-ref\s+id="(m\d{5})"[^>]*/>"#).expect("fixed regex compiles")
 });
 
-/// Removes a trailing `<noa-ref .../>` tag (and one preceding newline).
+/// `s` without a trailing `<noa-ref .../>` tag (and one preceding newline).
 #[must_use]
-pub fn strip_ref_tag(s: &str) -> String {
-    TRAILING_TAG_RE.replace_all(s, "").into_owned()
+pub fn strip_ref_tag(s: &str) -> &str {
+    // The pattern is slow to rule out on a long text.
+    if !s.trim_end().ends_with("/>") {
+        return s;
+    }
+    TRAILING_TAG_RE.find(s).map_or(s, |tag| &s[..tag.start()])
 }
 
 /// Returns the first `<noa-ref id="..."/>` in `m`, if present.
@@ -135,21 +154,25 @@ pub fn append_ref_tag(body: &str, tag: &str) -> String {
     if body.is_empty() {
         return tag.to_owned();
     }
-    format!("{body}\n{tag}")
+    let mut out = String::with_capacity(body.len() + 1 + tag.len());
+    out.push_str(body);
+    out.push('\n');
+    out.push_str(tag);
+    out
 }
 
 pub(crate) fn tagged(body: &str, c: &CoreMessage, state: Option<&mut CompressionState>) -> String {
     let Some(state) = state else {
         return body.to_owned();
     };
-    let Some(r) = state.message_refs.by_raw.get(&c.id).cloned() else {
+    let Some(r) = state.message_refs.by_raw.get(&c.id) else {
         return body.to_owned();
     };
     if r == BLOCKED_REF {
         return body.to_owned();
     }
-    let tokens = token_for_ref(&mut state.token_snapshot, &r, body);
-    append_ref_tag(body, &ref_tag(&r, c, tokens))
+    let tokens = token_for_ref(&mut state.token_snapshot, r, body);
+    append_ref_tag(body, &ref_tag(r, c, tokens))
 }
 
 #[cfg(test)]

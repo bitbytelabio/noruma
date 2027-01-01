@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use super::prune::is_rendered_summary_message;
 use super::refs::{
-    active_blocks, collect_protected_tool_call_ids, covered_set, is_message_protected_with_pairing,
+    collect_protected_tool_call_ids, covered_set, is_message_protected_with_pairing,
     is_never_preserve_recent_tool, ref_to_index,
 };
 use super::tokenize::{count_message_tokens, default_count_tokens};
@@ -25,17 +25,25 @@ pub fn compute_protected_refs(
     cfg: &Config,
 ) -> BTreeSet<String> {
     let covered = covered_set(state);
-    struct Visible<'a> {
-        r: &'a str,
-        tokens: u64,
-        is_user: bool,
-    }
-    let mut visible = Vec::new();
-    for m in msgs {
+    let mut out = BTreeSet::new();
+    let (mut kept, mut tokens) = (0usize, 0u64);
+    let mut needs_user = cfg.preserve_recent_messages > 0;
+    for m in msgs.iter().rev() {
+        let is_user = m.role == NoaRole::User;
+        let in_budget = tokens < cfg.preserve_recent_tokens;
+        if kept >= cfg.preserve_recent_messages && !in_budget {
+            if !needs_user {
+                break;
+            }
+            if !is_user {
+                continue;
+            }
+        }
         if m.id.is_empty()
             || covered.contains(m.id.as_str())
             || is_rendered_summary_message(m)
             || m.text.starts_with(SUMMARY_HEADER)
+            || is_never_preserve_recent_tool(m)
         {
             continue;
         }
@@ -47,36 +55,12 @@ pub fn compute_protected_refs(
         else {
             continue;
         };
-        if is_never_preserve_recent_tool(m) {
-            continue;
+        out.insert(r.clone());
+        kept += 1;
+        if in_budget {
+            tokens = tokens.saturating_add(default_count_tokens(&m.text));
         }
-        visible.push(Visible {
-            r,
-            tokens: default_count_tokens(&m.text),
-            is_user: m.role == NoaRole::User,
-        });
-    }
-    let mut out = BTreeSet::new();
-    if cfg.preserve_recent_messages > 0 {
-        let from = visible.len().saturating_sub(cfg.preserve_recent_messages);
-        for v in &visible[from..] {
-            out.insert(v.r.to_owned());
-        }
-    }
-    if cfg.preserve_recent_tokens > 0 {
-        let mut acc = 0u64;
-        for v in visible.iter().rev() {
-            if acc >= cfg.preserve_recent_tokens {
-                break;
-            }
-            out.insert(v.r.to_owned());
-            acc = acc.saturating_add(v.tokens);
-        }
-    }
-    if cfg.preserve_recent_messages > 0
-        && let Some(v) = visible.iter().rev().find(|v| v.is_user)
-    {
-        out.insert(v.r.to_owned());
+        needs_user &= !is_user;
     }
     out
 }
@@ -284,13 +268,15 @@ pub fn build_recommendation(
 /// Returns active block spans ordered by start ref index.
 #[must_use]
 pub fn active_block_spans(state: &CompressionState) -> Vec<BlockSpan> {
-    let mut out: Vec<BlockSpan> = active_blocks(state)
-        .into_iter()
+    let mut out: Vec<BlockSpan> = state
+        .blocks
+        .iter()
+        .filter(|b| b.active)
         .map(|b| BlockSpan {
-            block_id: b.block_id,
+            block_id: b.block_id.clone(),
             tier: b.tier,
-            start_ref: b.start_ref,
-            end_ref: b.end_ref,
+            start_ref: b.start_ref.clone(),
+            end_ref: b.end_ref.clone(),
         })
         .collect();
     out.sort_by_key(|s| ref_to_index(&s.start_ref).unwrap_or(0));

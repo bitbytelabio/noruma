@@ -1,6 +1,6 @@
 //! Compression execution, durable archive rendering, and state replay from message logs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -469,6 +469,7 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
     // Stage D: build every block in memory.
     let mut working = input.state.clone();
     let pre_existing = covered_set(&input.state);
+    let protection = Protection::new(&input.messages, &input.state, &input.config);
     let mut built: Vec<(CompressionBlock, String)> = Vec::new();
     for e in entries {
         let resolved = match e.resolved {
@@ -479,7 +480,15 @@ pub fn apply_compression(mut input: ApplyInput) -> ApplyResult {
             Ok(_) if e.skipped => continue,
             Ok(r) => r,
         };
-        let out = build_block(e.req, &resolved, &mut working, &input, &rc, &pre_existing);
+        let out = build_block(
+            e.req,
+            &resolved,
+            &mut working,
+            &input,
+            &rc,
+            &pre_existing,
+            &protection,
+        );
         warnings.extend(out.warnings);
         for id in out.surviving {
             if !surviving.contains(&id) {
@@ -638,6 +647,39 @@ struct Built {
     surviving: Vec<String>,
 }
 
+/// What no range of a batch may take out of the context.
+struct Protection<'a> {
+    /// Tool calls with a hard-protected message.
+    calls: HashSet<&'a str>,
+    /// Refs in the soft protected zone.
+    recent_refs: BTreeSet<String>,
+    /// Tool calls with a message in the soft protected zone.
+    recent_calls: HashSet<&'a str>,
+}
+
+impl<'a> Protection<'a> {
+    fn new(msgs: &'a [CoreMessage], state: &CompressionState, cfg: &Config) -> Self {
+        let recent_refs = compute_protected_refs(msgs, state, cfg);
+        let recent_calls = msgs
+            .iter()
+            .filter(|m| {
+                !m.tool_call_id.is_empty()
+                    && state
+                        .message_refs
+                        .by_raw
+                        .get(&m.id)
+                        .is_some_and(|r| recent_refs.contains(r))
+            })
+            .map(|m| m.tool_call_id.as_str())
+            .collect();
+        Self {
+            calls: collect_protected_tool_call_ids(msgs, cfg),
+            recent_refs,
+            recent_calls,
+        }
+    }
+}
+
 /// Turns one resolved range into a compression block and its rendered archive markdown in memory.
 fn build_block(
     req: &CompressRange,
@@ -646,6 +688,7 @@ fn build_block(
     input: &ApplyInput,
     rc: &ResolveContext<'_>,
     pre_existing: &HashSet<&str>,
+    protection: &Protection<'_>,
 ) -> Built {
     let msgs = &input.messages;
     let cfg = &input.config;
@@ -675,12 +718,11 @@ fn build_block(
         .collect();
 
     // (4) Hard protection and the other half of protected exchanges.
-    let protected_calls = collect_protected_tool_call_ids(msgs, cfg);
     let hard: Vec<&str> = direct
         .iter()
         .copied()
         .filter(|id| {
-            lookup(id).is_some_and(|m| is_message_protected_with_pairing(m, cfg, &protected_calls))
+            lookup(id).is_some_and(|m| is_message_protected_with_pairing(m, cfg, &protection.calls))
         })
         .collect();
     for id in hard {
@@ -689,30 +731,17 @@ fn build_block(
     }
 
     // (5) The soft protected zone.
-    let protected_refs = compute_protected_refs(msgs, state, cfg);
-    let mut recent_pairs = HashSet::new();
-    for m in msgs {
-        if !m.tool_call_id.is_empty()
-            && state
-                .message_refs
-                .by_raw
-                .get(&m.id)
-                .is_some_and(|r| protected_refs.contains(r))
-        {
-            recent_pairs.insert(m.tool_call_id.as_str());
-        }
-    }
     let mut hit: Vec<&str> = Vec::new();
     let soft: Vec<&str> = direct
         .iter()
         .copied()
         .filter(|id| {
-            lookup(id).is_some_and(|m| recent_pairs.contains(m.tool_call_id.as_str()))
+            lookup(id).is_some_and(|m| protection.recent_calls.contains(m.tool_call_id.as_str()))
                 || state
                     .message_refs
                     .by_raw
                     .get(*id)
-                    .is_some_and(|ref_str| protected_refs.contains(ref_str.as_str()))
+                    .is_some_and(|ref_str| protection.recent_refs.contains(ref_str.as_str()))
         })
         .collect();
     for id in soft {
@@ -1266,6 +1295,7 @@ mod tests {
         };
         let err = validate_summary(&req("  ", None), &c, 1, 0).unwrap_err();
         assert_matches!(err, NoaError::InvalidInput(_));
+        assert_eq!(err.boundary_not_found_kind(), None);
         assert_eq!(
             err.to_string(),
             "Summary is empty — provide a meaningful summary of the compressed range."

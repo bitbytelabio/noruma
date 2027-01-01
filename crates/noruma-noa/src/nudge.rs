@@ -61,25 +61,31 @@ pub struct DecideNudgeInput {
 }
 
 #[derive(Clone, Default)]
-struct TierPending {
+struct TierPending<'a> {
     pending: u64,
     count: usize,
-    blocks: Vec<CompressionBlock>,
+    blocks: Vec<&'a CompressionBlock>,
+}
+
+impl TierPending<'_> {
+    fn target_blocks(&self) -> Vec<CompressionBlock> {
+        self.blocks.iter().copied().cloned().collect()
+    }
 }
 
 /// Three buckets indexed directly by [`Tier`] (`T1`, `T2`, `T3`).
 #[derive(Clone, Default)]
-struct TierBuckets([TierPending; 3]);
+struct TierBuckets<'a>([TierPending<'a>; 3]);
 
-impl Index<Tier> for TierBuckets {
-    type Output = TierPending;
+impl<'a> Index<Tier> for TierBuckets<'a> {
+    type Output = TierPending<'a>;
 
     fn index(&self, tier: Tier) -> &Self::Output {
         &self.0[tier.index()]
     }
 }
 
-impl IndexMut<Tier> for TierBuckets {
+impl IndexMut<Tier> for TierBuckets<'_> {
     fn index_mut(&mut self, tier: Tier) -> &mut Self::Output {
         &mut self.0[tier.index()]
     }
@@ -97,7 +103,7 @@ pub fn decide_nudge(input: &DecideNudgeInput) -> NudgeDecision {
         &input.state,
         &input.config,
         input.token_count,
-        &input.recommendation,
+        input.recommendation.clone(),
         input.count_tokens.as_ref(),
         input.truncated_count,
     )
@@ -108,7 +114,7 @@ fn decide_nudge_parts(
     state: &CompressionState,
     cfg: &Config,
     token_count: u64,
-    recommendation: &Recommendation,
+    recommendation: Recommendation,
     count: Option<&TokenCountFn>,
     truncated_count: usize,
 ) -> NudgeDecision {
@@ -130,12 +136,12 @@ fn decide_nudge_parts(
         growth_ref = if baseline > 0 { baseline } else { token_count };
     }
     let growth_since = signed_diff(token_count, growth_ref);
-    let mut tiers = compute_tier_pending(recommendation, state, cfg, count);
+    let tiers = compute_tier_pending(&recommendation, state, cfg, count);
 
     let mut d = NudgeDecision {
         context_usage: usage,
-        compressible_ranges: recommendation.compressible_ranges.clone(),
-        protected_ranges: recommendation.protected_ranges.clone(),
+        compressible_ranges: recommendation.compressible_ranges,
+        protected_ranges: recommendation.protected_ranges,
         active_block_spans: active_block_spans(state),
         context_breakdown: compute_context_breakdown(messages, count),
         truncated_count,
@@ -157,7 +163,7 @@ fn decide_nudge_parts(
         ..NudgeDecision::default()
     };
     if over_limit || emergency {
-        decide_pressure(&mut d, &mut tiers, cfg, min_ben);
+        decide_pressure(&mut d, &tiers, cfg, min_ben);
         return d;
     }
     let max_pending = tiers[Tier::T1]
@@ -175,11 +181,11 @@ fn decide_nudge_parts(
         );
         return d;
     }
-    decide_growth(&mut d, state, token_count, &mut tiers, cfg, adaptive, floor);
+    decide_growth(&mut d, state, token_count, &tiers, cfg, adaptive, floor);
     d
 }
 
-fn decide_pressure(d: &mut NudgeDecision, tiers: &mut TierBuckets, cfg: &Config, min_ben: u64) {
+fn decide_pressure(d: &mut NudgeDecision, tiers: &TierBuckets<'_>, cfg: &Config, min_ben: u64) {
     let candidates: &[Tier] = if cfg.tiers.enabled {
         &Tier::ALL
     } else {
@@ -204,7 +210,7 @@ fn decide_pressure(d: &mut NudgeDecision, tiers: &mut TierBuckets, cfg: &Config,
     d.should_inject = true;
     d.tier = Some(best_tier);
     if best_tier >= Tier::T2 {
-        d.tier_target_blocks = std::mem::take(&mut tiers[best_tier].blocks);
+        d.tier_target_blocks = tiers[best_tier].target_blocks();
     }
     d.reason = format!(
         "pressure at {pct}%: tier {best_tier} reclaims {best_pending}; {}",
@@ -216,7 +222,7 @@ fn decide_growth(
     d: &mut NudgeDecision,
     state: &CompressionState,
     token_count: u64,
-    tiers: &mut TierBuckets,
+    tiers: &TierBuckets<'_>,
     cfg: &Config,
     adaptive: u64,
     floor: u64,
@@ -252,7 +258,7 @@ fn decide_growth(
             if tier_cadence_ready(state, t, token_count, floor) {
                 d.should_inject = true;
                 d.tier = Some(t);
-                d.tier_target_blocks = std::mem::take(&mut tiers[t].blocks);
+                d.tier_target_blocks = tiers[t].target_blocks();
                 d.reason = format!(
                     "growth: tier {t} ready ({} block(s), {} pending); {summary}",
                     tiers[t].count, tiers[t].pending
@@ -276,12 +282,12 @@ fn tier_cadence_ready(state: &CompressionState, tier: Tier, token_count: u64, fl
     last == 0 || token_count.checked_sub(last).is_some_and(|g| g >= floor)
 }
 
-fn compute_tier_pending(
+fn compute_tier_pending<'a>(
     recommendation: &Recommendation,
-    state: &CompressionState,
+    state: &'a CompressionState,
     cfg: &Config,
     count: Option<&TokenCountFn>,
-) -> TierBuckets {
+) -> TierBuckets<'a> {
     let count = counter(count);
     let mut out = TierBuckets::default();
     for r in &recommendation.compressible_ranges {
@@ -293,13 +299,13 @@ fn compute_tier_pending(
         for b in state.blocks.iter().filter(|b| b.active && b.tier == of) {
             out[tier].pending = out[tier].pending.saturating_add(count(&b.summary));
             out[tier].count += 1;
-            out[tier].blocks.push(b.clone());
+            out[tier].blocks.push(b);
         }
     }
     out
 }
 
-fn pending_summary(tiers: &TierBuckets) -> String {
+fn pending_summary(tiers: &TierBuckets<'_>) -> String {
     format!(
         "ready: T1({})/T2({})/T3({})",
         format_tokens(tiers[Tier::T1].pending),
@@ -352,7 +358,7 @@ pub(crate) fn nudge_inject_node() -> Box<dyn PipelineNode> {
                 &io.state,
                 &ctx.config,
                 ctx.token_count,
-                &rec,
+                rec,
                 ctx.count_tokens.as_ref(),
                 io.truncated_count,
             );

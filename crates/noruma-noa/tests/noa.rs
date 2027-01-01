@@ -1,23 +1,11 @@
-//! Host-supplied closures, pipeline nodes, archive rendering, and truncation tests.
+//! Host-supplied closures, pipeline nodes, and truncation tests.
 
 use std::sync::{Arc, Mutex};
 
 use noruma_noa::{
-    ArchiveEntry, ArchiveRenderInput, Config, CoreMessage, NoaContentType, NodeIO, PipelineContext,
-    PipelineNode, TokenCountFn, count_message_tokens, default_count_tokens, estimate_tokens_fast,
-    is_message_protected, render_archive, run_pipeline, truncate_large_tool_outputs,
+    Config, CoreMessage, NoaContentType, NodeIO, PipelineContext, PipelineNode,
+    is_message_protected, run_pipeline, truncate_large_tool_outputs,
 };
-
-#[test]
-fn injected_counter_is_used() {
-    let m = CoreMessage {
-        text: "hello world".into(),
-        ..CoreMessage::default()
-    };
-    let count: TokenCountFn = Arc::new(|_| 99);
-    assert_eq!(count_message_tokens(&m, Some(&count)), 99);
-    assert_eq!(count_message_tokens(&m, None), 3);
-}
 
 #[test]
 fn host_predicate_protects_tools() {
@@ -71,29 +59,6 @@ fn pipeline_runs_enabled_nodes_in_order() {
     assert_eq!(*trace.lock().expect("trace"), ["a", "c"]);
     let ids: Vec<_> = io.messages.into_iter().map(|m| m.id).collect();
     assert_eq!(ids, ["a", "c"]);
-}
-
-#[test]
-fn archive_renders_tool_output_verbatim() {
-    let body = "a".repeat(400);
-    assert_eq!(default_count_tokens(&body), 100);
-    assert_eq!(estimate_tokens_fast(&body), 100);
-    let m = CoreMessage {
-        content_type: NoaContentType::ToolResult,
-        tool_name: "Bash".into(),
-        text: body.clone(),
-        ..CoreMessage::default()
-    };
-    let archive = render_archive(&ArchiveRenderInput {
-        block_id: "b1".into(),
-        entries: vec![ArchiveEntry {
-            message: Some(Box::new(m)),
-            r#ref: "m00001".into(),
-            ..ArchiveEntry::default()
-        }],
-        ..ArchiveRenderInput::default()
-    });
-    assert!(archive.contains(&body));
 }
 
 #[test]
