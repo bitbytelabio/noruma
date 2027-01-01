@@ -6,7 +6,7 @@
     "render": "remotion render src/index.ts Banner ../banner.gif --codec=gif --every-nth-frame=2"
   },
   "dependencies": {
-    "@remotion/cli": "^4.0.548",
+    "@remotion/cli": "^4.0.552",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "remotion": "^4.0.548"
