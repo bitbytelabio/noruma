@@ -38,7 +38,6 @@ pub(crate) struct CellImage {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub(crate) struct CellReply {
-    pub(crate) id: u64,
     pub(crate) stdout: String,
     pub(crate) stderr: String,
     pub(crate) value: Option<String>,
@@ -50,6 +49,11 @@ pub(crate) struct CellReply {
 pub(crate) struct ToolReply {
     pub(crate) ok: bool,
     pub(crate) text: String,
+}
+
+/// Arguments for a tool called with no input or JSON null.
+pub(super) fn empty_args() -> Box<RawValue> {
+    RawValue::from_string("{}".into()).expect("an empty object is valid JSON")
 }
 
 pub(crate) enum PortEvent {

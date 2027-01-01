@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use noruma_llm::context::Ctx;
+use rquickjs::convert::List;
 use rquickjs::function::Async;
 use rquickjs::loader::{ImportAttributes, Resolver, ScriptLoader};
 use rquickjs::{AsyncContext, AsyncRuntime, Exception, Function, Promise};
@@ -106,10 +107,6 @@ fn strip_data_url(s: &str) -> &str {
     }
 }
 
-fn json_reply(ok: bool, text: &str) -> String {
-    json!({"ok": ok, "text": text}).to_string()
-}
-
 fn register(ctx: &rquickjs::Ctx<'_>, kc: &Rc<KernelCtx>) -> rquickjs::Result<()> {
     let g = ctx.globals();
     let k = Rc::clone(kc);
@@ -130,14 +127,14 @@ fn register(ctx: &rquickjs::Ctx<'_>, kc: &Rc<KernelCtx>) -> rquickjs::Result<()>
             Async(move |name: String, args: String| {
                 let k = Rc::clone(&k);
                 async move {
-                    let r = match k.tool_call(&name, &args) {
+                    let r = match k.tool_call(&name, args) {
                         Ok(rx) => rx.await.unwrap_or_else(|_| ToolReply {
                             ok: false,
                             text: INTERRUPTED.to_owned(),
                         }),
                         Err(text) => ToolReply { ok: false, text },
                     };
-                    json_reply(r.ok, &r.text)
+                    List((r.ok, r.text))
                 }
             }),
         )?,
@@ -198,8 +195,8 @@ fn register(ctx: &rquickjs::Ctx<'_>, kc: &Rc<KernelCtx>) -> rquickjs::Result<()>
         "__n_read",
         Function::new(ctx.clone(), move |path: String| {
             match read_text(&k, &path) {
-                Ok(text) => json_reply(true, &text),
-                Err(e) => json_reply(false, &e),
+                Ok(text) => List((true, text)),
+                Err(e) => List((false, e)),
             }
         })?,
     )?;
@@ -209,8 +206,8 @@ fn register(ctx: &rquickjs::Ctx<'_>, kc: &Rc<KernelCtx>) -> rquickjs::Result<()>
         Function::new(
             ctx.clone(),
             move |path: String, text: String| match write_text(&k, &path, &text) {
-                Ok(()) => json_reply(true, ""),
-                Err(e) => json_reply(false, &e),
+                Ok(()) => List((true, String::new())),
+                Err(e) => List((false, e)),
             },
         )?,
     )?;
@@ -436,13 +433,15 @@ pub(crate) async fn run_js_eval(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use noruma_llm::types::ContentBlock;
     use serde_json::json;
 
     use super::super::cell::test_support::{call_tc, fake_dispatch};
     use super::super::{EvalOptions, eval_tool_with_handle};
     use crate::edit::test_support::{TestDir, call};
-    use crate::tool::ToolContext;
+    use crate::tool::{ToolContext, error_result, text};
 
     #[tokio::test]
     async fn js_kernel_state_ts_console_image_errors_reset() {
@@ -545,11 +544,11 @@ mod tests {
         let out = call(
             &tool,
             &d,
-            json!({"code": "setTimeout(() => console.log('late'), 1500); await sleep(5000)", "timeout": 1}),
+            json!({"code": "setTimeout(() => console.log('late'), 1100); await sleep(5000)", "timeout": 1}),
         )
         .await;
         assert!(out.flatten().contains("timed out"), "{}", out.flatten());
-        let out = call(&tool, &d, json!({"code": "await sleep(1000); before"})).await;
+        let out = call(&tool, &d, json!({"code": "await sleep(300); before"})).await;
         assert_eq!(out.flatten(), "→ 1", "{out:?}");
         handle.shutdown();
     }
@@ -599,6 +598,38 @@ mod tests {
         assert!(out.is_error, "{out:?}");
         let out = call(&tool, &d, json!({"code": "1 + 1"})).await;
         assert_eq!(out.flatten(), "→ 2", "{out:?}");
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn js_preserves_large_tool_answers_and_tool_errors() {
+        const SPECIAL: &str = "\"'\n\0\u{2028}\u{1f600}\n";
+        let d = TestDir::new("eval-js-replies");
+        let (tool, handle) = eval_tool_with_handle(EvalOptions::js_default());
+        let tc = ToolContext {
+            dispatch: Some(Arc::new(|_, name, _| {
+                Box::pin(async move {
+                    match name.as_str() {
+                        "Large" => text("x".repeat(2 << 20) + SPECIAL),
+                        "Fail" => error_result(SPECIAL),
+                        _ => error_result("unknown tool"),
+                    }
+                })
+            })),
+            ..d.tc()
+        };
+        let bg = noruma_llm::context::Ctx::background();
+        let code = r#"
+            const special = "\"'\n\0\u2028\u{1f600}\n";
+            const answer = await tool.Large();
+            if (answer !== "x".repeat(2 << 20) + special) throw new Error("answer changed");
+            let caught = false;
+            try { await tool.Fail(); }
+            catch (e) { caught = e instanceof ToolError && e.message === special; }
+            caught
+        "#;
+        let out = call_tc(&tool, &tc, &bg, json!({ "code": code })).await;
+        assert_eq!(out.flatten(), "→ true", "{out:?}");
         handle.shutdown();
     }
 

@@ -16,8 +16,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
 use super::cell::{
-    CellEnd, CellImage, CellOutcome, CellPort, CellReply, PortEvent, ToolReply, canceled, finish,
-    render, run_cell,
+    CellEnd, CellImage, CellOutcome, CellPort, CellReply, PortEvent, ToolReply, canceled, empty_args,
+    finish, render, run_cell,
 };
 use super::{eval_command, working_dir};
 use crate::tool::{ToolContext, ToolResult, error_result};
@@ -237,7 +237,6 @@ impl CellCtx {
             cap_text(text);
         }
         let _ = self.events.send(EngineEvent::Finished(CellReply {
-            id: 0,
             stdout: self.stdout.into_text(),
             stderr: self.stderr.into_text(),
             value,
@@ -328,17 +327,13 @@ impl KernelCtx {
     pub(crate) fn tool_call(
         &self,
         name: &str,
-        args_json: &str,
+        args_json: String,
     ) -> Result<oneshot::Receiver<ToolReply>, String> {
-        let args: serde_json::Value = serde_json::from_str(args_json)
+        let mut args = RawValue::from_string(args_json)
             .map_err(|_| "tool arguments must be JSON-serializable".to_owned())?;
-        let args = if args.is_null() {
-            serde_json::Value::Object(serde_json::Map::new())
-        } else {
-            args
-        };
-        let args = serde_json::value::to_raw_value(&args)
-            .map_err(|_| "tool arguments must be JSON-serializable".to_owned())?;
+        if args.get() == "null" {
+            args = empty_args();
+        }
         let cell = self.cell();
         let cell = cell
             .as_ref()

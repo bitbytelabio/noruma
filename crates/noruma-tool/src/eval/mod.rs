@@ -1255,6 +1255,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn python_awaits_a_tool_call_as_the_last_expression() {
+        let Some(opts) = test_opts() else { return };
+        let d = TestDir::new("eval-py-tail");
+        let tool = eval_tool(opts);
+        let out = call_tc(
+            &tool,
+            &loopback_tc(&d),
+            &Ctx::background(),
+            serde_json::json!({"code": "tool.Echo(file_path='a')"}),
+        )
+        .await;
+        assert_eq!(out.flatten(), "→ 'echo:{\"file_path\":\"a\"}'", "{out:?}");
+    }
+
+    #[tokio::test]
     async fn python_tool_loopback() {
         let Some(opts) = test_opts() else { return };
         let d = TestDir::new("eval-py-tools");

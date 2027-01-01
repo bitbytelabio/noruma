@@ -42,7 +42,7 @@ call_seq = 0
 
 
 def send(frame):
-    data = (json.dumps(frame) + "\n").encode("utf-8")
+    data = (json.dumps(frame, separators=(",", ":")) + "\n").encode("utf-8")
     view = memoryview(data)
     with send_lock:
         written = 0
@@ -205,18 +205,20 @@ g = {
 }
 
 
+def run_awaitable(v):
+    task = asyncio.ensure_future(v, loop=loop)
+    try:
+        return loop.run_until_complete(task)
+    except BaseException:
+        task.cancel()
+        with contextlib.suppress(BaseException):
+            loop.run_until_complete(task)
+        raise
+
+
 def run_code(co):
     v = eval(co, g)
-    if co.co_flags & inspect.CO_COROUTINE:
-        task = loop.create_task(v)
-        try:
-            v = loop.run_until_complete(task)
-        except BaseException:
-            task.cancel()
-            with contextlib.suppress(BaseException):
-                loop.run_until_complete(task)
-            raise
-    return v
+    return run_awaitable(v) if co.co_flags & inspect.CO_COROUTINE else v
 
 
 def run(code):
@@ -227,7 +229,8 @@ def run(code):
     run_code(compile(tree, CELL, "exec", flags=FLAGS))
     if tail is None:
         return None
-    return run_code(compile(tail, CELL, "eval", flags=FLAGS))
+    v = run_code(compile(tail, CELL, "eval", flags=FLAGS))
+    return run_awaitable(v) if inspect.isawaitable(v) else v
 
 
 def format_error(e):

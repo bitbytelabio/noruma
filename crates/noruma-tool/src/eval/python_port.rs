@@ -2,28 +2,34 @@
 
 use serde::Deserialize;
 use serde_json::json;
+use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
-use super::cell::{CellPort, CellReply, PortEvent, ToolReply};
+use super::cell::{CellPort, CellReply, PortEvent, ToolReply, empty_args};
 
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Frame {
-    Result(CellReply),
-    ToolCall {
-        id: u64,
-        call: u64,
-        name: String,
-        // `RawValue` cannot sit inside an internally tagged enum.
-        #[serde(default)]
-        args: serde_json::Value,
-    },
-    Progress {
-        id: u64,
-        #[serde(default)]
-        text: String,
-    },
+#[serde(rename_all = "snake_case")]
+enum FrameKind {
+    Result,
+    ToolCall,
+    Progress,
+}
+
+// Keep `args` directly on the frame: an internally tagged enum buffers it before
+// deserialization and loses the raw JSON.
+#[derive(Deserialize)]
+struct Frame {
+    #[serde(rename = "type")]
+    kind: FrameKind,
+    id: u64,
+    call: Option<u64>,
+    name: Option<String>,
+    args: Option<Box<RawValue>>,
+    #[serde(default)]
+    text: String,
+    #[serde(flatten)]
+    result: CellReply,
 }
 
 /// Longest line of a kernel: a report with its images, or the input of a tool call.
@@ -90,17 +96,18 @@ impl CellPort for PythonPort<'_> {
             let Ok(frame) = serde_json::from_slice::<Frame>(&line) else {
                 continue;
             };
-            match frame {
-                Frame::Result(r) if r.id == self.id => return Some(PortEvent::Finished(r)),
-                Frame::Progress { id, text } if id == self.id => {
-                    return Some(PortEvent::Progress(text));
+            let id = frame.id;
+            match frame.kind {
+                FrameKind::Result if id == self.id => {
+                    return Some(PortEvent::Finished(frame.result));
                 }
-                Frame::ToolCall {
-                    id,
-                    call,
-                    name,
-                    args,
-                } => {
+                FrameKind::Progress if id == self.id => {
+                    return Some(PortEvent::Progress(frame.text));
+                }
+                FrameKind::ToolCall => {
+                    let (Some(call), Some(name)) = (frame.call, frame.name) else {
+                        continue;
+                    };
                     if id != self.id {
                         let r = ToolReply {
                             ok: false,
@@ -109,17 +116,10 @@ impl CellPort for PythonPort<'_> {
                         self.send(id, call, r).await.ok()?;
                         continue;
                     }
-                    let args = if args.is_null() {
-                        serde_json::Value::Object(serde_json::Map::new())
-                    } else {
-                        args
-                    };
-                    let Ok(args) = serde_json::value::to_raw_value(&args) else {
-                        continue;
-                    };
+                    let args = frame.args.unwrap_or_else(empty_args);
                     return Some(PortEvent::ToolCall { call, name, args });
                 }
-                Frame::Result(_) | Frame::Progress { .. } => {}
+                FrameKind::Result | FrameKind::Progress => {}
             }
         }
     }

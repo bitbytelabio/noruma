@@ -24,7 +24,7 @@ fn send_call(kc: &KernelCtx, name: &str, args: &Map) -> RhaiResult<oneshot::Rece
     // `Map` keys are `SmartString`s, which only serialize through `Dynamic`.
     let json = serde_json::to_string(&Dynamic::from_map(args.clone()))
         .map_err(|e| format!("ToolError: {e}"))?;
-    kc.tool_call(name, &json)
+    kc.tool_call(name, json)
         .map_err(|e| format!("ToolError: {e}").into())
 }
 

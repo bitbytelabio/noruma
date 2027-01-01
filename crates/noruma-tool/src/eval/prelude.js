@@ -60,9 +60,9 @@
   }
   g.ToolError = ToolError;
   const callTool = async (name, args) => {
-    const r = JSON.parse(await __n_tool(name, JSON.stringify(args ?? {})));
-    if (!r.ok) throw new ToolError(r.text);
-    return r.text;
+    const [ok, text] = await __n_tool(name, JSON.stringify(args ?? {}));
+    if (!ok) throw new ToolError(text);
+    return text;
   };
   // Both `tool.Name(args)` and `tool("Name", args)`, as in Python.
   const helpers = {
@@ -88,10 +88,9 @@
     await __n_sh_print(String(cmd));
   };
 
-  const fileResult = (json) => {
-    const r = JSON.parse(json);
-    if (!r.ok) throw new Error(r.text);
-    return r.text;
+  const fileResult = ([ok, text]) => {
+    if (!ok) throw new Error(text);
+    return text;
   };
   g.readFile = (path) => fileResult(__n_read(String(path)));
   g.writeFile = (path, text) => {
