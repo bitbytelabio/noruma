@@ -40,14 +40,14 @@ libc = "0.2"
 lru = "0.19"
 memchr = "2"
 nix = { version = "0.32", default-features = false }
-oxc_allocator = "0.162"
-oxc_codegen = "0.162"
-oxc_parser = "0.162"
-oxc_semantic = "0.162"
-oxc_span = "0.162"
-oxc_transformer = "0.162"
+oxc_allocator = "0.165"
+oxc_codegen = "0.165"
+oxc_parser = "0.165"
+oxc_semantic = "0.165"
+oxc_span = "0.165"
+oxc_transformer = "0.165"
 pdf-extract = "0.12.1"
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 rand = "0.10"
 regex = "1.13"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "system-proxy", "stream", "socks", "gzip", "json", "form"] }
@@ -82,7 +82,7 @@ url = "2"
 uuid = { version = "1", features = ["v4", "v5"] }
 # Proofs (scripts/verus.sh). Verus checks the code against exactly this version; kage, noruma
 # and sato end up in one binary, so all three pin the same one.
-vstd = { version = "=0.0.0-2026-12-20-0236", default-features = false }
+vstd = { version = "=0.0.0-2026-12-27-0304", default-features = false }
 webpki-roots = "1"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 xxhash-rust = { version = "0.8", features = ["xxh64", "xxh32"] }
