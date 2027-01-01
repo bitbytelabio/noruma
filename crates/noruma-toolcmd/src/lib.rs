@@ -13,15 +13,18 @@
 //! environment or a process list, and the right to call ends with the supervisor.
 
 mod client;
+mod flow;
 mod frame;
 #[cfg(target_os = "linux")]
 mod supervisor;
+mod wire;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 pub use client::{is_client, run_client};
+pub use flow::{InputBudget, InputShare, MAX_INPUT, MAX_PENDING_INPUT, WINDOW, refill};
 pub use frame::{Arg, BadFrame, Body, Decoder, Frame, MAX_CHUNK, Request, Start, chunks};
 #[cfg(target_os = "linux")]
 pub use supervisor::supervise;
@@ -39,11 +42,6 @@ pub const MAGIC: [u8; 4] = *b"\0NT2";
 /// Begins the line of a shell that should run under a supervisor, which takes it off. A shell
 /// without one reads nothing by it and writes its errors to its output, as under a supervisor.
 pub const ALONE: &str = "exec </dev/null 2>&1; ";
-/// Bytes of an answer that may be under way to one client. It asks for more as it writes them out,
-/// so a client whose reader stands still holds up only its own answer.
-pub const WINDOW: usize = 1 << 20;
-/// Largest input of one call: its arguments with the files and the standard input they name.
-pub const MAX_INPUT: usize = 16 << 20;
 /// The command that reaches every tool, `tool <name> …`.
 pub const TOOL_COMMAND: &str = "tool";
 /// The command that prints addresses and leaves everything else to the system's program.

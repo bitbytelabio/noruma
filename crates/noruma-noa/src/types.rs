@@ -9,6 +9,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::error::NoaError;
 
+pub use crate::ref_index::{MAX_REF_INDEX, MIN_REF_INDEX};
+
 /// Deserializes JSON `null` as `T::default()`.
 pub(crate) fn de_null_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
 where
@@ -511,10 +513,6 @@ pub fn create_initial_state(session_id: &str, archive_root: &str) -> Compression
 
 /// Width of the zero-padded numeric part of `mNNNNN` refs.
 pub const REF_WIDTH: usize = 5;
-/// Minimum valid message ref index.
-pub const MIN_REF_INDEX: usize = 1;
-/// Maximum valid message ref index.
-pub const MAX_REF_INDEX: usize = 99_999;
 /// Sentinel ref value for hard-protected messages.
 pub const BLOCKED_REF: &str = "BLOCKED";
 /// Prefix line of rendered compression summary messages.

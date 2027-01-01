@@ -6,11 +6,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::wire::{Cut, HEAD, Head};
+
 /// Largest payload of a frame that carries a part of an input or an answer.
 pub const MAX_CHUNK: usize = 64 * 1024;
-/// Largest payload of any frame.
-const MAX_PAYLOAD: usize = 4 << 20;
-const HEADER: usize = 9;
 
 /// One message about call `call`; 0 where it is about none.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,10 +128,9 @@ impl Frame {
             }
         };
         let len = u32::try_from(payload.len()).expect("a payload is far below 4 GiB");
-        out.reserve(HEADER + payload.len());
-        out.extend_from_slice(&len.to_be_bytes());
-        out.push(kind);
-        out.extend_from_slice(&self.call.to_be_bytes());
+        let call = self.call;
+        out.reserve(HEAD + payload.len());
+        out.extend_from_slice(&Head { len, kind, call }.write());
         out.extend_from_slice(payload);
     }
 
@@ -187,19 +185,16 @@ impl Decoder {
     /// The next whole frame; `None` until more bytes came.
     pub fn next_frame(&mut self) -> Result<Option<Frame>, BadFrame> {
         let rest = &self.buf[self.done..];
-        let Some((&[a, b, c, d, kind, e, f, g, h], rest)) = rest.split_first_chunk::<HEADER>()
-        else {
+        let Some(head) = rest.first_chunk::<HEAD>().map(Head::read) else {
             return Ok(None);
         };
-        let len = u32::from_be_bytes([a, b, c, d]) as usize;
-        if len > MAX_PAYLOAD {
-            return Err(BadFrame);
-        }
-        let Some(payload) = rest.get(..len) else {
-            return Ok(None);
+        let end = match head.cut(rest.len()) {
+            Cut::Whole { end } => end,
+            Cut::Part => return Ok(None),
+            Cut::Bad => return Err(BadFrame),
         };
-        let frame = Frame::new(u32::from_be_bytes([e, f, g, h]), body(kind, payload)?);
-        self.done += HEADER + len;
+        let frame = Frame::new(head.call, body(head.kind, &rest[HEAD..end])?);
+        self.done += end;
         Ok(Some(frame))
     }
 }

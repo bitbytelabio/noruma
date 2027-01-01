@@ -7,11 +7,22 @@ license.workspace = true
 repository.workspace = true
 description = "Model-driven context-compression engine (NOA) for noruma"
 
+[package.metadata.verus]
+verify = true
+
 [dependencies]
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+vstd.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "noa_hotpaths"
+harness = false
 
 [lints]
 workspace = true

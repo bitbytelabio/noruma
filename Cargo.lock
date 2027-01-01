@@ -3314,10 +3314,12 @@ dependencies = [
 name = "noruma-noa"
 version = "2.5.0"
 dependencies = [
+ "criterion",
  "regex",
  "serde",
  "serde_json",
  "thiserror",
+ "vstd",
 ]
 
 [[package]]
@@ -3325,6 +3327,7 @@ name = "noruma-noa-adapter"
 version = "2.5.0"
 dependencies = [
  "chrono",
+ "criterion",
  "futures",
  "noruma-agentcore",
  "noruma-compaction",
@@ -3442,6 +3445,7 @@ version = "2.5.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "criterion",
  "dirs 7.0.0",
  "encoding_rs",
  "flate2",
@@ -3495,6 +3499,7 @@ dependencies = [
  "nix",
  "serde",
  "serde_json",
+ "vstd",
 ]
 
 [[package]]

@@ -64,9 +64,15 @@ url.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 serde_norway.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
+
+[[bench]]
+name = "eval_hotpaths"
+harness = false
+required-features = ["eval-js", "eval-rhai"]
 
 [lints]
 workspace = true

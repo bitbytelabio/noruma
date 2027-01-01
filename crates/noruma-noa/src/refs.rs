@@ -6,14 +6,13 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use super::ref_index::read_ref;
 use super::types::{
     ALWAYS_PROTECTED_TOOLS, BLOCKED_REF, CompressionBlock, CompressionState, Config, CoreMessage,
     MAX_REF_INDEX, MIN_REF_INDEX, MessageRefMap, NEVER_PRESERVE_RECENT_TOOLS, REF_WIDTH,
     SUMMARY_ID_PREFIX, de_null_default,
 };
 
-static REF_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^m0*(\d{1,5})$").expect("static pattern"));
 static BLOCK_ID_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^b0*(\d{1,9})$").expect("static pattern"));
 static TIER_SUFFIX_PATTERN: LazyLock<Regex> =
@@ -31,12 +30,7 @@ pub fn index_to_ref(index: usize) -> String {
 /// Parses a message ref (`m00042`, `M42`, ` m1 `) into its 1-based index.
 #[must_use]
 pub fn ref_to_index(r: &str) -> Option<usize> {
-    let lowered = r.trim().to_ascii_lowercase();
-    let c = REF_PATTERN.captures(&lowered)?;
-    match c.get(1)?.as_str().parse::<usize>() {
-        Ok(n) if (MIN_REF_INDEX..=MAX_REF_INDEX).contains(&n) => Some(n),
-        _ => None,
-    }
+    read_ref(r.trim().as_bytes())
 }
 
 /// Returns the highest valid ref index currently assigned in `m` (0 when none).

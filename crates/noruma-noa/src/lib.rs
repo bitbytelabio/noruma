@@ -10,6 +10,7 @@ pub mod pipeline;
 pub mod prompts;
 pub mod prune;
 pub mod recommend;
+mod ref_index;
 pub mod refs;
 pub mod tokenize;
 pub mod types;

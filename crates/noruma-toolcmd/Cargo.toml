@@ -7,9 +7,13 @@ license.workspace = true
 repository.workspace = true
 description = "Tools of a noruma agent as commands inside its shell: the supervisor of a command, the client behind each tool name, and the link both speak"
 
+[package.metadata.verus]
+verify = true
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+vstd.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["fs", "poll", "process", "signal", "socket", "user"] }

@@ -53,7 +53,7 @@ grep -q "^$toolchain-" <<<"$(rustup toolchain list)" || rustup toolchain install
 cd "$(dirname "$0")/.."
 export PATH="$cache/verus-$platform:$PATH"
 if (($# == 0)); then
-    set -- -p noruma-permission -p noruma-compaction
+    set -- -p noruma-permission -p noruma-compaction -p noruma-toolcmd -p noruma-noa
 fi
 for crate in "$@"; do
     [[ "$crate" == -* ]] && continue

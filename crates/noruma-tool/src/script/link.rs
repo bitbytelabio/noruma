@@ -15,8 +15,8 @@ use base64::Engine as _;
 use noruma_llm::context::{CancelFn, Ctx};
 use noruma_llm::types::{ContentBlock, Message};
 use noruma_toolcmd::{
-    ALONE, Arg, Body, CAT_COMMAND, Decoder, ENV_LINK, Frame, MAGIC, MAX_CHUNK, MAX_INPUT, Request,
-    Start, TOOL_COMMAND, WINDOW, chunks,
+    ALONE, Arg, Body, CAT_COMMAND, Decoder, ENV_LINK, Frame, InputBudget, InputShare, MAGIC,
+    MAX_CHUNK, MAX_INPUT, MAX_PENDING_INPUT, Request, Start, TOOL_COMMAND, WINDOW, chunks, refill,
 };
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -33,8 +33,6 @@ use crate::process::ProcessCommand;
 use crate::schema::{Schema, fit_input};
 use crate::tool::{DispatchFn, Tool, ToolContext, ToolResult};
 
-/// Input that calls may have sent and not finished, together.
-const MAX_PENDING_INPUT: usize = 4 * MAX_INPUT;
 /// Frames that wait to be written.
 const QUEUE: usize = 16;
 /// How long the rest of a greeting may take. It is written at once: a part of one is that of a
@@ -120,7 +118,7 @@ impl Offer {
             clock: Arc::clone(clock),
             slots: Arc::new(Semaphore::new(MAX_PARALLEL)),
             live: HashMap::new(),
-            pending_input: 0,
+            pending: InputBudget::default(),
             calls: Calls::new(),
             served: Served::default(),
         };
@@ -165,8 +163,8 @@ impl Drop for Link {
 /// A call that a client has begun.
 struct Live {
     input: Vec<u8>,
-    /// Bytes of input that it holds, or its run does.
-    held: usize,
+    /// The input that it holds, or its run does.
+    share: InputShare,
     /// Its input is larger than there is room for.
     is_too_large: bool,
     is_running: bool,
@@ -186,7 +184,7 @@ struct Server {
     clock: Arc<Clock>,
     slots: Arc<Semaphore>,
     live: HashMap<u32, Live>,
-    pending_input: usize,
+    pending: InputBudget,
     calls: Calls<Vec<Message>>,
     served: Served,
 }
@@ -301,8 +299,8 @@ impl Server {
     }
 
     fn forget(&mut self, call: u32) {
-        if let Some(live) = self.live.remove(&call) {
-            self.pending_input -= live.held;
+        if let Some(mut live) = self.live.remove(&call) {
+            self.pending.release(&mut live.share);
         }
     }
 
@@ -322,7 +320,7 @@ impl Server {
                         let (ctx, cancel) = ctx.with_cancel();
                         Live {
                             input: Vec::new(),
-                            held: 0,
+                            share: InputShare::default(),
                             is_too_large: false,
                             is_running: false,
                             cancel,
@@ -333,15 +331,11 @@ impl Server {
                     if live.is_running || live.is_too_large {
                         continue;
                     }
-                    if live.held + part.len() <= MAX_INPUT
-                        && self.pending_input + part.len() <= MAX_PENDING_INPUT
-                    {
-                        self.pending_input += part.len();
-                        live.held += part.len();
+                    if self.pending.take(&mut live.share, part.len()) {
                         live.input.extend_from_slice(&part);
                     } else {
                         // The call is refused once it is complete.
-                        self.pending_input -= std::mem::take(&mut live.held);
+                        self.pending.release(&mut live.share);
                         live.input = Vec::new();
                         live.is_too_large = true;
                     }
@@ -349,8 +343,8 @@ impl Server {
                 Body::Run => self.start(call, tx),
                 Body::Ack(n) => {
                     if let Some(live) = self.live.get(&call) {
-                        let missing = WINDOW.saturating_sub(live.credit.available_permits());
-                        live.credit.add_permits(missing.min(n as usize));
+                        let free = live.credit.available_permits();
+                        live.credit.add_permits(refill(free, n));
                     }
                 }
                 Body::Gone => {
@@ -798,7 +792,7 @@ mod tests {
             clock: Arc::new(Clock::new(Duration::from_secs(60))),
             slots: Arc::new(Semaphore::new(1)),
             live: HashMap::new(),
-            pending_input: 0,
+            pending: InputBudget::default(),
             calls: Calls::new(),
             served: Served::default(),
         };
@@ -809,12 +803,12 @@ mod tests {
             decoder.push(&part);
             assert!(server.take_frames(&mut decoder, &tx));
         }
-        assert_eq!(server.pending_input, MAX_INPUT);
+        assert_eq!(server.pending.held(), MAX_INPUT);
         for _ in 0..3 {
             decoder.push(&part);
             assert!(server.take_frames(&mut decoder, &tx));
         }
-        assert_eq!(server.pending_input, 0);
+        assert_eq!(server.pending.held(), 0);
         assert!(server.live[&1].input.is_empty());
         decoder.push(&Frame::new(1, Body::Run).to_bytes());
         assert!(server.take_frames(&mut decoder, &tx));
