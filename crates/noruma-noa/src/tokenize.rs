@@ -1,8 +1,9 @@
 //! Built-in token estimator.
 
+use super::cjk::starts_cjk;
 use super::types::{CoreMessage, TokenCountFn};
 
-/// Bytes looked at together when a text is not all ASCII.
+/// Bytes looked at together when a text is not all ASCII. What is found in one fits a `u8`.
 const BLOCK: usize = 64;
 
 /// One token per CJK scalar plus one per four other scalars.
@@ -13,14 +14,19 @@ pub fn default_count_tokens(text: &str) -> u64 {
     }
     let bytes = text.as_bytes();
     // Two bytes of overlap, so that every character is whole in the block it starts in.
-    let cjk: usize = (0..bytes.len())
+    let cjk: u64 = (0..bytes.len())
         .step_by(BLOCK)
         .map(|at| &bytes[at..bytes.len().min(at + BLOCK + 2)])
         .filter(|block| !block.is_ascii())
-        .map(|block| block.array_windows().filter(|&&w| is_cjk(w)).count())
+        .map(|block| {
+            let found = block
+                .array_windows()
+                .map(|&[a, b, c]| u8::from(starts_cjk(a, b, c)));
+            u64::from(found.sum::<u8>())
+        })
         .sum();
-    let other = text.chars().count() - cjk;
-    cjk as u64 + (other as u64).div_ceil(4)
+    let other = text.chars().count() as u64 - cjk;
+    cjk + other.div_ceil(4)
 }
 
 /// Fast heuristic: `ceil(chars / 4)`.
@@ -40,18 +46,6 @@ pub(crate) fn counter(count: Option<&TokenCountFn>) -> impl Fn(&str) -> u64 + '_
         Some(f) => f(s),
         None => default_count_tokens(s),
     }
-}
-
-/// Whether these UTF-8 bytes are one CJK character: U+3040 to U+30FF, U+4E00 to U+9FFF or U+AC00 to
-/// U+D7AF.
-///
-/// UTF-8 sorts like the code points, and only a three-byte character starts with `E3` to `ED`, so
-/// bytes from the middle of a character never match.
-fn is_cjk([a, b, c]: [u8; 3]) -> bool {
-    let r = u32::from_be_bytes([0, a, b, c]);
-    (0xE4_B880..=0xE9_BFBF).contains(&r)
-        || (0xE3_8180..=0xE3_83BF).contains(&r)
-        || (0xEA_B080..=0xED_9EAF).contains(&r)
 }
 
 #[cfg(test)]

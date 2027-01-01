@@ -1,6 +1,7 @@
 //! Model-driven context-compression engine (NOA) for noruma.
 
 pub mod boundaries;
+mod cjk;
 pub mod compress;
 pub mod error;
 pub mod nudge;
@@ -62,3 +63,8 @@ pub use types::{
     TokenCountFn, ToolPredicate, TruncateConfig, create_initial_state, default_config,
     run_pipeline, validate_config,
 };
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
