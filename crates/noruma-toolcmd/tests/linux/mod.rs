@@ -791,9 +791,10 @@ fn cat_prints_addresses_and_files() {
 mkdir proc:; echo named > proc:/12; cat -- proc://12; cat proc://12 -- proc://12",
         &["say"],
     );
+    // Only some versions of `cat` put the name in quotes.
     assert_eq!(
-        out,
-        "file\nfile\ncat \"proc://12\"\nfile\ncat: 'other://1': No such file or directory\n1\n\
+        out.replace('\'', ""),
+        "file\nfile\ncat \"proc://12\"\nfile\ncat: other://1: No such file or directory\n1\n\
          cat: -n does not go with an address; pipe it on: cat <address> | cat -n\n2\n     1\tfile\n\
          named\ncat \"proc://12\"\nnamed\n"
     );

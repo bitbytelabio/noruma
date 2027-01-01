@@ -290,7 +290,11 @@ impl Case {
         let mut all = tools(&seen);
         all.extend([
             noruma_tool::bash::bash_tool(),
-            noruma_tool::eval::eval_tool(noruma_tool::eval::EvalOptions::default()),
+            noruma_tool::eval::eval_tool(noruma_tool::eval::EvalOptions {
+                // No venv, which would need uv.
+                python: "python3".into(),
+                ..Default::default()
+            }),
             noruma_tool::task_tools::task_output_tool(),
         ]);
         all.extend(
@@ -841,10 +845,11 @@ async fn addresses_are_printed() {
     };
     case.manager.spawn(&spec).expect("a task").done().await;
     let out = case.bash("cat proc://1 | tail -2; cat proc://task_1 | wc -l; echo f > f; cat f item://9 | cut -c1-7; cat proc://7; echo $?; cat none://1").await;
+    // Only some versions of `cat` put the name in quotes.
+    let text = out.text.replace('\'', "");
     assert!(
-        out.text.starts_with("99\n100\n101\nf\n{\"id\":9\nError: unknown task \"task_7\"\n1\ncat: 'none://1': No such file"),
-        "{}",
-        out.text
+        text.starts_with("99\n100\n101\nf\n{\"id\":9\nError: unknown task \"task_7\"\n1\ncat: none://1: No such file"),
+        "{text}"
     );
 }
 
