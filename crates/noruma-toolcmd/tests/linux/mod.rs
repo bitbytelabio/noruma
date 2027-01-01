@@ -118,6 +118,22 @@ pub fn main() {
         ),
         ("python_calls_tools", python_calls_tools),
         (
+            "python_reads_a_large_answer_whole",
+            python_reads_a_large_answer_whole,
+        ),
+        (
+            "an_image_for_python_becomes_a_file",
+            an_image_for_python_becomes_a_file,
+        ),
+        (
+            "python_that_outlives_the_command_may_not_call",
+            python_that_outlives_the_command_may_not_call,
+        ),
+        (
+            "python_makes_many_calls_without_the_command",
+            python_makes_many_calls_without_the_command,
+        ),
+        (
             "the_status_of_the_command_is_kept",
             the_status_of_the_command_is_kept,
         ),
@@ -544,19 +560,30 @@ fn detached_processes_may_call_while_the_command_runs() {
     assert_eq!(out, "say \"late\"\n");
 }
 
-fn what_outlives_the_command_may_not_call() {
-    let mut host = start(
-        "setsid bash -c 'hash cat say; sleep 0.6; say late; echo $?; echo kept | cat' > late 2>&1 & sleep 0.2",
-        &["say"],
-    );
+/// Runs `script`, which leaves a process behind: that one makes the file `up`, waits for `over`,
+/// which comes after the end of the command, and makes `done`. What it wrote into `late`.
+fn outlive(script: &str) -> String {
+    let script = format!("{script} while [ ! -e up ]; do sleep 0.01; done");
+    let mut host = start(&script, &["say"]);
     assert_eq!(host.child.wait().expect("ends").code(), Some(0));
-    thread::sleep(Duration::from_millis(900));
+    fs::write(host.tmp.join("over"), "").expect("let it go on");
+    while !host.tmp.join("done").exists() {
+        thread::sleep(Duration::from_millis(5));
+    }
     let late = fs::read_to_string(host.tmp.join("late")).expect("its output");
+    host.finish();
+    late
+}
+
+fn what_outlives_the_command_may_not_call() {
+    let late = outlive(
+        "setsid bash -c 'hash cat say; touch up; while [ ! -e over ]; do sleep 0.01; done
+say late; echo $?; echo kept | cat; touch done' > late 2>&1 &",
+    );
     assert_eq!(
         late,
         "say: the call that started this command has ended; tools answer only while it runs\n1\nkept\n"
     );
-    host.finish();
 }
 
 fn an_ended_link_answers_with_its_reason() {
@@ -780,14 +807,18 @@ print(tool.say({"b": 2}), end="")
 print(tool("say"), end="")
 print(tool.json("num", {"n": 4})["n"] + 1)
 print(len(tool.all([["say", {"i": i}] for i in range(5)])))
-try:
-    tool.bad()
-except tool.ToolError as e:
-    print("caught", e)
+print(len(tool.say(x="y" * 200_000)))
+for call in [tool.bad, lambda: tool.say(x="y" * (16 << 20))]:
+    try:
+        call()
+    except tool.ToolError as e:
+        print("caught", e)
 PY"#;
     let (out, code) = start(script, &["say"]).serve(|request| {
+        assert_eq!(request.name, "tool");
         let name = text(&request.args[0]);
         assert_eq!(text(&request.args[1]), "-j");
+        assert!(matches!(&request.args[2], Arg::Source { origin, .. } if origin == "-"));
         match name {
             "bad" => (String::new(), "nope\n".to_owned(), 1),
             "num" => (text(&request.args[2]).to_owned(), String::new(), 0),
@@ -800,9 +831,78 @@ PY"#;
     });
     assert_eq!(
         String::from_utf8_lossy(&out),
-        "say {\"a\": \"\\u00fc\", \"n\": [1]}\nsay {\"b\": 2}\nsay {}\n5\n5\ncaught nope\n"
+        "say {\"a\": \"\\u00fc\", \"n\": [1]}\nsay {\"b\": 2}\nsay {}\n5\n5\n200014\ncaught nope\n\
+         caught tool: the input of a call is limited to 16 MiB\n"
     );
     assert_eq!(code, 0);
+}
+
+fn python_reads_a_large_answer_whole() {
+    let mut host = start("python3 -c 'import tool; print(len(tool.big()))'", &[]);
+    let (call, _) = host.request();
+    stream(&mut host, call, 5 * WINDOW);
+    let (out, _) = host.finish();
+    assert_eq!(String::from_utf8_lossy(&out), "5242880\n");
+}
+
+fn an_image_for_python_becomes_a_file() {
+    let script = r#"python3 - 2>remark <<'PY'
+import os, tool
+at = tool.shot()
+print(os.path.getsize(at.strip()), os.path.basename(at), end="")
+print(tool("a/shot"), end="")
+PY
+cat remark"#;
+    let mut host = start(script, &[]);
+    for text in [None, Some("done\n")] {
+        let (call, request) = host.request();
+        assert_eq!(Path::new(&request.cwd), host.tmp);
+        if let Some(text) = text {
+            host.send(call, Body::Out(text.into()));
+        }
+        for part in chunks(&vec![7; 100_000]) {
+            host.send(call, Body::Image(part.to_vec()));
+        }
+        host.send(call, Body::Save("png".to_owned()));
+        host.send(call, Body::Exit(0));
+    }
+    let remark = host.tmp.join("a_shot-1.png");
+    let (out, _) = host.finish();
+    assert_eq!(
+        String::from_utf8_lossy(&out),
+        format!("100000 shot-1.png\ndone\n{}\n", remark.display())
+    );
+}
+
+fn python_that_outlives_the_command_may_not_call() {
+    let late = outlive(
+        r#"setsid python3 -c '
+import os, time, tool
+open("up", "w").close()
+while not os.path.exists("over"):
+    time.sleep(0.01)
+try:
+    tool.say()
+except tool.ToolError as e:
+    print(e, flush=True)
+open("done", "w").close()' > late 2>&1 &"#,
+    );
+    assert_eq!(
+        late,
+        "tool: the call that started this command has ended; tools answer only while it runs\n"
+    );
+}
+
+/// A process for each call makes a loop over hundreds of them slow.
+fn python_makes_many_calls_without_the_command() {
+    let script = r#"rm "$NORUMA_TOOLS/bin/tool"; python3 - <<'PY'
+import json, tool
+texts = tool.all([["say", {"i": i}] for i in range(200)])
+print([json.loads(text)["i"] for text in texts] == list(range(200)))
+PY"#;
+    let (out, _) =
+        start(script, &[]).serve(|request| (text(&request.args[2]).to_owned(), String::new(), 0));
+    assert_eq!(String::from_utf8_lossy(&out), "True\n");
 }
 
 fn the_status_of_the_command_is_kept() {

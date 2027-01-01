@@ -1,6 +1,6 @@
 //! The messages of the link, on the wire `u32 BE payload length | u8 kind | u32 BE call | payload`.
 //! The supervisor speaks them with the host, a client with the supervisor; between those two the
-//! call number means nothing.
+//! call number means nothing. `tool.py` is such a client too and repeats the layout and the kinds.
 
 use std::fmt;
 

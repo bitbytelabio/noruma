@@ -2,8 +2,8 @@
 //!
 //! A command that may call tools runs under a [supervisor](supervise), the first process of the
 //! command. It puts one link per tool in front of `PATH`; a link starts the [client](run_client),
-//! which hands its arguments to the supervisor over a Unix socket and prints the answer. The
-//! supervisor and the host of the agent exchange [`Frame`]s over the command's standard input
+//! which hands its arguments to the supervisor over a Unix socket and prints the answer. Python
+//! programs `import tool`, which speaks to that socket itself. The supervisor and the host of the agent exchange [`Frame`]s over the command's standard input
 //! and standard error, so wherever a command can run, its tools can be called and nothing else
 //! has to be reachable. The command itself reads no input and writes both its outputs to
 //! standard output.

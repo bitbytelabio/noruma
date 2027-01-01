@@ -691,25 +691,8 @@ async fn waiting_for_a_tool_is_not_the_time_of_the_script() {
 
 async fn a_command_moved_to_the_background_loses_its_tools() {
     let case = Case::new("moved");
-    let (dir, manager) = (case.dir.clone(), Arc::clone(&case.manager));
+    let dir = case.dir.clone();
     let input = json!({"command": "item_get 1 >/dev/null; while [ ! -e go ]; do sleep 0.05; done; item_get 2 > late 2>&1; echo $? >> late; touch done", "timeout_ms": 500});
-    let watch = {
-        let dir = dir.clone();
-        tokio::spawn(async move {
-            // The run is over by then; its manager keeps the command.
-            tokio::time::sleep(Duration::from_millis(900)).await;
-            std::fs::write(dir.join("go"), "").expect("write");
-            for _ in 0..100 {
-                if dir.join("done").exists() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            let late = std::fs::read_to_string(dir.join("late")).unwrap_or_default();
-            drop(manager);
-            late
-        })
-    };
     // `call` ends the commands of the run, so this one is asked without it.
     let model_input = input.to_string();
     let bash = noruma_tool::bash::bash_tool();
@@ -739,8 +722,12 @@ async fn a_command_moved_to_the_background_loses_its_tools() {
         result.contains("moved to background as task_1. The tool commands in it fail from now on."),
         "{result}"
     );
+    std::fs::write(dir.join("go"), "").expect("write");
+    while !dir.join("done").exists() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert_eq!(
-        watch.await.expect("the watch"),
+        std::fs::read_to_string(dir.join("late")).expect("its output"),
         "the call that started this command has ended; run the rest in a new one\n1\n"
     );
     assert_eq!(case.seen.calls.lock().expect("lock").len(), 1);

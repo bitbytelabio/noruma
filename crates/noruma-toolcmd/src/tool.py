@@ -10,9 +10,19 @@ A tool that fails raises tool.ToolError with its message.
 
 import json as _json
 import os as _os
-import subprocess as _subprocess
+import socket as _socket
+import struct as _struct
 import sys as _sys
 from concurrent.futures import ThreadPoolExecutor as _Pool
+from contextlib import suppress as _suppress
+
+# The frames of frame.rs: payload length, kind, call; then the payload.
+_HEAD = _struct.Struct(">IBI")
+_INPUT, _RUN, _ACK = 1, 2, 3
+_OUT, _ERR, _EXIT, _IMAGE, _SAVE = 17, 18, 19, 21, 22
+_MAX_CHUNK = 64 * 1024
+_MAX_INPUT = 16 * 1024 * 1024
+_LOST = "tool: the call that started this command has ended; tools answer only while it runs"
 
 
 class ToolError(Exception):
@@ -20,12 +30,107 @@ class ToolError(Exception):
 
 
 def _call(name, args=None, /, **kw):
-    given = _json.dumps({**(args or {}), **kw}).encode("utf-8")
-    command = [_os.path.join(_os.environ["NORUMA_TOOLS"], "bin", "tool"), str(name), "-j", "-"]
-    done = _subprocess.run(command, input=given, capture_output=True)
-    if done.returncode:
-        raise ToolError(done.stderr.decode("utf-8", "replace").strip() or f"{name} failed")
-    return done.stdout.decode("utf-8", "replace")
+    name = str(name)
+    given = {"origin": "-", "text": _json.dumps({**(args or {}), **kw})}
+    request = {"name": "tool", "args": [name, "-j", given], "cwd": _cwd()}
+    request = _json.dumps(request).encode("ascii")
+    if len(request) > _MAX_INPUT:
+        raise ToolError(f"tool: the input of a call is limited to {_MAX_INPUT >> 20} MiB")
+    with _socket.socket(_socket.AF_UNIX) as sock:
+        # The program may have set a default; a tool takes as long as it takes.
+        sock.settimeout(None)
+        try:
+            sock.connect(_os.path.join(_os.environ.get("NORUMA_TOOLS", ""), "sock"))
+        except OSError:
+            raise ToolError(_LOST) from None
+        # A supervisor that refuses the call does not read it, but says why.
+        with _suppress(ConnectionError):
+            for at in range(0, len(request), _MAX_CHUNK):
+                _send(sock, _INPUT, request[at : at + _MAX_CHUNK])
+            _send(sock, _RUN)
+        try:
+            status, out, err = _answer(sock, name)
+        except ConnectionError:
+            raise ToolError(_LOST) from None
+    if status:
+        raise ToolError(err.decode("utf-8", "replace").strip() or f"{name} failed")
+    return out.decode("utf-8", "replace")
+
+
+def _cwd():
+    try:
+        return _os.fsencode(_os.getcwd()).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _send(sock, kind, payload=b""):
+    # Without the flag a program that resets SIGPIPE would die of a lost supervisor.
+    sock.sendall(_HEAD.pack(len(payload), kind, 0) + payload, _socket.MSG_NOSIGNAL)
+
+
+def _read(stream, size):
+    data = stream.read(size)
+    if len(data) < size:
+        raise ConnectionError("the supervisor is gone")
+    return data
+
+
+def _answer(sock, name):
+    """The exit status, the output and the errors of the call."""
+    out, err, image = bytearray(), bytearray(), bytearray()
+    parts = {_OUT: out, _ERR: err, _IMAGE: image}
+    has_text = False
+    with sock.makefile("rb") as stream:
+        while True:
+            size, kind, _ = _HEAD.unpack(_read(stream, _HEAD.size))
+            payload = _read(stream, size)
+            if kind in parts:
+                parts[kind].extend(payload)
+                has_text = has_text or kind == _OUT
+                # The host sends no more than a window ahead of these.
+                with _suppress(ConnectionError):
+                    _send(sock, _ACK, _struct.pack(">I", size))
+            elif kind == _SAVE:
+                try:
+                    line = _save(name.replace("/", "_"), payload.decode("utf-8"), image)
+                except OSError as error:
+                    line = f"[image not saved: {error}]"
+                image.clear()
+                # Next to an answer in text, which the program may read, it is a remark.
+                if has_text:
+                    with _suppress(OSError):
+                        print(line, file=_sys.stderr, flush=True)
+                else:
+                    out += _os.fsencode(line) + b"\n"
+            elif kind == _EXIT:
+                return payload[0], out, err
+            else:
+                raise ConnectionError("no answer to a call")
+
+
+def _save(tool, extension, image):
+    """Puts an image into a new file of the working directory, or of the temporary one."""
+    temporary = _os.environ.get("TMPDIR") or "/tmp"
+    try:
+        here = _os.getcwd()
+    except OSError:
+        here = temporary
+    last = FileExistsError("every name is taken")
+    for place in (here, temporary):
+        for n in range(1, 10_000):
+            path = _os.path.join(place, f"{tool}-{n}.{extension}")
+            try:
+                file = open(path, "xb")
+            except FileExistsError:
+                continue
+            except OSError as error:
+                last = error
+                break
+            with file:
+                file.write(image)
+            return path
+    raise last
 
 
 def json(name, args=None, /, **kw):
