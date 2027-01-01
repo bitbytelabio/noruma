@@ -1,45 +1,61 @@
 # The auth gateway
 
-`noruma-auth-gateway` pools multiple Claude Code Max (`anthropic`) and ChatGPT Plus/Pro (`openai-codex`) OAuth accounts behind one local HTTP server with a ranking by what each account has left, sticky sessions, and a switch to another account on 429, 401 and 403.
+`noruma-auth-gateway` pools Claude Code Max (`anthropic`) and ChatGPT Plus/Pro (`openai-codex`) OAuth accounts behind one local HTTP server. It ranks accounts by remaining quota, pins sticky sessions, and rotates on 429, 401, and 403 responses. It serves `/healthz`, `/v1/models`, `/v1/usage`, `/v1/credentials/check`, `/v1/messages`, `/v1/responses`, and `/v1/chat/completions`.
 
-## 1. Log in accounts
+## 1. Accounts
+
+Log accounts into the pool before starting the server:
 
 ```sh
 # Claude Code Max (browser PKCE + paste code)
 cargo run -p noruma-auth-gateway -- login anthropic
 
-# OpenAI Codex (browser callback on localhost:1455, or headless --device)
+# OpenAI Codex (browser callback, or headless --device)
 cargo run -p noruma-auth-gateway -- login openai-codex
 cargo run -p noruma-auth-gateway -- login openai-codex --device
 
-# Or import existing unencrypted credentials from an omp SQLite database
+# Import existing credentials from an omp SQLite database
+# (defaults to ~/.omp/agent/agent.db or ~/.omp/agent/models.db; override with --db <PATH>)
 cargo run -p noruma-auth-gateway -- import-omp
 ```
 
-## 2. Inspect quota & health
+Inspect or remove stored accounts:
 
 ```sh
-cargo run -p noruma-auth-gateway -- accounts
-cargo run -p noruma-auth-gateway -- usage
-cargo run -p noruma-auth-gateway -- check --strict
+cargo run -p noruma-auth-gateway -- accounts             # --provider, --json
+cargo run -p noruma-auth-gateway -- usage                # --provider, --json, --refresh
+cargo run -p noruma-auth-gateway -- check --strict       # --json; sends a 16-token ping per credential
+cargo run -p noruma-auth-gateway -- logout anthropic <target>
 ```
 
-## 3. Start the gateway
+`usage` honors a 5-minute (±25% jitter) cache unless `--refresh` is passed. `logout` accepts an identity key (for example `email:you@example.com|org:<id>`), an email, or a numeric row id. `--device` is supported for `openai-codex` only.
+
+## 2. Start
 
 ```sh
 cargo run -p noruma-auth-gateway -- serve --bind 127.0.0.1:4000
 ```
 
-Print (or regenerate) the bearer token stored in `$NORUMA_HOME/auth-gateway.token` (mode `0600`):
+Flags for `serve`:
+
+- `--bind <ADDR:PORT>` — listen address (default `127.0.0.1:4000`).
+- `--no-auth` — disable bearer authentication (cannot be combined with `--clients`).
+- `--clients <PATH>` — path to a scoped `clients.json` file (reloaded every 10 s).
+- `--trust-proxy-headers` — trust `X-Forwarded-For` / `X-Real-IP` headers for peer logging.
+
+Print or replace the unscoped bearer token stored in `$NORUMA_HOME/auth-gateway.token` (mode `0600`), or inspect gateway state:
 
 ```sh
-noruma-auth-gateway token
-noruma-auth-gateway token --regenerate
+noruma-auth-gateway token                # --json
+noruma-auth-gateway token --regenerate   # atomic replacement
+noruma-auth-gateway status               # --json
 ```
 
-## 4. Point clients at the gateway
+## 3. Clients
 
-**Claude Code** (gateway accepts both `Authorization: Bearer` and `x-api-key`):
+The gateway accepts the bearer token in either `Authorization: Bearer <token>` or `x-api-key`.
+
+Claude Code:
 
 ```sh
 ANTHROPIC_BASE_URL=http://127.0.0.1:4000 \
@@ -47,7 +63,7 @@ ANTHROPIC_API_KEY=$(noruma-auth-gateway token) \
 claude
 ```
 
-**Codex / OpenAI SDKs** (`/v1/responses` and `/v1/chat/completions`):
+Codex / OpenAI SDKs (`/v1/responses` and `/v1/chat/completions`):
 
 ```sh
 OPENAI_BASE_URL=http://127.0.0.1:4000/v1 \
@@ -55,9 +71,9 @@ OPENAI_API_KEY=$(noruma-auth-gateway token) \
 codex
 ```
 
-## Scoped `clients.json`
+## 4. Scoped clients
 
-Pass `--clients /path/to/clients.json` to `serve` (reloaded every 10 s; parse errors fail closed by refusing all client tokens). Generate digests with `noruma-auth-gateway clients hash <token>`:
+Pass `--clients /path/to/clients.json` to `serve` to issue tokens limited to specific models and accounts. Generate the lowercase 64-hex SHA-256 digest with `noruma-auth-gateway clients hash <token>`:
 
 ```json
 {
@@ -72,31 +88,58 @@ Pass `--clients /path/to/clients.json` to `serve` (reloaded every 10 s; parse er
 }
 ```
 
+Rules:
+
+- The file is re-read every 10 s whenever its text changes. Parse or validation errors fail closed by clearing the table and refusing all client tokens until the file is fixed.
 - Any unknown field rejects the whole file.
-- `accounts` doubles as a provider allowlist; every provider referenced in `models` must be listed in `accounts` when `accounts` is set.
-- Scoped client tokens receive `403` on gateway-wide `/v1/usage` and `/v1/credentials/check`.
+- `tokenSha256` values must be unique and must not match the unscoped gateway token.
+- `accounts` also acts as a provider allowlist. When `accounts` is set, every provider named in `models` must appear in `accounts`.
+- Scoped client tokens receive `403` on `/v1/usage` and `/v1/credentials/check`.
 
-## Plan-gating limitation
+## 5. Environment
 
-Per-model subscription plan gating (e.g. restricting specific Codex models to Plus vs. Pro tiers before dispatch) is inactive because `noruma` does not ship a dynamic model plan-tier catalog. Quota-aware ranking, credit-overage handling, Spark/Chat scope isolation, and reactive 403 `model-policy:<model>` rotation remain active.
+- `NORUMA_HOME` — state directory for `auth.db` (SQLite default), `auth-gateway.token`, `install-id`, and optional `gateway.toml` (default `~/.noruma`).
+- `NORUMA_DB_BACKEND` — database backend override (`sqlite` or `postgres`; also accepts `sqlite3`, `postgresql`, `pg`).
+- `NORUMA_DB_URL` (or `NORUMA_PG_DSN`) — connection URL or libpq DSN (`postgres://...`, `postgresql://...`, `sqlite:...`). Generic `DATABASE_URL` is ignored.
+- `NORUMA_DB_PATH` — SQLite database path (relative paths resolve against `$NORUMA_HOME`).
+- `NORUMA_DB_SCHEMA` — PostgreSQL schema name (default `public`).
+- `NORUMA_DB_MAX_CONNECTIONS` — pool size override (must be `>= 1`; defaults: `5` for SQLite, `16` for PostgreSQL).
+- `NORUMA_DB_ACQUIRE_TIMEOUT_SECS` — pool acquire timeout in seconds (must be `>= 1`; default `10`).
+- `NORUMA_PG_HOST`, `NORUMA_PG_PORT`, `NORUMA_PG_USER`, `NORUMA_PG_PASSWORD`, `NORUMA_PG_DBNAME`, `NORUMA_PG_SSLMODE` — PostgreSQL component overrides (used when `url` is unset; `NORUMA_PG_PASSWORD` is not trimmed).
+- `NORUMA_CLAUDE_CODE_VERSION` — overrides the Claude Code CLI version sent in Anthropic OAuth billing headers and `User-Agent` (default `2.1.326`; when unset, adopts newer required versions on `claude_code_version_too_old`).
 
-## Environment Variables
+## 6. Database
 
-- `NORUMA_HOME` — state directory holding `auth.db` (when using SQLite), `auth-gateway.token`, `install-id`, and optional `gateway.toml` (defaults to `~/.noruma`).
-- `NORUMA_DB_BACKEND` — database backend override (`sqlite` or `postgres`; defaults to `sqlite`).
-- `NORUMA_DB_URL` (or `NORUMA_PG_DSN`) — database connection URL or libpq DSN (`postgres://...`, `sqlite:...`).
-- `NORUMA_DB_PATH` / `NORUMA_DB_SCHEMA` / `NORUMA_DB_MAX_CONNECTIONS` — SQLite path, PostgreSQL schema (default `public`), and pool size overrides.
-- `NORUMA_PG_HOST`, `NORUMA_PG_PORT`, `NORUMA_PG_USER`, `NORUMA_PG_PASSWORD`, `NORUMA_PG_DBNAME`, `NORUMA_PG_SSLMODE` — Sato-compatible PostgreSQL component overrides.
-- `NORUMA_CLAUDE_CODE_VERSION` — overrides the Claude Code CLI version sent in Anthropic OAuth billing headers and `User-Agent` (default `2.1.321`; automatically adopts newer server-required versions on `claude_code_version_too_old`).
+Global CLI flags work before or after any subcommand: `--db-backend`, `--db-url`, `--db-path`, `--db-schema`.
 
-### Database Backend Settings (`$NORUMA_HOME/gateway.toml`)
+Precedence for `[database]`: CLI flags > environment variables > `$NORUMA_HOME/gateway.toml` > default SQLite (`$NORUMA_HOME/auth.db`).
 
-Precedence: CLI flags (`--db-backend`, `--db-url`, `--db-path`, `--db-schema`) > environment variables > `$NORUMA_HOME/gateway.toml` > default SQLite (`$NORUMA_HOME/auth.db`).
+Example `$NORUMA_HOME/gateway.toml`:
 
 ```toml
+extended_context = true # default; set false to advertise standard windows on /v1/models
+
 [database]
 backend = "postgres" # or "sqlite" (default)
 url = "postgres://postgres:sato@127.0.0.1:5432/sato?sslmode=disable"
 schema = "noruma_auth" # optional, default "public"
 max_connections = 16
+acquire_timeout_secs = 10
+auto_migrate = true
+
+[models]
+# Optional per-provider allowlists replacing bundled/discovered models.
+anthropic = ["claude-sonnet-4-6"]
+"openai-codex" = ["gpt-6-luna"]
 ```
+
+A missing `gateway.toml` falls back to defaults. An unreadable or malformed `gateway.toml` fails with an error instead of falling back.
+
+Defaults: SQLite `max_connections = 5`, PostgreSQL `max_connections = 16`, `acquire_timeout_secs = 10`, PostgreSQL `schema = "public"`, `auto_migrate = true`, `extended_context = true`.
+
+## 7. Known limits
+
+- Per-model subscription plan gating (for example restricting Codex models to Plus vs. Pro tiers before dispatch) is inactive (`PLAN_GATE_ACTIVE = false` in `noruma-auth`) because there is no dynamic model plan-tier catalog. Quota ranking, credit-overage handling, Spark/Chat scope isolation, and reactive 403 `model-policy:<model>` rotation remain active.
+- Request bodies are capped at 64 MiB with a 60 s read timeout (`413` on size/read failure, `408` on timeout).
+- `--no-auth` and `--clients` cannot be used together.
+- Scoped client tokens cannot read `/v1/usage` or `/v1/credentials/check` (`403`).

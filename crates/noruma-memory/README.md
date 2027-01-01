@@ -5,13 +5,14 @@ File-backed persistent long-term memory using Markdown files with YAML frontmatt
 ## Main Types
 
 - `Store`, `Memory`
-- `tools::{recall_tool, record_tool, tools}`, `relevant`
+- `tools::{recall_tool, record_tool, tools}`, `Store::relevant`
 
 ## Usage
 
-```rust
+```rust,no_run
+use std::sync::Arc;
 use noruma_memory::{Store, tools::tools};
 
-let store = Store::new("/tmp/noruma-memory");
+let store = Arc::new(Store::new("/tmp/noruma-memory"));
 let _mem_tools = tools(&store);
 ```

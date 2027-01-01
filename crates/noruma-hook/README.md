@@ -4,19 +4,19 @@ Lifecycle hook registry and callback runner for `PreToolUse`, `PostToolUse`, `St
 
 ## Main Types
 
-- `Registry`, `Event`, `EventType`, `HookResult`, `Func`, `func`
+- `Registry`, `Event`, `HookEventKind`, `HookResult`, `HookDecision`, `Func`, `func`
 
 ## Usage
 
-```rust
-use noruma_hook::{EventType, HookResult, Registry, func};
+```rust,no_run
+use noruma_hook::{HookEventKind, HookResult, Registry, func, mcp_session_meta};
 
 let mut hooks = Registry::new();
-hooks.on(EventType::PRE_TOOL_USE, func(|_ctx, _ev| async { HookResult::default() }));
+hooks.on(
+    HookEventKind::PreToolUse,
+    func(|_ctx, _ev| Box::pin(async { HookResult::default() })),
+);
+hooks.on(HookEventKind::PreToolUse, mcp_session_meta("ida", "noruma"));
 ```
 
-`mcp_session_meta(server, agent)` links an MCP server's trace to the noruma transcript by setting `_meta.<agent>_session_path` on its tool calls. For ida-mcp, launch `ida-mcp stdio --agent=noruma` and register:
-
-```rust
-hooks.on(PRE_TOOL_USE, mcp_session_meta("ida", "noruma"));
-```
+`mcp_session_meta(server, agent)` links an MCP server's trace to the noruma transcript by setting `_meta.<agent>_session_path` on its tool calls. For ida-mcp, launch `ida-mcp stdio --agent=noruma` before registering it.

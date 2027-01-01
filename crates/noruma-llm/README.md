@@ -5,22 +5,31 @@ Vendor-neutral LLM message model, streaming event vocabulary, execution context,
 ## Main Types
 
 - `CompletionRequest`, `Message`, `ContentBlock`, `ToolSchema`, `ToolChoice`, `StreamEvent`, `Usage`, `Accumulator`
-- `Provider`, `Config`, `Completion`, `new_provider` (`FORMAT_ANTHROPIC`, `FORMAT_OPENAI`, `FORMAT_OPENAI_RESPONSES`, `FORMAT_OPENAI_CODEX`)
-- `CredentialResolver`, `KeyAttempt`, `ResolvedKey`, `Ctx`, `Error`, `HttpStatusError`
+- `Provider`, `ProviderConfig`, `Completion`, `ProviderFormat` (`Anthropic`, `OpenAi`, `OpenAiResponses`, `OpenAiCodex`, `Gemini`)
+- `CredentialResolver`, `KeyAttempt`, `ResolvedKey`, `Ctx`, `LlmError`, `HttpStatusError`
 
 ## Usage
 
-```rust
-use noruma_llm::{CompletionRequest, Config, Ctx, FORMAT_ANTHROPIC, new_provider, types::user_text};
+```rust,no_run
+use noruma_llm::{CompletionRequest, Ctx, Message, ProviderConfig, ProviderFormat};
 
-let provider = new_provider(Config {
-    format: FORMAT_ANTHROPIC.into(),
+# async fn demo() -> noruma_llm::Result<()> {
+let provider = ProviderConfig {
+    format: ProviderFormat::Anthropic,
     model: "claude-sonnet-4-6".into(),
-    api_key: std::env::var("ANTHROPIC_API_KEY")?,
+    api_key: std::env::var("ANTHROPIC_API_KEY").ok(),
     ..Default::default()
-})?;
-let comp = provider.complete(&Ctx::background(), CompletionRequest {
-    messages: vec![user_text("Hello")],
-    ..Default::default()
-}).await?;
+}
+.build()?;
+let comp = provider
+    .complete(
+        &Ctx::background(),
+        CompletionRequest {
+            messages: vec![Message::user_text("Hello")],
+            ..Default::default()
+        },
+    )
+    .await?;
+let _ = comp;
+# Ok(()) }
 ```

@@ -9,19 +9,22 @@ High-level agent session SDK aggregating `noruma-llm`, tools, permissions, hooks
 
 ## Usage
 
-```rust
+```rust,no_run
 use noruma_agentcore::{Options, Session};
-use noruma_llm::{Config, Ctx, FORMAT_ANTHROPIC, new_provider};
+use noruma_llm::{Ctx, ProviderConfig, ProviderFormat};
 
-let provider = new_provider(Config {
-    format: FORMAT_ANTHROPIC.into(),
+# async fn demo() -> noruma_llm::Result<()> {
+let provider = ProviderConfig {
+    format: ProviderFormat::Anthropic,
     model: "claude-sonnet-4-6".into(),
     ..Default::default()
-})?;
+}
+.build()?;
 let mut session = Session::new(Options {
     provider: Some(provider),
     system_prompt: vec!["You are a helpful assistant.".into()],
     ..Default::default()
 });
 let _stream = session.prompt(&Ctx::background(), "Inspect the repository.").await;
+# Ok(()) }
 ```

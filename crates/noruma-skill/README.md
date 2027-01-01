@@ -9,11 +9,13 @@ Discovery, YAML frontmatter parsing, and registry for reusable `SKILL.md` instru
 
 ## Usage
 
-```rust
-use noruma_skill::{Registry, load_dir};
+```rust,no_run
+use std::path::Path;
+use noruma_skill::load_dir;
 
-let mut reg = Registry::new();
-for skill in load_dir("./skills")? {
-    reg.register(skill);
-}
+# fn demo() -> noruma_skill::Result<()> {
+let _reg = load_dir(Path::new("./skills"))?;
+# Ok(()) }
 ```
+
+Use `Registry::new` and `Registry::add` when registering parsed `Skill` values manually.

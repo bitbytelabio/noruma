@@ -12,12 +12,13 @@ Multi-account OAuth credential pool for Claude Code Max (`anthropic`) and OpenAI
 
 ## Usage
 
-```rust
-use noruma_auth::{DatabaseConfig, Pool, PoolOptions, oauth::LoginMode};
-use noruma_llm::{FORMAT_ANTHROPIC, noruma_home};
+```rust,no_run
+use noruma_auth::{AuthProvider, DatabaseConfig, LoginMode, Pool, PoolOptions};
+use noruma_llm::{ProviderFormat, noruma_home};
 
+# async fn demo() -> noruma_auth::Result<()> {
 // Standalone SQLite:
-let pool = Pool::open(&noruma_home()).await?;
+let _pool = Pool::open(&noruma_home()).await?;
 
 // Or PostgreSQL (e.g. sharing Sato's Postgres instance under a dedicated schema):
 let db = DatabaseConfig::postgres_url_with_schema(
@@ -26,6 +27,7 @@ let db = DatabaseConfig::postgres_url_with_schema(
 );
 let pool = Pool::open_with_config(&noruma_home(), &db, PoolOptions::default()).await?;
 
-let account = pool.login("anthropic", LoginMode::Browser).await?;
-let provider = pool.provider(FORMAT_ANTHROPIC, "claude-sonnet-4-6")?;
+let _account = pool.login(AuthProvider::Anthropic, LoginMode::Browser).await?;
+let _provider = pool.provider(ProviderFormat::Anthropic, "claude-sonnet-4-6")?;
+# Ok(()) }
 ```

@@ -4,19 +4,24 @@ Fail-closed four-stage permission evaluation pipeline gating tool execution.
 
 ## Main Types
 
-- `Decision`, `Mode`, `Request`, `Rule`, `Config`, `CanUseTool`
+- `Decision`, `Behavior`, `PermissionMode`, `Context`, `Request`, `ParsedRule`, `CanUseTool`
 - `evaluate` — resolves deny rules, permission mode, allow rules, and interactive approval callback
 
 ## Usage
 
-```rust
-use noruma_permission::{Config, Request, evaluate, mode};
-use noruma_llm::Ctx;
+```rust,no_run
+use noruma_permission::{Context, PermissionMode, Request, evaluate};
 
-let cfg = Config {
-    mode: mode::DEFAULT.into(),
-    allowed_tools: vec!["Read".into()],
-    ..Default::default()
+let req = Request {
+    tool_name: "Read".into(),
+    is_read_only: true,
+    ctx: Context {
+        mode: PermissionMode::Default,
+        allowed: vec!["Read".into()],
+        ..Context::default()
+    },
+    ..Request::default()
 };
-let decision = evaluate(&Ctx::background(), &cfg, Request::new("Read", "{}")).await;
+let decision = evaluate(&req);
+let _ = decision;
 ```

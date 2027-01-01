@@ -5,7 +5,7 @@ multi-profile anti-detect browser management, and the `Browser` tool for noruma.
 
 ## Features
 
-- **Multi-profile isolation (`shardx` 2.1.7)**: 220+ bundled fingerprint templates,
+- **Multi-profile isolation (`noruma-shardx`)**: 220+ bundled fingerprint templates,
   friendly profile aliases, declarative per-vector noise (`canvas`, `webgl`, `audio`,
   `client_rects`, `sensors`, `fonts`), persistent `user_data_dir` cookies/storage across
   restarts, SOCKS5 UDP/QUIC/WebRTC/geo proxy probing.
@@ -16,7 +16,7 @@ multi-profile anti-detect browser management, and the `Browser` tool for noruma.
   `--ignore-certificate-errors-spki-list`, supports optional `ignore_cert_errors` + CDP
   `Security.setIgnoreCertificateErrors`, and trusts custom CAs on `https://`/`wss://` CDP.
 - **Full-duplex async CDP client**: JSON-RPC request multiplexing, `flatten: true`
-  multi-tab `sessionId` routing, 64 MiB frames for screenshots, synchronous event hooks
+  multi-tab `sessionId` routing, 64 MiB messages (32 MiB frames) for screenshots, synchronous event hooks
   for loss-free console/network/dialog capture, and `Ctx` cancellation.
 - **Engine-native human-like `Motion.*` input**: Fitts-law pointer glides, taps, drags,
   platform-accurate wheel/trackpad scroll, natural typing/keys, and mobile touch/pinch/

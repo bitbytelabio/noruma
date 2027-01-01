@@ -9,9 +9,9 @@ Model-driven context-compression engine (NOA): reference assignment, boundary re
 
 ## Usage
 
-```rust
+```rust,no_run
 use noruma_noa::{create_initial_state, default_config};
 
-let cfg = default_config();
-let _state = create_initial_state(&cfg);
+let _cfg = default_config(200_000);
+let _state = create_initial_state("session-1", "/tmp/noa-archive");
 ```
