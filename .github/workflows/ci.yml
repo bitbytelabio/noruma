@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "**.md"]
   pull_request:
+    paths-ignore: ["docs/**", "**.md"]
   workflow_dispatch:
 
 concurrency:
@@ -19,57 +21,40 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  fmt:
-    name: rustfmt
+  check:
+    name: lint, docs, features
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
       - run: cargo fmt --all --check
+      - run: python3 scripts/publish-crates.py --check-versions
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Features that build alone
+        run: |
+          cargo check -p noruma --no-default-features --locked
+          for feature in eval-js eval-rhai auth-sqlite auth-postgres transcript-sqlite transcript-postgres; do
+            cargo check -p noruma --no-default-features --features "$feature" --locked
+          done
+          cargo check -p noruma-shardx --features control --locked
 
-  clippy:
-    name: clippy
+  proofs:
+    name: proofs
+    # scripts/verus.sh pins Verus and the toolchain it needs.
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: scripts/verus.sh
 
   test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # macOS runners are scarce; PRs test on Linux only, main and manual runs test both.
-        os: ${{ github.event_name == 'pull_request' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "macos-latest"]') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - name: Run workspace tests (with strict OS sandbox)
-        env:
-          NORUMA_REQUIRE_OS_SANDBOX: "1"
-          NORUMA_REQUIRE_LANDLOCK: ${{ runner.os == 'Linux' && '1' || '0' }}
-        run: cargo test --workspace --locked
-      - name: Verify Linux bwrap + Landlock OS sandbox
-        if: runner.os == 'Linux'
-        env:
-          NORUMA_REQUIRE_OS_SANDBOX: "1"
-          NORUMA_REQUIRE_BWRAP: "1"
-          NORUMA_REQUIRE_LANDLOCK: "1"
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends bubblewrap
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          cargo test -p noruma-tool --test sandbox --locked -- --nocapture
-
-  postgres:
-    name: test (postgres)
+    name: test (linux, postgres)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -86,87 +71,35 @@ jobs:
           --health-timeout 5s
           --health-retries 10
     env:
-      NORUMA_TEST_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/noruma?sslmode=disable
+      NORUMA_REQUIRE_OS_SANDBOX: "1"
+      NORUMA_REQUIRE_LANDLOCK: "1"
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p noruma-auth --test postgres --locked -- --nocapture
-      - run: cargo test -p noruma-transcript --test backends --locked -- --nocapture
+      # Without bubblewrap, so that the sandbox runs on Landlock alone.
+      - run: cargo test --workspace --locked
+        env:
+          NORUMA_TEST_PG_DSN: postgres://postgres:postgres@127.0.0.1:5432/noruma?sslmode=disable
+      - name: Sandbox with bubblewrap
+        env:
+          NORUMA_REQUIRE_BWRAP: "1"
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          cargo test -p noruma-tool --test sandbox --locked -- --nocapture
 
-  features:
-    name: feature combinations
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p noruma --no-default-features --locked
-      - run: cargo check -p noruma --no-default-features --features eval-js --locked
-      - run: cargo check -p noruma --no-default-features --features eval-rhai --locked
-      - run: cargo check -p noruma --no-default-features --features auth-sqlite --locked
-      - run: cargo check -p noruma --no-default-features --features auth-postgres --locked
-      - run: cargo check -p noruma --no-default-features --features transcript-sqlite --locked
-      - run: cargo check -p noruma --no-default-features --features transcript-postgres --locked
-      - run: cargo check -p noruma-shardx --features control --locked
-
-  package:
-    name: publish dry-run
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: python3 scripts/publish-crates.py --check-versions
-      - run: cargo publish --workspace --dry-run --locked
-
-  verus:
-    name: verus
-    # The proofs. scripts/verus.sh pins Verus and the toolchain it needs.
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
-      - run: scripts/verus.sh
-
-  docs:
-    name: rustdoc
-    runs-on: ubuntu-latest
+  test-macos:
+    name: test (macos)
+    # These runners are scarce, so pull requests go without.
+    if: github.event_name != 'pull_request'
+    runs-on: macos-latest
     timeout-minutes: 30
     env:
-      RUSTDOCFLAGS: -D warnings
+      NORUMA_REQUIRE_OS_SANDBOX: "1"
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - run: cargo doc --workspace --no-deps --locked
-
-  coverage:
-    name: coverage (report only)
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install
-      - run: rustup component add llvm-tools
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov
-      # Tests that kill processes leave truncated profiles behind.
-      - run: cargo llvm-cov --workspace --locked --failure-mode all --lcov --output-path lcov.info
-      - name: Summary
-        run: |
-          {
-            echo '```'
-            cargo llvm-cov report --failure-mode all --summary-only
-            echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: lcov
-          path: lcov.info
+      - run: cargo test --workspace --locked

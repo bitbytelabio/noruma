@@ -793,7 +793,11 @@ async fn tool_scoped_rules_fire_once_for_deferred_eval_loops() {
             ..Skill::default()
         }]);
         let mut s = Session::new(Options {
-            tools: Some(vec![eval_tool(EvalOptions::default())]),
+            tools: Some(vec![eval_tool(EvalOptions {
+                // No venv, which would need uv.
+                python: "python3".into(),
+                ..EvalOptions::default()
+            })]),
             extra_tools: vec![graphql],
             deferred_tools: vec!["graphql".into()],
             disable_background_tasks: true,
@@ -821,9 +825,8 @@ async fn tool_scoped_rules_fire_once_for_deferred_eval_loops() {
             1,
             "{language}: {kinds:?}"
         );
-        let reqs = reqs.lock().unwrap();
-        let msgs = &reqs[1].messages;
-        assert_eq!(loaded_skills(msgs), ["api-security"], "{language}");
+        let msgs = reqs.lock().unwrap()[1].messages.clone();
+        assert_eq!(loaded_skills(&msgs), ["api-security"], "{language}");
         assert_eq!(
             msgs.iter()
                 .filter(|m| m.text().contains("Follow api-security."))
