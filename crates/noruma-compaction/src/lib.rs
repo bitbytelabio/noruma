@@ -12,3 +12,8 @@ pub use compaction::{
 };
 pub use error::{CompactionError, Result};
 pub use summarizer::provider_summarizer;
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

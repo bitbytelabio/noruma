@@ -26,3 +26,8 @@ pub use prompts::{
     render_learn_prompt, render_manage_skill_prompt,
 };
 pub use tools::{RefreshSkillsFn, learn_tool, manage_skill_tool};
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

@@ -16,3 +16,8 @@ pub use config::GatewayConfig;
 pub use error::{ClassifiedError, GatewayError, Result};
 pub use models::{ModelCatalog, ModelEntry, ModelListRow};
 pub use server::{GatewayState, build_router};
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

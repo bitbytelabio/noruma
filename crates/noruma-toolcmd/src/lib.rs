@@ -65,3 +65,8 @@ fn is_executable(path: &Path) -> bool {
     let meta = fs::metadata(path);
     meta.is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

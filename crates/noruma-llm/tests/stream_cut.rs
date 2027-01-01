@@ -165,7 +165,10 @@ async fn a_stream_cut_at_any_byte_is_an_error_or_the_whole_answer() {
         assert_eq!(whole.0.text(), "đọc 𝄞", "{format}");
         assert_eq!(whole.1, "tool_use", "{format}");
         let (_, err) = read(&p).await;
-        assert!(err.is_some(), "{format} accepted a TCP cut inside a character");
+        assert!(
+            err.is_some(),
+            "{format} accepted a TCP cut inside a character"
+        );
         server.await.expect("both connections closed");
 
         for end in 0..sse.len() {

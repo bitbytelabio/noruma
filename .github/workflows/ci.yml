@@ -3,9 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
-    paths-ignore: ["docs/**", "**.md"]
+    paths-ignore: ["docs/banner/**"]
   pull_request:
-    paths-ignore: ["docs/**", "**.md"]
+    paths-ignore: ["docs/banner/**"]
   workflow_dispatch:
 
 concurrency:

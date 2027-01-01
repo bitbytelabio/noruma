@@ -2683,8 +2683,6 @@ pub(crate) fn json_valid(s: &str) -> bool {
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use futures::StreamExt as _;
-
     use super::*;
 
     #[tokio::test]

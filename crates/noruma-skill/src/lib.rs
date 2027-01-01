@@ -10,3 +10,8 @@ pub use discovery::{
 };
 pub use error::{Result, SkillError};
 pub use skill::{Invocation, OnInvoke, RediscoverFn, Registry, Skill, load_dir, parse};
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

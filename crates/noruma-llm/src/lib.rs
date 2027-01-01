@@ -42,3 +42,8 @@ pub use types::{
     CacheRetention, CompletionRequest, ContentBlock, JsonObject, MaxTokensField, Message,
     ProviderFormat, RawJson, Role, StreamEvent, ToolChoice, ToolSchema, Usage,
 };
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

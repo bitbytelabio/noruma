@@ -31,3 +31,16 @@ pub use noruma_tool as tool;
 pub use noruma_toolcmd as toolcmd;
 pub use noruma_transcript as transcript;
 pub use noruma_ttsr as ttsr;
+
+// The examples of the guides compile as tests.
+#[cfg(doctest)]
+mod guides {
+    #[doc = include_str!("../README.md")]
+    struct Crate;
+    #[doc = include_str!("../../../README.md")]
+    struct Workspace;
+    #[doc = include_str!("../../../docs/usage.md")]
+    struct Usage;
+    #[doc = include_str!("../../../docs/scripting.md")]
+    struct Scripting;
+}

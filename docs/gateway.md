@@ -10,7 +10,7 @@ Log accounts into the pool before starting the server:
 # Claude Code Max (browser PKCE + paste code)
 cargo run -p noruma-auth-gateway -- login anthropic
 
-# OpenAI Codex (browser callback, or headless --device)
+# OpenAI Codex (browser callback on localhost:1455, or headless --device)
 cargo run -p noruma-auth-gateway -- login openai-codex
 cargo run -p noruma-auth-gateway -- login openai-codex --device
 

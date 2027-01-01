@@ -15,12 +15,14 @@ scripts/verus.sh
 
 ## CI
 
-`.github/workflows/ci.yml` runs on pushes to `main` and pull requests (ignoring `docs/**` and `**.md`), plus manual `workflow_dispatch`. It has four jobs:
+`.github/workflows/ci.yml` runs on pushes to `main` and pull requests (changes to `docs/banner` alone start no run), plus manual `workflow_dispatch`. It has four jobs:
 
 - `check` (`lint, docs, features`, `ubuntu-latest`): runs `cargo fmt --all --check`, `python3 scripts/publish-crates.py --check-versions`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo doc --workspace --no-deps --locked` with `RUSTDOCFLAGS=-D warnings`, and standalone feature checks (`cargo check -p noruma --no-default-features --locked`, each of `eval-js`, `eval-rhai`, `auth-sqlite`, `auth-postgres`, `transcript-sqlite`, `transcript-postgres` alone with `--no-default-features`, and `cargo check -p noruma-shardx --features control --locked`).
 - `proofs` (`proofs`, `ubuntu-latest`): runs `scripts/verus.sh`.
 - `test` (`test (linux, postgres)`, `ubuntu-latest`): starts a `postgres:17` service, runs `cargo test --workspace --locked` with `NORUMA_TEST_PG_DSN`, `NORUMA_REQUIRE_OS_SANDBOX=1`, and `NORUMA_REQUIRE_LANDLOCK=1` (without `bubblewrap`, so the sandbox runs on Landlock alone), then installs `bubblewrap`, relaxes `kernel.apparmor_restrict_unprivileged_userns`, and runs `cargo test -p noruma-tool --test sandbox --locked -- --nocapture` with `NORUMA_REQUIRE_BWRAP=1`.
 - `test-macos` (`test (macos)`, `macos-latest`): runs only when `github.event_name != 'pull_request'` (runners are scarce). Runs `cargo test --workspace --locked` with `NORUMA_REQUIRE_OS_SANDBOX=1`.
+
+The Rust examples in the READMEs (except the one of `noruma-shardx`, which comes from its upstream), `docs/usage.md` and `docs/scripting.md` are doctests, so an example that no longer compiles fails the test run.
 
 ## Proofs
 
@@ -43,6 +45,7 @@ What is proved where:
 - `crates/noruma-toolcmd/src/wire.rs` — 9-byte frame header decoding and payload boundary checks (`MAX_PAYLOAD = 4_194_304`).
 - `crates/noruma-toolcmd/src/flow.rs` — flow-control window refill and input caps (`WINDOW = 1_048_576`, `MAX_INPUT = 16_777_216`, `MAX_PENDING_INPUT = 67_108_864`).
 - `crates/noruma-noa/src/ref_index.rs` — message ref parsing (`1..=99_999`).
+- `crates/noruma-noa/src/cjk.rs` — which bytes of a text begin a CJK character, for the token estimate.
 
 Write a Verus proof instead of relying only on unit tests when logic is pure (separable from I/O, parsing, and callbacks) and a single missed case over a large input space causes silent corruption or a policy bypass: arithmetic bounds, framing lengths, flow-control accounting, or decision ordering. Keep unit tests for I/O, parsing glue, and integration behavior.
 

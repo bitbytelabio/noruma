@@ -25,3 +25,8 @@ pub use noruma_subagent::{
 pub use noruma_tool::{LinuxBackend, NetworkPolicy, SandboxConfig, SandboxFallback, SandboxMode};
 pub use noruma_transcript::{RewindMode, generate_session_id};
 pub use subagent::{SubagentId, SubagentToolRequest, SubagentToolsFn, SubagentToolset};
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

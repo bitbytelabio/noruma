@@ -16,8 +16,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
 use super::cell::{
-    CellEnd, CellImage, CellOutcome, CellPort, CellReply, PortEvent, ToolReply, canceled, empty_args,
-    finish, render, run_cell,
+    CellEnd, CellImage, CellOutcome, CellPort, CellReply, PortEvent, ToolReply, canceled,
+    empty_args, finish, render, run_cell,
 };
 use super::{eval_command, working_dir};
 use crate::tool::{ToolContext, ToolResult, error_result};

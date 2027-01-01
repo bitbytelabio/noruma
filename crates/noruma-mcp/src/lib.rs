@@ -21,3 +21,8 @@ pub use mcp::{
 };
 pub use protocol::RpcError;
 pub use stdio::StdioConfig;
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

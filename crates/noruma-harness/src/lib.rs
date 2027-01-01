@@ -21,3 +21,8 @@ pub use query::{
     TtsrMatchOutcome, TtsrRunner, TtsrSource,
 };
 pub use untrusted::{frame_untrusted, unframe_untrusted};
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

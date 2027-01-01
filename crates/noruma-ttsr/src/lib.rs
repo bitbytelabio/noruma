@@ -22,3 +22,8 @@ pub use rule::{
     ContextMode, InterruptMode, RepeatMode, Rule, RuleProviderKind, Settings, SourceMeta,
 };
 pub use template::{bounded_excerpt, render_rules};
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

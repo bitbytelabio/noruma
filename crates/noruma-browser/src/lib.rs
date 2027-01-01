@@ -21,3 +21,8 @@ pub use tls::{
     ResolvedTrustedCa, StringOrVec, TrustedCaConfig, spki_hash_from_x509_der, validate_spki_hash,
 };
 pub use tool::{BrowserIn, browser_tool};
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

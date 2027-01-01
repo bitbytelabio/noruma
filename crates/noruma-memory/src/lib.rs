@@ -19,3 +19,8 @@ pub use learned::{
 };
 pub use memory::{INDEX_FILE, Memory, MemoryKind, Store};
 pub use redact::{escape_memories_tag, redact_memory_secrets};
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

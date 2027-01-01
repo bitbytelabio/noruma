@@ -115,7 +115,7 @@ session.close_async().await;
 | `system_prompt` | System prompt parts, sent in order. |
 | `tools` | `None` gives the default toolset: Read, Write, the edit tools for the active model, Glob, Grep, AstGrep, AstEdit, Bash, sleep. |
 | `edit` | Edit variant per model, omp-style: `model_variants` maps model-key substrings to `replace` (Edit + MultiEdit), `apply_patch`, or `hashline` (the default for other models; defaults map `claude` → `replace`, `codex` → `apply_patch`). Switching models swaps the edit tools. `auto_repair` asks a model to fix an edit that breaks a file's syntax. |
-| `find` / `eval` | `Some(..)` adds Find (semantic search judged by a model) / Eval (persistent Python kernel via uv). |
+| `find` / `eval` | `Some(..)` adds Find (semantic search judged by a model) / Eval (persistent Python, JavaScript/TypeScript and Rhai kernels, see [Scripts and tools](scripting.md)). |
 | `working_dir` | Directory file tools and Bash operate in. |
 | `permission_mode` | `PermissionMode::Default` (ask for non-read-only tools), `AcceptEdits` (auto-allow file edits), `BypassPermissions` (allow everything), `Plan` (read-only tools only). |
 | `can_use_tool` | `Arc<dyn Fn(&str, &RawValue, &Context) -> Decision>` called when a tool needs approval; return `Decision::allow()` or `Decision::deny(reason)`. Without it, approval requests are denied. |

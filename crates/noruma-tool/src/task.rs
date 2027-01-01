@@ -1659,6 +1659,9 @@ mod tests {
         for (pid, _) in &left {
             process::tree_kill(*pid);
         }
-        assert!(left.is_empty(), "sleep processes outlived cleanup: {left:?}");
+        assert!(
+            left.is_empty(),
+            "sleep processes outlived cleanup: {left:?}"
+        );
     }
 }

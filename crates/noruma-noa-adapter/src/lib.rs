@@ -22,3 +22,8 @@ pub use storage::{
     FileArchiver, InheritOptions, ReuseArchiver, StateStore, derive_child_state, inherit_state,
     new_file_archiver, new_reuse_archiver, subagent_archive_root,
 };
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

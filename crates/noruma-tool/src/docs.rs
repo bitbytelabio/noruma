@@ -814,10 +814,7 @@ mod tests {
         // The image alone would exceed the limit if it inherited the preceding /ObjStm.
         let images = vec![
             stream("/Type /ObjStm /N 0 /First 0", b""),
-            stream(
-                "/Type /XObject /Subtype /Image /Filter /FlateDecode",
-                &data,
-            ),
+            stream("/Type /XObject /Subtype /Image /Filter /FlateDecode", &data),
         ];
         let file = page_pdf(MEDIA_BOX, "", show, images);
         let text = imp::pdf_text_with_object_limit(file, 1 << 20).await;

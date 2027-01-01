@@ -14,3 +14,8 @@ pub use transcript::{
     SessionInfo, Store, Writer, generate_agent_id, generate_session_id, injected_ttsr_rules,
     last_uuid, messages, reconstruct_checkpoints,
 };
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

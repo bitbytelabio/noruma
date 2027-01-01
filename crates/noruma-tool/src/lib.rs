@@ -41,3 +41,8 @@ pub mod websearch;
 pub use error::{BadPatternError, Result, ToolError};
 pub use sandbox::{LinuxBackend, NetworkPolicy, SandboxConfig, SandboxFallback, SandboxMode};
 pub use tool::{CoreTool, Tool, ToolContext, ToolResult};
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

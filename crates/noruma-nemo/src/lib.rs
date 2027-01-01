@@ -51,3 +51,8 @@ pub use types::{
     RecallHit, RecallOptions, RememberOptions, ScratchpadEntry, SleepReport, StoreKind,
     TimelineRow, TripleRow, Veracity, WorkingMemoryRow,
 };
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

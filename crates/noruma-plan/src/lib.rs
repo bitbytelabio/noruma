@@ -12,3 +12,8 @@ pub use plan::{
     Approval, Approver, Controller, Mode, approver, enter_tool, exit_tool, exit_tool_with_goal,
     tools, tools_with_goal,
 };
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

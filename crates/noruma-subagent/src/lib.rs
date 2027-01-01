@@ -26,3 +26,8 @@ pub use runtime::{
     AgentTree, ChildFactory, ChildOutcome, ChildSession, ChildSpec, Subagents, ToolObserver,
 };
 pub use submit::{SubmitSlot, Submitted};
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;

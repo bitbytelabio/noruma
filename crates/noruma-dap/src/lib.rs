@@ -13,3 +13,8 @@ pub use adapters::AdapterSpec;
 pub use error::{DapError, Result};
 pub use session::{DebugManager, DebugOptions};
 pub use tool::debug_tool;
+
+// The examples of the README compile as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
